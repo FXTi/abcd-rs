@@ -58,6 +58,21 @@ pub fn block_succs(module: &Module, block: BlockId) -> Vec<BlockId> {
         .unwrap_or_default()
 }
 
+/// Whether `block` exists in `module` and contains at least one non-phi
+/// instruction whose context-sensitive [`Op::effects_in`] has `may_throw == true`
+/// (`#100`).
+#[must_use]
+pub fn block_may_throw(module: &Module, block: BlockId) -> bool {
+    let Some(bb) = module.block(block) else {
+        return false;
+    };
+    bb.insts.iter().any(|&iid| {
+        module
+            .inst(iid)
+            .is_some_and(|inst| !inst.op.is_phi() && inst.op.effects_in(module).may_throw)
+    })
+}
+
 /// Successors of `block` including implicit exception edges via a prebuilt
 /// [`ExceptionHandlerMap`] (`O(1)` handler slice lookup).
 #[must_use]
@@ -68,6 +83,24 @@ pub fn augmented_succs_with_map(
 ) -> Vec<BlockId> {
     let mut succs = block_succs(module, block);
     for &handler in exc_map.handlers_of(block) {
+        if !succs.contains(&handler) {
+            succs.push(handler);
+        }
+    }
+    succs
+}
+
+/// Executable successors of `block`: normal terminator successors
+/// ([`block_succs`]) followed by [`ExceptionHandlerMap::throwing_handlers_of`]
+/// (deduplicated, preserving order; `#100`).
+#[must_use]
+pub fn augmented_succs_throwing(
+    module: &Module,
+    exc_map: &ExceptionHandlerMap,
+    block: BlockId,
+) -> Vec<BlockId> {
+    let mut succs = block_succs(module, block);
+    for &handler in exc_map.throwing_handlers_of(block) {
         if !succs.contains(&handler) {
             succs.push(handler);
         }
@@ -168,6 +201,7 @@ pub struct ExceptionHandlerMap {
     block_to_idx: HashMap<BlockId, usize>,
     offsets: Vec<u32>,
     targets: Vec<BlockId>,
+    may_throw: Vec<bool>,
 }
 
 impl ExceptionHandlerMap {
@@ -178,14 +212,17 @@ impl ExceptionHandlerMap {
         let func = module.func(func_id)?;
         let n = func.blocks.len();
         let mut block_to_idx = HashMap::with_capacity(n);
+        let mut may_throw = Vec::with_capacity(n);
         for (idx, &bb) in func.blocks.iter().enumerate() {
             block_to_idx.entry(bb).or_insert(idx);
+            may_throw.push(block_may_throw(module, bb));
         }
         if func.try_regions.is_empty() || n == 0 {
             return Some(Self {
                 block_to_idx,
                 offsets: vec![0; n + 1],
                 targets: Vec::new(),
+                may_throw,
             });
         }
 
@@ -260,6 +297,7 @@ impl ExceptionHandlerMap {
             block_to_idx,
             offsets,
             targets,
+            may_throw,
         })
     }
 
@@ -299,6 +337,54 @@ impl ExceptionHandlerMap {
     #[inline]
     pub fn dispatches_to(&self, from: BlockId, handler: BlockId) -> bool {
         self.handlers_of(from).contains(&handler)
+    }
+
+    /// Whether `bb` belongs to this function and contains a potentially
+    /// throwing non-phi instruction ([`block_may_throw`]; `#100`).
+    #[must_use]
+    #[inline]
+    pub fn block_may_throw(&self, bb: BlockId) -> bool {
+        self.block_to_idx
+            .get(&bb)
+            .is_some_and(|&i| self.block_index_may_throw(i))
+    }
+
+    /// Whether the block at dense `block_idx` contains a potentially throwing
+    /// non-phi instruction (`false` if `block_idx` is out of bounds; `#100`).
+    #[must_use]
+    #[inline]
+    pub fn block_index_may_throw(&self, block_idx: usize) -> bool {
+        self.may_throw.get(block_idx).copied().unwrap_or(false)
+    }
+
+    /// Ordered catch handler blocks reachable via a runtime throw from `bb`
+    /// (`&[]` if `bb` cannot throw, is unprotected, or is foreign; `#100`).
+    #[must_use]
+    #[inline]
+    pub fn throwing_handlers_of(&self, bb: BlockId) -> &[BlockId] {
+        self.block_to_idx
+            .get(&bb)
+            .map_or(&[], |&i| self.throwing_handlers_of_index(i))
+    }
+
+    /// Ordered catch handler blocks reachable via a runtime throw from the
+    /// block at dense `block_idx` (`&[]` if non-throwing, unprotected, or out
+    /// of bounds; `#100`).
+    #[must_use]
+    #[inline]
+    pub fn throwing_handlers_of_index(&self, block_idx: usize) -> &[BlockId] {
+        if self.block_index_may_throw(block_idx) {
+            self.handlers_of_index(block_idx)
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether `from` can throw at runtime and dispatches to `handler` (`#100`).
+    #[must_use]
+    #[inline]
+    pub fn throwing_dispatches_to(&self, from: BlockId, handler: BlockId) -> bool {
+        self.throwing_handlers_of(from).contains(&handler)
     }
 }
 
@@ -818,15 +904,41 @@ impl SplitValueDom {
         exc_map: &ExceptionHandlerMap,
     ) -> Self {
         let n = func_blocks.len();
+        // Pre-index actual `EdgeKind::Exceptional` edges in `O(B + ∑|preds|)` so
+        // pruned non-throwing protected blocks do not wire phantom `entry_pt -> h`
+        // edges while preserving `O(1)` lookup per covering handler (`#100`).
+        let mut exc_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+        for &h_bb in func_blocks {
+            if let Some(hb) = module.block(h_bb) {
+                for edge in &hb.preds {
+                    if edge.kind == EdgeKind::Exceptional {
+                        exc_edges.insert((edge.from, h_bb));
+                    }
+                }
+            }
+        }
+
         let mut norm_pt = Vec::with_capacity(n);
-        let mut protected_blocks = Vec::new();
+        let mut split_blocks = Vec::new();
+        let mut exc_offsets = Vec::with_capacity(n + 1);
+        let mut exc_targets = Vec::new();
+        exc_offsets.push(0);
         let mut total_nodes = n;
-        for i in 0..n {
-            if exc_map.handlers_of_index(i).is_empty() {
+        for (i, &bb) in func_blocks.iter().enumerate() {
+            let start = exc_targets.len();
+            for &h in exc_map.handlers_of_index(i) {
+                if exc_edges.contains(&(bb, h))
+                    && let Some(&hi) = block_to_idx.get(&h)
+                {
+                    exc_targets.push(hi as u32);
+                }
+            }
+            exc_offsets.push(exc_targets.len() as u32);
+            if exc_targets.len() == start {
                 norm_pt.push(i);
             } else {
                 norm_pt.push(total_nodes);
-                protected_blocks.push(i);
+                split_blocks.push(i);
                 total_nodes += 1;
             }
         }
@@ -866,11 +978,9 @@ impl SplitValueDom {
             let npt = norm_pt[i];
             if npt != i {
                 targets.push(npt as u32);
-                for &h in exc_map.handlers_of_index(i) {
-                    if let Some(&hi) = block_to_idx.get(&h) {
-                        targets.push(hi as u32);
-                    }
-                }
+                let es = exc_offsets[i] as usize;
+                let ee = exc_offsets[i + 1] as usize;
+                targets.extend_from_slice(&exc_targets[es..ee]);
             } else {
                 push_normal_succs(bb, &mut targets);
             }
@@ -878,7 +988,7 @@ impl SplitValueDom {
         }
 
         // Nodes `n..total_nodes`: `norm_pt(i)` in ascending node order.
-        for &i in &protected_blocks {
+        for &i in &split_blocks {
             push_normal_succs(func_blocks[i], &mut targets);
             offsets.push(targets.len() as u32);
         }
@@ -1159,6 +1269,164 @@ mod tests {
         assert_eq!(dt.depth(b0), Some(0));
         assert_eq!(dt.depth(h_inner), Some(1));
         assert_eq!(dt.dom_children(b0), &[b1, h_inner, h_outer]);
+    }
+
+    #[test]
+    fn block_may_throw_and_throwing_handler_queries_separate_lexical_from_executable() {
+        use crate::op::BinOp;
+        use crate::ty::DynPrim;
+
+        let mut m = Module::new();
+        let sym = m.sym.intern("Ltest;");
+        m.classes.push(ClassData::new(sym, sym));
+        let f = FuncId::new(0);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+        for _ in 0..4 {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+        }
+        let [b_throw, b_pure, h_inner, h_outer] =
+            [fd.blocks[0], fd.blocks[1], fd.blocks[2], fd.blocks[3]];
+
+        let p_num = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::DynPrim(DynPrim::Number),
+        });
+        let p_str = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(1),
+            ty: Ty::DynPrim(DynPrim::String),
+        });
+        fd.params.extend([p_num, p_str]);
+
+        let mk_exc = |m: &mut Module, h: BlockId| {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::ExceptionParam(h),
+                ty: Ty::Any,
+            });
+            v
+        };
+        let e_in = mk_exc(&mut m, h_inner);
+        let e_out = mk_exc(&mut m, h_outer);
+        fd.try_regions.push(TryRegion {
+            protected: vec![b_throw, b_pure],
+            catches: vec![
+                Catch {
+                    handler: h_inner,
+                    exception: e_in,
+                    type_class: None,
+                },
+                Catch {
+                    handler: h_outer,
+                    exception: e_out,
+                    type_class: None,
+                },
+            ],
+        });
+        m.functions.push(fd);
+        m.classes[0].methods.push(f);
+
+        let push_void = |m: &mut Module, bb: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: bb,
+                loc: None,
+            });
+            m.blocks[bb.index()].insts.push(iid);
+        };
+        // `b_throw`: throws `p_num`, then branches to `b_pure`.
+        push_void(&mut m, b_throw, Op::Throw { value: p_num });
+        push_void(&mut m, b_throw, Op::Branch { dest: b_pure });
+
+        // `b_pure`: phi + context-refined pure `Add(Number, String)` + `Return`.
+        let phi_iid = InstId::new(m.insts.len() as u32);
+        let phi_val = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Inst(phi_iid),
+            ty: Ty::Any,
+        });
+        m.insts.push(Inst {
+            op: Op::Phi { entries: vec![] },
+            result: Some(phi_val),
+            block: b_pure,
+            loc: None,
+        });
+        m.blocks[b_pure.index()].insts.push(phi_iid);
+
+        let add_iid = InstId::new(m.insts.len() as u32);
+        let add_val = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Inst(add_iid),
+            ty: Ty::DynPrim(DynPrim::String),
+        });
+        m.insts.push(Inst {
+            op: Op::BinaryOp {
+                op: BinOp::Add,
+                left: p_num,
+                right: p_str,
+            },
+            result: Some(add_val),
+            block: b_pure,
+            loc: None,
+        });
+        m.blocks[b_pure.index()].insts.push(add_iid);
+        push_void(
+            &mut m,
+            b_pure,
+            Op::Return {
+                value: Some(add_val),
+            },
+        );
+        push_void(&mut m, h_inner, Op::Return { value: None });
+        push_void(&mut m, h_outer, Op::Return { value: None });
+
+        assert!(block_may_throw(&m, b_throw));
+        assert!(!block_may_throw(&m, b_pure));
+        assert!(!block_may_throw(&m, BlockId::new(999)));
+
+        let map = ExceptionHandlerMap::build(&m, f).unwrap();
+        // Structural coverage remains unchanged for both `b_throw` and `b_pure`.
+        assert_eq!(map.handlers_of(b_throw), &[h_inner, h_outer]);
+        assert_eq!(map.handlers_of(b_pure), &[h_inner, h_outer]);
+        assert!(map.dispatches_to(b_pure, h_inner));
+        assert_eq!(
+            augmented_succs_with_map(&m, &map, b_pure),
+            vec![h_inner, h_outer]
+        );
+
+        // Executable throwing-only coverage includes `b_throw` and excludes `b_pure`.
+        assert!(map.block_may_throw(b_throw));
+        assert!(!map.block_may_throw(b_pure));
+        assert!(!map.block_may_throw(BlockId::new(999)));
+        assert!(map.block_index_may_throw(0));
+        assert!(!map.block_index_may_throw(1));
+        assert!(!map.block_index_may_throw(99));
+
+        assert_eq!(map.throwing_handlers_of(b_throw), &[h_inner, h_outer]);
+        assert_eq!(map.throwing_handlers_of(b_pure), &[] as &[BlockId]);
+        assert_eq!(
+            map.throwing_handlers_of(BlockId::new(999)),
+            &[] as &[BlockId]
+        );
+        assert_eq!(map.throwing_handlers_of_index(0), &[h_inner, h_outer]);
+        assert_eq!(map.throwing_handlers_of_index(1), &[] as &[BlockId]);
+        assert_eq!(map.throwing_handlers_of_index(99), &[] as &[BlockId]);
+        assert!(map.throwing_dispatches_to(b_throw, h_inner));
+        assert!(!map.throwing_dispatches_to(b_pure, h_inner));
+
+        assert_eq!(
+            augmented_succs_throwing(&m, &map, b_throw),
+            vec![b_pure, h_inner, h_outer]
+        );
+        assert_eq!(
+            augmented_succs_throwing(&m, &map, b_pure),
+            Vec::<BlockId>::new()
+        );
     }
 
     #[test]

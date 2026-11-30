@@ -308,9 +308,10 @@ fn visit_block_first_time(
     eval_leading_phis: bool,
 ) {
     // Seed implicit exception edges immediately when `bb` becomes reachable
-    // (`N38(i)`, `N47`) so catch handlers are reached even if `bb` ends in
-    // `Return`/`Unreachable` or lacks a terminator in unverified IR.
-    for &handler in exc_map.handlers_of(bb) {
+    // (`N38(i)`, `N47`, `#100`) so catch handlers of throwing blocks are reached
+    // even if `bb` ends in `Return`/`Unreachable` or lacks a terminator in
+    // unverified IR, without seeding dead handlers of non-throwing blocks.
+    for &handler in exc_map.throwing_handlers_of(bb) {
         cfg_worklist.push_back((bb, handler, EdgeKind::Exceptional));
     }
 
@@ -533,7 +534,7 @@ fn add_cfg_edges(
         _ if inst.op.is_terminator() => {}
         _ => return,
     }
-    for &handler in exc_map.handlers_of(block) {
+    for &handler in exc_map.throwing_handlers_of(block) {
         cfg_worklist.push_back((block, handler, EdgeKind::Exceptional));
     }
 }

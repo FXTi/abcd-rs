@@ -53,6 +53,10 @@ pub struct TaintCliReport {
     pub alias_rung_used: u8,
     /// Whether Rung-2 pointer analysis ran in demand-driven root-sliced mode.
     pub pta_root_sliced: bool,
+    /// Total IFDS solver dispatch steps executed.
+    pub ifds_steps: usize,
+    /// Whether ifds_step_budget stopped tabulation before fixed point.
+    pub ifds_capped: bool,
 }
 
 /// The effective [`TaintConfig`], echoed for reproducibility.
@@ -81,6 +85,9 @@ pub struct ConfigReport {
     /// Optional Rung-2 pointer-analysis step budget override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pta_step_budget: Option<usize>,
+    /// Optional IFDS tabulation step budget override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ifds_step_budget: Option<usize>,
 }
 
 /// One source→sink hit.
@@ -443,6 +450,7 @@ fn build_report(
             max_field_chain: config.max_field_chain,
             alias_rung: config.alias_rung,
             pta_step_budget: config.pta_step_budget,
+            ifds_step_budget: config.ifds_step_budget,
         },
         hits,
         stats: StatsReport {
@@ -467,6 +475,8 @@ fn build_report(
         gap_sites_unresolved: report.gap_sites_unresolved,
         alias_rung_used: report.alias_rung_used,
         pta_root_sliced: report.pta_root_sliced,
+        ifds_steps: report.ifds_steps,
+        ifds_capped: report.ifds_capped,
     }
 }
 
@@ -548,8 +558,19 @@ pub fn render_text(report: &TaintCliReport) -> String {
     if let Some(budget) = c.pta_step_budget {
         out.push_str(&format!("pta budget:      {budget}\n"));
     }
+    if let Some(budget) = c.ifds_step_budget {
+        out.push_str(&format!("ifds budget:     {budget}\n"));
+    }
     out.push_str(&format!("pta root sliced: {}\n", report.pta_root_sliced));
     out.push_str(&format!("path edges:      {}\n", report.path_edges));
+    if report.ifds_capped {
+        out.push_str(&format!(
+            "ifds steps:      {} (CAPPED — incomplete under-approximation)\n",
+            report.ifds_steps
+        ));
+    } else {
+        out.push_str(&format!("ifds steps:      {}\n", report.ifds_steps));
+    }
 
     out.push_str(&format!("\nhits: {}\n", report.hits.len()));
     for (i, h) in report.hits.iter().enumerate() {

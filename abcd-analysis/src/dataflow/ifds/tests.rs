@@ -310,6 +310,58 @@ fn solve_micro(module: &Module, cg: &MapCallGraph, seeds: Vec<(FuncId, Fact)>) -
         ) {
             self.inner.call_uncaught_exit_flow(m, cs, f, ce, src, out);
         }
+        fn coalesce_uncaught_call_exits(&self) -> bool {
+            self.inner.coalesce_uncaught_call_exits()
+        }
+        fn can_unbalanced_exit_return(
+            &self,
+            m: &Module,
+            callee: FuncId,
+            exit: InstId,
+            src_id: FactId,
+            src: &Fact,
+        ) -> bool {
+            self.inner
+                .can_unbalanced_exit_return(m, callee, exit, src_id, src)
+        }
+        fn is_identity_return_subsumed_by_ctr(
+            &self,
+            m: &Module,
+            call_site: InstId,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .is_identity_return_subsumed_by_ctr(m, call_site, callee, exit, fact_id, fact)
+        }
+        fn is_identity_uncaught_subsumed_by_ctr(
+            &self,
+            m: &Module,
+            call_site: InstId,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .is_identity_uncaught_subsumed_by_ctr(m, call_site, callee, exit, fact_id, fact)
+        }
+        fn has_uncaught_exit_observers(&self, func: FuncId) -> bool {
+            self.inner.has_uncaught_exit_observers(func)
+        }
+        fn can_exit_fact_affect_any_caller(
+            &self,
+            m: &Module,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .can_exit_fact_affect_any_caller(m, callee, exit, fact_id, fact)
+        }
     }
     let problem = Seeded {
         inner: &MicroTaint,
@@ -985,6 +1037,7 @@ fn three_frame_uncaught_throw_propagates_and_local_catch_all_isolates() {
         &NoCalls,
         IfdsConfig {
             follow_returns_past_seeds: false,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1762,6 +1815,58 @@ fn follow_returns_past_seeds_does_not_auto_cascade_zero_to_unseeded_callers() {
         ) {
             self.inner.call_to_return_flow(m, c, r, src, out);
         }
+        fn coalesce_uncaught_call_exits(&self) -> bool {
+            self.inner.coalesce_uncaught_call_exits()
+        }
+        fn can_unbalanced_exit_return(
+            &self,
+            m: &Module,
+            callee: FuncId,
+            exit: InstId,
+            src_id: FactId,
+            src: &Fact,
+        ) -> bool {
+            self.inner
+                .can_unbalanced_exit_return(m, callee, exit, src_id, src)
+        }
+        fn is_identity_return_subsumed_by_ctr(
+            &self,
+            m: &Module,
+            call_site: InstId,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .is_identity_return_subsumed_by_ctr(m, call_site, callee, exit, fact_id, fact)
+        }
+        fn is_identity_uncaught_subsumed_by_ctr(
+            &self,
+            m: &Module,
+            call_site: InstId,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .is_identity_uncaught_subsumed_by_ctr(m, call_site, callee, exit, fact_id, fact)
+        }
+        fn has_uncaught_exit_observers(&self, func: FuncId) -> bool {
+            self.inner.has_uncaught_exit_observers(func)
+        }
+        fn can_exit_fact_affect_any_caller(
+            &self,
+            m: &Module,
+            callee: FuncId,
+            exit: InstId,
+            fact_id: FactId,
+            fact: &Fact,
+        ) -> bool {
+            self.inner
+                .can_exit_fact_affect_any_caller(m, callee, exit, fact_id, fact)
+        }
     }
 
     let prob = PartialSeededProblem {
@@ -1774,6 +1879,7 @@ fn follow_returns_past_seeds_does_not_auto_cascade_zero_to_unseeded_callers() {
         &cg,
         IfdsConfig {
             follow_returns_past_seeds: true,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1806,5 +1912,394 @@ fn follow_returns_past_seeds_does_not_auto_cascade_zero_to_unseeded_callers() {
     assert_eq!(
         res.facts_at(caller2_ret_iid, &Fact::Zero),
         vec![Fact::V(call_result), Fact::V(copied)]
+    );
+}
+
+#[test]
+fn coalesce_uncaught_call_exits_preserves_call_facts_and_reduces_summary_steps() {
+    let mut m = mk_module();
+    let sink = add_external_sink(&mut m, "sink");
+
+    // `bomb(pb) { throw pb; }`
+    let bomb = add_func_named(&mut m, "bomb");
+    let bomb_entry = entry_of(&m, bomb);
+    add_param(&mut m, bomb, 0);
+    let pb = add_param(&mut m, bomb, 1);
+    emit_void(&mut m, bomb_entry, Op::Throw { value: pb });
+    emit_void(&mut m, bomb_entry, Op::Unreachable);
+
+    // `mid(pm)`: 4 sequential unprotected `bomb(pm)` calls (`FLAG_CALL_MAY_THROW_UNCAUGHT`),
+    // followed by a conditional branch to either `return` or a direct `throw pm2`.
+    let mid = add_func_named(&mut m, "mid");
+    let mid_entry = entry_of(&m, mid);
+    let mid_direct_throw = add_block(&mut m, mid);
+    let mid_ret = add_block(&mut m, mid);
+    add_param(&mut m, mid, 0);
+    let pm = add_param(&mut m, mid, 1);
+    let pm2 = add_param(&mut m, mid, 2);
+    let mut mid_bomb_calls = Vec::new();
+    for _ in 0..4 {
+        let bref = load_method_ref(&mut m, mid_entry, bomb);
+        mid_bomb_calls.push(emit_void_call(&mut m, mid_entry, bref, vec![pm]));
+    }
+    let cond = load_number(&mut m, mid_entry, 1.0);
+    emit_void(
+        &mut m,
+        mid_entry,
+        Op::CondBranch {
+            cond,
+            true_dest: mid_direct_throw,
+            false_dest: mid_ret,
+        },
+    );
+    link(&mut m, mid_entry, mid_direct_throw);
+    link(&mut m, mid_entry, mid_ret);
+    emit_void(&mut m, mid_direct_throw, Op::Throw { value: pm2 });
+    emit_void(&mut m, mid_direct_throw, Op::Unreachable);
+    emit_void(&mut m, mid_ret, Op::Return { value: None });
+
+    // 4 `upper_i(pu1, pu2)` frames calling `mid(pu1, pu2)` unprotected, and `top`
+    // calling each `upper_i` inside `try { upper_i(secret1, secret2) } catch (e_i) { sink(e_i) }`.
+    let top = add_func_named(&mut m, "top");
+    let mut cur_try = entry_of(&m, top);
+    add_param(&mut m, top, 0);
+
+    let mut cg = MapCallGraph::default();
+    for &bc in &mid_bomb_calls {
+        cg.add(bc, bomb);
+    }
+
+    let mut upper_calls = Vec::new();
+    let mut catch_sinks = Vec::new();
+    for idx in 0..4 {
+        let upper = add_func_named(&mut m, &format!("upper_{idx}"));
+        let ue = entry_of(&m, upper);
+        add_param(&mut m, upper, 0);
+        let up1 = add_param(&mut m, upper, 1);
+        let up2 = add_param(&mut m, upper, 2);
+        let mref = load_method_ref(&mut m, ue, mid);
+        let u_call_mid = emit_void_call(&mut m, ue, mref, vec![up1, up2]);
+        emit_void(&mut m, ue, Op::Return { value: None });
+        cg.add(u_call_mid, mid);
+        upper_calls.push(u_call_mid);
+
+        let catch_bb = add_block(&mut m, top);
+        let next_bb = add_block(&mut m, top);
+        let sec1 = load_string(&mut m, cur_try, "secret");
+        let sec2 = load_string(&mut m, cur_try, "secret");
+        let uref = load_method_ref(&mut m, cur_try, upper);
+        let top_call_u = emit_void_call(&mut m, cur_try, uref, vec![sec1, sec2]);
+        emit_void(&mut m, cur_try, Op::Branch { dest: next_bb });
+
+        let exc = add_exception_param(&mut m, catch_bb);
+        let sref = load_method_ref(&mut m, catch_bb, sink);
+        let sc = emit_void_call(&mut m, catch_bb, sref, vec![exc]);
+        emit_void(&mut m, catch_bb, Op::Branch { dest: next_bb });
+
+        link(&mut m, cur_try, next_bb);
+        link(&mut m, catch_bb, next_bb);
+        add_try(&mut m, top, vec![cur_try], catch_bb, exc);
+        cg.add(top_call_u, upper);
+        cg.add(sc, sink);
+        catch_sinks.push((sc, exc));
+        cur_try = next_bb;
+    }
+    emit_void(&mut m, cur_try, Op::Return { value: None });
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CoalesceProblem<'a> {
+        top: FuncId,
+        mid: FuncId,
+        coalesce: bool,
+        mid_uncaught_evals: &'a AtomicUsize,
+    }
+    impl IfdsProblem for CoalesceProblem<'_> {
+        type Fact = Fact;
+        fn zero(&self) -> Fact {
+            Fact::Zero
+        }
+        fn initial_seeds(&self) -> Vec<(FuncId, Fact)> {
+            vec![(self.top, Fact::Zero)]
+        }
+        fn coalesce_uncaught_call_exits(&self) -> bool {
+            self.coalesce
+        }
+        fn normal_flow(&self, m: &Module, c: InstId, s: InstId, src: &Fact, out: &mut Vec<Fact>) {
+            MicroTaint.normal_flow(m, c, s, src, out);
+        }
+        fn call_flow(&self, m: &Module, c: InstId, f: FuncId, src: &Fact, out: &mut Vec<Fact>) {
+            MicroTaint.call_flow(m, c, f, src, out);
+        }
+        fn return_flow(
+            &self,
+            m: &Module,
+            c: Option<InstId>,
+            f: FuncId,
+            e: InstId,
+            r: Option<InstId>,
+            src: &Fact,
+            out: &mut Vec<Fact>,
+        ) {
+            MicroTaint.return_flow(m, c, f, e, r, src, out);
+        }
+        fn call_to_return_flow(
+            &self,
+            m: &Module,
+            c: InstId,
+            r: InstId,
+            src: &Fact,
+            out: &mut Vec<Fact>,
+        ) {
+            MicroTaint.call_to_return_flow(m, c, r, src, out);
+        }
+        fn call_uncaught_exit_flow(
+            &self,
+            m: &Module,
+            cs: InstId,
+            f: FuncId,
+            ce: InstId,
+            src: &Fact,
+            out: &mut Vec<Fact>,
+        ) {
+            if f == self.mid && *src == Fact::UncaughtThrow {
+                self.mid_uncaught_evals.fetch_add(1, Ordering::Relaxed);
+            }
+            MicroTaint.call_uncaught_exit_flow(m, cs, f, ce, src, out);
+        }
+    }
+
+    let uncoal_evals = AtomicUsize::new(0);
+    let res_uncoalesced = IfdsSolver::new(
+        &m,
+        &CoalesceProblem {
+            top,
+            mid,
+            coalesce: false,
+            mid_uncaught_evals: &uncoal_evals,
+        },
+        &cg,
+        IfdsConfig::default(),
+    )
+    .solve();
+    let coal_evals = AtomicUsize::new(0);
+    let res_coalesced = IfdsSolver::new(
+        &m,
+        &CoalesceProblem {
+            top,
+            mid,
+            coalesce: true,
+            mid_uncaught_evals: &coal_evals,
+        },
+        &cg,
+        IfdsConfig::default(),
+    )
+    .solve();
+
+    // Every throwing call site inside `mid` still records `(d1, call_bi, UncaughtThrow)`!
+    for &bc in &mid_bomb_calls {
+        assert!(res_coalesced.is_reached(bc, &Fact::UncaughtThrow));
+        assert_eq!(
+            res_coalesced.facts_at(bc, &Fact::Zero),
+            res_uncoalesced.facts_at(bc, &Fact::Zero),
+        );
+    }
+    // Transitive uncaught calls in `upper_i` and `top` catch handlers stay identical.
+    for &uc in &upper_calls {
+        assert!(res_coalesced.is_reached(uc, &Fact::UncaughtThrow));
+        assert_eq!(
+            res_coalesced.facts_at(uc, &Fact::Zero),
+            res_uncoalesced.facts_at(uc, &Fact::Zero),
+        );
+    }
+    for &(sc, exc) in &catch_sinks {
+        assert!(res_coalesced.is_reached(sc, &Fact::V(exc)));
+        assert_eq!(
+            res_coalesced.facts_at(sc, &Fact::Zero),
+            res_uncoalesced.facts_at(sc, &Fact::Zero),
+        );
+    }
+    // Uncoalesced replays 4 `(call_bi, UncaughtThrow)` summaries across 4 `upper_i` callers
+    // (`16` `call_uncaught_exit_flow` evaluations on `mid`); coalesced replays 1 summary
+    // across 4 `upper_i` callers (`4` evaluations) and saves the 3 redundant `exit_worklist` steps!
+    assert_eq!(uncoal_evals.load(Ordering::Relaxed), 16);
+    assert_eq!(coal_evals.load(Ordering::Relaxed), 4);
+    assert!(
+        res_coalesced.steps_taken() + 3 <= res_uncoalesced.steps_taken(),
+        "expected coalesced steps ({}) + 3 <= uncoalesced steps ({})",
+        res_coalesced.steps_taken(),
+        res_uncoalesced.steps_taken()
+    );
+}
+
+#[test]
+fn can_unbalanced_exit_return_filters_dead_exits_before_caller_fanout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut m = mk_module();
+    let seeded_fn = add_func_named(&mut m, "seeded_fn");
+    let b_entry = entry_of(&m, seeded_fn);
+    let b_ret_val = add_block(&mut m, seeded_fn);
+    let b_ret_void = add_block(&mut m, seeded_fn);
+    add_param(&mut m, seeded_fn, 0);
+
+    let local_dead = load_string(&mut m, b_entry, "secret");
+    let ret_live = load_string(&mut m, b_entry, "secret");
+    let cond = load_number(&mut m, b_entry, 1.0);
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond,
+            true_dest: b_ret_val,
+            false_dest: b_ret_void,
+        },
+    );
+    link(&mut m, b_entry, b_ret_val);
+    link(&mut m, b_entry, b_ret_void);
+    emit_void(
+        &mut m,
+        b_ret_val,
+        Op::Return {
+            value: Some(ret_live),
+        },
+    );
+    emit_void(&mut m, b_ret_void, Op::Return { value: None });
+    let _ = local_dead;
+
+    let mut cg = MapCallGraph::default();
+    let mut caller_rets = Vec::new();
+    for idx in 0..8 {
+        let caller = add_func_named(&mut m, &format!("unseeded_caller_{idx}"));
+        let cb = entry_of(&m, caller);
+        add_param(&mut m, caller, 0);
+        let sref = load_method_ref(&mut m, cb, seeded_fn);
+        let r = emit(
+            &mut m,
+            cb,
+            Op::Call {
+                callee: sref,
+                this: None,
+                args: Vec::new(),
+                kind: abcd_ir::CallKind::Direct,
+            },
+        );
+        let call_iid = match m.value(r).unwrap().def {
+            abcd_ir::ValueDef::Inst(i) => i,
+            other => panic!("expected inst def: {other:?}"),
+        };
+        let ret_iid = emit_void(&mut m, cb, Op::Return { value: Some(r) });
+        cg.add(call_iid, seeded_fn);
+        caller_rets.push((ret_iid, r));
+    }
+
+    struct PreFilterProblem<'a> {
+        seeded_fn: FuncId,
+        pre_filter: bool,
+        allow_checks: &'a AtomicUsize,
+    }
+    impl IfdsProblem for PreFilterProblem<'_> {
+        type Fact = Fact;
+        fn zero(&self) -> Fact {
+            Fact::Zero
+        }
+        fn initial_seeds(&self) -> Vec<(FuncId, Fact)> {
+            vec![(self.seeded_fn, Fact::Zero)]
+        }
+        fn can_unbalanced_exit_return(
+            &self,
+            module: &Module,
+            _callee: FuncId,
+            exit: InstId,
+            _source_id: FactId,
+            source: &Fact,
+        ) -> bool {
+            if !self.pre_filter {
+                return true;
+            }
+            match *source {
+                Fact::Zero => false,
+                Fact::UncaughtThrow => true,
+                Fact::V(v) => matches!(
+                    module.inst(exit).map(|i| &i.op),
+                    Some(Op::Return { value: Some(rv) }) if *rv == v
+                ),
+            }
+        }
+        fn allow_unbalanced_return(
+            &self,
+            _module: &Module,
+            _call_site: Option<InstId>,
+            _callee: FuncId,
+            _exit: InstId,
+            _source_id: FactId,
+            _source: &Fact,
+        ) -> bool {
+            self.allow_checks.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn normal_flow(&self, m: &Module, c: InstId, s: InstId, src: &Fact, out: &mut Vec<Fact>) {
+            MicroTaint.normal_flow(m, c, s, src, out);
+        }
+        fn return_flow(
+            &self,
+            m: &Module,
+            c: Option<InstId>,
+            f: FuncId,
+            e: InstId,
+            r: Option<InstId>,
+            src: &Fact,
+            out: &mut Vec<Fact>,
+        ) {
+            MicroTaint.return_flow(m, c, f, e, r, src, out);
+        }
+    }
+
+    let cfg = IfdsConfig {
+        follow_returns_past_seeds: true,
+        step_budget: None,
+    };
+    let unfilt_checks = AtomicUsize::new(0);
+    let res_unfiltered = IfdsSolver::new(
+        &m,
+        &PreFilterProblem {
+            seeded_fn,
+            pre_filter: false,
+            allow_checks: &unfilt_checks,
+        },
+        &cg,
+        cfg,
+    )
+    .solve();
+
+    let filt_checks = AtomicUsize::new(0);
+    let res_filtered = IfdsSolver::new(
+        &m,
+        &PreFilterProblem {
+            seeded_fn,
+            pre_filter: true,
+            allow_checks: &filt_checks,
+        },
+        &cg,
+        cfg,
+    )
+    .solve();
+
+    for &(ret_iid, r) in &caller_rets {
+        assert!(res_filtered.is_reached(ret_iid, &Fact::V(r)));
+        assert_eq!(
+            res_filtered.facts_at(ret_iid, &Fact::Zero),
+            res_unfiltered.facts_at(ret_iid, &Fact::Zero),
+        );
+    }
+    // Unfiltered evaluates 6 `(exit, d2)` pairs on `seeded_fn` (`b_ret_val` x `{Zero, local_dead, ret_live}` +
+    // `b_ret_void` x `{Zero, local_dead, ret_live}`) across 8 callers (`48`) + 8 callerless `caller_i` returns
+    // = `56` checks; pre-filtered queues only `(b_ret_val, ret_live)` on `seeded_fn` (`8`) + 8 `caller_i` returns
+    // = `16` checks (saving all `5 * 8 = 40` dead checks and `40` Phase-2 dispatch steps)!
+    assert_eq!(unfilt_checks.load(Ordering::Relaxed), 56);
+    assert_eq!(filt_checks.load(Ordering::Relaxed), 16);
+    assert_eq!(
+        res_filtered.steps_taken() + 40,
+        res_unfiltered.steps_taken()
     );
 }

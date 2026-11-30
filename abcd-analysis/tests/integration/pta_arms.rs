@@ -349,14 +349,14 @@ fn dyn_read_rearmed_by_late_bucket() {
             },
         );
     }
-    let main = add_func_named(&mut m, "main");
+    let (main, main_params) = add_static_func(&mut m, "main", 1);
     let entry = entry_of(&m, main);
     let t = add_block(&mut m, main);
     let e = add_block(&mut m, main);
     let join = add_block(&mut m, main);
     let o = alloc_object(&mut m, entry);
     let o2 = alloc_object(&mut m, entry);
-    let k = load_number(&mut m, entry, 0.0);
+    let k = main_params[3];
     // The dynamic read over a PHI of o and o2 (fires on both objects).
     let cond = load_number(&mut m, entry, 1.0);
     emit_void(

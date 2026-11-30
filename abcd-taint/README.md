@@ -6,7 +6,7 @@ and OpenHarmony security rule pack for `abcd-rs`.
 ## 1. Purpose & Layering Contract
 
 `abcd-taint` implements whole-module taint tracking as a client of
-`abcd-analysis`'s [`IfdsProblem`](../abcd-analysis/src/dataflow/ifds.rs)
+`abcd-analysis`'s [`IfdsProblem`](../abcd-analysis/src/dataflow/ifds/mod.rs)
 tabulation solver over `abcd_ir::Module`:
 
 - **Strict Crate Layering**: `[dependencies]` in [`Cargo.toml`](Cargo.toml) contain **only `abcd-ir` and `abcd-analysis`**. Format decoders, bytecode tables, lifters, and optimizers (`abcd-file`, `abcd-isa`, `abcd-lift`, `abcd-lower`, `abcd-opt`) are never linked by the library; `abcd-file` and `abcd-lift` appear solely under `[dev-dependencies]` for test fixtures.
@@ -21,11 +21,10 @@ tabulation solver over `abcd_ir::Module`:
 | [`summary`](src/summary.rs) | `(Sym, Option<usize>)` summary registry with `Endpoint::parse` validation, endpoint flows, clears, `is_alias`, `exclusive` call-edge kills, negative caching, and miss telemetry. |
 | [`gap`](src/gap.rs) | Eager callback-gap propagator (`GapCallGraph`) materializing synthetic IFDS call edges into user closures and `DefineMethod` / `MethodRef` callbacks passed to higher-order builtins. |
 | [`prototype`](src/prototype.rs) | DAG-memoized receiver prototype-family resolver (`Array`, `Object`, `RegExp`, `Function`, `String`, `Number`, `Boolean`, `Iterator`, `Promise`). |
-| [`oracle`](src/oracle.rs) | Uniform point-aware adapter (`Oracle`) over Alias Oracle Rungs `0`, `1`, and `2` plus `SingletonSiteClassifier` concrete-singleton gating. |
-| [`closed_dispatch/`](src/closed_dispatch/mod.rs) | Whole-module closed class, prototype, object-literal, lexical-scope, and async-rethrow dispatch index (`mod.rs` monotone sealing, `harvest.rs` class/literal/scope passes, `eval.rs` iterative provenance evaluator). |
-| [`problem/`](src/problem/mod.rs) | Cohesive `TaintProblem` subsystem: `mod.rs` state & constructors, `cones.rs` reader/writer/heap cones, `escape.rs` local & OHOS harness escape gating, `classify.rs` fallback ladder & return observation, `transfer.rs` load/store/summary/GAP rules, `ifds.rs` zero-copy `IfdsProblem` flow functions, `lex_env.rs` static `LexVar` & `#private` slots, `indexes.rs` source/guard/variadic indexes, and `liveness.rs` backward SSA liveness & JSBridge seeds. |
+| [`oracle`](src/oracle.rs) | Uniform point-aware adapter (`Oracle`) over Alias Oracle Rungs `0`, `1`, and `2`, `ClosedDispatchOracle`, and `SingletonSiteClassifier` concrete-singleton gating. |
+| [`problem/`](src/problem/mod.rs) | Cohesive `TaintProblem` subsystem: `mod.rs` state & constructors, `channel.rs` / `channel_index.rs` `StrongKillIndex` + `ChannelObserverIndex` monotone global state channel routing, `sparse.rs` lazy `FuncSparseIndex` & non-materializing post-solve skipped-call reconciliation, `uncaught.rs` multi-frame exception-unwind gating, `corridor.rs` / `corridor_harness.rs` sink-corridor (`S_corridor_safe`) & iterative Tarjan Root-SCC `Zero` seeding, `arkui.rs` / `arkui_storage.rs` / `arkui_storage_wrappers.rs` / `arkui_view.rs` / `arkui_hierarchy.rs` ArkUI reactive wrapper/bridge, `@Provide`/`@Consume`, imperative `AppStorage`/`LocalStorage` (reusing `ArkUiPropertyIndex::resolve_const_string_sym` plus thin storage forwarding wrapper call-site specialization), & OHOS SDK `super` modeling, `cones.rs` / `cones_prop.rs` reader/writer/heap/property cones, `escape.rs` / `harness_escape.rs` local & OHOS harness escape gating, `dyn_key.rs` dynamic key sealing, `classify.rs` fallback ladder & return observation, `transfer.rs` load/store/summary/GAP rules, `store_widen.rs` iterative Tarjan SCC cyclic Rung-2 store-chain cut, `ifds.rs` zero-copy `IfdsProblem` flow functions, `lex_env.rs` synthetic `#private`/`@Provide`/storage/lexical slots, `indexes.rs` source/guard/variadic indexes, and `liveness.rs` backward SSA liveness & JSBridge seeds. |
 | [`ohos`](src/ohos.rs) | Versioned OpenHarmony (`@ohos.*` / `@kit.*`) sources, sinks, and ArkUI declarative component summaries (`ohos_preset`). |
-| [`driver/`](src/driver/mod.rs) | Pipeline driver (`PreparedModule`, `run_taint`, `run_taint_prepared`), in-place zero-clone `OhosHarness` lifecycle synthesis, sink matching, and shared-CSR replay-guided witness-path reconstruction. |
+| [`driver/`](src/driver/mod.rs) | Pipeline driver (`PreparedModule`, `run_taint`, `run_taint_prepared`), in-place zero-clone `OhosHarness` lifecycle synthesis, sink matching, and `path_replay.rs` factored `EdgeKey` witness-path reconstruction over `IfdsResult` without triple materialization. |
 
 ### Access-Path Fact Model
 Each `TaintFact` pairs a `FieldChain` (`Named(Sym)`, `AnyIndex`, `AnyDynamic`,
@@ -33,18 +32,18 @@ plus collision-free synthetic symbols for `#private` class slots and Rung 2
 lexical slots) with one of five bases:
 - `Local(ValueId)` — function-local SSA value; rebased across `Mov`/`Phi`/calls/returns,
   strong-killed on `Normal` edges when `v == object` overwrites an exact named
-  property (never on `EdgeKind::Exceptional`), and preserved alongside `Heap(sites)`
+  property (never on `EdgeKind::Exceptional`), and preserved alongside `Heap(HeapKey)`
   when a store receiver has `has_unknown && !sites.is_empty()`.
-- `Heap(AllocSiteSet)` — allocation-site-keyed heap state; crosses call/return edges
-  unchanged via zero-copy `FlowSink::pass_through()` and performs strong kills only
-  on `Normal` edges when `SiteInfo::as_concrete_singleton` proves a concrete runtime
-  singleton (single proven site outside every CFG loop and inside a single-execution
-  function).
+- `Heap(HeapKey)` — atomic allocation-site-keyed heap state (`Unknown` or `Site { site, weak }`);
+  monotone atoms (`Unknown`, `weak == true`, or singletons with no potential `D5` overwrite)
+  route over the demand-driven global state channel (`GlobalLane`), while `D5`-killable
+  concrete singletons (`weak == false`) execute flow-sensitive strong kills on `Normal`
+  edges when `SiteInfo::as_concrete_singleton` proves a single-execution site.
 - `Global(Sym)` — global property/lexical-record binding (`StoreGlobal*`, `TryGetGlobal`,
   and `Mov`-peeled `LoadGlobalObject` `globalThis.<name>` accesses), always weak-updated.
 - `ModuleVar(ClassId, u32)` — per-record ES module slot bridged across `import`,
   `export`, `export *`, `export * as ns`, and `GetModuleNamespace` via `ModuleLinkTable`.
-- `LexVar(u16, u16)` — closure lexical slot `(scope_id, slot)` resolved via static
+- `LexVar(u32, u16)` — closure lexical slot `(scope_id, slot)` resolved via static
   enclosing `NewLexEnv` / closure capture chains at Rungs `0` and `1` (handling nested
   `level` shifts) and refined at Rung `2` into `Heap(NewLexEnv)` environment sites.
 
@@ -73,7 +72,7 @@ Higher-order summaries (`Array.prototype.{forEach,map,filter}`, `String.prototyp
 ### Alias Oracle Rungs (`0` / `1` / `2`) & OpenHarmony Rule Pack
 - **Rung 0** (`Rung0AliasOracle`): intraprocedural SSA def-chain allocation-site walk (the universal sound fallback floor).
 - **Rung 1** (`Rung1AliasOracle`): memoized demand-driven backward `points_to` with balanced call-site context stacks plus one-pass `CallGraph::refine_with_points_to`.
-- **Rung 2** (`Rung2AliasOracle`, default `alias_rung = 2`): `k=1` call-site-sensitive Andersen PTA (whole-module on `<= 512`-function modules, demand-driven root-sliced across source/sink caller cones and cross-module ES import forward closures on `> 512`-function bundles, reported via `TaintReport::pta_root_sliced`) with on-the-fly call-graph co-evolution, `NewLexEnv` capture disambiguation, and fresh summary-container call-site keying. `TaintProblem` transfer functions and precomputed `HeapSiteIndex` / `PropTouchIndex` cones enforce **zero `512`-function semantic cliffs** across all module sizes and rungs.
+- **Rung 2** (`Rung2AliasOracle`, default `alias_rung = 2`): adaptive whole-module `1-CFA` / `0-CFA` Andersen PTA (collapsing high-fan-in callees above `DEFAULT_CONTEXT_COLLAPSE_THRESHOLD` into shared `0-CFA` activations, retrying whole-module `0-CFA` on step-budget saturation before degrading to Rung 1) with on-the-fly call-graph co-evolution, `ClosedDispatchIndex` refinement, `ArkUiPropertyIndex` reactive state resolution, `NewLexEnv` capture disambiguation, and fresh summary-container call-site keying. `TaintProblem` pairs whole-module PTA with `S_corridor_safe` sink-corridor gating, iterative Tarjan Root-SCC `Zero` seeding, continuation-observer return pruning, and `TaintConfig::ifds_step_budget` telemetry (`ifds_steps`, `ifds_capped`).
 - **OpenHarmony (`ohos_preset` + `ohos_lifecycle`)**: synthesizes Stage/FA `UIAbility`, `*ExtensionAbility`, and ArkUI `ViewPU` entry harnesses (`__abcd_ohos_harness__`), seeds tainted `Want` / `deviceInfo` / privacy SDK returns and `WebviewController.registerJavaScriptProxy` JSBridge methods, and tracks sync, `Promise`, `AwaitUncaught`/`ResumeGenerator`, and `(err, data)` callback flows into network, WebView, filesystem, IPC, RDB, and HiLog sinks.
 
 ## 3. Soundness & Determinism Invariants

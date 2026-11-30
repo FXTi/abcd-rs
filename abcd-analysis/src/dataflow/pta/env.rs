@@ -208,19 +208,9 @@ pub(super) fn env_analysis(
                 }
             }
             if let Some(map) = &exc_map {
-                let handlers = map.handlers_of(b);
-                if !handlers.is_empty() {
-                    let has_throw = bb.insts.iter().any(|&iid| {
-                        module
-                            .inst(iid)
-                            .is_some_and(|i| !i.op.is_phi() && i.op.effects_in(module).may_throw)
-                    });
-                    if has_throw {
-                        for &h in handlers {
-                            if func_block_set.contains(&h) && !out.contains(&h) {
-                                out.push(h);
-                            }
-                        }
+                for &h in map.throwing_handlers_of(b) {
+                    if func_block_set.contains(&h) && !out.contains(&h) {
+                        out.push(h);
                     }
                 }
             }

@@ -3,7 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub use abcd_ir::cfg::{augmented_succs, augmented_succs_with_map, block_succs, inst_succs};
+pub use abcd_ir::cfg::{
+    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, block_may_throw,
+    block_succs, inst_succs,
+};
 use abcd_ir::{BlockId, EdgeKind, FuncId, InstId, Module, Op, ValueId};
 
 use crate::dataflow::heap::peel_movs;
@@ -131,24 +134,7 @@ pub fn awaited_values_for_resume(
 /// `module.functions` to its backward-paired awaited/yielded [`ValueId`]s.
 #[must_use]
 pub fn build_await_resume_map(module: &Module) -> HashMap<InstId, Vec<ValueId>> {
-    let mut map = HashMap::new();
-    for (fi, f) in module.functions.iter().enumerate() {
-        let fid = FuncId::new(fi as u32);
-        for &b in &f.blocks {
-            let Some(bb) = module.block(b) else {
-                continue;
-            };
-            for &iid in &bb.insts {
-                if let Some(Op::ResumeGenerator { genobj }) = module.inst(iid).map(|i| &i.op) {
-                    let vals = awaited_values_for_resume(module, fid, iid, *genobj);
-                    if !vals.is_empty() {
-                        map.insert(iid, vals);
-                    }
-                }
-            }
-        }
-    }
-    map
+    super::CoroutineIndex::build(module).into_await_resume_map()
 }
 
 #[cfg(test)]

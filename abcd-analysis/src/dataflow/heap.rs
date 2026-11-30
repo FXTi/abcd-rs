@@ -28,7 +28,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use abcd_ir::cfg::{ExceptionHandlerMap, augmented_succs_with_map};
+use abcd_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing};
 use abcd_ir::{
     BlockId, Const, ConstId, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
@@ -858,7 +858,7 @@ fn mark_function_loop_blocks(
     let mut has_self_edge = vec![false; n];
     for (u_idx, &bb) in blocks.iter().enumerate() {
         let mut succ_indices = Vec::new();
-        for succ_bb in augmented_succs_with_map(module, &exc_map, bb) {
+        for succ_bb in augmented_succs_throwing(module, &exc_map, bb) {
             if let Some(v_idx) = exc_map.block_index(succ_bb) {
                 if v_idx == u_idx {
                     has_self_edge[u_idx] = true;
@@ -1531,21 +1531,69 @@ pub fn key_may_alias(a: &HeapRef, b: &HeapRef) -> Tribool {
     Tribool::Unknown
 }
 
-/// Peel `Op::Mov` copies backward to the underlying non-`Mov` SSA definition,
-/// cycle-guarded via a `HashSet<ValueId>` with no hop cap (`#82`).
-#[must_use]
-pub fn peel_movs(module: &Module, mut val: ValueId) -> ValueId {
-    let mut visited = HashSet::new();
-    while visited.insert(val) {
-        let Some(ValueDef::Inst(iid)) = module.value(val).map(|v| v.def) else {
-            break;
-        };
-        let Some(Op::Mov { src }) = module.inst(iid).map(|i| &i.op) else {
-            break;
-        };
-        val = *src;
+#[inline]
+fn mov_src(module: &Module, val: ValueId) -> Option<ValueId> {
+    let ValueDef::Inst(iid) = module.value(val)?.def else {
+        return None;
+    };
+    match &module.inst(iid)?.op {
+        Op::Mov { src } => Some(*src),
+        _ => None,
     }
-    val
+}
+
+/// Peel `Op::Mov` copies backward to the underlying non-`Mov` SSA definition
+/// in `O(hops)` time and `O(1)` space using Floyd's tortoise-and-hare cycle
+/// detection with zero heap allocation (`#82`).
+#[must_use]
+pub fn peel_movs(module: &Module, val: ValueId) -> ValueId {
+    let Some(mut slow) = mov_src(module, val) else {
+        return val;
+    };
+    let Some(mut fast) = mov_src(module, slow) else {
+        return slow;
+    };
+    while slow != fast {
+        let Some(f1) = mov_src(module, fast) else {
+            return fast;
+        };
+        let Some(f2) = mov_src(module, f1) else {
+            return f1;
+        };
+        let Some(s1) = mov_src(module, slow) else {
+            return slow;
+        };
+        slow = s1;
+        fast = f2;
+    }
+    // Malformed `Op::Mov` cycle: return the canonical minimum `ValueId` on the cycle.
+    let mut min_v = slow;
+    let mut cur = slow;
+    while let Some(next) = mov_src(module, cur) {
+        if next < min_v {
+            min_v = next;
+        }
+        if next == slow {
+            break;
+        }
+        cur = next;
+    }
+    min_v
+}
+
+/// Check in `O(hops)` time and `O(1)` space (zero heap allocation) whether
+/// peeling `Op::Mov` copies from `val` reaches an `Op::Phi` merge (or a
+/// malformed `Op::Mov` cycle), matching `resolve_alloc_sites(module, val).has_phi`.
+#[must_use]
+pub fn value_has_local_phi(module: &Module, val: ValueId) -> bool {
+    let u = peel_movs(module, val);
+    let Some(ValueDef::Inst(iid)) = module.value(u).map(|v| v.def) else {
+        return false;
+    };
+    matches!(
+        module.inst(iid).map(|i| &i.op),
+        Some(Op::Phi { .. } | Op::Mov { .. })
+    )
 }
 
 /// Policy marker seam for heap aliasing across the precision ladder
@@ -1630,6 +1678,11 @@ impl<'m> Rung0AliasOracle<'m> {
 }
 
 impl<F> AliasOracle<F> for Rung0AliasOracle<'_> {}
+
+pub use super::callable::{
+    call_base_value, classify_dyn_prop_key, const_string_sym, definitely_not_callable,
+    is_any_index_compatible_prop_str,
+};
 
 #[cfg(test)]
 mod tests;

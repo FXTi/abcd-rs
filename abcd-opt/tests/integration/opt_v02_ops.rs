@@ -294,8 +294,13 @@ fn sccp_does_not_fold_through_exception_param() {
         let mut b = V2Builder::new(&mut module, func);
         let entry = b.entry();
         let handler = b.create_block();
-        // Protected entry ends in Return; the handler is reached only by
-        // exception dispatch.
+        // Protected entry throws and ends in Return; the handler is reached
+        // only by exception dispatch.
+        let g = b.sym("mayThrow");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Return { value: None });
         b.set_insert_block(handler);
         let exc = b.add_try(vec![entry], handler);

@@ -1,12 +1,14 @@
 //! Call-site fallback-ladder classification, GAP scanning, local-liveness retention,
 //! and caller return-observation pruning for [`TaintProblem`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
+use abcd_analysis::dataflow::const_string_sym;
 use abcd_analysis::dataflow::heap::{FieldKey, SiteInfo};
 use abcd_analysis::dataflow::ifds::{CallGraphOracle, FactId, FlowSink};
 use abcd_analysis::module_link::ModuleLinkTable;
-use abcd_ir::{BlockId, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use abcd_ir::{BlockId, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::gap;
@@ -18,6 +20,7 @@ use crate::oracle::Oracle;
 use crate::prototype::PrototypeResolver;
 use crate::summary::{CallbackGap, FallbackStep};
 
+use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
 use super::liveness::{FuncAliasLoads, ValueAliasLoads};
 use super::{FuncBitSet, SiteClass, TaintProblem};
 
@@ -98,13 +101,31 @@ impl<'m> TaintProblem<'m> {
             if cb_gap.enter.is_empty() && !cb_gap.spawn_always {
                 continue; // mini-gap only — nothing to spawn
             }
-            let Some(&cbv) = args.get(cb_gap.param as usize) else {
-                if !cb_gap.spawn_always {
-                    unresolved += 1; // the callback argument is absent entirely
+            let mut funcs: Vec<FuncId> = match args.get(cb_gap.param as usize) {
+                Some(&cbv) => {
+                    gap::resolve_callback_funcs(self.module, &self.oracle.borrow(), cbv, call)
                 }
-                continue;
+                None => {
+                    if !cb_gap.spawn_always {
+                        unresolved += 1; // the callback argument is absent entirely
+                    }
+                    Vec::new()
+                }
             };
-            let funcs = gap::resolve_callback_funcs(self.module, &self.oracle.borrow(), cbv, call);
+            if matches!(
+                name.as_ref(),
+                "Context.animateTo" | "Context.animateToImmediately"
+            ) && let Some(&param_v) = args.first()
+            {
+                for f in
+                    self.resolve_local_object_prop_callbacks(edge.caller, param_v, "onFinish", call)
+                {
+                    if !funcs.contains(&f) {
+                        funcs.push(f);
+                    }
+                }
+                funcs.sort();
+            }
             if funcs.is_empty() {
                 // Not-a-callback refinement: a slot filled
                 // with a provably non-callable constant (the dual-form
@@ -112,7 +133,11 @@ impl<'m> TaintProblem<'m> {
                 // not a gap site at all — counting it as unresolved
                 // would dilute the honest-fallback counter with sites
                 // that have no user code to spawn into.
-                if !cb_gap.spawn_always && !gap::definitely_not_callable(self.module, cbv) {
+                if !cb_gap.spawn_always
+                    && args
+                        .get(cb_gap.param as usize)
+                        .is_some_and(|&cbv| !gap::definitely_not_callable(self.module, cbv))
+                {
                     unresolved += 1;
                 }
             } else {
@@ -125,11 +150,176 @@ impl<'m> TaintProblem<'m> {
         (edges, resolved, unresolved)
     }
 
+    pub(super) fn resolve_local_object_prop_callbacks(
+        &self,
+        caller: FuncId,
+        obj_val: ValueId,
+        prop_name: &str,
+        call: InstId,
+    ) -> Vec<FuncId> {
+        let mut alloc_sites: Vec<InstId> = Vec::new();
+        {
+            let mut stack = vec![obj_val];
+            let mut seen = Vec::new();
+            while let Some(rv) = stack.pop() {
+                let v = crate::names::peel_movs_fast(self.module, rv);
+                if seen.contains(&v) || seen.len() >= 16 {
+                    continue;
+                }
+                seen.push(v);
+                if let Some(ValueDef::Inst(diid)) = self.module.value(v).map(|val| val.def) {
+                    match self.module.inst(diid).map(|i| &i.op) {
+                        Some(Op::AllocObject { .. })
+                            if self.links.inst_func(self.module, diid) == Some(caller) =>
+                        {
+                            if !alloc_sites.contains(&diid) {
+                                alloc_sites.push(diid);
+                            }
+                        }
+                        Some(Op::Phi { entries }) => {
+                            for (_, inc) in entries {
+                                stack.push(*inc);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for s in self.oracle.borrow().known_sites_at(obj_val, call).iter() {
+                if self.links.inst_func(self.module, s) == Some(caller)
+                    && matches!(
+                        self.module.inst(s).map(|i| &i.op),
+                        Some(Op::AllocObject { .. })
+                    )
+                    && !alloc_sites.contains(&s)
+                {
+                    alloc_sites.push(s);
+                }
+            }
+        }
+        if alloc_sites.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out: BTreeSet<FuncId> = BTreeSet::new();
+        let is_valid = |f: FuncId| -> bool {
+            self.module
+                .func(f)
+                .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+        };
+        for &asite in &alloc_sites {
+            if let Some(Op::AllocObject { shape }) = self.module.inst(asite).map(|i| &i.op) {
+                let mut cstack = vec![*shape];
+                let mut cseen = Vec::new();
+                while let Some(cid) = cstack.pop() {
+                    if cseen.contains(&cid) || cseen.len() >= 32 {
+                        continue;
+                    }
+                    cseen.push(cid);
+                    match self.module.consts.get(cid) {
+                        Some(Const::ObjectLiteral { keys, values }) => {
+                            for (&kc, &vc) in keys.iter().zip(values.iter()) {
+                                if let (
+                                    Some(Const::String(ks)),
+                                    Some(Const::MethodRef { func, .. }),
+                                ) = (self.module.consts.get(kc), self.module.consts.get(vc))
+                                    && self.module.sym.resolve(*ks) == Some(prop_name)
+                                    && is_valid(*func)
+                                {
+                                    out.insert(*func);
+                                }
+                            }
+                        }
+                        Some(Const::ArrayLiteral(items)) => {
+                            let mut prev_match = false;
+                            for &ic in items {
+                                match self.module.consts.get(ic) {
+                                    Some(Const::String(ks)) => {
+                                        prev_match =
+                                            self.module.sym.resolve(*ks) == Some(prop_name);
+                                    }
+                                    Some(Const::MethodRef { func, .. }) => {
+                                        if prev_match && is_valid(*func) {
+                                            out.insert(*func);
+                                        }
+                                        prev_match = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(cfd) = self.module.func(caller) {
+            let oracle = self.oracle.borrow();
+            for &b in &cfd.blocks {
+                let Some(bb) = self.module.block(b) else {
+                    continue;
+                };
+                for &siid in &bb.insts {
+                    let Some(sinst) = self.module.inst(siid) else {
+                        continue;
+                    };
+                    let (sobj, sname_opt, sval) = match &sinst.op {
+                        Op::StoreProp {
+                            object,
+                            name,
+                            value,
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            name,
+                            value,
+                            ..
+                        }
+                        | Op::DefineMethod {
+                            object,
+                            name,
+                            func: value,
+                            ..
+                        } => (*object, Some(*name), *value),
+                        Op::StorePropDyn { object, key, value }
+                        | Op::StoreOwnPropDyn {
+                            object, key, value, ..
+                        } => (*object, const_string_sym(self.module, *key), *value),
+                        _ => continue,
+                    };
+                    let Some(sname) = sname_opt else {
+                        continue;
+                    };
+                    if self.module.sym.resolve(sname) != Some(prop_name) {
+                        continue;
+                    }
+                    let po = crate::names::peel_movs_fast(self.module, sobj);
+                    let matches_site = matches!(
+                        self.module.value(po).map(|v| v.def),
+                        Some(ValueDef::Inst(di)) if alloc_sites.contains(&di)
+                    ) || alloc_sites
+                        .iter()
+                        .any(|&asite| oracle.known_sites_at(sobj, siid).contains(asite));
+                    if matches_site {
+                        for f in gap::resolve_callback_funcs(self.module, &oracle, sval, call) {
+                            out.insert(f);
+                        }
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// The gap spec when `(call, callee)` is a gap edge: the eager
     /// scan's map carries the edge; the site's winning summary carries
     /// the spec. Returns an owned copy (the registry borrow must not
     /// outlive the caller's flow-function borrows).
     pub(super) fn gap_at(&self, call: InstId, callee: FuncId) -> Option<CallbackGap> {
+        if !self.gap_call_sites.contains(&call) {
+            return None;
+        }
         let funcs = self.gap_edges.get(&call)?;
         if !funcs.contains(&callee) {
             return None;
@@ -146,9 +336,11 @@ impl<'m> TaintProblem<'m> {
             .and_then(|s| s.callback.clone())
     }
 
-    /// The applied-summary log (application order).
+    /// The applied-summary log (canonical `InstId` order; `N20`).
     pub fn applied_summaries(&self) -> Vec<(InstId, String)> {
-        self.applied.borrow().clone()
+        let mut out = self.applied.borrow().clone();
+        out.sort_by_key(|(iid, _)| *iid);
+        out
     }
 
     /// The k-limit for field chains.
@@ -295,7 +487,7 @@ impl<'m> TaintProblem<'m> {
                     exclusive
                 };
                 SiteClass::Summary {
-                    name,
+                    name: Rc::from(name),
                     exclusive: effective_exclusive,
                 }
             }
@@ -308,7 +500,7 @@ impl<'m> TaintProblem<'m> {
                     // Prototype-path applications are additive-only
                     // (exclusive: false) — see the precedence table.
                     SiteClass::Summary {
-                        name,
+                        name: Rc::from(name),
                         exclusive: false,
                     }
                 } else if names.is_empty() {
@@ -325,22 +517,121 @@ impl<'m> TaintProblem<'m> {
     /// user summary (either site-wide when all targets are covered, or specifically
     /// for `callee` when `callee`'s own function name matches the winning summary).
     pub(super) fn suppress_body_for_exclusive_summary(&self, call: InstId, callee: FuncId) -> bool {
-        let SiteClass::Summary { name, exclusive } = self.classify(call) else {
-            return false;
+        let idx = call.index();
+        let word = idx >> 5;
+        let shift = (idx & 31) * 2;
+        let state = {
+            let memo = self.excl_summary_memo.borrow();
+            memo.get(word).map_or(0, |&w| ((w >> shift) & 3) as u8)
         };
-        if exclusive {
+        match state {
+            1 => return false,
+            2 => return true,
+            3 => return self.callee_matches_exclusive_user_summary(call, callee),
+            _ => {}
+        }
+        if self.arkui.is_specialized_thin_storage_call(call) {
+            let mut memo = self.excl_summary_memo.borrow_mut();
+            if let Some(w) = memo.get_mut(word) {
+                *w = (*w & !(3u64 << shift)) | (2u64 << shift);
+            }
             return true;
         }
-        let argc = match self.module.inst(call).map(|i| &i.op) {
-            Some(Op::Call { args, .. }) => args.len(),
-            _ => return false,
+        let cls = self
+            .site_class
+            .borrow()
+            .get(&call)
+            .cloned()
+            .unwrap_or_else(|| self.compute_class(call, true).0);
+        let computed_state: u8 = match cls {
+            SiteClass::Summary { name, exclusive } => {
+                if exclusive {
+                    2
+                } else {
+                    let argc = match self.module.inst(call).map(|i| &i.op) {
+                        Some(Op::Call { args, .. }) => Some(args.len()),
+                        _ => None,
+                    };
+                    if let Some(argc) = argc
+                        && !self.registry.is_builtin_hit(&name, argc)
+                        && self.registry.peek(&name, argc).is_some_and(|s| s.exclusive)
+                    {
+                        3
+                    } else {
+                        1
+                    }
+                }
+            }
+            _ => 1,
+        };
+        {
+            let mut memo = self.excl_summary_memo.borrow_mut();
+            if let Some(w) = memo.get_mut(word) {
+                *w = (*w & !(3u64 << shift)) | (u64::from(computed_state) << shift);
+            }
+        }
+        match computed_state {
+            2 => true,
+            3 => self.callee_matches_exclusive_user_summary(call, callee),
+            _ => false,
+        }
+    }
+
+    /// Counter-free peek variant of [`Self::suppress_body_for_exclusive_summary`]
+    /// for static pre-indexing (`ChannelObserverIndex`) so unvisited call sites
+    /// never pollute `summary_hits` / `summary_misses` / `stats` (`#99`).
+    pub(super) fn peek_suppress_body_for_exclusive_summary(
+        &self,
+        call: InstId,
+        callee: FuncId,
+    ) -> bool {
+        if self.arkui.is_specialized_thin_storage_call(call) {
+            return true;
+        }
+        let cls = self
+            .site_class
+            .borrow()
+            .get(&call)
+            .cloned()
+            .unwrap_or_else(|| self.compute_class(call, true).0);
+        match cls {
+            SiteClass::Summary { name, exclusive } => {
+                if exclusive {
+                    true
+                } else {
+                    let argc = match self.module.inst(call).map(|i| &i.op) {
+                        Some(Op::Call { args, .. }) => Some(args.len()),
+                        _ => None,
+                    };
+                    argc.is_some_and(|n| {
+                        !self.registry.is_builtin_hit(&name, n)
+                            && self.registry.peek(&name, n).is_some_and(|s| s.exclusive)
+                            && self
+                                .module
+                                .func(callee)
+                                .and_then(|fd| self.module.sym.resolve(fd.name))
+                                == Some(name.as_ref())
+                    })
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn callee_matches_exclusive_user_summary(&self, call: InstId, callee: FuncId) -> bool {
+        let cls = self
+            .site_class
+            .borrow()
+            .get(&call)
+            .cloned()
+            .unwrap_or_else(|| self.compute_class(call, true).0);
+        let SiteClass::Summary { name, .. } = cls else {
+            return false;
         };
         self.module
             .func(callee)
             .and_then(|fd| self.module.sym.resolve(fd.name))
-            == Some(name.as_str())
-            && !self.registry.is_builtin_hit(&name, argc)
-            && self.registry.peek(&name, argc).is_some_and(|s| s.exclusive)
+            == Some(name.as_ref())
     }
 
     /// Prototype-resolution path: `recv.m(...)` → the
@@ -399,8 +690,17 @@ impl<'m> TaintProblem<'m> {
         call: InstId,
         return_site: InstId,
     ) -> Option<ValueId> {
+        if !self.catch_entry_insts.get(return_site.index()) || self.func_handler_exc.is_empty() {
+            return None;
+        }
         let call_inst = self.module.inst(call)?;
         let rs_inst = self.module.inst(return_site)?;
+        if !self
+            .protected_handler_edges
+            .contains(&(call_inst.block, rs_inst.block))
+        {
+            return None;
+        }
         let rs_block = self.module.block(rs_inst.block)?;
         if rs_block.insts.first().copied() != Some(return_site) {
             return None;
@@ -433,20 +733,31 @@ impl<'m> TaintProblem<'m> {
         if v == UNCAUGHT_EXCEPTION_VALUE {
             return false;
         }
+        if let Some(pop_iid) = self.arkui.synthetic_bridge_pop(v) {
+            return target_inst.raw() <= pop_iid.raw();
+        }
         let Some((fid, loc, live)) = self.liveness.resolve_loc_and_live(
             self.module,
             self.links.block_func_slice(),
-            &self.await_resume,
+            self.coroutine_idx.await_resume_map(),
+            self.arkui.lazy_pop_uses(),
             target_inst,
             v,
         ) else {
             return true;
         };
-        if live {
+        if live || self.incomplete_coro_suspend_vals(fid).contains(&v) {
             return true;
         }
         match self.module.value(v).map(|val| val.def) {
-            None | Some(ValueDef::Param(_) | ValueDef::Const(_)) => return true,
+            None | Some(ValueDef::Const(_)) => return true,
+            Some(ValueDef::Param(_)) => {
+                if self.variadic_ops.contains_key(&fid)
+                    || self.func_has_super_forward_args.get(fid.index())
+                {
+                    return true;
+                }
+            }
             Some(ValueDef::Inst(_) | ValueDef::ExceptionParam(_)) => {}
         }
         let func_idx = fid.index();
@@ -539,6 +850,9 @@ impl<'m> TaintProblem<'m> {
     /// Whether `(curr -> succ)` is an intraprocedural `EdgeKind::Exceptional`
     /// edge into a `TryRegion` catch handler (`T1`).
     pub(super) fn is_exceptional_edge(&self, module: &Module, curr: InstId, succ: InstId) -> bool {
+        if !self.catch_entry_insts.get(succ.index()) {
+            return false;
+        }
         let Some(curr_inst) = module.inst(curr) else {
             return false;
         };
@@ -579,9 +893,19 @@ impl<'m> TaintProblem<'m> {
     ) {
         if let Fact::Taint(tf) = source
             && let TaintBase::Local(v) = tf.base
-            && !self.should_retain_local_at(v, target_inst)
         {
-            return;
+            if !tf.fields.is_empty()
+                && matches!(
+                    self.module.value(v).map(|val| val.def),
+                    Some(ValueDef::Param(_))
+                )
+            {
+                out.pass_through();
+                return;
+            }
+            if !self.should_retain_local_at(v, target_inst) {
+                return;
+            }
         }
         out.pass_through();
     }
@@ -596,6 +920,12 @@ impl<'m> TaintProblem<'m> {
         source: &Fact,
         out: &mut FlowSink<Fact>,
     ) {
+        if out.facts_mut().is_empty()
+            && (!out.has_pass_through()
+                || !matches!(source, Fact::Taint(tf) if tf.local_base().is_some()))
+        {
+            return;
+        }
         let Some(target) = self.module.inst(target_inst) else {
             return;
         };
@@ -697,6 +1027,74 @@ impl<'m> TaintProblem<'m> {
             .insert(caller, (reach, reaches_harness));
     }
 
+    pub(super) fn state_leave_owner_blocks(
+        &self,
+        callee: FuncId,
+        source_id: FactId,
+        fact: &TaintFact,
+    ) -> bool {
+        if self.in_path_replay {
+            return false;
+        }
+        let TaintBase::Heap(sites) = &fact.base else {
+            return false;
+        };
+        if sites.is_empty() {
+            return false;
+        }
+        if source_id.0 != 0
+            && let Some(&cached) = self
+                .state_leave_owner_memo
+                .borrow()
+                .get(&(callee, source_id.0))
+        {
+            return cached;
+        }
+        let lex_slot = extract_lex_slot(fact);
+        let blocked = sites.iter().all(|s| {
+            if self.links.inst_func(self.module, s) != Some(callee) {
+                return false;
+            }
+            if !self.site_escapes_upward_from_owner(s) {
+                return true;
+            }
+            if self.is_func_main_0_site(s) || Some(callee) == self.harness.fid {
+                return false;
+            }
+            if self.is_env_alloc_site(s) {
+                return self.owner_local_env_call_scope(callee).is_some()
+                    || self.is_outside_env_slot_cone_empty(s, lex_slot);
+            }
+            !self.site_may_reach_unknown(s) && !self.site_can_exit_to_harness(s) && {
+                self.ensure_outside_site_cone(s);
+                self.outside_site_cone
+                    .borrow()
+                    .get(&s)
+                    .is_some_and(FuncBitSet::is_empty)
+            }
+        });
+        if source_id.0 != 0 {
+            self.state_leave_owner_memo
+                .borrow_mut()
+                .insert((callee, source_id.0), blocked);
+        }
+        blocked
+    }
+
+    #[inline]
+    pub(super) fn returned_state_owner_tag(&self, callee: FuncId, fact: &TaintFact) -> u32 {
+        match &fact.base {
+            TaintBase::Heap(sites)
+                if sites
+                    .iter()
+                    .any(|s| self.links.inst_func(self.module, s) == Some(callee)) =>
+            {
+                callee.0
+            }
+            _ => u32::MAX,
+        }
+    }
+
     pub(super) fn state_can_leave_callee(
         &self,
         call: Option<InstId>,
@@ -704,24 +1102,7 @@ impl<'m> TaintProblem<'m> {
         source_id: FactId,
         fact: &TaintFact,
     ) -> bool {
-        if !self.in_path_replay
-            && let TaintBase::Heap(sites) = &fact.base
-            && !sites.is_empty()
-            && sites.iter().all(|s| {
-                self.links.inst_func(self.module, s) == Some(callee)
-                    && (!self.site_escapes_upward_from_owner(s)
-                        || (!self.is_func_main_0_site(s)
-                            && (self.is_env_alloc_site(s) || !self.site_may_reach_unknown(s))
-                            && !self.site_can_exit_to_harness(s)
-                            && {
-                                self.ensure_outside_site_cone(s);
-                                self.outside_site_cone
-                                    .borrow()
-                                    .get(&s)
-                                    .is_some_and(FuncBitSet::is_empty)
-                            }))
-            })
-        {
+        if self.state_leave_owner_blocks(callee, source_id, fact) {
             return false;
         }
         call.is_none_or(|c| {
@@ -752,16 +1133,7 @@ impl<'m> TaintProblem<'m> {
         if Some(caller_fid) == self.harness.fid {
             return true;
         }
-        let owner_tag = match &fact.base {
-            TaintBase::Heap(sites)
-                if sites
-                    .iter()
-                    .any(|s| self.links.inst_func(self.module, s) == Some(callee)) =>
-            {
-                callee.0
-            }
-            _ => u32::MAX,
-        };
+        let owner_tag = self.returned_state_owner_tag(callee, fact);
         if source_id.0 != 0
             && let Some(&cached) =
                 self.caller_obs_memo
@@ -770,7 +1142,8 @@ impl<'m> TaintProblem<'m> {
         {
             return cached;
         }
-        let ans = self.can_caller_observe_returned_state_uncached(caller_fid, callee, fact);
+        let ans = self
+            .can_caller_observe_returned_state_uncached(caller_fid, callee, source_id, fact, true);
         if source_id.0 != 0 {
             self.caller_obs_memo
                 .borrow_mut()
@@ -783,13 +1156,16 @@ impl<'m> TaintProblem<'m> {
         &self,
         caller_fid: FuncId,
         callee: FuncId,
+        source_id: FactId,
         fact: &TaintFact,
+        allow_harness: bool,
     ) -> bool {
         self.ensure_caller_ancestors(caller_fid);
         let anc_borrow = self.caller_ancestors.borrow();
         let Some((anc, reaches_harness)) = anc_borrow.get(&caller_fid) else {
             return true;
         };
+        let reaches_h = allow_harness && *reaches_harness;
         let h_callees = &self.harness.callee_set;
         match &fact.base {
             TaintBase::Local(_) => true,
@@ -800,7 +1176,7 @@ impl<'m> TaintProblem<'m> {
                     return true;
                 };
                 !reach.is_empty()
-                    && (reach.intersects(anc) || (*reaches_harness && reach.intersects(h_callees)))
+                    && (reach.intersects(anc) || (reaches_h && reach.intersects(h_callees)))
             }
             TaintBase::Global(sym) => {
                 let _ = self.can_callee_read_global(*sym, caller_fid);
@@ -809,7 +1185,7 @@ impl<'m> TaintProblem<'m> {
                     return true;
                 };
                 !reach.is_empty()
-                    && (reach.intersects(anc) || (*reaches_harness && reach.intersects(h_callees)))
+                    && (reach.intersects(anc) || (reaches_h && reach.intersects(h_callees)))
             }
             TaintBase::LexVar(_, _) => {
                 let _ = self.can_callee_read_lex_var(caller_fid);
@@ -824,19 +1200,35 @@ impl<'m> TaintProblem<'m> {
                     if self.suppress_empty_heap_wildcard() {
                         return false;
                     }
-                    if let Some(&FieldKey::Named(prop)) = fact.fields.elements().first() {
-                        let _ = self.can_callee_touch_prop(prop, caller_fid);
-                        let cones = self.prop_touch_cone.borrow();
-                        if let Some(reach) = cones.get(&prop)
-                            && (reach.is_empty() || !reach.intersects(anc))
-                        {
-                            return false;
-                        }
-                    }
                     if !matches!(*self.oracle.borrow(), Oracle::Rung0(_)) {
-                        self.ensure_heap_site_index();
-                        if let Some(idx) = self.heap_site_index.borrow().as_ref()
-                            && !idx.unknown_deref_cone.intersects(anc)
+                        return match fact.fields.elements().first() {
+                            Some(&FieldKey::Named(prop)) => {
+                                let _ = self.can_callee_unknown_read_named_prop(prop, caller_fid);
+                                self.prop_unknown_cone
+                                    .borrow()
+                                    .get(&prop)
+                                    .is_none_or(|r| r.intersects(anc))
+                            }
+                            Some(&FieldKey::AnyIndex) => {
+                                self.ensure_heap_site_index();
+                                self.heap_site_index
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|idx| idx.unknown_index_deref_cone.intersects(anc))
+                            }
+                            None | Some(&FieldKey::AnyDynamic) => {
+                                self.ensure_heap_site_index();
+                                self.heap_site_index
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|idx| idx.unknown_deref_cone.intersects(anc))
+                            }
+                        };
+                    }
+                    if let Some(&FieldKey::Named(prop)) = fact.fields.elements().first() {
+                        let _ = self.can_callee_read_prop(prop, caller_fid);
+                        if let Some(r) = self.prop_read_cone.borrow().get(&prop)
+                            && !r.intersects(anc)
                         {
                             return false;
                         }
@@ -848,39 +1240,38 @@ impl<'m> TaintProblem<'m> {
                 let first_is_any_index = first == Some(FieldKey::AnyIndex);
                 let has_env = sites.iter().any(|s| self.is_env_alloc_site(s));
                 let named_non_env = if !has_env && let Some(FieldKey::Named(prop)) = first {
-                    let _ = self.can_callee_touch_prop(prop, caller_fid);
+                    let _ = self.can_callee_read_prop(prop, caller_fid);
                     let _ = self.can_callee_unknown_read_named_prop(prop, caller_fid);
                     Some(prop)
                 } else {
                     None
                 };
 
-                sites.iter().any(|s| {
-                    let is_env = self.is_env_alloc_site(s);
-                    let s_h_obs = *reaches_harness && self.site_can_exit_to_harness(s);
-                    let may_unk = !is_env && self.site_may_reach_unknown(s);
-
-                    if is_env {
-                        if self.links.has_multi_record_esm() {
-                            if let Some(env_cid) = self.links.inst_class(self.module, s) {
-                                let _ = self.can_callee_read_env_of_class(env_cid, caller_fid);
-                                if self.env_class_cone.borrow().get(&env_cid).is_some_and(|r| {
-                                    r.intersects(anc) || (s_h_obs && r.intersects(h_callees))
-                                }) {
-                                    return true;
-                                }
-                            }
-                        } else if let Some(idx) = self.heap_site_index.borrow().as_ref()
-                            && (idx.imprecise_lex_cone.intersects(anc)
-                                || (s_h_obs && idx.imprecise_lex_cone.intersects(h_callees)))
+                let lex_slot = extract_lex_slot(fact);
+                let obs_in_anc = sites.iter().any(|s| {
+                    if self.is_env_alloc_site(s) {
+                        if self.outside_env_slot_cone_intersects(s, lex_slot, anc) {
+                            return true;
+                        }
+                        if let Some(owner) = self.links.inst_func(self.module, s)
+                            && owner != callee
+                            && anc.get(owner.index())
+                            && (self.func_directly_reads_env_site(owner, s, lex_slot)
+                                || !self.is_outside_env_slot_cone_empty(s, lex_slot))
                         {
                             return true;
                         }
-                    } else if may_unk {
+                        return false;
+                    }
+                    let may_unk = self.site_may_reach_unknown(s);
+                    if may_unk {
                         if let Some(prop) = named_non_env {
-                            if self.prop_unknown_cone.borrow().get(&prop).is_some_and(|r| {
-                                r.intersects(anc) || (s_h_obs && r.intersects(h_callees))
-                            }) {
+                            if self
+                                .prop_unknown_cone
+                                .borrow()
+                                .get(&prop)
+                                .is_some_and(|r| r.intersects(anc))
+                            {
                                 return true;
                             }
                         } else if let Some(idx) = self.heap_site_index.borrow().as_ref() {
@@ -889,45 +1280,52 @@ impl<'m> TaintProblem<'m> {
                             } else {
                                 &idx.unknown_deref_cone
                             };
-                            if cone.intersects(anc) || (s_h_obs && cone.intersects(h_callees)) {
+                            if cone.intersects(anc) {
                                 return true;
                             }
                         }
                     }
 
-                    let exp_anc = if self.links.inst_func(self.module, s) == Some(callee)
-                        && (is_env || !may_unk)
-                    {
-                        self.ensure_outside_site_cone(s);
-                        self.outside_site_cone
-                            .borrow()
-                            .get(&s)
-                            .is_some_and(|r| r.intersects(anc))
-                    } else {
-                        let _ = self.explicit_callee_uses_heap_site(s, caller_fid);
-                        self.heap_site_cone
-                            .borrow()
-                            .get(&s)
-                            .is_some_and(|r| r.intersects(anc))
-                    };
-                    let exp_h = s_h_obs && {
-                        let _ = self.explicit_callee_uses_heap_site(s, caller_fid);
-                        self.heap_site_cone
-                            .borrow()
-                            .get(&s)
-                            .is_some_and(|r| r.intersects(h_callees))
-                    };
+                    let exp_anc =
+                        if self.links.inst_func(self.module, s) == Some(callee) && !may_unk {
+                            self.ensure_outside_site_cone(s);
+                            self.outside_site_cone
+                                .borrow()
+                                .get(&s)
+                                .is_some_and(|r| r.intersects(anc))
+                        } else {
+                            let _ = self.explicit_callee_uses_heap_site(s, caller_fid);
+                            self.heap_site_cone
+                                .borrow()
+                                .get(&s)
+                                .is_some_and(|r| r.intersects(anc))
+                        };
 
                     if let Some(prop) = named_non_env {
-                        let cones = self.prop_touch_cone.borrow();
-                        let Some(pt) = cones.get(&prop) else {
-                            return exp_anc || exp_h;
+                        if !is_synthetic_slot_sym(prop) {
+                            let _ = self.callee_passes_site_to_sink_or_summary(s, caller_fid);
+                            if self
+                                .sink_or_sum_site_cone
+                                .borrow()
+                                .get(&s)
+                                .is_some_and(|r| r.intersects(anc))
+                            {
+                                return true;
+                            }
+                        }
+                        let cones = self.prop_read_cone.borrow();
+                        let Some(pr) = cones.get(&prop) else {
+                            return exp_anc;
                         };
-                        (exp_anc && pt.intersects(anc)) || (exp_h && pt.intersects(h_callees))
+                        exp_anc && pr.intersects(anc)
                     } else {
-                        exp_anc || exp_h
+                        exp_anc
                     }
-                })
+                });
+                drop(anc_borrow);
+                obs_in_anc
+                    || (reaches_h
+                        && self.can_harness_observe_returned_heap(source_id, fact, *sites))
             }
         }
     }

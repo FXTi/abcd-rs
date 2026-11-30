@@ -1,17 +1,20 @@
-//! Intraprocedural, upward, and OHOS harness heap-escape gating for [`TaintProblem`].
+//! Intraprocedural and upward heap-escape gating for [`TaintProblem`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use abcd_analysis::dataflow::heap::{FieldKey, is_keyed_alloc};
-use abcd_analysis::dataflow::ifds::CallGraphOracle;
-use abcd_ir::{CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId};
+use abcd_analysis::callgraph::{func_or_lit_defines_prop, is_closed_local_cb_arg};
+use abcd_analysis::dataflow::heap::FieldKey;
+use abcd_analysis::dataflow::ifds::{CallGraphOracle, FactId};
+use abcd_ir::{CallKind, Const, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId};
 
-use crate::closed_dispatch::{func_or_lit_defines_prop, is_closed_local_cb_arg};
-use crate::fact::{TaintBase, TaintFact};
+use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::call_base_value;
 use crate::oracle::Oracle;
 use crate::summary::Endpoint;
 
+use super::channel::ESCAPED_SITE_WILDCARD_ID;
+use super::indexes::is_global_object;
+use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
 use super::{ParamBinding, SiteClass, TaintProblem, param_binding};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,25 +24,30 @@ pub(super) enum LocalSiteEscape {
     Escapes,
 }
 
-pub(super) struct HarnessHeapEscape {
-    pub(super) site_harness_roots: HashMap<InstId, Vec<InstId>>,
-    pub(super) site_module_slots: HashMap<InstId, Vec<(ClassId, u32)>>,
-    pub(super) site_globals: HashMap<InstId, Vec<Sym>>,
-    pub(super) site_main_classes: HashMap<InstId, Vec<ClassId>>,
-    pub(super) class_container_slots: HashMap<ClassId, Vec<u32>>,
-    pub(super) is_rung2: bool,
-}
-
 impl<'m> TaintProblem<'m> {
     pub(super) fn classify_local_site_escape(&self, site: InstId) -> LocalSiteEscape {
-        if self.in_path_replay {
+        if site == ESCAPED_SITE_WILDCARD_ID || self.in_path_replay {
             return LocalSiteEscape::Escapes;
         }
-        if let Some(&cached) = self.site_local_escape_memo.borrow().get(&site) {
-            return cached;
+        let idx = site.index();
+        let cached = self.site_local_escape_memo.borrow().get(idx).copied();
+        match cached {
+            Some(1) => return LocalSiteEscape::DirectOnly,
+            Some(2) => return LocalSiteEscape::ContainerOnly,
+            Some(3) => return LocalSiteEscape::Escapes,
+            _ => {}
         }
         let ans = self.classify_local_site_escape_uncached(site);
-        self.site_local_escape_memo.borrow_mut().insert(site, ans);
+        let tag = match ans {
+            LocalSiteEscape::DirectOnly => 1,
+            LocalSiteEscape::ContainerOnly => 2,
+            LocalSiteEscape::Escapes => 3,
+        };
+        let mut memo = self.site_local_escape_memo.borrow_mut();
+        if memo.len() <= idx {
+            memo.resize(idx + 1, 0);
+        }
+        memo[idx] = tag;
         ans
     }
 
@@ -53,6 +61,8 @@ impl<'m> TaintProblem<'m> {
                 | Op::AllocArray { .. }
                 | Op::AllocRegExp { .. }
                 | Op::CreateObjectWithExcludedKeys { .. }
+                | Op::CopyRestArgs { .. }
+                | Op::GetUnmappedArgs
         ) {
             return LocalSiteEscape::Escapes;
         }
@@ -80,6 +90,8 @@ impl<'m> TaintProblem<'m> {
                         Op::AllocObject { .. }
                             | Op::AllocArray { .. }
                             | Op::CreateObjectWithExcludedKeys { .. }
+                            | Op::CopyRestArgs { .. }
+                            | Op::GetUnmappedArgs
                     )
                 )
         };
@@ -113,16 +125,16 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::CreateObjectWithExcludedKeys { obj, .. } => {
-                            if tracked.contains(obj)
+                            if stored_into_container
+                                && tracked.contains(obj)
                                 && let Some(r) = inst.result
                             {
                                 changed |= tracked.insert(r);
                             }
                         }
                         Op::CopyDataProps { dst, src } | Op::ArraySpread { dst, src, .. } => {
-                            if tracked.contains(src) {
+                            if stored_into_container && tracked.contains(src) {
                                 if is_owner_local_alloc(*dst) {
-                                    stored_into_container = true;
                                     changed |= tracked.insert(*dst);
                                 } else {
                                     return LocalSiteEscape::Escapes;
@@ -157,7 +169,10 @@ impl<'m> TaintProblem<'m> {
                         } => {
                             if tracked.contains(value) {
                                 if is_owner_local_alloc(*object) {
-                                    stored_into_container = true;
+                                    if !stored_into_container {
+                                        stored_into_container = true;
+                                        changed = true;
+                                    }
                                     changed |= tracked.insert(*object);
                                 } else {
                                     return LocalSiteEscape::Escapes;
@@ -221,9 +236,166 @@ impl<'m> TaintProblem<'m> {
                                             | CallKind::NewSpread
                                             | CallKind::SuperSpread
                                     )
-                                    && matches!(site_inst.op, Op::AllocArray { .. })
+                                    && matches!(
+                                        site_inst.op,
+                                        Op::AllocArray { .. }
+                                            | Op::CopyRestArgs { .. }
+                                            | Op::GetUnmappedArgs
+                                    )
                                 {
                                     continue;
+                                }
+                                let benign_arkui_callee = callee_hit
+                                    && this_hit
+                                    && self.arkui.is_non_escaping_view_call(iid)
+                                    && self
+                                        .module
+                                        .value(crate::names::peel_movs_fast(self.module, *callee))
+                                        .and_then(|v| match v.def {
+                                            ValueDef::Inst(liid) => self.module.inst(liid),
+                                            _ => None,
+                                        })
+                                        .is_some_and(|linst| {
+                                            matches!(
+                                                &linst.op,
+                                                Op::LoadProp { object, .. }
+                                                | Op::LoadSuper {
+                                                    this_value: object,
+                                                    ..
+                                                }
+                                                    if this.or(base_opt).is_some_and(|tv| {
+                                                        crate::names::peel_movs_fast(
+                                                            self.module,
+                                                            tv,
+                                                        ) == crate::names::peel_movs_fast(
+                                                            self.module,
+                                                            *object,
+                                                        )
+                                                    })
+                                            )
+                                        });
+                                let eff_callee_hit = callee_hit && !benign_arkui_callee;
+                                if !eff_callee_hit {
+                                    if self.arkui.is_bookkeeping_noop_call(iid)
+                                        || self.arkui.is_view_create_call(iid)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                        if tracked.contains(&ps.val) {
+                                            if is_owner_local_alloc(ps.recv_this) {
+                                                if !stored_into_container {
+                                                    stored_into_container = true;
+                                                    changed = true;
+                                                }
+                                                changed |= tracked.insert(ps.recv_this);
+                                            } else {
+                                                return LocalSiteEscape::Escapes;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(rc) = self.arkui.render_closure_at(iid) {
+                                        let cb_idx = match rc.kind {
+                                            super::arkui_view::RenderClosureKind::ObserveComponent => 0,
+                                            super::arkui_view::RenderClosureKind::IfElseBranch => 1,
+                                        };
+                                        if !stored_into_container
+                                            && args.iter().enumerate().all(|(ai, av)| {
+                                                ai != cb_idx || !tracked.contains(av)
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    if self.arkui.foreach_update_at(iid).is_some()
+                                        && !stored_into_container
+                                        && args
+                                            .iter()
+                                            .enumerate()
+                                            .all(|(ai, av)| ai <= 1 || !tracked.contains(av))
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(dw) = self.arkui.declare_watch_at(iid)
+                                        && !stored_into_container
+                                        && !this_hit
+                                        && !tracked.contains(&dw.prop_arg)
+                                        && args
+                                            .iter()
+                                            .enumerate()
+                                            .all(|(ai, av)| ai == 1 || !tracked.contains(av))
+                                        && !dw.watch_funcs.is_empty()
+                                    {
+                                        continue;
+                                    }
+                                }
+                                if !stored_into_container
+                                    && !callee_hit
+                                    && !this_hit
+                                    && self.arkui.lazy_create_at(iid).is_some()
+                                    && args
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(ai, av)| ai <= 1 || !tracked.contains(av))
+                                {
+                                    continue;
+                                }
+                                if !stored_into_container
+                                    && !callee_hit
+                                    && !this_hit
+                                    && self.arkui.is_animate_to_call(iid)
+                                    && args.len() >= 2
+                                    && args[2..].iter().all(|av| !tracked.contains(av))
+                                {
+                                    let only_param = !tracked.contains(&args[1]);
+                                    let only_cb = !tracked.contains(&args[0])
+                                        && matches!(
+                                            site_inst.op,
+                                            Op::DefineFunc { .. } | Op::AllocClosure { .. }
+                                        )
+                                        && self.arkui.animate_to_callbacks(iid).is_some_and(
+                                            |cbs| {
+                                                !cbs.is_empty()
+                                                    && cbs.iter().all(|&cf| {
+                                                        self.module.func(cf).is_some_and(|cfd| {
+                                                            match param_binding(self.module, cf) {
+                                                                ParamBinding::Precise {
+                                                                    this_slot,
+                                                                    formal_base,
+                                                                } => {
+                                                                    formal_base == 0
+                                                                        || this_slot == Some(0)
+                                                                        || cfd.params.first().is_none_or(
+                                                                            |&p0| {
+                                                                                !cfd.blocks.iter().any(|&b| {
+                                                                                    self.module
+                                                                                        .block(b)
+                                                                                        .is_some_and(|bb| {
+                                                                                            bb.insts.iter().any(|&ri| {
+                                                                                                self.module
+                                                                                                    .inst(ri)
+                                                                                                    .is_some_and(|ins| {
+                                                                                                        ins.op
+                                                                                                            .has_operand(p0)
+                                                                                                    })
+                                                                                            })
+                                                                                        })
+                                                                                })
+                                                                            },
+                                                                        )
+                                                                }
+                                                                ParamBinding::OverApproxAll => {
+                                                                    false
+                                                                }
+                                                            }
+                                                        })
+                                                    })
+                                            },
+                                        );
+                                    if only_param || only_cb {
+                                        continue;
+                                    }
                                 }
                                 if self.call_has_body_callee(iid)
                                     || self.gap_edges.contains_key(&iid)
@@ -276,31 +448,22 @@ impl<'m> TaintProblem<'m> {
                                 if sum.callback.is_some() {
                                     return LocalSiteEscape::Escapes;
                                 }
-                                if !matches!(
-                                    name.as_str(),
-                                    "JSON.stringify"
-                                        | "Array.prototype.join"
-                                        | "Array.prototype.toString"
-                                        | "Array.prototype.indexOf"
-                                        | "Array.prototype.includes"
-                                        | "Array.isArray"
-                                        | "Object.is"
-                                        | "Object.keys"
-                                        | "Object.prototype.toString"
-                                        | "Number.isNaN"
-                                        | "Number"
-                                        | "String"
-                                        | "parseInt"
-                                        | "Number.parseInt"
-                                        | "RegExp.prototype.test"
-                                ) {
+                                if Self::is_json_stringify_summary(&name)
+                                    && !self.is_non_escaping_json_stringify(args, Some(site))
+                                {
+                                    return LocalSiteEscape::Escapes;
+                                }
+                                if !Self::is_primitive_or_fresh_summary(&name) {
                                     if arg_hit {
                                         let mutates_base = sum.flows.iter().any(|f| {
                                             matches!(f.to, Endpoint::Base | Endpoint::Field(_))
                                         });
                                         if mutates_base && let Some(bv) = base_opt.or(*this) {
                                             if is_owner_local_alloc(bv) {
-                                                stored_into_container = true;
+                                                if !stored_into_container {
+                                                    stored_into_container = true;
+                                                    changed = true;
+                                                }
                                                 changed |= tracked.insert(bv);
                                             } else {
                                                 return LocalSiteEscape::Escapes;
@@ -311,7 +474,10 @@ impl<'m> TaintProblem<'m> {
                                                 && let Some(&tv) = args.get(pi as usize)
                                             {
                                                 if is_owner_local_alloc(tv) {
-                                                    stored_into_container = true;
+                                                    if !stored_into_container {
+                                                        stored_into_container = true;
+                                                        changed = true;
+                                                    }
                                                     changed |= tracked.insert(tv);
                                                 } else {
                                                     return LocalSiteEscape::Escapes;
@@ -324,11 +490,14 @@ impl<'m> TaintProblem<'m> {
                                     });
                                     if has_ret && let Some(rv) = inst.result {
                                         if arg_hit {
-                                            stored_into_container = true;
+                                            if !stored_into_container {
+                                                stored_into_container = true;
+                                                changed = true;
+                                            }
                                             changed |= tracked.insert(rv);
                                         } else if this_hit
                                             && matches!(
-                                                name.as_str(),
+                                                name.as_ref(),
                                                 "Array.prototype.pop"
                                                     | "Array.prototype.shift"
                                                     | "Map.prototype.get"
@@ -368,7 +537,7 @@ impl<'m> TaintProblem<'m> {
     /// mutation of a non-local container / lexical / module / global slot across
     /// `owner` and its bounded downward call cone; `#78`, `#84`).
     pub(super) fn site_escapes_upward_from_owner(&self, site: InstId) -> bool {
-        if self.in_path_replay {
+        if site == ESCAPED_SITE_WILDCARD_ID || self.in_path_replay {
             return true;
         }
         if let Some(&cached) = self.site_upward_escape_memo.borrow().get(&site) {
@@ -377,6 +546,261 @@ impl<'m> TaintProblem<'m> {
         let ans = self.site_escapes_upward_from_owner_uncached(site);
         self.site_upward_escape_memo.borrow_mut().insert(site, ans);
         ans
+    }
+
+    #[inline]
+    pub(super) fn is_json_stringify_summary(name: &str) -> bool {
+        matches!(
+            name,
+            "JSON.stringify" | "@ohos.util.json.stringify" | "@kit.ArkTS.JSON.stringify"
+        )
+    }
+
+    /// Whether a registered summary returns an ECMA-262 primitive value (`string`,
+    /// `number`, `boolean`, `bigint`, `symbol`, or `undefined`) when invoked without
+    /// `new` (`#99`). Excludes `"Object.keys"` (which returns an `Array`).
+    #[inline]
+    pub(super) fn is_primitive_return_summary(name: &str) -> bool {
+        Self::is_json_stringify_summary(name)
+            || matches!(
+                name,
+                "Boolean"
+                    | "Number"
+                    | "String"
+                    | "String.raw"
+                    | "BigInt"
+                    | "Symbol"
+                    | "isNaN"
+                    | "isFinite"
+                    | "Number.isNaN"
+                    | "Number.isFinite"
+                    | "Number.isInteger"
+                    | "Number.isSafeInteger"
+                    | "parseInt"
+                    | "Number.parseInt"
+                    | "parseFloat"
+                    | "Number.parseFloat"
+                    | "Date.now"
+                    | "RegExp.prototype.test"
+                    | "Array.prototype.join"
+                    | "Array.prototype.toString"
+                    | "Array.prototype.indexOf"
+                    | "Array.prototype.lastIndexOf"
+                    | "Array.prototype.includes"
+                    | "Array.isArray"
+                    | "Object.is"
+                    | "Object.hasOwn"
+                    | "Object.prototype.toString"
+                    | "String.prototype.charCodeAt"
+                    | "String.prototype.codePointAt"
+                    | "String.prototype.repeat"
+                    | "String.prototype.slice"
+                    | "String.prototype.substring"
+                    | "String.prototype.substr"
+                    | "String.prototype.trim"
+                    | "String.prototype.trimStart"
+                    | "String.prototype.trimEnd"
+                    | "String.prototype.toLowerCase"
+                    | "String.prototype.toUpperCase"
+                    | "String.prototype.concat"
+                    | "String.prototype.replace"
+                    | "String.prototype.replaceAll"
+                    | "String.prototype.padStart"
+                    | "String.prototype.padEnd"
+                    | "String.prototype.charAt"
+                    | "String.prototype.indexOf"
+                    | "String.prototype.lastIndexOf"
+                    | "String.prototype.includes"
+                    | "String.prototype.startsWith"
+                    | "String.prototype.endsWith"
+                    | "String.prototype.toString"
+                    | "String.prototype.valueOf"
+                    | "encodeURI"
+                    | "encodeURIComponent"
+                    | "decodeURI"
+                    | "decodeURIComponent"
+            )
+    }
+
+    /// Whether a registered summary returns only a primitive or fresh key-array
+    /// value without retaining or returning object references from its operands.
+    #[inline]
+    pub(super) fn is_primitive_or_fresh_summary(name: &str) -> bool {
+        Self::is_primitive_return_summary(name) || name == "Object.keys"
+    }
+
+    /// Ensure `self.to_json_hazard` (`(to_json_sites, object_proto_has_to_json)`) is populated.
+    pub(super) fn ensure_to_json_hazard_sites(&self) {
+        if self.to_json_hazard.borrow().is_some() {
+            return;
+        }
+        let tj_opt = (0..self.module.sym.len())
+            .map(|i| Sym::new(i as u32))
+            .find(|&s| self.module.sym.resolve(s) == Some("toJSON"));
+        let Some(tj_sym) = tj_opt else {
+            *self.to_json_hazard.borrow_mut() = Some((HashSet::new(), false));
+            return;
+        };
+        let mut tj_sites: HashSet<InstId> = HashSet::new();
+        let mut tj_ctors: HashSet<FuncId> = HashSet::new();
+        let mut obj_proto_tj = false;
+
+        let is_object_proto = |val: ValueId| -> bool {
+            let pv = crate::names::peel_movs_fast(self.module, val);
+            let Some(ValueDef::Inst(liid)) = self.module.value(pv).map(|v| v.def) else {
+                return false;
+            };
+            let Some(Op::LoadProp { object, name }) = self.module.inst(liid).map(|i| &i.op) else {
+                return false;
+            };
+            if self.module.sym.resolve(*name) != Some("prototype") {
+                return false;
+            }
+            let po = crate::names::peel_movs_fast(self.module, *object);
+            let Some(ValueDef::Inst(oiid)) = self.module.value(po).map(|v| v.def) else {
+                return false;
+            };
+            match self.module.inst(oiid).map(|i| &i.op) {
+                Some(Op::TryGetGlobal { name: gname, .. }) => {
+                    self.module.sym.resolve(*gname) == Some("Object")
+                }
+                Some(Op::LoadProp {
+                    object: go,
+                    name: gname,
+                }) => {
+                    is_global_object(self.module, *go)
+                        && self.module.sym.resolve(*gname) == Some("Object")
+                }
+                _ => false,
+            }
+        };
+
+        for (raw_idx, inst) in self.module.insts.iter().enumerate() {
+            let iid = InstId::new(raw_idx as u32);
+            match &inst.op {
+                Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                    let mut cstack = vec![cls.members];
+                    let mut cseen = Vec::new();
+                    while let Some(cid) = cstack.pop() {
+                        if cseen.contains(&cid) || cseen.len() >= 32 {
+                            continue;
+                        }
+                        cseen.push(cid);
+                        match self.module.consts.get(cid) {
+                            Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
+                            Some(Const::ArrayLiteral(items)) => {
+                                if items.iter().any(|&ic| {
+                                    self.module.consts.get(ic) == Some(&Const::String(tj_sym))
+                                }) {
+                                    tj_ctors.insert(cls.ctor);
+                                    tj_sites.insert(iid);
+                                }
+                            }
+                            Some(Const::ObjectLiteral { keys, .. }) => {
+                                if keys.iter().any(|&kc| {
+                                    self.module.consts.get(kc) == Some(&Const::String(tj_sym))
+                                }) {
+                                    tj_ctors.insert(cls.ctor);
+                                    tj_sites.insert(iid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Op::AllocObject { shape } => {
+                    let mut cstack = vec![*shape];
+                    let mut cseen = Vec::new();
+                    while let Some(cid) = cstack.pop() {
+                        if cseen.contains(&cid) || cseen.len() >= 32 {
+                            continue;
+                        }
+                        cseen.push(cid);
+                        match self.module.consts.get(cid) {
+                            Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
+                            Some(Const::ObjectLiteral { keys, .. }) => {
+                                if keys.iter().any(|&kc| {
+                                    self.module.consts.get(kc) == Some(&Const::String(tj_sym))
+                                }) {
+                                    tj_sites.insert(iid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Op::StoreProp { object, name, .. }
+                | Op::StoreOwnPropName { object, name, .. }
+                | Op::DefineMethod { object, name, .. }
+                    if *name == tj_sym =>
+                {
+                    if is_object_proto(*object) {
+                        obj_proto_tj = true;
+                    }
+                    let known = self.oracle.borrow().known_sites_at(*object, iid);
+                    for s in known.iter() {
+                        tj_sites.insert(s);
+                    }
+                }
+                Op::StorePropDyn { object, key, .. } | Op::StoreOwnPropDyn { object, key, .. } => {
+                    let fk = self.classify_dyn_prop_key_precise(*key);
+                    if matches!(fk, FieldKey::Named(s) if s == tj_sym)
+                        || matches!(fk, FieldKey::AnyDynamic)
+                    {
+                        if is_object_proto(*object) {
+                            obj_proto_tj = true;
+                        }
+                        if matches!(fk, FieldKey::Named(s) if s == tj_sym) {
+                            let known = self.oracle.borrow().known_sites_at(*object, iid);
+                            for s in known.iter() {
+                                tj_sites.insert(s);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !tj_ctors.is_empty() {
+            for (raw_idx, inst) in self.module.insts.iter().enumerate() {
+                let iid = InstId::new(raw_idx as u32);
+                if matches!(
+                    inst.op,
+                    Op::Call {
+                        kind: CallKind::New | CallKind::NewSpread,
+                        ..
+                    }
+                ) {
+                    let callees = self.callgraph.callees_of_call_at(iid);
+                    if callees.is_empty() || callees.iter().any(|f| tj_ctors.contains(f)) {
+                        tj_sites.insert(iid);
+                    }
+                }
+            }
+        }
+        *self.to_json_hazard.borrow_mut() = Some((tj_sites, obj_proto_tj));
+    }
+
+    pub(super) fn is_non_escaping_json_stringify(
+        &self,
+        args: &[ValueId],
+        tracked_site: Option<InstId>,
+    ) -> bool {
+        if args
+            .get(1)
+            .is_some_and(|&rv| !crate::gap::definitely_not_callable(self.module, rv))
+        {
+            return false;
+        }
+        self.ensure_to_json_hazard_sites();
+        let borrow = self.to_json_hazard.borrow();
+        let Some((tj_sites, obj_proto_tj)) = borrow.as_ref() else {
+            return false;
+        };
+        if *obj_proto_tj {
+            return false;
+        }
+        tracked_site.is_none_or(|s| !tj_sites.contains(&s))
     }
 
     pub(super) fn site_escapes_upward_from_owner_uncached(&self, site: InstId) -> bool {
@@ -403,6 +827,8 @@ impl<'m> TaintProblem<'m> {
                     | Op::AllocArray { .. }
                     | Op::AllocRegExp { .. }
                     | Op::CreateObjectWithExcludedKeys { .. }
+                    | Op::CopyRestArgs { .. }
+                    | Op::GetUnmappedArgs
             )
         {
             return true;
@@ -431,12 +857,12 @@ impl<'m> TaintProblem<'m> {
                         Op::AllocObject { .. }
                             | Op::AllocArray { .. }
                             | Op::CreateObjectWithExcludedKeys { .. }
+                            | Op::CopyRestArgs { .. }
+                            | Op::GetUnmappedArgs
                     )
                 )
         };
         let is_ext_result_unused = |fd: &abcd_ir::FunctionData, rv: ValueId| -> bool {
-            let cd_borrow = self.closed_dispatch.borrow();
-            let unused_resumes = cd_borrow.as_ref().map(|idx| &idx.unused_await_resumes);
             let mut await_vals: Vec<ValueId> = Vec::new();
             for &ub in &fd.blocks {
                 let Some(ubb) = self.module.block(ub) else {
@@ -481,13 +907,13 @@ impl<'m> TaintProblem<'m> {
                     {
                         return false;
                     }
-                    if matches!(uinst.op, Op::ResumeGenerator { .. })
-                        && let Some(avs) = self.await_resume.get(&ui)
-                        && avs.iter().any(|av| await_vals.contains(av))
-                    {
-                        any_paired = true;
-                        if !unused_resumes.is_some_and(|u| u.contains(&ui)) {
-                            return false;
+                    if matches!(uinst.op, Op::ResumeGenerator { .. }) {
+                        let avs = self.coroutine_idx.awaited_values(ui);
+                        if avs.iter().any(|av| await_vals.contains(av)) {
+                            any_paired = true;
+                            if !self.is_truly_unused_await_resume(ui) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -579,7 +1005,6 @@ impl<'m> TaintProblem<'m> {
                         match &inst.op {
                             Op::Mov { src }
                             | Op::AllocClosure { func: src }
-                            | Op::CreateObjectWithExcludedKeys { obj: src, .. }
                             | Op::Await { value: src }
                             | Op::AwaitUncaught { value: src, .. } => {
                                 let has_src = tracked_by_func
@@ -587,6 +1012,17 @@ impl<'m> TaintProblem<'m> {
                                     .is_some_and(|s| s.contains(src));
                                 if has_src
                                     && let Some(r) = inst.result
+                                    && let Some(s) = tracked_by_func.get_mut(&cur_fid)
+                                {
+                                    local_changed |= s.insert(r);
+                                }
+                            }
+                            Op::CreateObjectWithExcludedKeys { obj: src, .. } => {
+                                if stored_in_container
+                                    && let Some(r) = inst.result
+                                    && tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(src))
                                     && let Some(s) = tracked_by_func.get_mut(&cur_fid)
                                 {
                                     local_changed |= s.insert(r);
@@ -619,15 +1055,14 @@ impl<'m> TaintProblem<'m> {
                                         for &es in env_sites {
                                             if self.links.inst_func(self.module, es)
                                                 != Some(cur_fid)
-                                                || cd_idx.unsealed_lex_env_sites.contains(&es)
+                                                || cd_idx.unsealed_lex_env_sites().contains(&es)
                                             {
                                                 return true;
                                             }
-                                            if tracked_lex_slots.insert((es, *slot))
-                                                && let Some(readers) =
-                                                    cd_idx.lex_explicit_readers.get(&(es, *slot))
-                                            {
-                                                for &(rf, rv) in readers {
+                                            if tracked_lex_slots.insert((es, *slot)) {
+                                                for &(rf, rv) in
+                                                    cd_idx.lex_explicit_readers(es, *slot)
+                                                {
                                                     if rf == cur_fid {
                                                         local_reads.push(rv);
                                                     } else {
@@ -703,13 +1138,19 @@ impl<'m> TaintProblem<'m> {
                             | Op::NewLexEnv { .. }
                             | Op::NewLexEnvWithName { .. }
                             | Op::PopLexEnv => {}
-                            Op::ResumeGenerator { .. } => {
-                                if let Some(r) = inst.result
-                                    && let Some(avs) = self.await_resume.get(&iid)
-                                {
-                                    let any_hit = tracked_by_func
-                                        .get(&cur_fid)
-                                        .is_some_and(|s| avs.iter().any(|av| s.contains(av)));
+                            Op::ResumeGenerator { genobj } => {
+                                if let Some(r) = inst.result {
+                                    let avs = self.coroutine_idx.awaited_values(iid);
+                                    let inc = self.coroutine_idx.is_pairing_incomplete(iid);
+                                    let any_hit = tracked_by_func.get(&cur_fid).is_some_and(|s| {
+                                        avs.iter().any(|av| s.contains(av))
+                                            || (inc
+                                                && (s.contains(genobj)
+                                                    || self
+                                                        .incomplete_coro_suspend_vals(cur_fid)
+                                                        .iter()
+                                                        .any(|av| s.contains(av))))
+                                    });
                                     if any_hit && let Some(s) = tracked_by_func.get_mut(&cur_fid) {
                                         local_changed |= s.insert(r);
                                     }
@@ -745,12 +1186,12 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::CopyDataProps { dst, src } | Op::ArraySpread { dst, src, .. } => {
-                                let hit = tracked_by_func
-                                    .get(&cur_fid)
-                                    .is_some_and(|s| s.contains(src));
-                                if hit {
+                                if stored_in_container
+                                    && tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(src))
+                                {
                                     if is_local_alloc_in(cur_fid, *dst) {
-                                        stored_in_container = true;
                                         if let Some(s) = tracked_by_func.get_mut(&cur_fid) {
                                             local_changed |= s.insert(*dst);
                                         }
@@ -790,7 +1231,10 @@ impl<'m> TaintProblem<'m> {
                                     .is_some_and(|s| s.contains(value));
                                 if val_hit {
                                     if is_local_alloc_in(cur_fid, *object) {
-                                        stored_in_container = true;
+                                        if !stored_in_container {
+                                            stored_in_container = true;
+                                            local_changed = true;
+                                        }
                                         if let Some(s) = tracked_by_func.get_mut(&cur_fid) {
                                             local_changed |= s.insert(*object);
                                         }
@@ -845,7 +1289,11 @@ impl<'m> TaintProblem<'m> {
                                                                 == Some(cur_fid)
                                                                 && matches!(
                                                                     self.module.inst(ai).map(|i| &i.op),
-                                                                    Some(Op::AllocArray { .. })
+                                                                    Some(
+                                                                        Op::AllocArray { .. }
+                                                                            | Op::CopyRestArgs { .. }
+                                                                            | Op::GetUnmappedArgs
+                                                                    )
                                                                 )
                                                     )
                                                 }
@@ -904,25 +1352,7 @@ impl<'m> TaintProblem<'m> {
                             | Op::AsyncGeneratorResolve { value: v, .. }
                             | Op::AsyncGeneratorReject { value: v, .. } => {
                                 if tracked_by_func.get(&cur_fid).is_some_and(|s| s.contains(v)) {
-                                    let cd_borrow = self.closed_dispatch.borrow();
-                                    let is_synth_rethrow = cd_borrow
-                                        .as_ref()
-                                        .is_some_and(|idx| idx.synth_rethrow_insts.contains(&iid))
-                                        && matches!(
-                                            self.module
-                                                .value(crate::names::peel_movs_fast(
-                                                    self.module,
-                                                    *v,
-                                                ))
-                                                .map(|val| val.def),
-                                            Some(ValueDef::Inst(riid))
-                                                if cd_borrow.as_ref().is_some_and(|idx| {
-                                                    idx.unused_await_resumes.contains(&riid)
-                                                })
-                                        );
-                                    if !is_synth_rethrow {
-                                        return true;
-                                    }
+                                    return true;
                                 }
                             }
                             Op::Call {
@@ -957,7 +1387,12 @@ impl<'m> TaintProblem<'m> {
                                             | CallKind::NewSpread
                                             | CallKind::SuperSpread
                                     )
-                                    && matches!(site_inst.op, Op::AllocArray { .. })
+                                    && matches!(
+                                        site_inst.op,
+                                        Op::AllocArray { .. }
+                                            | Op::CopyRestArgs { .. }
+                                            | Op::GetUnmappedArgs
+                                    )
                                 {
                                     continue;
                                 }
@@ -974,31 +1409,334 @@ impl<'m> TaintProblem<'m> {
                                             ValueDef::Inst(liid) => self.module.inst(liid),
                                             _ => None,
                                         })
-                                        .is_some_and(|linst| {
-                                            matches!(
-                                                &linst.op,
-                                                Op::LoadProp { object, name: mname }
-                                                    if this.or(base_opt).is_some_and(|tv| {
-                                                        crate::names::peel_movs_fast(
-                                                            self.module,
-                                                            tv,
-                                                        ) == crate::names::peel_movs_fast(
+                                        .is_some_and(|linst| match &linst.op {
+                                            Op::LoadProp {
+                                                object,
+                                                name: mname,
+                                            } => {
+                                                this.or(base_opt).is_some_and(|tv| {
+                                                    crate::names::peel_movs_fast(self.module, tv)
+                                                        == crate::names::peel_movs_fast(
                                                             self.module,
                                                             *object,
                                                         )
-                                                    }) && ((matches!(
+                                                }) && (self.arkui.is_non_escaping_view_call(iid)
+                                                    || (matches!(
                                                         site_cls,
                                                         SiteClass::Summary { .. }
                                                     ) && !func_or_lit_defines_prop(
                                                         self.module,
                                                         fd,
                                                         *mname,
-                                                    )) || (self.call_has_body_callee(iid)
+                                                    ))
+                                                    || (self.call_has_body_callee(iid)
                                                         && !self.call_resolution_incomplete(iid)))
-                                            )
+                                            }
+                                            Op::LoadSuper {
+                                                this_value: object, ..
+                                            } => {
+                                                this.or(base_opt).is_some_and(|tv| {
+                                                    crate::names::peel_movs_fast(self.module, tv)
+                                                        == crate::names::peel_movs_fast(
+                                                            self.module,
+                                                            *object,
+                                                        )
+                                                }) && (self.arkui.is_non_escaping_view_call(iid)
+                                                    || (self.call_has_body_callee(iid)
+                                                        && !self.call_resolution_incomplete(iid)))
+                                            }
+                                            _ => false,
                                         });
                                 let callee_hit = raw_callee_hit && !benign_method_callee;
                                 if callee_hit {
+                                    return true;
+                                }
+                                if self.arkui.is_bookkeeping_noop_call(iid)
+                                    || self.arkui.is_view_create_call(iid)
+                                {
+                                    continue;
+                                }
+                                if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                    let val_tracked = tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(&ps.val));
+                                    if val_tracked {
+                                        if is_local_alloc_in(cur_fid, ps.recv_this) {
+                                            stored_in_container = true;
+                                            if let Some(s) = tracked_by_func.get_mut(&cur_fid) {
+                                                local_changed |= s.insert(ps.recv_this);
+                                            }
+                                        } else {
+                                            return true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(rc) = self.arkui.render_closure_at(iid) {
+                                    let cb_idx = match rc.kind {
+                                        super::arkui_view::RenderClosureKind::ObserveComponent => 0,
+                                        super::arkui_view::RenderClosureKind::IfElseBranch => 1,
+                                    };
+                                    let cb_hit = args.get(cb_idx).is_some_and(|av| {
+                                        tracked_by_func
+                                            .get(&cur_fid)
+                                            .is_some_and(|s| s.contains(av))
+                                    });
+                                    let extra_hit = args.iter().enumerate().any(|(ai, av)| {
+                                        ai > 1
+                                            && tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                    });
+                                    if extra_hit
+                                        || (cb_hit
+                                            && (stored_in_container || rc.cb_funcs.is_empty()))
+                                    {
+                                        return true;
+                                    }
+                                    continue;
+                                }
+                                if let Some(fe) = self.arkui.foreach_update_at(iid) {
+                                    let gen_hit = args.iter().enumerate().any(|(ai, av)| {
+                                        (ai == 2 || ai == 3)
+                                            && tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                    });
+                                    let extra_hit = args.iter().enumerate().any(|(ai, av)| {
+                                        ai >= 4
+                                            && tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                    });
+                                    if extra_hit
+                                        || (gen_hit
+                                            && (stored_in_container || fe.gen_funcs.is_empty()))
+                                    {
+                                        return true;
+                                    }
+                                    let arr_tracked = tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(&fe.arr));
+                                    if arr_tracked && stored_in_container {
+                                        if cur_depth >= MAX_CALL_DEPTH || fe.gen_funcs.is_empty() {
+                                            return true;
+                                        }
+                                        for &gf in &fe.gen_funcs {
+                                            if gf == owner || Some(gf) == self.harness.fid {
+                                                return true;
+                                            }
+                                            if tracked_by_func.len() >= MAX_VISITED_FUNCS
+                                                && !tracked_by_func.contains_key(&gf)
+                                            {
+                                                return true;
+                                            }
+                                            let ParamBinding::Precise { formal_base, .. } =
+                                                param_binding(self.module, gf)
+                                            else {
+                                                return true;
+                                            };
+                                            let Some(gfd) = self.module.func(gf) else {
+                                                return true;
+                                            };
+                                            if let Some(vops) = self.variadic_ops.get(&gf)
+                                                && vops
+                                                    .iter()
+                                                    .any(|&(_, ms)| ms.is_none_or(|s| s == 0))
+                                            {
+                                                return true;
+                                            }
+                                            if let Some(&p0) = gfd.params.get(formal_base) {
+                                                let sub_set =
+                                                    tracked_by_func.entry(gf).or_default();
+                                                if sub_set.insert(p0) {
+                                                    depth_by_func
+                                                        .entry(gf)
+                                                        .or_insert(cur_depth + 1);
+                                                    if !func_queue.contains(&gf) {
+                                                        func_queue.push_back(gf);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(dw) = self.arkui.declare_watch_at(iid) {
+                                    let extra_hit = args.iter().enumerate().any(|(ai, av)| {
+                                        ai >= 2
+                                            && tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                    });
+                                    let cb_hit = args.get(1).is_some_and(|av| {
+                                        tracked_by_func
+                                            .get(&cur_fid)
+                                            .is_some_and(|s| s.contains(av))
+                                    });
+                                    let cb_is_this_method = cb_hit
+                                        && args.get(1).is_some_and(|&av| {
+                                            let pv =
+                                                crate::names::peel_movs_fast(self.module, av);
+                                            matches!(
+                                                self.module.value(pv).and_then(|v| match v.def {
+                                                    ValueDef::Inst(li) => self.module.inst(li),
+                                                    _ => None,
+                                                }),
+                                                Some(abcd_ir::Inst {
+                                                    op: Op::LoadProp { object, .. },
+                                                    ..
+                                                }) if crate::names::peel_movs_fast(self.module, *object)
+                                                    == crate::names::peel_movs_fast(self.module, dw.recv_this)
+                                            )
+                                        });
+                                    if extra_hit
+                                        || dw.watch_funcs.is_empty()
+                                        || (cb_hit && !cb_is_this_method && stored_in_container)
+                                    {
+                                        return true;
+                                    }
+                                    let prop_tracked = tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(&dw.prop_arg));
+                                    if this_hit || prop_tracked {
+                                        if cur_depth >= MAX_CALL_DEPTH {
+                                            return true;
+                                        }
+                                        for &wf in &dw.watch_funcs {
+                                            if wf == owner || Some(wf) == self.harness.fid {
+                                                return true;
+                                            }
+                                            if tracked_by_func.len() >= MAX_VISITED_FUNCS
+                                                && !tracked_by_func.contains_key(&wf)
+                                            {
+                                                return true;
+                                            }
+                                            let ParamBinding::Precise {
+                                                this_slot,
+                                                formal_base,
+                                            } = param_binding(self.module, wf)
+                                            else {
+                                                return true;
+                                            };
+                                            let Some(wfd) = self.module.func(wf) else {
+                                                return true;
+                                            };
+                                            if prop_tracked
+                                                && let Some(vops) = self.variadic_ops.get(&wf)
+                                                && vops
+                                                    .iter()
+                                                    .any(|&(_, ms)| ms.is_none_or(|s| s == 0))
+                                            {
+                                                return true;
+                                            }
+                                            let sub_set = tracked_by_func.entry(wf).or_default();
+                                            let mut added = false;
+                                            if this_hit
+                                                && !matches!(
+                                                    wfd.kind,
+                                                    abcd_ir::FunctionKind::Arrow
+                                                        | abcd_ir::FunctionKind::AsyncArrow
+                                                )
+                                            {
+                                                if let Some(ts) = this_slot
+                                                    && let Some(&tp) = wfd.params.get(ts)
+                                                {
+                                                    added |= sub_set.insert(tp);
+                                                } else {
+                                                    return true;
+                                                }
+                                            }
+                                            if prop_tracked
+                                                && let Some(&p0) = wfd.params.get(formal_base)
+                                            {
+                                                added |= sub_set.insert(p0);
+                                            }
+                                            if added {
+                                                depth_by_func.entry(wf).or_insert(cur_depth + 1);
+                                                if !func_queue.contains(&wf) {
+                                                    func_queue.push_back(wf);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(lf) = self.arkui.lazy_create_at(iid) {
+                                    if callee_hit || this_hit {
+                                        return true;
+                                    }
+                                    if args.iter().enumerate().any(|(ai, av)| {
+                                        ai >= 3
+                                            && tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                    }) {
+                                        return true;
+                                    }
+                                    let ds_tracked = tracked_by_func
+                                        .get(&cur_fid)
+                                        .is_some_and(|s| s.contains(&lf.data_source));
+                                    if !ds_tracked {
+                                        if stored_in_container {
+                                            return true;
+                                        }
+                                        continue;
+                                    }
+                                    if cur_depth >= MAX_CALL_DEPTH {
+                                        return true;
+                                    }
+                                    for &gd_fid in &lf.get_data_funcs {
+                                        if gd_fid == owner || Some(gd_fid) == self.harness.fid {
+                                            return true;
+                                        }
+                                        if tracked_by_func.len() >= MAX_VISITED_FUNCS
+                                            && !tracked_by_func.contains_key(&gd_fid)
+                                        {
+                                            return true;
+                                        }
+                                        let ParamBinding::Precise {
+                                            this_slot: Some(ts),
+                                            ..
+                                        } = param_binding(self.module, gd_fid)
+                                        else {
+                                            return true;
+                                        };
+                                        let Some(gd_fd) = self.module.func(gd_fid) else {
+                                            return true;
+                                        };
+                                        let Some(&tp) = gd_fd.params.get(ts) else {
+                                            return true;
+                                        };
+                                        let edge_tuple = (cur_fid, iid, gd_fid);
+                                        if !call_edges_seen.contains(&edge_tuple) {
+                                            call_edges_seen.push(edge_tuple);
+                                        }
+                                        let sub_set = tracked_by_func.entry(gd_fid).or_default();
+                                        if sub_set.insert(tp) {
+                                            depth_by_func.entry(gd_fid).or_insert(cur_depth + 1);
+                                            if !func_queue.contains(&gd_fid) {
+                                                func_queue.push_back(gd_fid);
+                                            }
+                                        }
+                                        if callee_returns_tracked.contains(&gd_fid) {
+                                            return true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if self.arkui.is_animate_to_call(iid) {
+                                    if !this_hit
+                                        && !stored_in_container
+                                        && args.len() >= 2
+                                        && args[1..].iter().all(|av| {
+                                            !tracked_by_func
+                                                .get(&cur_fid)
+                                                .is_some_and(|s| s.contains(av))
+                                        })
+                                    {
+                                        continue;
+                                    }
                                     return true;
                                 }
                                 if let SiteClass::Summary { name, .. } = site_cls {
@@ -1007,7 +1745,7 @@ impl<'m> TaintProblem<'m> {
                                     };
                                     if let Some(cb_spec) = &sum.callback {
                                         if matches!(
-                                            name.as_str(),
+                                            name.as_ref(),
                                             "Promise.prototype.then"
                                                 | "Array.prototype.forEach"
                                                 | "Array.prototype.map"
@@ -1078,7 +1816,7 @@ impl<'m> TaintProblem<'m> {
                                                     local_changed |= cs.insert(rv);
                                                 }
                                             }
-                                            if name == "Array.prototype.filter"
+                                            if name.as_ref() == "Array.prototype.filter"
                                                 && let Some(rv) = inst.result
                                                 && let Some(cs) = tracked_by_func.get_mut(&cur_fid)
                                             {
@@ -1092,24 +1830,12 @@ impl<'m> TaintProblem<'m> {
                                     if self.gap_edges.contains_key(&iid) {
                                         return true;
                                     }
-                                    if !matches!(
-                                        name.as_str(),
-                                        "JSON.stringify"
-                                            | "Array.prototype.join"
-                                            | "Array.prototype.toString"
-                                            | "Array.prototype.indexOf"
-                                            | "Array.prototype.includes"
-                                            | "Array.isArray"
-                                            | "Object.is"
-                                            | "Object.keys"
-                                            | "Object.prototype.toString"
-                                            | "Number.isNaN"
-                                            | "Number"
-                                            | "String"
-                                            | "parseInt"
-                                            | "Number.parseInt"
-                                            | "RegExp.prototype.test"
-                                    ) {
+                                    if Self::is_json_stringify_summary(&name)
+                                        && !self.is_non_escaping_json_stringify(args, Some(site))
+                                    {
+                                        return true;
+                                    }
+                                    if !Self::is_primitive_or_fresh_summary(&name) {
                                         if arg_hit {
                                             let mutates_base = sum.flows.iter().any(|f| {
                                                 matches!(f.to, Endpoint::Base | Endpoint::Field(_))
@@ -1163,7 +1889,45 @@ impl<'m> TaintProblem<'m> {
                                     return true;
                                 }
                                 if !self.call_has_body_callee(iid) {
-                                    if !self.source_cb_edges.contains_key(&iid)
+                                    let tracks_closure =
+                                        matches!(
+                                            site_inst.op,
+                                            Op::AllocClosure { .. } | Op::DefineFunc { .. }
+                                        ) || tracked_by_func.get(&cur_fid).is_some_and(|ts| {
+                                            args.iter().any(|a| {
+                                                ts.contains(a)
+                                                    && (matches!(
+                                                        self.module
+                                                            .value(crate::names::peel_movs_fast(
+                                                                self.module,
+                                                                *a,
+                                                            ))
+                                                            .and_then(|v| match v.def {
+                                                                ValueDef::Inst(di) => {
+                                                                    self.module.inst(di)
+                                                                }
+                                                                _ => None,
+                                                            })
+                                                            .map(|i| &i.op),
+                                                        Some(
+                                                            Op::AllocClosure { .. }
+                                                                | Op::DefineFunc { .. }
+                                                        )
+                                                    ) || self
+                                                        .oracle
+                                                        .borrow()
+                                                        .known_sites_at(*a, iid)
+                                                        .iter()
+                                                        .any(|s| {
+                                                            matches!(
+                                                                self.module.inst(s).map(|i| &i.op),
+                                                                Some(Op::AllocClosure { .. })
+                                                            )
+                                                        }))
+                                            })
+                                        });
+                                    if !tracks_closure
+                                        && !self.source_cb_edges.contains_key(&iid)
                                         && self.is_known_non_escaping_void_call(cur_fid, iid, inst)
                                         && inst.result.is_none_or(|rv| is_ext_result_unused(fd, rv))
                                     {
@@ -1285,6 +2049,9 @@ impl<'m> TaintProblem<'m> {
 
     #[inline]
     pub(super) fn site_may_reach_unknown(&self, site: InstId) -> bool {
+        if site == ESCAPED_SITE_WILDCARD_ID {
+            return true;
+        }
         if self.classify_local_site_escape(site) == LocalSiteEscape::DirectOnly {
             return false;
         }
@@ -1309,8 +2076,12 @@ impl<'m> TaintProblem<'m> {
         &self,
         site: InstId,
         callee: FuncId,
+        lex_slot: Option<u16>,
         first_is_any_index: bool,
     ) -> bool {
+        if self.is_env_alloc_site(site) {
+            return self.can_callee_read_env_site(site, lex_slot, callee);
+        }
         if !self.in_path_replay
             && matches!(*self.oracle.borrow(), Oracle::Rung2(..))
             && self.is_variadic_args_site(site)
@@ -1318,395 +2089,36 @@ impl<'m> TaintProblem<'m> {
             return self.explicit_callee_uses_heap_site(site, callee);
         }
         self.ensure_heap_site_index();
-        let is_env = self.is_env_alloc_site(site);
-        if is_env && self.links.has_multi_record_esm() {
-            if let Some(env_cid) = self.links.inst_class(self.module, site)
-                && self.can_callee_read_env_of_class(env_cid, callee)
-            {
-                return true;
-            }
-            return self.explicit_callee_uses_heap_site(site, callee);
-        }
-        let may_unk = !is_env && self.site_may_reach_unknown(site);
+        if self.site_may_reach_unknown(site)
+            && let Some(idx) = self.heap_site_index.borrow().as_ref()
         {
-            let idx_borrow = self.heap_site_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if is_env {
-                    if idx.imprecise_lex_cone.get(callee.index()) {
-                        return true;
-                    }
-                } else if may_unk {
-                    let cone = if first_is_any_index {
-                        &idx.unknown_index_deref_cone
-                    } else {
-                        &idx.unknown_deref_cone
-                    };
-                    if cone.get(callee.index()) {
-                        return true;
-                    }
-                }
+            let cone = if first_is_any_index {
+                &idx.unknown_index_deref_cone
+            } else {
+                &idx.unknown_deref_cone
+            };
+            if cone.get(callee.index()) {
+                return true;
             }
         }
         self.explicit_callee_uses_heap_site(site, callee)
     }
 
-    pub(super) fn ensure_harness_heap_escape(&self) {
-        if self.harness_heap_escape.borrow().is_some() {
-            return;
-        }
-        self.ensure_heap_site_index();
-        let is_non_container_const = |cid: abcd_ir::ConstId| -> bool {
-            self.module.consts.get(cid).is_some_and(|c| {
-                !matches!(
-                    c,
-                    Const::ArrayLiteral(_)
-                        | Const::TypedArrayLiteral { .. }
-                        | Const::ObjectLiteral { .. }
-                        | Const::LiteralBufferRef(_)
-                )
-            })
-        };
-        let is_non_container_export_val = |value: ValueId| -> bool {
-            let peeled = crate::names::peel_movs_fast(self.module, value);
-            let Some(val) = self.module.value(peeled) else {
-                return false;
-            };
-            match val.def {
-                ValueDef::Const(c) => is_non_container_const(c),
-                ValueDef::Inst(iid) => match self.module.inst(iid).map(|i| &i.op) {
-                    Some(Op::LoadConst(c)) => is_non_container_const(*c),
-                    Some(
-                        Op::DefineFunc { .. } | Op::DefineClass(_) | Op::DefineSendableClass(_),
-                    ) => true,
-                    _ => false,
-                },
-                ValueDef::Param(_) | ValueDef::ExceptionParam(_) => false,
-            }
-        };
-
-        let mut site_harness_roots: HashMap<InstId, Vec<InstId>> = HashMap::new();
-        let mut site_module_slots: HashMap<InstId, Vec<(ClassId, u32)>> = HashMap::new();
-        let mut site_globals: HashMap<InstId, Vec<Sym>> = HashMap::new();
-        let mut site_main_classes: HashMap<InstId, Vec<ClassId>> = HashMap::new();
-        let mut class_container_slots: HashMap<ClassId, Vec<u32>> = HashMap::new();
-        let is_rung2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
-
-        let idx_borrow = self.heap_site_index.borrow();
-        let store_edges = idx_borrow.as_ref().map(|idx| &idx.store_edges);
-        let class_def_sites = idx_borrow.as_ref().map(|idx| &idx.class_def_sites);
-
-        let mut bfs_queue: VecDeque<InstId> = VecDeque::new();
-        let mut bfs_in_q: HashSet<InstId> = HashSet::new();
-        fn push_unique<T: Copy + PartialEq>(dst: &mut Vec<T>, item: T) -> bool {
-            if dst.contains(&item) {
-                false
-            } else {
-                dst.push(item);
-                true
-            }
-        }
-        fn merge_unique<T: Copy + PartialEq>(dst: &mut Vec<T>, src: &[T]) -> bool {
-            let mut changed = false;
-            for &item in src {
-                changed |= push_unique(dst, item);
-            }
-            changed
-        }
-
-        if is_rung2 {
-            for (fi, f) in self.module.functions.iter().enumerate() {
-                let fid = FuncId::new(fi as u32);
-                if Some(fid) == self.harness.fid || f.blocks.is_empty() {
-                    continue;
-                }
-                let is_main = self.module.sym.resolve(f.name) == Some("func_main_0");
-                for &b in &f.blocks {
-                    let Some(bb) = self.module.block(b) else {
-                        continue;
-                    };
-                    for &iid in &bb.insts {
-                        let Some(inst) = self.module.inst(iid) else {
-                            continue;
-                        };
-                        let is_seed = if is_main {
-                            is_keyed_alloc(&inst.op)
-                                || matches!(
-                                    inst.op,
-                                    Op::NewLexEnv { .. }
-                                        | Op::NewLexEnvWithName { .. }
-                                        | Op::DefineClass(_)
-                                        | Op::DefineSendableClass(_)
-                                        | Op::Call {
-                                            kind: CallKind::New | CallKind::NewSpread,
-                                            ..
-                                        }
-                                        | Op::CreateObjectWithExcludedKeys { .. }
-                                )
-                        } else {
-                            matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_))
-                        };
-                        if is_seed
-                            && push_unique(site_main_classes.entry(iid).or_default(), f.class_id)
-                            && bfs_in_q.insert(iid)
-                        {
-                            bfs_queue.push_back(iid);
-                        }
-                    }
-                }
-            }
-
-            let mut h_roots_sorted: Vec<InstId> =
-                self.harness.alloc_sites.iter().copied().collect();
-            h_roots_sorted.sort();
-            for h_root in h_roots_sorted {
-                if push_unique(site_harness_roots.entry(h_root).or_default(), h_root)
-                    && bfs_in_q.insert(h_root)
-                {
-                    bfs_queue.push_back(h_root);
-                }
-            }
-        }
-
-        let resolve_export_seed_sites = |val: ValueId, at: InstId, cid: ClassId| -> Vec<InstId> {
-            let mut out: Vec<InstId> = self
-                .oracle
-                .borrow()
-                .known_sites_at(val, at)
-                .iter()
-                .collect();
-            let peeled = crate::names::peel_movs_fast(self.module, val);
-            if let Some(ValueDef::Inst(diid)) = self.module.value(peeled).map(|v| v.def) {
-                match self.module.inst(diid).map(|i| &i.op) {
-                    Some(
-                        Op::DefineClass(_)
-                        | Op::DefineSendableClass(_)
-                        | Op::Call {
-                            kind: CallKind::New | CallKind::NewSpread,
-                            ..
-                        },
-                    ) => {
-                        let _ = push_unique(&mut out, diid);
-                    }
-                    Some(Op::GetLexVar { .. } | Op::LoadModuleVar { .. }) if out.is_empty() => {
-                        if let Some(csites) = class_def_sites.and_then(|m| m.get(&cid)) {
-                            for &cs in csites {
-                                let _ = push_unique(&mut out, cs);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            out
-        };
-
-        for (fi, f) in self.module.functions.iter().enumerate() {
-            let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() {
-                continue;
-            }
-            for &b in &f.blocks {
-                let Some(bb) = self.module.block(b) else {
-                    continue;
-                };
-                for &iid in &bb.insts {
-                    let Some(Op::StoreModuleVar { index, value }) =
-                        self.module.inst(iid).map(|i| &i.op)
-                    else {
-                        continue;
-                    };
-                    let seeds = resolve_export_seed_sites(*value, iid, f.class_id);
-                    let pair = (f.class_id, *index);
-                    for s in &seeds {
-                        if push_unique(site_module_slots.entry(*s).or_default(), pair)
-                            && is_rung2
-                            && bfs_in_q.insert(*s)
-                        {
-                            bfs_queue.push_back(*s);
-                        }
-                    }
-                    if (!is_rung2
-                        || (seeds.is_empty()
-                            && self.oracle.borrow().site_info_at(*value, iid).has_unknown))
-                        && !is_non_container_export_val(*value)
-                    {
-                        let _ = push_unique(
-                            class_container_slots.entry(f.class_id).or_default(),
-                            *index,
-                        );
-                    }
-                }
-            }
-        }
-
-        let mut global_syms: Vec<Sym> = self.global_stores.keys().copied().collect();
-        global_syms.sort();
-        for sym in global_syms {
-            let Some(vals) = self.global_stores.get(&sym) else {
-                continue;
-            };
-            for &v in vals {
-                let known = self.oracle.borrow().known_sites_at(v, InstId::new(0));
-                for s in known.iter() {
-                    if push_unique(site_globals.entry(s).or_default(), sym)
-                        && is_rung2
-                        && bfs_in_q.insert(s)
-                    {
-                        bfs_queue.push_back(s);
-                    }
-                }
-            }
-        }
-
-        if is_rung2 && let Some(edges) = store_edges {
-            while let Some(cur) = bfs_queue.pop_front() {
-                bfs_in_q.remove(&cur);
-                let Some(children) = edges.get(&cur) else {
-                    continue;
-                };
-                let cur_mc = site_main_classes.get(&cur).cloned().unwrap_or_default();
-                let cur_hr = site_harness_roots.get(&cur).cloned().unwrap_or_default();
-                let cur_ms = site_module_slots.get(&cur).cloned().unwrap_or_default();
-                let cur_gl = site_globals.get(&cur).cloned().unwrap_or_default();
-                for &ch in children {
-                    let mut ch_changed = false;
-                    if !cur_mc.is_empty() {
-                        ch_changed |=
-                            merge_unique(site_main_classes.entry(ch).or_default(), &cur_mc);
-                    }
-                    if !cur_hr.is_empty() {
-                        ch_changed |=
-                            merge_unique(site_harness_roots.entry(ch).or_default(), &cur_hr);
-                    }
-                    if !cur_ms.is_empty() {
-                        ch_changed |=
-                            merge_unique(site_module_slots.entry(ch).or_default(), &cur_ms);
-                    }
-                    if !cur_gl.is_empty() {
-                        ch_changed |= merge_unique(site_globals.entry(ch).or_default(), &cur_gl);
-                    }
-                    if ch_changed && bfs_in_q.insert(ch) {
-                        bfs_queue.push_back(ch);
-                    }
-                }
-            }
-        }
-        drop(idx_borrow);
-
-        *self.harness_heap_escape.borrow_mut() = Some(HarnessHeapEscape {
-            site_harness_roots,
-            site_module_slots,
-            site_globals,
-            site_main_classes,
-            class_container_slots,
-            is_rung2,
-        });
-    }
-
-    pub(super) fn site_can_exit_to_harness(&self, site: InstId) -> bool {
-        if self.harness.alloc_sites.contains(&site) {
-            return true;
-        }
-        if self.classify_local_site_escape(site) != LocalSiteEscape::Escapes {
-            return false;
-        }
-        self.ensure_harness_heap_escape();
-        let esc_borrow = self.harness_heap_escape.borrow();
-        let Some(esc) = esc_borrow.as_ref() else {
-            return true;
-        };
-        if !esc.is_rung2 {
-            return true;
-        }
-        if esc.site_harness_roots.contains_key(&site)
-            || esc.site_module_slots.contains_key(&site)
-            || esc.site_globals.contains_key(&site)
-            || esc.site_main_classes.contains_key(&site)
-        {
-            return true;
-        }
-        if self.is_env_alloc_site(site) {
-            return self.is_func_main_0_site(site);
-        }
-        self.site_may_reach_unknown(site)
-            && self
-                .links
-                .inst_class(self.module, site)
-                .is_some_and(|cid| esc.class_container_slots.contains_key(&cid))
-    }
-
-    pub(super) fn site_escapes_across_harness_to(&self, site: InstId, callee: FuncId) -> bool {
-        self.ensure_harness_heap_escape();
-        let esc_borrow = self.harness_heap_escape.borrow();
-        let Some(esc) = esc_borrow.as_ref() else {
-            return true;
-        };
-        if let Some(slots) = esc.site_module_slots.get(&site)
-            && slots
-                .iter()
-                .any(|&(cid, slot)| self.can_callee_read_module_var(cid, slot, callee))
-        {
-            return true;
-        }
-        if let Some(syms) = esc.site_globals.get(&site)
-            && syms
-                .iter()
-                .any(|&sym| self.can_callee_read_global(sym, callee))
-        {
-            return true;
-        }
-        if esc.is_rung2 {
-            if let Some(main_cids) = esc.site_main_classes.get(&site)
-                && (self
-                    .links
-                    .func_class(callee)
-                    .is_some_and(|fc| main_cids.contains(&fc))
-                    || self.explicit_callee_uses_heap_site(site, callee))
-            {
-                return true;
-            }
-            if self.site_may_reach_unknown(site)
-                && let Some(src_cid) = self.links.inst_class(self.module, site)
-                && let Some(slots) = esc.class_container_slots.get(&src_cid)
-                && slots
-                    .iter()
-                    .any(|&slot| self.can_callee_read_module_var(src_cid, slot, callee))
-            {
-                return true;
-            }
-            return false;
-        }
-        if !self.links.has_multi_record_esm() {
-            return true;
-        }
-        if !self.global_stores.is_empty()
-            && self
-                .global_stores
-                .keys()
-                .any(|&sym| self.can_callee_read_global(sym, callee))
-        {
-            return true;
-        }
-        if self.can_callee_read_lex_var(callee) {
-            return true;
-        }
-        esc.class_container_slots.iter().any(|(&cid, slots)| {
-            slots
-                .iter()
-                .any(|&slot| self.can_callee_read_module_var(cid, slot, callee))
-        })
-    }
-
     /// Gate state-base facts entering `callee` across any call edge (reader-cone
     /// pruning for monotone `ModuleVar`, `Global`, `LexVar`, and `Heap` state
     /// across all module sizes and rungs, plus synthetic `__abcd_ohos_harness__`
-    /// component isolation).
-    pub(super) fn allow_state_into_callee(
+    /// component isolation; memoizes non-empty `Heap` checks by `(callee, source_id.0)`).
+    pub(super) fn allow_state_into_callee_id(
         &self,
         call: InstId,
         callee: FuncId,
+        source_id: FactId,
         fact: &TaintFact,
     ) -> bool {
+        if self.is_harness_call(call) && !self.allow_state_across_harness(call, callee, fact, true)
+        {
+            return false;
+        }
         match &fact.base {
             TaintBase::ModuleVar(src_cid, src_slot) => {
                 if !self.can_callee_read_module_var(*src_cid, *src_slot, callee) {
@@ -1727,145 +2139,77 @@ impl<'m> TaintProblem<'m> {
                         return false;
                     }
                     if !matches!(*self.oracle.borrow(), Oracle::Rung0(_)) {
-                        self.ensure_heap_site_index();
-                        if let Some(idx) = self.heap_site_index.borrow().as_ref()
-                            && !idx.unknown_deref_cone.get(callee.index())
-                        {
-                            return false;
-                        }
+                        return match fact.fields.elements().first() {
+                            Some(&FieldKey::Named(prop)) => {
+                                self.can_callee_unknown_read_named_prop(prop, callee)
+                            }
+                            Some(&FieldKey::AnyIndex) => {
+                                self.ensure_heap_site_index();
+                                self.heap_site_index.borrow().as_ref().is_none_or(|idx| {
+                                    idx.unknown_index_deref_cone.get(callee.index())
+                                })
+                            }
+                            None | Some(&FieldKey::AnyDynamic) => {
+                                self.ensure_heap_site_index();
+                                self.heap_site_index
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|idx| idx.unknown_deref_cone.get(callee.index()))
+                            }
+                        };
                     }
                     if let Some(&FieldKey::Named(prop)) = fact.fields.elements().first()
-                        && !self.can_callee_touch_prop(prop, callee)
+                        && !self.can_callee_read_prop(prop, callee)
                     {
                         return false;
                     }
                 } else {
-                    let first = fact.fields.elements().first().copied();
-                    let has_env = sites.iter().any(|s| self.is_env_alloc_site(s));
-                    if !has_env && let Some(FieldKey::Named(prop)) = first {
-                        let any_ok = sites.iter().any(|s| {
-                            self.classify_local_site_escape(s) == LocalSiteEscape::Escapes
-                                && ((self.explicit_callee_uses_heap_site(s, callee)
-                                    && self.can_callee_touch_prop(prop, callee))
-                                    || (self.site_may_reach_unknown(s)
-                                        && self.can_callee_unknown_read_named_prop(prop, callee)))
-                        });
-                        if !any_ok {
-                            return false;
-                        }
-                    } else {
-                        let first_is_any_index = first == Some(FieldKey::AnyIndex);
-                        if !sites.iter().any(|s| {
-                            self.classify_local_site_escape(s) == LocalSiteEscape::Escapes
-                                && self.can_callee_use_heap_site_for_fact(
-                                    s,
-                                    callee,
-                                    first_is_any_index,
-                                )
-                        }) {
-                            return false;
-                        }
+                    if sites.site() == Some(ESCAPED_SITE_WILDCARD_ID) {
+                        return false;
                     }
+                    if !self.in_path_replay && source_id.0 != 0 {
+                        return self
+                            .heap_fact_reader_cone(source_id, fact, *sites)
+                            .get(callee.index());
+                    }
+                    return self.allow_nonempty_heap_into_callee_uncached(callee, fact, *sites);
                 }
             }
             _ => {}
         }
-        !self.is_harness_call(call) || self.allow_state_across_harness(call, callee, fact, true)
+        true
     }
 
-    /// Gate state-base facts crossing synthetic `__abcd_ohos_harness__` call
-    /// and return edges so component-local `this`/`this.context`, `LexVar`,
-    /// `NewLexEnv`, `Heap(EMPTY)` wildcards, component-local heap allocations,
-    /// and scoped `ModuleVar` exports do not cross-pollute unrelated modules or
-    /// `ViewPU` components.
-    pub(super) fn allow_state_across_harness(
+    pub(super) fn allow_nonempty_heap_into_callee_uncached(
         &self,
-        call: InstId,
         callee: FuncId,
         fact: &TaintFact,
-        is_enter: bool,
+        sites: HeapKey,
     ) -> bool {
-        match &fact.base {
-            TaintBase::Local(_) => true,
-            TaintBase::Global(sym) => {
-                if is_enter {
-                    self.can_callee_read_global(*sym, callee)
-                } else {
-                    let _ = self.can_callee_read_global(*sym, callee);
-                    self.global_readers
-                        .borrow()
-                        .get(sym)
-                        .is_none_or(|r| r.intersects(&self.harness.callee_set))
-                }
-            }
-            TaintBase::LexVar(_, _) => false,
-            TaintBase::Heap(sites) => {
-                if sites.is_empty() {
-                    return false;
-                }
-                if !is_enter {
-                    return sites.iter().any(|s| self.site_can_exit_to_harness(s));
-                }
-                self.ensure_harness_heap_escape();
-                let is_rung2 = self
-                    .harness_heap_escape
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|e| e.is_rung2);
-                sites.iter().any(|s| {
-                    if self.harness.alloc_sites.contains(&s) {
-                        return self
-                            .harness
-                            .call_allowed_sites
-                            .get(&call)
-                            .is_some_and(|allowed| allowed.contains(&s));
-                    }
-                    let matches_h_root = self
-                        .harness_heap_escape
-                        .borrow()
-                        .as_ref()
-                        .and_then(|e| e.site_harness_roots.get(&s))
-                        .is_some_and(|h_roots| {
-                            self.harness
-                                .call_allowed_sites
-                                .get(&call)
-                                .is_some_and(|allowed| {
-                                    h_roots.iter().any(|hr| allowed.contains(hr))
-                                })
-                        });
-                    if matches_h_root {
-                        return true;
-                    }
-                    if self.is_env_alloc_site(s) {
-                        return self.site_can_exit_to_harness(s)
-                            && (self.links.inst_class(self.module, s)
-                                == self.links.func_class(callee)
-                                || self.explicit_callee_uses_heap_site(s, callee));
-                    }
-                    if !self.site_can_exit_to_harness(s) {
-                        return false;
-                    }
-                    if is_rung2 {
-                        self.site_escapes_across_harness_to(s, callee)
-                    } else {
-                        self.explicit_callee_uses_heap_site(s, callee)
-                            || self.links.inst_class(self.module, s)
-                                == self.links.func_class(callee)
-                            || self.site_escapes_across_harness_to(s, callee)
-                    }
-                })
-            }
-            TaintBase::ModuleVar(src_cid, src_slot) => {
-                if is_enter {
-                    self.can_callee_read_module_var(*src_cid, *src_slot, callee)
-                } else {
-                    let _ = self.can_callee_read_module_var(*src_cid, *src_slot, callee);
-                    self.module_var_readers
-                        .borrow()
-                        .get(&(*src_cid, *src_slot))
-                        .is_none_or(|r| r.intersects(&self.harness.callee_set))
-                }
-            }
+        let first = fact.fields.elements().first().copied();
+        let has_env = sites.iter().any(|s| self.is_env_alloc_site(s));
+        if !has_env && let Some(FieldKey::Named(prop)) = first {
+            let is_synth = is_synthetic_slot_sym(prop);
+            sites.iter().any(|s| {
+                self.classify_local_site_escape(s) == LocalSiteEscape::Escapes
+                    && ((self.explicit_callee_uses_heap_site(s, callee)
+                        && self.can_callee_read_prop(prop, callee))
+                        || (!is_synth && self.callee_passes_site_to_sink_or_summary(s, callee))
+                        || (self.site_may_reach_unknown(s)
+                            && self.can_callee_unknown_read_named_prop(prop, callee)))
+            })
+        } else {
+            let lex_slot = extract_lex_slot(fact);
+            let first_is_any_index = first == Some(FieldKey::AnyIndex);
+            sites.iter().any(|s| {
+                self.classify_local_site_escape(s) == LocalSiteEscape::Escapes
+                    && self.can_callee_use_heap_site_for_fact(
+                        s,
+                        callee,
+                        lex_slot,
+                        first_is_any_index,
+                    )
+            })
         }
     }
 }

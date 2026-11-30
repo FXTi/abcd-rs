@@ -7,20 +7,67 @@ use abcd_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
 use abcd_analysis::dataflow::ifds::{CallGraphOracle, FlowSink};
 use abcd_ir::{CallKind, ClassId, Const, ConstId, FuncId, InstId, Op, ValueDef, ValueId};
 
-use crate::fact::{Fact, TaintBase, TaintFact};
+use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::oracle::Oracle;
 use crate::summary::{CallbackGap, Endpoint};
 
 use super::indexes::{ctor_this_of_module, is_any_index_compatible_prop_str, is_global_object};
 use super::lex_env::is_synthetic_slot_sym;
-use super::{ParamBinding, SiteClass, TaintProblem, param_binding};
+use super::{DetHashMap, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 impl<'m> TaintProblem<'m> {
-    /// Whether a load through `object` may pick up a heap fact keyed by
-    /// `sites` (positive intersection, or unknown-provenance wildcard
-    /// modulo [`Self::fresh_result_site`]).
-    pub(super) fn heap_may_reach(&self, sites: &AllocSiteSet, object: ValueId, at: InstId) -> bool {
+    /// Whether `site` executes at most once in a concrete program run (`D5`).
+    #[inline]
+    pub(super) fn is_singleton_site(&self, site: InstId) -> bool {
+        match &self.singletons {
+            Some(cls) => cls.is_concrete_singleton_site(site),
+            None => self.oracle.borrow().is_concrete_singleton_site(site),
+        }
+    }
+
+    /// Canonical [`HeapKey`] for a single concrete allocation `site` (`weak == true`
+    /// whenever `force_weak` holds or `site` is not a `D5` concrete singleton).
+    #[inline]
+    pub(super) fn heap_key_for_single_site(&self, site: InstId, force_weak: bool) -> HeapKey {
+        let weak = force_weak || !self.is_singleton_site(site);
+        HeapKey::Site { site, weak }
+    }
+
+    /// Emit canonical atomic [`HeapKey`] taint facts for `sites` + `fields` (`N20`).
+    pub(super) fn emit_heap_sites(
+        &self,
+        sites: &AllocSiteSet,
+        force_weak: bool,
+        fields: &FieldChain,
+        out: &mut FlowSink<Fact>,
+    ) {
         if sites.is_empty() {
+            out.emit(Fact::of(TaintFact {
+                base: TaintBase::Heap(HeapKey::Unknown),
+                fields: fields.clone(),
+            }));
+        } else if sites.len() == 1
+            && let Some(s) = sites.iter().next()
+        {
+            out.emit(Fact::of(TaintFact {
+                base: TaintBase::Heap(self.heap_key_for_single_site(s, force_weak)),
+                fields: fields.clone(),
+            }));
+        } else {
+            for s in sites.iter() {
+                out.emit(Fact::of(TaintFact {
+                    base: TaintBase::Heap(HeapKey::weak(s)),
+                    fields: fields.clone(),
+                }));
+            }
+        }
+    }
+
+    /// Whether a load through `object` may pick up a heap fact keyed by
+    /// `hk` (positive site match, or unknown-provenance wildcard
+    /// modulo [`Self::fresh_result_site`]).
+    pub(super) fn heap_may_reach(&self, hk: HeapKey, object: ValueId, at: InstId) -> bool {
+        let Some(site) = hk.site() else {
             if self.suppress_empty_heap_wildcard() {
                 return false;
             }
@@ -28,43 +75,151 @@ impl<'m> TaintProblem<'m> {
                 return true;
             }
             let obj = self.oracle.borrow().site_info_at(object, at);
-            return obj.has_unknown && self.fresh_result_site(object).is_none();
+            return obj.has_unknown
+                && !self.cannot_be_user_heap_site(object)
+                && self.fresh_result_site(object).is_none()
+                && !self.has_closed_non_unknown_param_sites(object);
+        };
+        if site == super::channel::ESCAPED_SITE_WILDCARD_ID {
+            let obj = self.oracle.borrow().site_info_at(object, at);
+            return obj.has_unknown
+                && !self.cannot_be_user_heap_site(object)
+                && self.fresh_result_site(object).is_none()
+                && self.closed_param_sites(object).is_none();
         }
-        if sites.iter().all(|s| self.is_env_alloc_site(s)) {
+        if self.is_env_alloc_site(site) {
             return false;
         }
         let obj = self.oracle.borrow().site_info_at(object, at);
-        if sites.intersects(&obj.sites) {
+        if obj.sites.contains(site) {
             return true;
         }
         if !self.in_path_replay
             && matches!(*self.oracle.borrow(), Oracle::Rung2(..))
-            && sites.iter().all(|s| self.is_variadic_args_site(s))
+            && self.is_variadic_args_site(site)
         {
             if let Some(fs) = self.fresh_result_site(object) {
-                return sites.iter().any(|s| s == fs);
+                return site == fs;
             }
             if let Some(closed) = self.closed_param_sites(object) {
-                return sites.intersects(&closed);
+                return closed.contains(site);
             }
             return false;
         }
         if obj.has_unknown {
-            if self.cannot_be_user_heap_site(object) {
+            if self.oracle.borrow().known_sites_contain(object, at, site) {
+                true
+            } else if self.cannot_be_user_heap_site(object) {
                 false
-            } else if let Some(site) = self.fresh_result_site(object) {
-                sites.iter().any(|s| s == site)
+            } else if let Some(fs) = self.fresh_result_site(object) {
+                site == fs
             } else if let Some(closed) = self.closed_param_sites(object) {
-                sites.intersects(&closed)
+                closed.contains(site)
             } else {
-                sites.iter().any(|s| self.site_may_reach_unknown(s))
+                self.site_may_reach_unknown(site)
             }
         } else {
             false
         }
     }
 
+    #[inline]
     pub(super) fn cannot_be_user_heap_site(&self, value: ValueId) -> bool {
+        let idx = value.index();
+        let word = idx / 64;
+        let mask = 1u64 << (idx % 64);
+        {
+            let memo = self.non_heap_val_memo.borrow();
+            if let Some(&checked) = memo.0.get(word)
+                && (checked & mask) != 0
+            {
+                return (memo.1[word] & mask) != 0;
+            }
+        }
+        let ans = self.cannot_be_user_heap_site_uncached(value);
+        {
+            let mut memo = self.non_heap_val_memo.borrow_mut();
+            if word < memo.0.len() {
+                memo.0[word] |= mask;
+                if ans {
+                    memo.1[word] |= mask;
+                }
+            }
+        }
+        ans
+    }
+
+    /// Whether `inst_id` is an ECMA-262 `{ writable: false, configurable: false }`
+    /// numeric constant read (`Number.NaN`, `Number.MAX_SAFE_INTEGER`, `Math.PI`, …)
+    /// on an unshadowed `Number` / `Math` global binding.
+    pub(super) fn is_immutable_builtin_numeric_load(&self, inst_id: InstId) -> bool {
+        if self.in_path_replay {
+            return false;
+        }
+        let Some(Op::LoadProp { object, name }) = self.module.inst(inst_id).map(|i| &i.op) else {
+            return false;
+        };
+        let pobj = crate::names::peel_movs_fast(self.module, *object);
+        let Some(ValueDef::Inst(obj_iid)) = self.module.value(pobj).map(|v| v.def) else {
+            return false;
+        };
+        let g = match self.module.inst(obj_iid).map(|i| &i.op) {
+            Some(Op::TryGetGlobal {
+                name: g,
+                default: None,
+            }) => *g,
+            Some(Op::TryGetGlobal {
+                name: g,
+                default: Some(def_v),
+            }) => {
+                let pdef = crate::names::peel_movs_fast(self.module, *def_v);
+                let is_undef = match self.module.value(pdef).map(|v| v.def) {
+                    Some(ValueDef::Const(cid)) => {
+                        matches!(self.module.consts.get(cid), Some(Const::Undefined))
+                    }
+                    Some(ValueDef::Inst(diid)) => matches!(
+                        self.module.inst(diid).map(|i| &i.op),
+                        Some(Op::LoadConst(cid))
+                            if matches!(self.module.consts.get(*cid), Some(Const::Undefined))
+                    ),
+                    _ => false,
+                };
+                if !is_undef {
+                    return false;
+                }
+                *g
+            }
+            Some(Op::LoadProp {
+                object: gobj,
+                name: g,
+            }) if is_global_object(self.module, *gobj) => *g,
+            _ => return false,
+        };
+        if self.global_stores.contains_key(&g) || self.global_sources.contains(&g) {
+            return false;
+        }
+        matches!(
+            (self.module.sym.resolve(g), self.module.sym.resolve(*name)),
+            (
+                Some("Number"),
+                Some(
+                    "NaN"
+                        | "POSITIVE_INFINITY"
+                        | "NEGATIVE_INFINITY"
+                        | "MAX_SAFE_INTEGER"
+                        | "MIN_SAFE_INTEGER"
+                        | "MAX_VALUE"
+                        | "MIN_VALUE"
+                        | "EPSILON"
+                )
+            ) | (
+                Some("Math"),
+                Some("PI" | "E" | "LN2" | "LN10" | "LOG2E" | "LOG10E" | "SQRT1_2" | "SQRT2")
+            )
+        )
+    }
+
+    pub(super) fn cannot_be_user_heap_site_uncached(&self, value: ValueId) -> bool {
         let pv = crate::names::peel_movs_fast(self.module, value);
         let is_non_container_const = |cid: ConstId| -> bool {
             matches!(
@@ -95,9 +250,11 @@ impl<'m> TaintProblem<'m> {
                     Op::BinaryOp { .. }
                     | Op::UnaryOp { .. }
                     | Op::Compare { .. }
+                    | Op::GetResumeMode { .. }
                     | Op::LoadGlobalObject
                     | Op::GetModuleNamespace { .. },
                 ) => true,
+                Some(Op::LoadProp { .. }) => self.is_immutable_builtin_numeric_load(diid),
                 Some(Op::TryGetGlobal { name, .. }) => {
                     !self.has_dyn_global_store && !self.global_stores.contains_key(name)
                 }
@@ -106,6 +263,65 @@ impl<'m> TaintProblem<'m> {
                     .inst_class(self.module, diid)
                     .and_then(|cid| self.links.external_load(cid, *index))
                     .is_some_and(|t| t.slots.is_empty()),
+                Some(Op::Call { callee, kind, .. }) => {
+                    if self.arkui.is_non_host_escaping_call(diid)
+                        && let Oracle::Rung2(o, _) = &*self.oracle.borrow()
+                    {
+                        let ans = o.query(pv, diid);
+                        if !ans.has_unknown
+                            && !ans.capped
+                            && !ans.unbalanced
+                            && ans.sites.is_empty()
+                        {
+                            return true;
+                        }
+                    }
+                    if !matches!(kind, CallKind::New | CallKind::NewSpread)
+                        && !self.call_has_body_callee(diid)
+                    {
+                        if !self.in_path_replay {
+                            let pc = crate::names::peel_movs_fast(self.module, *callee);
+                            if let Some(ValueDef::Inst(ciid)) = self.module.value(pc).map(|v| v.def)
+                                && let Some(Op::TryGetGlobal { name, .. }) =
+                                    self.module.inst(ciid).map(|i| &i.op)
+                                && !self.global_stores.contains_key(name)
+                                && self.module.sym.resolve(*name).is_some_and(|s| {
+                                    matches!(
+                                        s,
+                                        "Boolean"
+                                            | "Number"
+                                            | "String"
+                                            | "BigInt"
+                                            | "Symbol"
+                                            | "parseInt"
+                                            | "parseFloat"
+                                            | "isNaN"
+                                            | "isFinite"
+                                            | "encodeURI"
+                                            | "encodeURIComponent"
+                                            | "decodeURI"
+                                            | "decodeURIComponent"
+                                    )
+                                })
+                            {
+                                return true;
+                            }
+                        }
+                        if let Some(cached_cls) = self.site_class.borrow().get(&diid) {
+                            return matches!(
+                                cached_cls,
+                                SiteClass::Summary { name, .. }
+                                    if Self::is_primitive_return_summary(name)
+                            );
+                        }
+                        return matches!(
+                            self.compute_class(diid, true).0,
+                            SiteClass::Summary { ref name, .. }
+                                if Self::is_primitive_return_summary(name)
+                        );
+                    }
+                    false
+                }
                 _ => false,
             },
             _ => false,
@@ -116,7 +332,7 @@ impl<'m> TaintProblem<'m> {
         if self.param_owner.borrow().is_some() {
             return;
         }
-        let mut map = HashMap::new();
+        let mut map = DetHashMap::default();
         for (fi, f) in self.module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
             if Some(fid) == self.harness.fid || f.blocks.is_empty() {
@@ -153,9 +369,15 @@ impl<'m> TaintProblem<'m> {
         computed
     }
 
+    #[inline]
+    pub(super) fn has_closed_non_unknown_param_sites(&self, value: ValueId) -> bool {
+        self.closed_param_sites(value)
+            .is_some_and(|cs| cs.iter().all(|s| !self.site_may_reach_unknown(s)))
+    }
+
     pub(super) fn closed_param_sites_uncached(&self, pv: ValueId) -> Option<AllocSiteSet> {
         const MAX_DEPTH: u8 = 3;
-        const MAX_CALLERS: usize = 64;
+        const MAX_CALLERS: usize = 256;
         self.ensure_param_owner();
         let owner_borrow = self.param_owner.borrow();
         let owner_map = owner_borrow.as_ref()?;
@@ -330,36 +552,27 @@ impl<'m> TaintProblem<'m> {
     /// directly as `TaintBase::Local(v)` or via a tainted heap allocation site
     /// reachable from `v`).
     pub(crate) fn operand_matches_fact(&self, v: ValueId, fact: &TaintFact, at: InstId) -> bool {
-        match &fact.base {
+        match fact.base {
             TaintBase::Local(lv) => {
-                *lv == v
-                    || crate::names::peel_movs_fast(self.module, *lv)
+                lv == v
+                    || crate::names::peel_movs_fast(self.module, lv)
                         == crate::names::peel_movs_fast(self.module, v)
             }
-            TaintBase::Heap(sites) => {
-                if sites.is_empty() {
+            TaintBase::Heap(hk) => {
+                let Some(site) = hk.site() else {
+                    return false;
+                };
+                if self.cannot_be_user_heap_site(v) {
                     return false;
                 }
                 if let Some(cached) = self.throw_replay_sites.get(&(at, v)) {
-                    return sites.intersects(cached);
+                    return cached.contains(site);
                 }
-                let (known, may, info) = {
-                    let oracle = self.oracle.borrow();
-                    (
-                        oracle.known_sites_at(v, at),
-                        oracle.may_sites_at(v, at),
-                        oracle.site_info_at(v, at).sites,
-                    )
-                };
-                sites.intersects(&known)
-                    || sites.intersects(&may)
-                    || sites.intersects(&info)
-                    || self
-                        .fresh_result_site(v)
-                        .is_some_and(|fs| sites.iter().any(|s| s == fs))
+                self.oracle.borrow().known_sites_contain(v, at, site)
+                    || self.fresh_result_site(v) == Some(site)
                     || self
                         .closed_param_sites(v)
-                        .is_some_and(|cs| sites.intersects(&cs))
+                        .is_some_and(|cs| cs.contains(site))
             }
             _ => false,
         }
@@ -381,6 +594,16 @@ impl<'m> TaintProblem<'m> {
         let compatible = match (first, key) {
             (FieldKey::Named(a), FieldKey::Named(b)) => a == b,
             (FieldKey::Named(a), _) | (_, FieldKey::Named(a)) if is_synthetic_slot_sym(a) => false,
+            (FieldKey::AnyIndex, FieldKey::Named(prop))
+            | (FieldKey::Named(prop), FieldKey::AnyIndex)
+                if self
+                    .module
+                    .sym
+                    .resolve(prop)
+                    .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
+            {
+                false
+            }
             // AnyIndex/AnyDynamic are wildcards on public properties (heap.rs discipline).
             _ => true,
         };
@@ -407,22 +630,6 @@ impl<'m> TaintProblem<'m> {
         let Some(result) = self.module.inst(at).and_then(|i| i.result) else {
             return;
         };
-        if matches!(fact.base, TaintBase::Heap(_)) {
-            match (fact.fields.elements().first(), key) {
-                (Some(&FieldKey::AnyIndex), FieldKey::Named(prop))
-                | (Some(&FieldKey::Named(prop)), FieldKey::AnyIndex)
-                    if !is_synthetic_slot_sym(prop)
-                        && self
-                            .module
-                            .sym
-                            .resolve(prop)
-                            .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
-                {
-                    return;
-                }
-                _ => {}
-            }
-        }
         let try_cut = |fields: &FieldChain| self.cut_first(fields, key);
         match &fact.base {
             TaintBase::Local(v) if self.local_alias_evidence(*v, object, at) => {
@@ -432,15 +639,187 @@ impl<'m> TaintProblem<'m> {
                     ));
                 }
             }
-            TaintBase::Heap(sites) if self.heap_may_reach(sites, object, at) => {
-                if let Some(rest) = try_cut(&fact.fields) {
+            TaintBase::Heap(hk) => {
+                if self.heap_may_reach(*hk, object, at)
+                    && let Some(rest) = try_cut(&fact.fields)
+                {
                     out.emit(Fact::of(
                         fact.with_fields(rest).rebased(TaintBase::Local(result)),
                     ));
                 }
+                if let Some(elem_site) = hk.site()
+                    && matches!(key, FieldKey::AnyIndex | FieldKey::AnyDynamic)
+                    && self.summary_container_reaches(elem_site, object, at, false)
+                {
+                    out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                }
             }
             _ => {}
         }
+    }
+
+    pub(super) fn summary_container_reaches(
+        &self,
+        elem_site: InstId,
+        container: ValueId,
+        at: InstId,
+        may: bool,
+    ) -> bool {
+        if self.in_path_replay || !matches!(*self.oracle.borrow(), Oracle::Rung2(..)) {
+            return false;
+        }
+        self.ensure_heap_site_index();
+        let idx_borrow = self.heap_site_index.borrow();
+        let Some(idx) = idx_borrow.as_ref() else {
+            return false;
+        };
+        if idx.summary_elem_edges.is_empty() {
+            return false;
+        }
+        let pts = if may {
+            self.oracle.borrow().may_sites_at(container, at)
+        } else {
+            self.oracle.borrow().known_sites_at(container, at)
+        };
+        if pts.is_empty() {
+            return false;
+        }
+        for cs in pts.iter() {
+            if !idx.summary_elem_edges.contains_key(&cs) {
+                continue;
+            }
+            let cached_hit = idx
+                .summary_elem_reach_memo
+                .borrow()
+                .get(&cs)
+                .map(|cached| cached.contains(elem_site));
+            if let Some(hit) = cached_hit {
+                if hit {
+                    return true;
+                }
+                continue;
+            }
+            let mut visited: HashSet<InstId> = HashSet::new();
+            let mut queue: VecDeque<InstId> = VecDeque::new();
+            if let Some(init) = idx.summary_elem_edges.get(&cs) {
+                for &s in init.iter() {
+                    if s != cs && visited.insert(s) {
+                        queue.push_back(s);
+                    }
+                }
+            }
+            while let Some(cur) = queue.pop_front() {
+                if let Some(kids) = idx.summary_elem_edges.get(&cur) {
+                    for &k in kids.iter() {
+                        if k != cs && visited.insert(k) {
+                            queue.push_back(k);
+                        }
+                    }
+                }
+            }
+            let reach = AllocSiteSet::from_iter(visited);
+            let hit = reach.contains(elem_site);
+            idx.summary_elem_reach_memo.borrow_mut().insert(cs, reach);
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows precomputed store_rule context without allocating a struct"
+    )]
+    fn emit_store_heap_site(
+        &self,
+        w: InstId,
+        force_weak: bool,
+        heap_u: Option<InstId>,
+        local_val_sites: Option<&AllocSiteSet>,
+        can_subsume_heap: bool,
+        object: ValueId,
+        key: FieldKey,
+        value: ValueId,
+        at: InstId,
+        incoming_fields: &FieldChain,
+        full_chain: &FieldChain,
+        out: &mut FlowSink<Fact>,
+    ) {
+        let no_synth = !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
+            && !incoming_fields
+                .elements()
+                .iter()
+                .any(|k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)));
+        if can_subsume_heap
+            && let Some(u) = heap_u
+            && {
+                let is_ctor_this = self.new_ctor_this_param(object, at).is_some();
+                let oracle = self.oracle.borrow();
+                if is_ctor_this {
+                    oracle.rung2_ctor_store_subsumed(self.module, u, w, key, value, at)
+                } else {
+                    oracle.rung2_store_site_subsumed(u, w, object, key, value, at)
+                }
+            }
+        {
+            if w == u {
+                return;
+            }
+            if self.is_cyclic_store_from(at, u, w) && incoming_fields.len() >= 2 && no_synth {
+                let cyc_chain = FieldChain::new()
+                    .pushed(key, self.cap())
+                    .pushed(FieldKey::AnyDynamic, self.cap());
+                out.emit(Fact::of(TaintFact {
+                    base: TaintBase::Heap(HeapKey::weak(w)),
+                    fields: cyc_chain,
+                }));
+                return;
+            }
+        } else if let Some(lvs) = local_val_sites
+            && incoming_fields.len() >= 2
+            && no_synth
+            && self
+                .oracle
+                .borrow()
+                .rung2_scanned_concrete_sites(object)
+                .is_some_and(|po| po.contains(w))
+            && lvs.iter().all(|u| self.is_cyclic_store_from(at, u, w))
+        {
+            let cyc_chain = FieldChain::new()
+                .pushed(key, self.cap())
+                .pushed(FieldKey::AnyDynamic, self.cap());
+            out.emit(Fact::of(TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(w)),
+                fields: cyc_chain,
+            }));
+            return;
+        } else if incoming_fields.len() >= 2
+            && no_synth
+            && local_val_sites.is_none()
+            && heap_u.is_none()
+            && self.site_may_reach_unknown(w)
+            && {
+                let vi = self.oracle.borrow().site_info_at(value, at);
+                vi.has_unknown
+                    && !self.cannot_be_user_heap_site(value)
+                    && self.fresh_result_site(value).is_none()
+                    && self.closed_param_sites(value).is_none()
+            }
+        {
+            let cyc_chain = FieldChain::new()
+                .pushed(key, self.cap())
+                .pushed(FieldKey::AnyDynamic, self.cap());
+            out.emit(Fact::of(TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(w)),
+                fields: cyc_chain,
+            }));
+            return;
+        }
+        out.emit(Fact::of(TaintFact {
+            base: TaintBase::Heap(self.heap_key_for_single_site(w, force_weak)),
+            fields: full_chain.clone(),
+        }));
     }
 
     /// Access-path store rule: `object.key = value` at instruction `at`.
@@ -448,11 +827,12 @@ impl<'m> TaintProblem<'m> {
     /// - **Exceptional-edge ban (`T1`)**: when `is_exceptional` is `true`, the store
     ///   threw before completing its write — never strong-kill existing taint.
     /// - **Normal-edge strong-kill (`D5`)**: overwriting an exact `FieldKey::Named`
-    ///   kills `TaintBase::Local(v)` when `v == object`, and kills `TaintBase::Heap(sites)`
-    ///   strictly when `obj_info.as_concrete_singleton(&self.singletons)` proves a
-    ///   concrete runtime singleton site.
+    ///   kills `TaintBase::Local(v)` when `v == object`, and kills
+    ///   `TaintBase::Heap(HeapKey::Site { site, weak: false })` strictly when
+    ///   `self.site_is_concrete_singleton(&obj_info) == Some(site)`.
     /// - **Partly-unknown receiver (`R3`)**: when `has_unknown && !sites.is_empty()`,
-    ///   emits taint on **both** `TaintBase::Heap(sites)` and `TaintBase::Local(object)`.
+    ///   emits taint on **both** `TaintBase::Heap(HeapKey)` (`weak: true`) and
+    ///   `TaintBase::Local(object)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each parameter is a distinct store transfer facet"
@@ -480,9 +860,10 @@ impl<'m> TaintProblem<'m> {
         {
             let at_location = match &fact.base {
                 TaintBase::Local(v) => *v == object,
-                TaintBase::Heap(sites) => self
-                    .site_is_concrete_singleton(&obj_info)
-                    .is_some_and(|s| sites.len() == 1 && sites.iter().next() == Some(s)),
+                TaintBase::Heap(HeapKey::Site { site, weak: false }) => {
+                    self.site_is_concrete_singleton(&obj_info) == Some(*site)
+                }
+                TaintBase::Heap(_) => false,
                 _ => false,
             };
             if at_location {
@@ -490,21 +871,105 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        let value_matches = fact.base == TaintBase::Local(value)
-            || matches!(
-                &fact.base,
-                TaintBase::Heap(vs) if !vs.is_empty() && self.operand_matches_fact(value, fact, at)
-            );
-        if !is_exceptional && value_matches {
+        let is_local_value = fact.base == TaintBase::Local(value);
+        let heap_u = if !is_local_value {
+            match fact.base {
+                TaintBase::Heap(HeapKey::Site { site: u, .. })
+                    if self.operand_matches_fact(value, fact, at) =>
+                {
+                    Some(u)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let value_matches = is_local_value || heap_u.is_some();
+        let is_r2_nonfresh = survive
+            && !fact.fields.is_empty()
+            && { matches!(*self.oracle.borrow(), Oracle::Rung2(..)) }
+            && self.fresh_result_site(value).is_none();
+        let can_subsume_heap = is_r2_nonfresh
+            && !is_local_value
+            && heap_u.is_none_or(|u| {
+                self.closed_param_sites(value).is_none_or(|cs| {
+                    self.oracle
+                        .borrow()
+                        .rung2_scanned_contains_site(value, &cs, u)
+                })
+            });
+        let local_val_sites = if is_r2_nonfresh && is_local_value && fact.fields.len() >= 2 {
+            let cs = self.closed_param_sites(value);
+            self.oracle
+                .borrow()
+                .rung2_local_store_sites(value, key, at, cs.as_ref())
+        } else {
+            None
+        };
+        let self_subsumed = can_subsume_heap
+            && heap_u.is_some_and(|u| {
+                self.oracle
+                    .borrow()
+                    .rung2_store_self_subsumed(u, object, key, value, at)
+            });
+        if !is_exceptional && value_matches && !self_subsumed {
             let mut chain = FieldChain::new().pushed(key, self.cap());
             for &k in fact.fields.elements() {
                 chain = chain.pushed(k, self.cap());
             }
             if let Some(this_param) = self.new_ctor_this_param(object, at) {
-                out.emit(Fact::of(TaintFact {
-                    base: TaintBase::Local(this_param),
-                    fields: chain,
-                }));
+                let mut emitted_ctor_heap = false;
+                if can_subsume_heap
+                    && let Some(u) = heap_u
+                    && let Some(fid) = self.links.inst_func(self.module, at)
+                {
+                    let callers = self.callgraph.callers_of(fid);
+                    let ctor_sites = AllocSiteSet::from_iter(callers.iter().copied());
+                    if !ctor_sites.is_empty()
+                        && ctor_sites.iter().all(|w| {
+                            self.oracle.borrow().rung2_ctor_store_subsumed(
+                                self.module,
+                                u,
+                                w,
+                                key,
+                                value,
+                                at,
+                            )
+                        })
+                    {
+                        if ctor_sites.len() == 1 && ctor_sites.contains(u) {
+                            emitted_ctor_heap = true;
+                        } else if ctor_sites
+                            .iter()
+                            .any(|w| self.is_cyclic_store_from(at, u, w))
+                        {
+                            let force_weak = ctor_sites.len() > 1;
+                            for w in ctor_sites.iter() {
+                                self.emit_store_heap_site(
+                                    w,
+                                    force_weak,
+                                    heap_u,
+                                    local_val_sites.as_ref(),
+                                    can_subsume_heap,
+                                    object,
+                                    key,
+                                    value,
+                                    at,
+                                    &fact.fields,
+                                    &chain,
+                                    out,
+                                );
+                            }
+                            emitted_ctor_heap = true;
+                        }
+                    }
+                }
+                if !emitted_ctor_heap {
+                    out.emit(Fact::of(TaintFact {
+                        base: TaintBase::Local(this_param),
+                        fields: chain,
+                    }));
+                }
             } else {
                 let injected = {
                     let oracle = self.oracle.borrow();
@@ -512,25 +977,110 @@ impl<'m> TaintProblem<'m> {
                 };
                 if !injected.is_empty() {
                     for tf in injected {
-                        out.emit(Fact::of(tf));
+                        if let TaintBase::Heap(HeapKey::Site { site: w, weak }) = tf.base {
+                            self.emit_store_heap_site(
+                                w,
+                                weak,
+                                heap_u,
+                                local_val_sites.as_ref(),
+                                can_subsume_heap,
+                                object,
+                                key,
+                                value,
+                                at,
+                                &fact.fields,
+                                &tf.fields,
+                                out,
+                            );
+                        } else {
+                            out.emit(Fact::of(tf));
+                        }
                     }
                 } else {
-                    let (resolved, mut all_sites) = {
+                    let (resolved, all_sites) = {
                         let oracle = self.oracle.borrow();
                         (oracle.resolve(object), oracle.known_sites_at(object, at))
                     };
-                    all_sites.union_with(&resolved.sites);
-                    if all_sites.is_empty() || resolved.has_unknown || obj_info.has_unknown {
+                    let has_unk = resolved.has_unknown || obj_info.has_unknown;
+                    if all_sites.is_empty() || has_unk {
+                        let cut_local_cyc = !all_sites.is_empty()
+                            && fact.fields.len() >= 2
+                            && !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
+                            && !fact.fields.elements().iter().any(
+                                |k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)),
+                            )
+                            && ((can_subsume_heap
+                                && heap_u.is_some_and(|u| {
+                                    all_sites.iter().all(|w| {
+                                        self.is_cyclic_store_from(at, u, w)
+                                            && self.oracle.borrow().rung2_store_site_subsumed(
+                                                u, w, object, key, value, at,
+                                            )
+                                    })
+                                }))
+                                || local_val_sites.as_ref().is_some_and(|lvs| {
+                                    all_sites.iter().all(|w| {
+                                        lvs.iter().all(|u| self.is_cyclic_store_from(at, u, w))
+                                    })
+                                }));
+                        let local_fields = if cut_local_cyc {
+                            FieldChain::new()
+                                .pushed(key, self.cap())
+                                .pushed(FieldKey::AnyDynamic, self.cap())
+                        } else {
+                            chain.clone()
+                        };
                         out.emit(Fact::of(TaintFact {
                             base: TaintBase::Local(object),
-                            fields: chain.clone(),
+                            fields: local_fields,
                         }));
                     }
-                    if !all_sites.is_empty() || !self.suppress_empty_heap_wildcard() {
-                        out.emit(Fact::of(TaintFact {
-                            base: TaintBase::Heap(all_sites),
-                            fields: chain.clone(),
-                        }));
+                    if all_sites.is_empty() {
+                        if !self.suppress_empty_heap_wildcard() {
+                            let unk_fields = if fact.fields.len() >= 2
+                                && !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
+                                && !fact.fields.elements().iter().any(
+                                    |k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)),
+                                ) {
+                                FieldChain::new()
+                                    .pushed(key, self.cap())
+                                    .pushed(FieldKey::AnyDynamic, self.cap())
+                            } else {
+                                chain.clone()
+                            };
+                            out.emit(Fact::of(TaintFact {
+                                base: TaintBase::Heap(HeapKey::Unknown),
+                                fields: unk_fields,
+                            }));
+                        }
+                    } else if !(can_subsume_heap
+                        && !has_unk
+                        && all_sites.len() == 1
+                        && heap_u.is_some_and(|u| {
+                            all_sites.contains(u)
+                                && self
+                                    .oracle
+                                    .borrow()
+                                    .rung2_store_site_subsumed(u, u, object, key, value, at)
+                        }))
+                    {
+                        let force_weak = has_unk || all_sites.len() > 1;
+                        for w in all_sites.iter() {
+                            self.emit_store_heap_site(
+                                w,
+                                force_weak,
+                                heap_u,
+                                local_val_sites.as_ref(),
+                                can_subsume_heap,
+                                object,
+                                key,
+                                value,
+                                at,
+                                &fact.fields,
+                                &chain,
+                                out,
+                            );
+                        }
                     }
                     // Propagate in-place nested stores (`let t0 = x.a; t0.b = s; let t = x.a; sink(t.b)`)
                     // onto `parent` (`x`) when `object` (`t0`) came from `LoadProp(x, a)`, and onto
@@ -583,14 +1133,13 @@ impl<'m> TaintProblem<'m> {
                                             fields: chain,
                                         }));
                                     } else {
-                                        let (p_res, mut p_sites) = {
+                                        let (p_res, p_sites) = {
                                             let oracle = self.oracle.borrow();
                                             (
                                                 oracle.resolve(*parent),
                                                 oracle.known_sites_at(*parent, at),
                                             )
                                         };
-                                        p_sites.union_with(&p_res.sites);
                                         if p_sites.is_empty() || p_res.has_unknown {
                                             out.emit(Fact::of(TaintFact {
                                                 base: TaintBase::Local(*parent),
@@ -598,10 +1147,12 @@ impl<'m> TaintProblem<'m> {
                                             }));
                                         }
                                         if !p_sites.is_empty() {
-                                            out.emit(Fact::of(TaintFact {
-                                                base: TaintBase::Heap(p_sites),
-                                                fields: parent_chain,
-                                            }));
+                                            self.emit_heap_sites(
+                                                &p_sites,
+                                                p_res.has_unknown,
+                                                &parent_chain,
+                                                out,
+                                            );
                                         }
                                     }
                                 }
@@ -661,7 +1212,7 @@ impl<'m> TaintProblem<'m> {
                     chain = chain.pushed(k, self.cap());
                 }
                 out.emit(Fact::of(TaintFact {
-                    base: TaintBase::Heap(AllocSiteSet::one(var_iid)),
+                    base: TaintBase::Heap(self.heap_key_for_single_site(var_iid, false)),
                     fields: chain,
                 }));
             }
@@ -683,7 +1234,7 @@ impl<'m> TaintProblem<'m> {
                 chain = chain.pushed(k, self.cap());
             }
             out.emit(Fact::of(TaintFact {
-                base: TaintBase::Heap(AllocSiteSet::one(var_iid)),
+                base: TaintBase::Heap(self.heap_key_for_single_site(var_iid, false)),
                 fields: chain,
             }));
         }
@@ -844,60 +1395,46 @@ impl<'m> TaintProblem<'m> {
         if let Some(leftover) = self.match_endpoint(endpoint, fact, args, base) {
             return Some((leftover, false));
         }
-        let TaintBase::Heap(sites) = &fact.base else {
+        let TaintBase::Heap(hk) = fact.base else {
             return None;
         };
-        if sites.is_empty() {
-            return None;
-        }
+        let site = hk.site()?;
+        let known_intersects =
+            |value: ValueId| -> bool { self.oracle.borrow().known_sites_contain(value, at, site) };
         let path = match endpoint {
             Endpoint::Param(i) => {
                 let value = *args.get(*i as usize)?;
-                let pts = if may {
-                    self.oracle.borrow().may_sites_at(value, at)
-                } else {
-                    self.oracle.borrow().site_info_at(value, at).sites
-                };
-                if pts.is_empty() || !pts.intersects(sites) {
+                if !known_intersects(value) {
                     return None;
                 }
                 None
             }
             Endpoint::AnyParamFrom(start) => {
                 let slice = args.get(*start as usize..)?;
-                let matched = slice.iter().any(|&value| {
-                    let pts = if may {
-                        self.oracle.borrow().may_sites_at(value, at)
-                    } else {
-                        self.oracle.borrow().site_info_at(value, at).sites
-                    };
-                    !pts.is_empty() && pts.intersects(sites)
-                });
-                if !matched {
+                if !slice.iter().copied().any(known_intersects) {
                     return None;
                 }
                 None
             }
             Endpoint::Base => {
                 let value = base?;
-                let pts = if may {
-                    self.oracle.borrow().may_sites_at(value, at)
-                } else {
-                    self.oracle.borrow().site_info_at(value, at).sites
-                };
-                if pts.is_empty() || !pts.intersects(sites) {
+                if !known_intersects(value) {
                     return None;
                 }
                 None
             }
             Endpoint::Field(path) => {
                 let value = base?;
-                let pts = if may {
-                    self.oracle.borrow().may_sites_at(value, at)
-                } else {
-                    self.oracle.borrow().site_info_at(value, at).sites
-                };
-                if pts.is_empty() || !pts.intersects(sites) {
+                if !known_intersects(value) {
+                    if path.elements().len() == 1
+                        && matches!(
+                            path.elements().first(),
+                            Some(FieldKey::AnyIndex | FieldKey::AnyDynamic)
+                        )
+                        && self.summary_container_reaches(site, value, at, may)
+                    {
+                        return Some((fact.fields.clone(), true));
+                    }
                     return None;
                 }
                 Some(path)
@@ -962,6 +1499,7 @@ impl<'m> TaintProblem<'m> {
         result: Option<ValueId>,
         is_handler_site: bool,
         from_heap: bool,
+        prim_return: bool,
         at: InstId,
         out: &mut FlowSink<Fact>,
     ) {
@@ -972,55 +1510,52 @@ impl<'m> TaintProblem<'m> {
             }
             chain
         };
-        let value_key = |v: ValueId| {
+        let emit_value = |v: ValueId, out: &mut FlowSink<Fact>| {
             if from_heap {
-                let sites = self.oracle.borrow().site_info_at(v, at).sites;
-                if !sites.is_empty() {
-                    return TaintBase::Heap(sites);
+                let info = self.oracle.borrow().site_info_at(v, at);
+                if !info.sites.is_empty() {
+                    self.emit_heap_sites(&info.sites, info.has_unknown, leftover, out);
+                    return;
                 }
             }
-            TaintBase::Local(v)
+            out.emit(Fact::of(TaintFact {
+                base: TaintBase::Local(v),
+                fields: leftover.clone(),
+            }));
         };
         match endpoint {
             Endpoint::Param(i) => {
                 if let Some(&v) = args.get(*i as usize) {
-                    out.emit(Fact::of(TaintFact {
-                        base: value_key(v),
-                        fields: leftover.clone(),
-                    }));
+                    emit_value(v, out);
                 }
             }
             Endpoint::AnyParamFrom(start) => {
                 if let Some(slice) = args.get(*start as usize..) {
                     for &v in slice {
-                        out.emit(Fact::of(TaintFact {
-                            base: value_key(v),
-                            fields: leftover.clone(),
-                        }));
+                        emit_value(v, out);
                     }
                 }
             }
             Endpoint::Base => {
                 if let Some(b) = base {
-                    out.emit(Fact::of(TaintFact {
-                        base: value_key(b),
-                        fields: leftover.clone(),
-                    }));
+                    emit_value(b, out);
                     if let Some(rt) = raw_this
                         && rt != b
                     {
-                        out.emit(Fact::of(TaintFact {
-                            base: value_key(rt),
-                            fields: leftover.clone(),
-                        }));
+                        emit_value(rt, out);
                     }
                 }
             }
             Endpoint::Return => {
                 if !is_handler_site && let Some(r) = result {
+                    let fields = if prim_return {
+                        FieldChain::new()
+                    } else {
+                        leftover.clone()
+                    };
                     out.emit(Fact::of(TaintFact {
                         base: TaintBase::Local(r),
-                        fields: leftover.clone(),
+                        fields,
                     }));
                 }
             }
@@ -1051,10 +1586,7 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                     if !info.sites.is_empty() {
-                        out.emit(Fact::of(TaintFact {
-                            base: TaintBase::Heap(info.sites),
-                            fields: chain,
-                        }));
+                        self.emit_heap_sites(&info.sites, info.has_unknown, &chain, out);
                     }
                 }
             }
@@ -1180,6 +1712,249 @@ impl<'m> TaintProblem<'m> {
                     }
                     CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread => false,
                 }
+            }
+        }
+    }
+}
+
+pub(super) fn record_active_env_store_edges(
+    problem: &TaintProblem<'_>,
+    iid: InstId,
+    method_obj: Option<ValueId>,
+    public_store_edges: &mut HashMap<InstId, Vec<InstId>>,
+    env_capture_edges: &mut HashMap<InstId, Vec<InstId>>,
+) {
+    let env_opt = problem.oracle.borrow().lex_env_at(iid, 0);
+    let static_sites = problem.static_lex_env.explicit_sites_at(iid);
+    if env_opt.is_some() || !static_sites.is_empty() {
+        let list = env_capture_edges.entry(iid).or_default();
+        if let Some(env) = env_opt {
+            for es in env.sites.iter() {
+                if list.last() != Some(&es) {
+                    list.push(es);
+                }
+            }
+        }
+        for &es in static_sites {
+            if list.last() != Some(&es) {
+                list.push(es);
+            }
+        }
+    }
+    if let Some(obj) = method_obj {
+        let obj_known = problem.oracle.borrow().known_sites_at(obj, iid);
+        for cs in obj_known.iter() {
+            let clist = public_store_edges.entry(cs).or_default();
+            if clist.last() != Some(&iid) {
+                clist.push(iid);
+            }
+        }
+    }
+}
+
+fn merge_sorted_func_ids(dst: &mut Vec<FuncId>, src: &[FuncId]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let mut di = 0usize;
+    let mut si = 0usize;
+    while di < dst.len() && si < src.len() {
+        match dst[di].cmp(&src[si]) {
+            std::cmp::Ordering::Less => di += 1,
+            std::cmp::Ordering::Equal => {
+                di += 1;
+                si += 1;
+            }
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    if si == src.len() {
+        return;
+    }
+    let mut merged = Vec::with_capacity(dst.len() + (src.len() - si));
+    merged.extend_from_slice(&dst[..di]);
+    while di < dst.len() && si < src.len() {
+        match dst[di].cmp(&src[si]) {
+            std::cmp::Ordering::Less => {
+                merged.push(dst[di]);
+                di += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                merged.push(dst[di]);
+                di += 1;
+                si += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                merged.push(src[si]);
+                si += 1;
+            }
+        }
+    }
+    if di < dst.len() {
+        merged.extend_from_slice(&dst[di..]);
+    }
+    if si < src.len() {
+        merged.extend_from_slice(&src[si..]);
+    }
+    *dst = merged;
+}
+
+/// Propagate container reader functions (`by_site[container]`) forward across
+/// `summary_elem_edges` (`container -> element`) in linear condensed-DAG order
+/// via iterative Tarjan's SCC (zero recursion, `N20` deterministic).
+pub(super) fn propagate_summary_elem_readers(
+    summary_elem_edges: &HashMap<InstId, Box<[InstId]>>,
+    by_site: &mut HashMap<InstId, Vec<FuncId>>,
+) {
+    if summary_elem_edges.is_empty() {
+        return;
+    }
+    let mut nodes: Vec<InstId> = Vec::with_capacity(summary_elem_edges.len() * 2);
+    for (&u, targets) in summary_elem_edges {
+        nodes.push(u);
+        nodes.extend_from_slice(targets);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut adj: Vec<Box<[u32]>> = vec![Box::new([]); n];
+    for (ui, &u) in nodes.iter().enumerate() {
+        if let Some(targets) = summary_elem_edges.get(&u) {
+            let mut mapped = Vec::with_capacity(targets.len());
+            for &v in targets.iter() {
+                if let Ok(vi) = nodes.binary_search(&v) {
+                    mapped.push(vi as u32);
+                }
+            }
+            adj[ui] = mapped.into_boxed_slice();
+        }
+    }
+
+    // Iterative Tarjan's SCC (`sccs` emitted in reverse topological order: `0` = sink).
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_of = vec![u32::MAX; n];
+    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n);
+    let mut call_stack: Vec<(u32, usize)> = Vec::new();
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
+    let mut next_index = 0u32;
+
+    for start in 0..n {
+        if index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        on_stack[start] = true;
+        tarjan_stack.push(start as u32);
+        call_stack.push((start as u32, 0));
+
+        while let Some((u_u32, edge_idx)) = call_stack.last_mut() {
+            let u = *u_u32 as usize;
+            let ei = *edge_idx;
+            if ei < adj[u].len() {
+                *edge_idx += 1;
+                let w = adj[u][ei] as usize;
+                if index[w] == u32::MAX {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    on_stack[w] = true;
+                    tarjan_stack.push(w as u32);
+                    call_stack.push((w as u32, 0));
+                } else if on_stack[w] {
+                    lowlink[u] = lowlink[u].min(index[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent_u32, _)) = call_stack.last() {
+                    let p = parent_u32 as usize;
+                    lowlink[p] = lowlink[p].min(lowlink[u]);
+                }
+                if lowlink[u] == index[u] {
+                    let cid = sccs.len() as u32;
+                    let mut comp = Vec::new();
+                    while let Some(w_u32) = tarjan_stack.pop() {
+                        let w = w_u32 as usize;
+                        on_stack[w] = false;
+                        scc_of[w] = cid;
+                        comp.push(w_u32);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+
+    let num_sccs = sccs.len();
+    let mut scc_readers: Vec<Vec<FuncId>> = Vec::with_capacity(num_sccs);
+    for comp in &sccs {
+        let mut r = Vec::new();
+        for &u_u32 in comp {
+            if let Some(existing) = by_site.get(&nodes[u_u32 as usize]) {
+                r.extend_from_slice(existing);
+            }
+        }
+        r.sort_unstable();
+        r.dedup();
+        scc_readers.push(r);
+    }
+
+    let mut out_sccs: Vec<u32> = Vec::new();
+    for c in (0..num_sccs).rev() {
+        if scc_readers[c].is_empty() {
+            continue;
+        }
+        out_sccs.clear();
+        for &u_u32 in &sccs[c] {
+            for &w_u32 in adj[u_u32 as usize].iter() {
+                let wc = scc_of[w_u32 as usize];
+                if wc != c as u32 {
+                    debug_assert!((wc as usize) < c);
+                    out_sccs.push(wc);
+                }
+            }
+        }
+        out_sccs.sort_unstable();
+        out_sccs.dedup();
+        let (lower, upper) = scc_readers.split_at_mut(c);
+        let src = &upper[0];
+        for &wc in &out_sccs {
+            merge_sorted_func_ids(&mut lower[wc as usize], src);
+        }
+    }
+
+    for (comp, readers) in sccs.into_iter().zip(scc_readers) {
+        if readers.is_empty() {
+            continue;
+        }
+        if let Some((&last_u, prefix)) = comp.split_last() {
+            for &u_u32 in prefix {
+                let dst = by_site.entry(nodes[u_u32 as usize]).or_default();
+                dst.extend_from_slice(&readers);
+                dst.sort_unstable();
+                dst.dedup();
+            }
+            let dst = by_site.entry(nodes[last_u as usize]).or_default();
+            if dst.is_empty() {
+                *dst = readers;
+            } else {
+                dst.extend_from_slice(&readers);
+                dst.sort_unstable();
+                dst.dedup();
             }
         }
     }

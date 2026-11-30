@@ -727,6 +727,14 @@ pub(crate) fn fold_cond_branch_to_jump(
     true
 }
 
+/// Whether substituting `old` (`old_ty`) with `new` (`new_ty`) preserves all
+/// [`Op::effects_in`] and [`has_static_ty`] type proofs without widening (`#100`).
+#[must_use]
+#[inline]
+pub(crate) fn compatible_subst_ty(old_ty: &Ty, new_ty: &Ty) -> bool {
+    old_ty == new_ty || *old_ty == Ty::Any
+}
+
 /// Follow a chain in `replacements` (`a -> b -> c`), bounded by map length so a
 /// degenerate self or mutual cycle never loops infinitely.
 #[must_use]

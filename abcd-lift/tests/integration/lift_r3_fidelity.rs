@@ -631,7 +631,7 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
             num_args: 0,
             code: abcd_file::MethodCode::Decoded(vec![
                 Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)), // 0 (try)
-                Bytecode::Return,                                     // 1
+                Bytecode::Throw,                                      // 1
                 Bytecode::Return,                                     // 2 (typed catch)
                 Bytecode::Returnundefined,                            // 3 (catch-all)
             ]),

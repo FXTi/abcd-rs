@@ -198,6 +198,41 @@ pub fn ohos_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             None,
             Summary::new("ArkUI ForEach item generator closure").spawn_callback(2),
         ),
+        (
+            "ViewPU.create",
+            Some(1),
+            Summary::new("ArkUI ViewPU component creation; void"),
+        ),
+        (
+            "ViewV2.create",
+            Some(1),
+            Summary::new("ArkUI ViewV2 component creation; void"),
+        ),
+        (
+            "View.create",
+            Some(1),
+            Summary::new("ArkUI View component creation; void"),
+        ),
+        (
+            "BaseCustomDialog.create",
+            Some(1),
+            Summary::new("ArkUI BaseCustomDialog creation; void"),
+        ),
+        (
+            "SubscriberManager.Get",
+            Some(0),
+            Summary::new("ArkUI SubscriberManager singleton; pure bookkeeping"),
+        ),
+        (
+            "Context.animateTo",
+            None,
+            Summary::new("ArkUI Context.animateTo closure").spawn_callback(1),
+        ),
+        (
+            "Context.animateToImmediately",
+            None,
+            Summary::new("ArkUI Context.animateToImmediately closure").spawn_callback(1),
+        ),
         // Pasteboard helpers.
         (
             "@ohos.pasteboard.createData",
@@ -298,6 +333,32 @@ pub fn ohos_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             ui_ev,
             None,
             Summary::new("ArkUI component event callback").spawn_callback(0),
+        ));
+    }
+
+    const ARKUI_REACTIVE_WRAPPERS: &[&str] = &[
+        "ObservedPropertySimplePU",
+        "ObservedPropertyObjectPU",
+        "ObservedPropertySimple",
+        "ObservedPropertyObject",
+        "ObservedPropertyAbstractPU",
+        "SynchedPropertySimpleOneWayPU",
+        "SynchedPropertyObjectOneWayPU",
+        "SynchedPropertySimpleOneWay",
+        "SynchedPropertyObjectOneWay",
+        "SynchedPropertySimpleTwoWayPU",
+        "SynchedPropertyObjectTwoWayPU",
+        "SynchedPropertySimpleTwoWay",
+        "SynchedPropertyObjectTwoWay",
+        "SynchedPropertyNesedObjectPU",
+        "SynchedPropertyNestedObjectPU",
+        "ObservedObject.GetRawObject",
+    ];
+    for &wrapper in ARKUI_REACTIVE_WRAPPERS {
+        out.push((
+            wrapper,
+            None,
+            Summary::new("ArkUI reactive state wrapper; value -> wrapper").flow(Param(0), Return),
         ));
     }
 

@@ -26,8 +26,8 @@ Global flags accepted before or after any subcommand:
 | `asm` | `abcd asm [-o <out.abc>] [--version <M.m.p.b>] [--check] <input.pa>` | Assembles pandasm `.pa` text into `.abc` with optional format version override and `--check` re-decode self-check. |
 | `decompile` | `abcd decompile [-o <path>] [--split-modules] [--arkui] [--ts] [--line-anchors] [--call-entry] [--forensic] [--module <name> \| --all] <input>` | Decompiles pre-opt SSA IR to JS, TypeScript annotations (`--ts`), `--merge-abc` multi-file trees (`--split-modules`), and ArkUI `@Component struct` / `build()` views (`--arkui`). |
 | `rewrite` | `abcd rewrite [-o <path>] [--opt] [--check] [--module <name> \| --all] <input>` | Rewrites `.abc` through `decode_lazy → lift → verify → [opt] → rewrite_file_owned → encode` with optional `--opt` passes and `--check` (`re-decode → re-lift → re-verify`) verification. |
-| `analyze` | `abcd analyze [--callgraph] [--dominators] [--pta] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Emits IR arena summaries, call-graph resolution histograms, Rung-2 pointer-analysis telemetry (`--pta` / `--pta-budget`, including `root_sliced`), per-site targets (`--callgraph`), and RPO immediate-dominator trees (`--dominators`). |
-| `taint` | `abcd taint [--preset ohos] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Runs zero-clone interprocedural IFDS taint analysis (`PreparedModule::owned` + `run_taint_prepared`) with the built-in OpenHarmony rule pack (`--preset ohos`), custom TOML configs (`--config`), alias/PTA controls (`pta_root_sliced`, `ohos_lifecycle`), and streaming cross-`.abc` linking (`--link-modules` via `merge_ir_modules_owned`). |
+| `analyze` | `abcd analyze [--callgraph] [--dominators] [--pta] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Emits IR arena summaries, call-graph resolution histograms, adaptive Rung-2 pointer-analysis telemetry (`--pta` / `--pta-budget`, including `collapsed_0cfa_funcs` and `root_sliced`), per-site targets (`--callgraph`), and RPO immediate-dominator trees (`--dominators`). |
+| `taint` | `abcd taint [--preset ohos] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--ifds-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Runs zero-clone interprocedural IFDS taint analysis (`PreparedModule::owned` + `run_taint_prepared`) with the built-in OpenHarmony rule pack (`--preset ohos`), custom TOML configs (`--config`), alias/PTA/IFDS budget controls (`pta_root_sliced`, `ifds_steps`/`ifds_capped`, `ohos_lifecycle`), and streaming cross-`.abc` linking (`--link-modules` via `merge_ir_modules_owned`). |
 
 ## 3. Exit Codes, Stdio Discipline & Global Allocator
 
@@ -68,6 +68,7 @@ ohos_lifecycle = true
 max_field_chain = 5
 alias_rung = 2        # 0 = local def-chain, 1 = demand alias, 2 = k=1 Andersen PTA
 # pta_step_budget = 250000
+# ifds_step_budget = 500000
 
 [[sources]]
 kind = "function_params"   # or "global_load", "call_return", "module_import"

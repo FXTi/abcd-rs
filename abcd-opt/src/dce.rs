@@ -29,7 +29,9 @@ use abcd_ir::{
 };
 
 use crate::FuncPass;
-use crate::const_eval::{block_phis, prune_func_debug_data, replace_uses_map_in_func};
+use crate::const_eval::{
+    block_phis, compatible_subst_ty, prune_func_debug_data, replace_uses_map_in_func, resolve_subst,
+};
 
 // ─── ADCE ────────────────────────────────────────────────────────────────────
 
@@ -155,6 +157,7 @@ pub struct CfgSimplify;
 impl FuncPass for CfgSimplify {
     fn run(&self, module: &mut Module, func: FuncId) -> bool {
         let mut changed = false;
+        changed |= prune_non_throwing_exceptional_edges(module, func);
         changed |= merge_single_succ_pred(module, func);
         changed |= eliminate_empty_jumps(module, func);
         changed |= remove_unreachable_blocks(module, func);
@@ -163,6 +166,317 @@ impl FuncPass for CfgSimplify {
         }
         changed
     }
+}
+
+/// Normalize stale non-throwing [`EdgeKind::Exceptional`] predecessor edges and
+/// matching catch-header [`Op::Phi`] arms while preserving [`abcd_ir::TryRegion::protected`]
+/// lexical coverage (`#100`, `X5`).
+fn prune_non_throwing_exceptional_edges(module: &mut Module, func: FuncId) -> bool {
+    let Some(func_data) = module.func(func) else {
+        return false;
+    };
+    let blocks: Vec<BlockId> = func_data.blocks.clone();
+    if blocks.is_empty() {
+        return false;
+    }
+    let Some(exc_map) = ExceptionHandlerMap::build(module, func) else {
+        return false;
+    };
+
+    let keep_edge = |edge: &Edge| -> bool {
+        edge.kind != EdgeKind::Exceptional || exc_map.block_may_throw(edge.from)
+    };
+
+    let mut changed = false;
+    let mut shrunk_phis: HashSet<InstId> = HashSet::new();
+    for &bb in &blocks {
+        if let Some(block) = module.block_mut(bb) {
+            let before = block.preds.len();
+            block.preds.retain(&keep_edge);
+            if block.preds.len() != before {
+                changed = true;
+            }
+        }
+        for phi_id in block_phis(module, bb) {
+            if let Some(inst) = module.inst_mut(phi_id)
+                && let Op::Phi { entries } = &mut inst.op
+            {
+                let before = entries.len();
+                entries.retain(|(edge, _)| keep_edge(edge));
+                if entries.len() != before {
+                    changed = true;
+                    shrunk_phis.insert(phi_id);
+                }
+            }
+        }
+    }
+
+    if !shrunk_phis.is_empty() {
+        changed |= simplify_reduced_phis(module, func, &shrunk_phis);
+    }
+    changed |= prune_empty_try_regions(module, func);
+    changed
+}
+
+/// Collect all valid [`ValueId`]s owned by `func` so trivial-phi collapsing
+/// never substitutes a dangling or foreign value on unverified IR.
+fn collect_func_owned_values(module: &Module, func: FuncId) -> HashSet<ValueId> {
+    let Some(func_data) = module.func(func) else {
+        return HashSet::new();
+    };
+    let mut owned = HashSet::new();
+    for &v in func_data
+        .params
+        .iter()
+        .chain(func_data.frame_init_consts.iter())
+    {
+        if module.value(v).is_some() {
+            owned.insert(v);
+        }
+    }
+    for region in &func_data.try_regions {
+        for catch in &region.catches {
+            if module.value(catch.exception).is_some() {
+                owned.insert(catch.exception);
+            }
+        }
+    }
+    for &bb in &func_data.blocks {
+        let Some(block) = module.block(bb) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            if let Some(res) = module.inst(iid).and_then(|i| i.result)
+                && module.value(res).is_some()
+            {
+                owned.insert(res);
+            }
+        }
+    }
+    owned
+}
+
+/// Collapse leading [`Op::Phi`]s in `seed_phis` reduced to a single unique
+/// non-self incoming value, chaining transitive trivial-phi substitutions
+/// iteratively across `func`. When `phi_res` carries a narrower [`abcd_ir::Ty`]
+/// than `replacement`, rewrites the `Op::Phi` in-place to `Op::Mov { src }`
+/// (placed immediately after any remaining leading `Op::Phi`s) so `Value.ty`
+/// non-throwing proofs are never widened (`#100`).
+fn simplify_reduced_phis(module: &mut Module, func: FuncId, seed_phis: &HashSet<InstId>) -> bool {
+    if seed_phis.is_empty() {
+        return false;
+    }
+    let Some(func_data) = module.func(func) else {
+        return false;
+    };
+    let blocks: Vec<BlockId> = func_data.blocks.clone();
+    let owned_values = collect_func_owned_values(module, func);
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut collapsed: HashSet<InstId> = HashSet::new();
+    let mut demoted_to_mov: HashMap<InstId, ValueId> = HashMap::new();
+
+    enum CollapseAction {
+        Substitute(ValueId, ValueId),
+        DemoteToMov(ValueId),
+    }
+
+    let classify_phi = |module: &Module,
+                        bb: BlockId,
+                        phi_id: InstId,
+                        preds_len: usize,
+                        subst: &HashMap<ValueId, ValueId>|
+     -> Option<CollapseAction> {
+        let inst = module.inst(phi_id)?;
+        let phi_res = inst.result?;
+        let Op::Phi { entries } = &inst.op else {
+            return None;
+        };
+        if entries.is_empty() || entries.len() != preds_len {
+            return None;
+        }
+        let mut unique: Option<ValueId> = None;
+        for (_, val) in entries {
+            let resolved = resolve_subst(subst, *val);
+            if resolved == phi_res {
+                continue;
+            }
+            match unique {
+                None => unique = Some(resolved),
+                Some(u) if u == resolved => {}
+                Some(_) => return None,
+            }
+        }
+        let replacement = unique?;
+        if !owned_values.contains(&replacement) {
+            return None;
+        }
+        let res_ty = &module.value(phi_res)?.ty;
+        let rep_ty = &module.value(replacement)?.ty;
+        if compatible_subst_ty(res_ty, rep_ty) {
+            Some(CollapseAction::Substitute(phi_res, replacement))
+        } else {
+            let def_in_same_block = matches!(
+                module.value(replacement).map(|v| v.def),
+                Some(ValueDef::Inst(def_iid))
+                    if module.inst(def_iid).is_some_and(|i| i.block == bb)
+            );
+            (!def_in_same_block).then_some(CollapseAction::DemoteToMov(replacement))
+        }
+    };
+
+    for &bb in &blocks {
+        let preds_len = module.block(bb).map_or(0, |b| b.preds.len());
+        for phi_id in block_phis(module, bb) {
+            if !seed_phis.contains(&phi_id) {
+                continue;
+            }
+            match classify_phi(module, bb, phi_id, preds_len, &subst) {
+                Some(CollapseAction::Substitute(phi_res, replacement)) => {
+                    subst.insert(phi_res, replacement);
+                    collapsed.insert(phi_id);
+                }
+                Some(CollapseAction::DemoteToMov(replacement)) => {
+                    demoted_to_mov.insert(phi_id, replacement);
+                }
+                None => {}
+            }
+        }
+    }
+
+    if !subst.is_empty() {
+        loop {
+            let mut progress = false;
+            for &bb in &blocks {
+                let preds_len = module.block(bb).map_or(0, |b| b.preds.len());
+                for phi_id in block_phis(module, bb) {
+                    if collapsed.contains(&phi_id) || demoted_to_mov.contains_key(&phi_id) {
+                        continue;
+                    }
+                    let uses_subst = module.inst(phi_id).is_some_and(|inst| {
+                        matches!(&inst.op, Op::Phi { entries } if entries.iter().any(|(_, v)| subst.contains_key(v)))
+                    });
+                    if !uses_subst {
+                        continue;
+                    }
+                    match classify_phi(module, bb, phi_id, preds_len, &subst) {
+                        Some(CollapseAction::Substitute(phi_res, replacement)) => {
+                            subst.insert(phi_res, replacement);
+                            collapsed.insert(phi_id);
+                            progress = true;
+                        }
+                        Some(CollapseAction::DemoteToMov(replacement)) => {
+                            demoted_to_mov.insert(phi_id, replacement);
+                            progress = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    if collapsed.is_empty() && demoted_to_mov.is_empty() {
+        return false;
+    }
+
+    for &bb in &blocks {
+        let Some(old_insts) = module.block(bb).map(|b| b.insts.clone()) else {
+            continue;
+        };
+        let touches_bb = old_insts
+            .iter()
+            .take_while(|&&id| module.inst(id).is_some_and(|i| i.op.is_phi()))
+            .any(|id| collapsed.contains(id) || demoted_to_mov.contains_key(id));
+        if !touches_bb {
+            continue;
+        }
+        let mut surviving_phis: Vec<InstId> = Vec::new();
+        let mut demoted_insts: Vec<InstId> = Vec::new();
+        let mut tail_start = 0usize;
+        for (idx, &iid) in old_insts.iter().enumerate() {
+            if !module.inst(iid).is_some_and(|i| i.op.is_phi()) {
+                break;
+            }
+            tail_start = idx + 1;
+            if collapsed.contains(&iid) {
+                continue;
+            }
+            if let Some(&raw_src) = demoted_to_mov.get(&iid) {
+                let src = resolve_subst(&subst, raw_src);
+                if let Some(inst) = module.inst_mut(iid) {
+                    inst.op = Op::Mov { src };
+                }
+                demoted_insts.push(iid);
+            } else {
+                surviving_phis.push(iid);
+            }
+        }
+        let mut reordered =
+            Vec::with_capacity(old_insts.len() - collapsed.len().min(old_insts.len()));
+        reordered.extend(surviving_phis);
+        reordered.extend(demoted_insts);
+        reordered.extend_from_slice(&old_insts[tail_start..]);
+        if let Some(block) = module.block_mut(bb) {
+            block.insts = reordered;
+        }
+    }
+
+    if !subst.is_empty() {
+        replace_uses_map_in_func(module, func, &subst);
+    }
+    true
+}
+
+/// Drop `TryRegion`s whose `protected` or `catches` list is empty, unless a
+/// surviving `Normal`-reachable handler block still references `catch.exception`
+/// (`ValueDef::ExceptionParam` ownership guard for `verify_func`).
+fn prune_empty_try_regions(module: &mut Module, func: FuncId) -> bool {
+    let needs_prune = module.func(func).is_some_and(|f| {
+        f.try_regions
+            .iter()
+            .any(|r| r.protected.is_empty() || r.catches.is_empty())
+    });
+    if !needs_prune {
+        return false;
+    }
+
+    let mut used_exc_params: HashSet<ValueId> = HashSet::new();
+    if let Some(func_data) = module.func(func) {
+        for &bb in &func_data.blocks {
+            let Some(block) = module.block(bb) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                inst.op.for_each_operand(|val| {
+                    if matches!(
+                        module.value(val).map(|v| v.def),
+                        Some(ValueDef::ExceptionParam(_))
+                    ) {
+                        used_exc_params.insert(val);
+                    }
+                });
+            }
+        }
+    }
+
+    let Some(func_data) = module.func_mut(func) else {
+        return false;
+    };
+    let before = func_data.try_regions.len();
+    func_data.try_regions.retain(|r| {
+        !r.catches.is_empty()
+            && (!r.protected.is_empty()
+                || r.catches
+                    .iter()
+                    .any(|c| used_exc_params.contains(&c.exception)))
+    });
+    func_data.try_regions.len() != before
 }
 
 /// Contract all maximal mergeable single-pred/single-succ block chains
@@ -227,7 +541,9 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
         for &phi_id in &phis {
             if let Some(Op::Phi { entries }) = module.inst(phi_id).map(|i| &i.op) {
                 for &(edge, val) in entries {
-                    handler_phi_vals.insert((phi_id, edge.from), val);
+                    if edge.kind == EdgeKind::Exceptional {
+                        handler_phi_vals.insert((phi_id, edge.from), val);
+                    }
                 }
             }
         }
@@ -264,23 +580,50 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
             continue;
         }
         if !regions_of[ui].is_empty() {
-            let phis_agree = exc_map.handlers_of_index(ui).iter().all(|h| {
-                handler_phis.get(h).is_none_or(|phis| {
-                    phis.iter().all(|&phi_id| {
-                        handler_phi_vals.get(&(phi_id, bb)) == handler_phi_vals.get(&(phi_id, succ))
-                    })
-                })
-            });
-            if !phis_agree {
+            let ui_throws = exc_map.block_index_may_throw(ui);
+            if ui_throws != exc_map.block_index_may_throw(vi) {
                 continue;
+            }
+            if ui_throws {
+                let phis_agree = exc_map.throwing_handlers_of_index(ui).iter().all(|h| {
+                    handler_phis.get(h).is_none_or(|phis| {
+                        phis.iter().all(|&phi_id| {
+                            handler_phi_vals.get(&(phi_id, bb))
+                                == handler_phi_vals.get(&(phi_id, succ))
+                        })
+                    })
+                });
+                if !phis_agree {
+                    continue;
+                }
             }
         }
         let succ_phis = block_phis(module, succ);
         let phi_inputs_match = succ_phis.iter().all(|&phi_id| {
-            matches!(
-                module.inst(phi_id).map(|i| &i.op),
-                Some(Op::Phi { entries }) if entries.len() == 1 && entries[0].0.from == bb
-            )
+            let Some(inst) = module.inst(phi_id) else {
+                return false;
+            };
+            let Op::Phi { entries } = &inst.op else {
+                return false;
+            };
+            if entries.len() != 1 || entries[0].0.from != bb {
+                return false;
+            }
+            if let Some(res) = inst.result
+                && entries[0].1 != res
+            {
+                let inc = entries[0].1;
+                let (Some(res_val), Some(inc_val)) = (module.value(res), module.value(inc)) else {
+                    return false;
+                };
+                if !compatible_subst_ty(&res_val.ty, &inc_val.ty)
+                    && let ValueDef::Inst(def_iid) = inc_val.def
+                    && module.inst(def_iid).is_some_and(|i| i.block == succ)
+                {
+                    return false;
+                }
+            }
+            true
         });
         if !phi_inputs_match {
             continue;
@@ -345,13 +688,28 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
             let abs_bb = blocks[abs_idx];
             redirect_to_head.insert(abs_bb, head_bb);
             for phi_id in block_phis(module, abs_bb) {
-                if let Some(inst) = module.inst(phi_id)
-                    && let Op::Phi { entries } = &inst.op
-                    && let Some(result) = inst.result
-                    && let Some(&(_, incoming)) = entries.iter().find(|(e, _)| e.from == prev_bb)
-                    && incoming != result
-                {
-                    phi_subst.insert(result, incoming);
+                let Some((result, incoming)) = module.inst(phi_id).and_then(|inst| {
+                    let Op::Phi { entries } = &inst.op else {
+                        return None;
+                    };
+                    let res = inst.result?;
+                    let &(_, inc) = entries.iter().find(|(e, _)| e.from == prev_bb)?;
+                    (inc != res).then_some((res, inc))
+                }) else {
+                    continue;
+                };
+                let resolved_inc = resolve_subst(&phi_subst, incoming);
+                let can_subst = match (
+                    module.value(result).map(|v| &v.ty),
+                    module.value(resolved_inc).map(|v| &v.ty),
+                ) {
+                    (Some(res_ty), Some(inc_ty)) => compatible_subst_ty(res_ty, inc_ty),
+                    _ => false,
+                };
+                if can_subst {
+                    phi_subst.insert(result, resolved_inc);
+                } else if let Some(inst) = module.inst_mut(phi_id) {
+                    inst.op = Op::Mov { src: resolved_inc };
                 }
             }
             prev_bb = abs_bb;
@@ -371,18 +729,15 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
             let Some(abs_block) = module.block(abs_bb) else {
                 continue;
             };
-            let phi_len = abs_block
-                .insts
-                .iter()
-                .take_while(|&&id| module.inst(id).is_some_and(|i| i.op.is_phi()))
-                .count();
             let end = if pos < last_abs_pos {
                 abs_block.insts.len().saturating_sub(1)
             } else {
                 abs_block.insts.len()
             };
-            if phi_len < end {
-                appended.extend_from_slice(&abs_block.insts[phi_len..end]);
+            for &iid in &abs_block.insts[..end] {
+                if module.inst(iid).is_some_and(|i| !i.op.is_phi()) {
+                    appended.push(iid);
+                }
             }
         }
         for &iid in &appended {
@@ -675,7 +1030,7 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
                 },
             );
         }
-        for &handler in exc_map.handlers_of_index(bi) {
+        for &handler in exc_map.throwing_handlers_of_index(bi) {
             push_pred_unique(
                 module,
                 &mut seen_preds,
@@ -687,6 +1042,7 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
             );
         }
     }
+    let mut shrunk_phis: HashSet<InstId> = HashSet::new();
     for &block in &blocks {
         let phis = block_phis(module, block);
         if phis.is_empty() {
@@ -705,6 +1061,7 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
                 continue;
             };
             if let Op::Phi { entries } = &mut inst.op {
+                let before = entries.len();
                 let mut seen = HashSet::with_capacity(entries.len());
                 entries.retain(|(edge, _)| {
                     let valid = match &pred_set {
@@ -713,8 +1070,14 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
                     };
                     valid && seen.insert(*edge)
                 });
+                if entries.len() != before {
+                    shrunk_phis.insert(phi_id);
+                }
             }
         }
+    }
+    if !shrunk_phis.is_empty() {
+        let _ = simplify_reduced_phis(module, func, &shrunk_phis);
     }
 }
 
@@ -810,7 +1173,7 @@ fn remove_unreachable_blocks(module: &mut Module, func: FuncId) -> bool {
                 queue.push_back(succ);
             }
         }
-        for &handler in exc_map.handlers_of(bb) {
+        for &handler in exc_map.throwing_handlers_of(bb) {
             if reachable.insert(handler) {
                 queue.push_back(handler);
             }
@@ -818,7 +1181,7 @@ fn remove_unreachable_blocks(module: &mut Module, func: FuncId) -> bool {
     }
 
     if blocks.iter().all(|b| reachable.contains(b)) {
-        return false;
+        return prune_empty_try_regions(module, func);
     }
 
     if let Some(func_data) = module.func_mut(func) {
@@ -829,5 +1192,6 @@ fn remove_unreachable_blocks(module: &mut Module, func: FuncId) -> bool {
         }
     }
     rebuild_predecessors(module, func);
+    let _ = prune_empty_try_regions(module, func);
     true
 }

@@ -467,10 +467,19 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
         for _ in 0..3 {
             b.create_param(); // [func, new.target, this] under 0xF default
         }
+        let g_sym = b.sym("mayThrow");
         let g_ret = b.create_block();
         b.add_predecessor(g_ret, b.entry());
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g_sym,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: g_ret });
         b.set_insert_block(g_ret);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g_sym,
+            default: None,
+        });
         let ans = b.emit_number(42.0);
         b.emit_void(Op::Return { value: Some(ans) });
     }
@@ -482,6 +491,11 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
         let mut b = V2Builder::new(&mut module, f);
         call_block = b.entry();
         handler = b.create_block();
+        let g_sym = b.sym("mayThrow");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g_sym,
+            default: None,
+        });
 
         let df = b.emit_val(Op::DefineFunc {
             body: g,
@@ -494,6 +508,10 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
             this: None,
             args: vec![],
             kind: CallKind::Dynamic,
+        });
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g_sym,
+            default: None,
         });
         b.emit_void(Op::Return {
             value: Some(call_res),

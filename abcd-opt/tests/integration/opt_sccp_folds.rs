@@ -570,6 +570,11 @@ fn duplicate_handler_edges_are_deduped() {
         let out = b.create_block();
         let h = b.create_block();
         let _x = b.emit_number(1.0);
+        let g = b.sym("mayThrow");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: out });
         b.add_predecessor(out, entry);
         b.set_insert_block(out);

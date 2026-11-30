@@ -30,8 +30,18 @@ use crate::dataflow::alias::Rung1AliasOracle;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
+pub mod arkui_state;
 mod class_hierarchy;
+pub mod closed_dispatch;
+
+pub use arkui_state::{
+    ARKUI_DYNAMIC_PROVIDE_SYM, ArkUiPropertyIndex, ArkUiWrapperKind, ReactiveAccessorBridge,
+};
 use class_hierarchy::ClassHierarchyIndex;
+pub use closed_dispatch::{
+    ClosedDispatchIndex, ClosedDispatchOracle, NoAliasOracle, func_or_lit_defines_prop,
+    is_closed_local_cb_arg,
+};
 
 /// The targets of one call site.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +140,8 @@ impl CallGraph {
 
     /// Build the graph using a precomputed [`ModuleLinkTable`].
     pub fn build_with_links(module: &Module, links: &ModuleLinkTable) -> CallGraph {
-        let hierarchy = ClassHierarchyIndex::build(module, links);
+        let arkui = ArkUiPropertyIndex::build(module, links);
+        let hierarchy = ClassHierarchyIndex::build_with_arkui(module, links, &arkui);
         let mut graph = CallGraph::default();
         for (fi, f) in module.functions.iter().enumerate() {
             let caller = FuncId::new(fi as u32);
@@ -345,6 +356,58 @@ impl CallGraph {
             v.dedup();
         }
         graph
+    }
+
+    /// Refine `base` using whole-module closed class, singleton, lexical-scope,
+    /// and ArkUI reactive state proofs from [`ClosedDispatchIndex`] (`#97`).
+    ///
+    /// Every call site certified closed by `closed` with at least one internal
+    /// function body upgrades to [`CallTargets::Resolved`] with
+    /// `resolution_complete == true` (narrowing any over-approximate CHA
+    /// candidates on incomplete `base` edges to the certified closed target set).
+    #[must_use]
+    pub fn refine_with_closed_dispatch(
+        module: &Module,
+        links: &ModuleLinkTable,
+        base: &CallGraph,
+        closed: &ClosedDispatchIndex,
+    ) -> CallGraph {
+        let _ = links;
+        let mut sites: BTreeMap<InstId, CallEdge> = BTreeMap::new();
+        for (iid, base_edge) in base.sites() {
+            if !base_edge.resolution_complete
+                && closed.is_call_closed(iid)
+                && let Some(callees) = closed.resolved_callees(iid)
+                && !callees.is_empty()
+                && callees.iter().all(|&f| {
+                    module
+                        .func(f)
+                        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                })
+            {
+                let mut uniq = BTreeSet::new();
+                for &f in callees {
+                    uniq.insert(f);
+                }
+                let edge_kind = match base_edge.kind {
+                    CallKind::Direct => CallEdgeKind::Direct,
+                    _ => CallEdgeKind::ResolvedValueFlow,
+                };
+                sites.insert(
+                    iid,
+                    CallEdge {
+                        caller: base_edge.caller,
+                        kind: base_edge.kind,
+                        edge_kind,
+                        targets: CallTargets::Resolved(uniq.into_iter().collect()),
+                        resolution_complete: true,
+                    },
+                );
+            } else {
+                sites.insert(iid, base_edge.clone());
+            }
+        }
+        Self::from_edges(sites)
     }
 }
 

@@ -76,8 +76,13 @@ fn build_try_merge_module() -> (Module, FuncId, InstId) {
 
         b.emit_void(Op::Branch { dest: a });
 
+        let g = b.sym("mayThrow");
         b.set_insert_block(a);
         let va = b.emit_number(1.0);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: join });
 
         b.set_insert_block(h);
@@ -145,11 +150,20 @@ fn build_handler_phi_module() -> (Module, FuncId, BlockId, InstId) {
 
         b.emit_void(Op::Branch { dest: a });
 
+        let g = b.sym("mayThrow");
         b.set_insert_block(a);
         let va = b.emit_number(7.0);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: b_ });
 
         b.set_insert_block(b_);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: c });
 
         b.set_insert_block(c);
@@ -227,7 +241,14 @@ fn build_non_branch_terminated_try_module(terminator: &str) -> (Module, FuncId, 
 
         b.set_insert_block(t);
         match terminator {
-            "return" => b.emit_void(Op::Return { value: None }),
+            "return" => {
+                let g = b.sym("mayThrow");
+                let _ = b.emit_val(Op::TryGetGlobal {
+                    name: g,
+                    default: None,
+                });
+                b.emit_void(Op::Return { value: None });
+            }
             "throw" => {
                 let v = b.emit_number(9.0);
                 // Throw is not a terminator in the v0.2 taxonomy; the

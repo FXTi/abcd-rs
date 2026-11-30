@@ -425,9 +425,39 @@ fn inline_func(
         if !call_result_subst.is_empty() {
             replace_uses_map_in_func(module, caller, &call_result_subst);
         }
+        sync_caller_throwing_exc_preds(module, caller);
         let _ = prune_func_debug_data(module, caller);
         ctx.callee_cache.remove(&caller);
         ctx.env_reads_cache.remove(&caller);
+    }
+}
+
+/// Defense-in-depth synchronization: ensure every throwing protected block in
+/// `caller` lists its `EdgeKind::Exceptional` edge on covering handlers (adding
+/// any missing edge when the handler carries no `Op::Phi`s; `#100`).
+fn sync_caller_throwing_exc_preds(module: &mut Module, caller: FuncId) {
+    let Some(blocks) = module.func(caller).map(|f| f.blocks.clone()) else {
+        return;
+    };
+    let Some(exc_map) = abcd_ir::ExceptionHandlerMap::build(module, caller) else {
+        return;
+    };
+    for (bi, &bb) in blocks.iter().enumerate() {
+        for &handler in exc_map.throwing_handlers_of_index(bi) {
+            let edge = Edge {
+                from: bb,
+                kind: EdgeKind::Exceptional,
+            };
+            let missing = module
+                .block(handler)
+                .is_some_and(|hb| !hb.preds.contains(&edge));
+            if missing
+                && block_phis(module, handler).is_empty()
+                && let Some(hb) = module.block_mut(handler)
+            {
+                hb.preds.push(edge);
+            }
+        }
     }
 }
 
@@ -1607,18 +1637,53 @@ fn inline_site(
     }
 
     let call_result = module.inst(call_iid).and_then(|i| i.result);
+    let orig_call_ty: Ty = call_result
+        .and_then(|r| module.value(r).map(|v| v.ty.clone()))
+        .unwrap_or(Ty::Any);
     // Insert any late `undefined` materializations immediately before `br` in `call_block`.
     const_mat.insert_pos = module
         .block(call_block)
         .map_or(0, |b| b.insts.len().saturating_sub(1));
 
+    let wrap_narrow_ty =
+        |module: &mut Module, raw_val: ValueId, target_ty: Ty| -> Result<ValueId, SkipReason> {
+            if call_result.is_none()
+                || target_ty == Ty::Any
+                || module.value(raw_val).map(|v| &v.ty) == Some(&target_ty)
+            {
+                return Ok(raw_val);
+            }
+            let mov_iid = InstId::new(module.insts.len() as u32);
+            let mov_val = ValueId::new(module.values.len() as u32);
+            module.values.push(abcd_ir::Value {
+                def: ValueDef::Inst(mov_iid),
+                ty: target_ty,
+            });
+            module.insts.push(Inst {
+                op: Op::Mov { src: raw_val },
+                result: Some(mov_val),
+                block: cont,
+                loc: None,
+            });
+            module
+                .block_mut(cont)
+                .ok_or(SkipReason::CalleeNoBody)?
+                .insts
+                .insert(0, mov_iid);
+            Ok(mov_val)
+        };
+
     let replacement: ValueId = match ret_points.as_slice() {
-        [] => const_mat.materialize_undef(module, call_block),
+        [] => {
+            let raw_val = const_mat.materialize_undef(module, call_block);
+            wrap_narrow_ty(module, raw_val, orig_call_ty)?
+        }
         [(_rb, riid, value)] => {
             if let Some(inst) = module.inst_mut(*riid) {
                 inst.op = Op::Branch { dest: cont };
             }
-            value.unwrap_or_else(|| const_mat.materialize_undef(module, call_block))
+            let raw_val = value.unwrap_or_else(|| const_mat.materialize_undef(module, call_block));
+            wrap_narrow_ty(module, raw_val, orig_call_ty)?
         }
         many => {
             let mut entries = Vec::with_capacity(many.len());
@@ -1634,11 +1699,32 @@ fn inline_site(
                     value.unwrap_or_else(|| const_mat.materialize_undef(module, call_block)),
                 ));
             }
+            let joined_ty = if orig_call_ty != Ty::Any {
+                orig_call_ty
+            } else {
+                let mut common: Option<Ty> = None;
+                for &(_, val) in &entries {
+                    let v_ty = module.value(val).map(|v| v.ty.clone()).unwrap_or(Ty::Any);
+                    if v_ty == Ty::Any {
+                        common = None;
+                        break;
+                    }
+                    match &common {
+                        None => common = Some(v_ty),
+                        Some(prev) if *prev == v_ty => {}
+                        Some(_) => {
+                            common = None;
+                            break;
+                        }
+                    }
+                }
+                common.unwrap_or(Ty::Any)
+            };
             let phi_iid = InstId::new(module.insts.len() as u32);
             let phi_val = ValueId::new(module.values.len() as u32);
             module.values.push(abcd_ir::Value {
                 def: ValueDef::Inst(phi_iid),
-                ty: Ty::Any,
+                ty: joined_ty,
             });
             module.insts.push(Inst {
                 op: Op::Phi { entries },
@@ -1716,10 +1802,33 @@ fn inline_site(
         call_result_subst.insert(result, replacement);
     }
 
+    // Apply accumulated `call_result_subst` onto `cont`'s moved `post`
+    // instructions immediately so `abcd_ir::block_may_throw(module, cont)`
+    // reflects post-inline operand constants/types (`#100`).
+    if !call_result_subst.is_empty() {
+        for &iid in &post {
+            if let Some(inst) = module.inst_mut(iid) {
+                inst.op.for_each_operand_mut(|v| {
+                    *v = resolve_subst(call_result_subst, *v);
+                });
+            }
+        }
+    }
+
+    let call_block_throws = abcd_ir::block_may_throw(module, call_block);
+    let cloned_throwing: Vec<BlockId> = cloned_blocks
+        .iter()
+        .copied()
+        .filter(|&cb| abcd_ir::block_may_throw(module, cb))
+        .collect();
+    let cont_throws = abcd_ir::block_may_throw(module, cont);
     let new_protected: Vec<BlockId> = cloned_blocks.iter().copied().chain([cont]).collect();
     for &handler in &handlers {
         if let Some(handler_block) = module.block_mut(handler) {
-            for &x in &new_protected {
+            if !call_block_throws {
+                handler_block.preds.retain(|e| *e != call_edge);
+            }
+            for &x in cloned_throwing.iter().chain(cont_throws.then_some(&cont)) {
                 let edge = Edge {
                     from: x,
                     kind: EdgeKind::Exceptional,
@@ -1730,33 +1839,38 @@ fn inline_site(
             }
         }
     }
+    let need_pre_val = call_block_throws || !cloned_throwing.is_empty();
     let mut caller_undef_const_val: Option<ValueId> = None;
     for (phi_id, snap_val) in handler_phi_snapshots {
         let (pre_val, cont_val) =
             if Some(snap_val) == call_result || post_results.contains(&snap_val) {
-                let uval = *caller_undef_const_val.get_or_insert_with(|| {
-                    let existing = module.func(caller).and_then(|f| {
-                        f.frame_init_consts.iter().copied().find(|&v| {
-                            matches!(
-                                module.value(v).map(|val| val.def),
-                                Some(ValueDef::Const(c)) if c == undef_cid
-                            )
-                        })
-                    });
-                    if let Some(v) = existing {
-                        v
-                    } else {
-                        let v = ValueId::new(module.values.len() as u32);
-                        module.values.push(abcd_ir::Value {
-                            def: ValueDef::Const(undef_cid),
-                            ty: Ty::Any,
+                let uval = if need_pre_val {
+                    *caller_undef_const_val.get_or_insert_with(|| {
+                        let existing = module.func(caller).and_then(|f| {
+                            f.frame_init_consts.iter().copied().find(|&v| {
+                                matches!(
+                                    module.value(v).map(|val| val.def),
+                                    Some(ValueDef::Const(c)) if c == undef_cid
+                                )
+                            })
                         });
-                        if let Some(f) = module.func_mut(caller) {
-                            f.frame_init_consts.push(v);
+                        if let Some(v) = existing {
+                            v
+                        } else {
+                            let v = ValueId::new(module.values.len() as u32);
+                            module.values.push(abcd_ir::Value {
+                                def: ValueDef::Const(undef_cid),
+                                ty: Ty::Any,
+                            });
+                            if let Some(f) = module.func_mut(caller) {
+                                f.frame_init_consts.push(v);
+                            }
+                            v
                         }
-                        v
-                    }
-                });
+                    })
+                } else {
+                    snap_val
+                };
                 let post_v = if Some(snap_val) == call_result {
                     replacement
                 } else {
@@ -1769,12 +1883,16 @@ fn inline_site(
         if let Some(phi) = module.inst_mut(phi_id)
             && let Op::Phi { entries } = &mut phi.op
         {
-            for (edge, val) in entries.iter_mut() {
-                if *edge == call_edge {
-                    *val = pre_val;
+            if call_block_throws {
+                for (edge, val) in entries.iter_mut() {
+                    if *edge == call_edge {
+                        *val = pre_val;
+                    }
                 }
+            } else {
+                entries.retain(|(e, _)| *e != call_edge);
             }
-            for &cb in &cloned_blocks {
+            for &cb in &cloned_throwing {
                 let edge = Edge {
                     from: cb,
                     kind: EdgeKind::Exceptional,
@@ -1783,12 +1901,14 @@ fn inline_site(
                     entries.push((edge, pre_val));
                 }
             }
-            let cont_edge = Edge {
-                from: cont,
-                kind: EdgeKind::Exceptional,
-            };
-            if !entries.iter().any(|(e, _)| *e == cont_edge) {
-                entries.push((cont_edge, cont_val));
+            if cont_throws {
+                let cont_edge = Edge {
+                    from: cont,
+                    kind: EdgeKind::Exceptional,
+                };
+                if !entries.iter().any(|(e, _)| *e == cont_edge) {
+                    entries.push((cont_edge, cont_val));
+                }
             }
             let mut seen_edges = HashSet::with_capacity(entries.len());
             entries.retain(|(e, _)| seen_edges.insert(*e));

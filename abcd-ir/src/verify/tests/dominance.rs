@@ -512,6 +512,173 @@ fn exception_param_phi_out_of_scope_is_error() {
     );
 }
 
+/// `#100`: a mixed `Normal + Exceptional` catch handler `h` may carry
+/// `ExceptionParam(h)` on `(b_try, Exceptional)` and a normal value on
+/// `(b_norm, Normal)` in an `Op::Phi` at the head of `h`, while carrying
+/// `ExceptionParam(h)` on `(b_norm, Normal)` (where `h` does not dominate
+/// `b_norm`) or on `(b_try, Exceptional)` into another handler `h2 != h`
+/// remains `ExceptionParamPhiOutOfScope`.
+#[test]
+fn mixed_normal_and_exceptional_handler_phi_accepts_dispatch_and_rejects_normal_leak() {
+    // (a) Valid mixed handler phi: `(b_norm, Normal) -> v_norm`, `(b_try, Exceptional) -> exc`.
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let cond = add_param(&mut m, f, 0);
+    let b_try = add_block(&mut m, f);
+    let b_norm = add_block(&mut m, f);
+    let h = add_block(&mut m, f);
+
+    link(&mut m, entry, b_try);
+    link(&mut m, entry, b_norm);
+    link(&mut m, b_norm, h);
+    emit_void(
+        &mut m,
+        entry,
+        Op::CondBranch {
+            cond,
+            true_dest: b_try,
+            false_dest: b_norm,
+        },
+    );
+
+    let thrown = load_number(&mut m, b_try, 1.0);
+    emit_void(&mut m, b_try, Op::Throw { value: thrown });
+    emit_void(&mut m, b_try, Op::Unreachable);
+
+    let v_norm = load_number(&mut m, b_norm, 42.0);
+    emit_void(&mut m, b_norm, Op::Branch { dest: h });
+
+    let exc = add_exception_param(&mut m, h);
+    add_try(&mut m, f, vec![b_try], h, exc);
+
+    let phi = emit(
+        &mut m,
+        h,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_norm,
+                        kind: EdgeKind::Normal,
+                    },
+                    v_norm,
+                ),
+                (
+                    Edge {
+                        from: b_try,
+                        kind: EdgeKind::Exceptional,
+                    },
+                    exc,
+                ),
+            ],
+        },
+    );
+    emit_void(&mut m, h, Op::Return { value: Some(phi) });
+
+    let ok_report = verify_module(&m);
+    assert!(
+        ok_report.is_ok(),
+        "mixed Normal + Exceptional handler phi must pass verify_module: {:?}",
+        ok_report.errors
+    );
+    assert!(
+        ok_report.warnings.is_empty(),
+        "single exceptional value in mixed handler phi must not trigger N38 warning: {:?}",
+        ok_report.warnings
+    );
+
+    // (b) Putting `ExceptionParam(h)` on `(b_norm, Normal)` into `h` (where `h`
+    // does not dominate `b_norm`) must still fail with `ExceptionParamPhiOutOfScope`.
+    let phi_inst = m.block(h).unwrap().insts[0];
+    m.inst_mut(phi_inst).unwrap().op = Op::Phi {
+        entries: vec![
+            (
+                Edge {
+                    from: b_norm,
+                    kind: EdgeKind::Normal,
+                },
+                exc,
+            ),
+            (
+                Edge {
+                    from: b_try,
+                    kind: EdgeKind::Exceptional,
+                },
+                exc,
+            ),
+        ],
+    };
+    let bad_norm_report = verify_module(&m);
+    expect_error(
+        &bad_norm_report,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::ExceptionParamPhiOutOfScope { pred, value, handler }
+                    if *pred == b_norm && *value == exc && *handler == h
+            )
+        },
+        "ExceptionParamPhiOutOfScope on Normal edge into h",
+    );
+
+    // (c) Putting `ExceptionParam(h)` on `(b_try, Exceptional)` into a distinct
+    // outer handler `h2 != h` (where `h` does not dominate `b_try`) also fails.
+    m.inst_mut(phi_inst).unwrap().op = Op::Phi {
+        entries: vec![
+            (
+                Edge {
+                    from: b_norm,
+                    kind: EdgeKind::Normal,
+                },
+                v_norm,
+            ),
+            (
+                Edge {
+                    from: b_try,
+                    kind: EdgeKind::Exceptional,
+                },
+                exc,
+            ),
+        ],
+    };
+    let h2 = add_block(&mut m, f);
+    let exc2 = add_exception_param(&mut m, h2);
+    add_try(&mut m, f, vec![b_try], h2, exc2);
+    let bad_h2_phi = emit(
+        &mut m,
+        h2,
+        Op::Phi {
+            entries: vec![(
+                Edge {
+                    from: b_try,
+                    kind: EdgeKind::Exceptional,
+                },
+                exc,
+            )],
+        },
+    );
+    emit_void(
+        &mut m,
+        h2,
+        Op::Return {
+            value: Some(bad_h2_phi),
+        },
+    );
+    let bad_h2_report = verify_module(&m);
+    expect_error(
+        &bad_h2_report,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::ExceptionParamPhiOutOfScope { pred, value, handler }
+                    if *pred == b_try && *value == exc && *handler == h
+            )
+        },
+        "ExceptionParamPhiOutOfScope on Exceptional edge into distinct handler h2",
+    );
+}
+
 /// N38: a handler phi joining distinct values across exceptional
 /// edges warns — and does not error.
 #[test]

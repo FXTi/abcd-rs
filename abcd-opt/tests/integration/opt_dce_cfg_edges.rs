@@ -127,9 +127,14 @@ fn merge_refuses_region_mismatch_and_handler_involvement() {
         t2 = b.create_block();
         b.emit_void(Op::Branch { dest: p });
         b.add_predecessor(p, entry);
-        // p -> t, with p protected and t not: the merge would change
-        // the protected byte range.
+        // p -> t, with p protected (and throwing) and t not: the merge would
+        // change the protected byte range.
+        let g = b.sym("mayThrow");
         b.set_insert_block(p);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: t });
         b.add_predecessor(t, p);
         b.set_insert_block(t);
@@ -168,11 +173,20 @@ fn merge_refuses_handler_phi_value_mismatch() {
         h = b.create_block();
         b.emit_void(Op::Branch { dest: p });
         b.add_predecessor(p, entry);
+        let g = b.sym("mayThrow");
         b.set_insert_block(p);
         let v1 = b.emit_number(1.0);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Branch { dest: q });
         b.add_predecessor(q, p);
         b.set_insert_block(q);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         b.emit_void(Op::Return { value: None });
         b.set_insert_block(h);
         let exc = b.add_try(vec![p, q], h);

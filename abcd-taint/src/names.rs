@@ -23,6 +23,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
 
+pub use abcd_analysis::dataflow::call_base_value;
 use abcd_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use abcd_analysis::ohos_lifecycle::OHOS_CONTEXT_GLOBAL;
 use abcd_analysis::{OhmUrl, OhmUrlKind};
@@ -59,8 +60,7 @@ impl Deref for NsClasses {
 
 /// Pre-indexed `(ClassId, prop_name)` -> `(method FuncId, stored ValueId)` table
 /// plus shared single-threaded `(FuncId, ValueId)` callee-name and namespace-class
-/// memoization tables across `compute_pta_roots`, `TaintProblem`, and `collect_hits`
-/// (`#78`, `#84`).
+/// memoization tables across `TaintProblem` and `collect_hits` (`#78`, `#84`, `#98`).
 pub(crate) struct ClassPropStores {
     by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>>,
     callee_memo: RefCell<CalleeMemoMap>,
@@ -137,7 +137,7 @@ impl ClassPropStores {
         }
     }
 
-    fn get(&self, cid: ClassId, prop_name: Sym) -> &[(FuncId, ValueId)] {
+    pub(crate) fn get(&self, cid: ClassId, prop_name: Sym) -> &[(FuncId, ValueId)] {
         self.by_class_prop
             .get(&(cid, prop_name))
             .map(Vec::as_slice)
@@ -604,7 +604,23 @@ fn resolve_iterative(
                     continue;
                 };
                 if prefix.is_empty() {
-                    if leaf == "context" && is_this_or_lex_receiver(module, object) {
+                    let peeled_obj = peel_movs_fast(module, object);
+                    let is_glob_obj = matches!(
+                        module.value(peeled_obj).and_then(|v| match v.def {
+                            ValueDef::Inst(gi) => module.inst(gi).map(|i| &i.op),
+                            _ => None,
+                        }),
+                        Some(Op::LoadGlobalObject)
+                    );
+                    if is_glob_obj {
+                        if let Some(out) = bufs.last_mut() {
+                            if leaf == OHOS_CONTEXT_GLOBAL {
+                                push_unique(out, "UIAbilityContext".to_owned());
+                            } else {
+                                push_unique(out, leaf.to_owned());
+                            }
+                        }
+                    } else if leaf == "context" && is_this_or_lex_receiver(module, object) {
                         if let Some(out) = bufs.last_mut() {
                             push_unique(out, "UIAbilityContext".to_owned());
                         }
@@ -1222,6 +1238,8 @@ pub fn kit_canonical_alias(spec: &str, binding: &str) -> Option<&'static str> {
         ("@kit.NetworkKit", "webSocket") => Some("@ohos.net.webSocket"),
         ("@kit.NetworkKit", "connection") => Some("@ohos.net.connection"),
         ("@kit.PerformanceAnalysisKit", "hilog") => Some("@ohos.hilog"),
+        ("@kit.PerformanceAnalysisKit", "hiSysEvent") => Some("@ohos.hiSysEvent"),
+        ("@kit.PerformanceAnalysisKit", "hiTraceMeter") => Some("@ohos.hiTraceMeter"),
         ("@kit.BasicServicesKit", "pasteboard") => Some("@ohos.pasteboard"),
         ("@kit.BasicServicesKit", "deviceInfo") => Some("@ohos.deviceInfo"),
         ("@kit.BasicServicesKit", "commonEventManager") => Some("@ohos.commonEventManager"),
@@ -1245,6 +1263,7 @@ pub fn kit_canonical_alias(spec: &str, binding: &str) -> Option<&'static str> {
         ("@kit.AbilityKit", "common") => Some("@ohos.app.ability.common"),
         ("@kit.CryptoArchitectureKit", "cryptoFramework") => Some("@ohos.security.cryptoFramework"),
         ("@kit.ArkUI", "router") => Some("@ohos.router"),
+        ("@kit.ArkTS", "JSON") => Some("@ohos.util.json"),
         _ => None,
     }
 }
@@ -1274,79 +1293,6 @@ fn push_unique(out: &mut Vec<String>, s: String) {
     if !s.is_empty() && !out.contains(&s) {
         out.push(s);
     }
-}
-
-/// The base (receiver) value of a call: the explicit `this` (peeled through
-/// `Op::Mov` chains), or — for the `obj.m()` shape where `Dynamic` calls carry
-/// no `this` — the receiver object of the `LoadProp` / `LoadPropDyn` /
-/// `LoadPropIdx` / `LoadPrivate` / `LoadSuper` that produced `callee` (also
-/// peeled through `Op::Mov` chains).
-pub fn call_base_value(module: &Module, call: &abcd_ir::Inst) -> Option<ValueId> {
-    let Op::Call { callee, this, .. } = &call.op else {
-        return None;
-    };
-    if let Some(t) = this {
-        return Some(abcd_analysis::dataflow::heap::peel_movs(module, *t));
-    }
-    base_through_movs(module, *callee)
-        .map(|obj| abcd_analysis::dataflow::heap::peel_movs(module, obj))
-}
-
-fn receiver_of_member_load(op: &Op) -> Option<ValueId> {
-    match op {
-        Op::LoadProp { object, .. }
-        | Op::LoadPropDyn { object, .. }
-        | Op::LoadPropIdx { object, .. } => Some(*object),
-        Op::LoadPrivate { obj, .. } => Some(*obj),
-        Op::LoadSuper { this_value, .. } => Some(*this_value),
-        _ => None,
-    }
-}
-
-fn base_through_movs(module: &Module, value: ValueId) -> Option<ValueId> {
-    let v = module.value(value)?;
-    let ValueDef::Inst(iid) = v.def else {
-        return None;
-    };
-    let op = module.inst(iid).map(|i| &i.op)?;
-    if let Some(obj) = receiver_of_member_load(op) {
-        return Some(obj);
-    }
-    if !matches!(op, Op::Mov { .. } | Op::Phi { .. }) {
-        return None;
-    }
-    let mut visiting = HashSet::new();
-    let mut stack = vec![value];
-    while let Some(cur) = stack.pop() {
-        if !visiting.insert(cur) {
-            continue;
-        }
-        let Some(cv) = module.value(cur) else {
-            continue;
-        };
-        let ValueDef::Inst(ciid) = cv.def else {
-            continue;
-        };
-        let Some(op) = module.inst(ciid).map(|i| &i.op) else {
-            continue;
-        };
-        if let Some(obj) = receiver_of_member_load(op) {
-            return Some(obj);
-        }
-        match op {
-            Op::Mov { src } => stack.push(*src),
-            // Loop rotation: the callee phi merges the pre-loop LoadProp
-            // with the phi itself; every entry reaches the same LoadProp
-            // in that shape (first-found is exact there, may otherwise).
-            Op::Phi { entries } => {
-                for (_, incoming) in entries.iter().rev() {
-                    stack.push(*incoming);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The method leaf of a call whose callee came through a `LoadProp`

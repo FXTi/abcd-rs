@@ -12,6 +12,7 @@ mod opt_inline_cache_eviction;
 mod opt_inline_e2e;
 mod opt_inline_red;
 mod opt_inline_skip_reasons;
+mod opt_issue100_exceptional_edges;
 mod opt_issue93_remediations;
 mod opt_merge_empty_phi;
 mod opt_round3_soundness;

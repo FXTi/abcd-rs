@@ -111,7 +111,12 @@ impl FuncLiveness {
         }
     }
 
-    fn build(module: &Module, fid: FuncId, await_resume: &HashMap<InstId, Vec<ValueId>>) -> Self {
+    fn build(
+        module: &Module,
+        fid: FuncId,
+        await_resume: &HashMap<InstId, Vec<ValueId>>,
+        extra_inst_uses: &HashMap<InstId, Vec<ValueId>>,
+    ) -> Self {
         let Some(f) = module.func(fid) else {
             return Self::empty();
         };
@@ -168,6 +173,11 @@ impl FuncLiveness {
                 {
                     for &aw in aws {
                         intern_val(aw);
+                    }
+                }
+                if let Some(eus) = extra_inst_uses.get(&iid) {
+                    for &eu in eus {
+                        intern_val(eu);
                     }
                 }
                 if matches!(inst.op, Op::Return { .. })
@@ -292,6 +302,11 @@ impl FuncLiveness {
                 {
                     for &aw in aws {
                         record_use(aw, pos_u32, gen_slice, kill_slice);
+                    }
+                }
+                if let Some(eus) = extra_inst_uses.get(&iid) {
+                    for &eu in eus {
+                        record_use(eu, pos_u32, gen_slice, kill_slice);
                     }
                 }
                 if matches!(inst.op, Op::Return { .. })
@@ -419,7 +434,8 @@ impl LocalLiveness {
         at_inst: InstId,
         v: ValueId,
     ) -> bool {
-        self.resolve_loc_and_live(module, block_func, await_resume, at_inst, v)
+        let empty = HashMap::new();
+        self.resolve_loc_and_live(module, block_func, await_resume, &empty, at_inst, v)
             .is_none_or(|(_, _, live)| live)
     }
 
@@ -428,6 +444,7 @@ impl LocalLiveness {
         module: &Module,
         block_func: &[Option<FuncId>],
         await_resume: &HashMap<InstId, Vec<ValueId>>,
+        extra_inst_uses: &HashMap<InstId, Vec<ValueId>>,
         at_inst: InstId,
         v: ValueId,
     ) -> Option<(FuncId, InstLivenessLoc, bool)> {
@@ -439,7 +456,7 @@ impl LocalLiveness {
         let fidx = fid.index();
         let has_built = self.funcs.borrow().get(fidx).is_some_and(Option::is_some);
         if !has_built {
-            let built = FuncLiveness::build(module, fid, await_resume);
+            let built = FuncLiveness::build(module, fid, await_resume, extra_inst_uses);
             if let Some(slot) = self.funcs.borrow_mut().get_mut(fidx) {
                 *slot = Some(Box::new(built));
             }

@@ -27,10 +27,12 @@ use abcd_ir::{
     Op, SourceLang, Sym, ValueDef, ValueId,
 };
 
-use crate::control::{augmented_succs_with_map, awaited_values_for_resume};
+use crate::callgraph::arkui_state::{ArkUiPropertyIndex, ArkUiWrapperKind, WrapperMethodOp};
+use crate::control::awaited_values_for_resume;
 use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
+use abcd_ir::cfg::augmented_succs_throwing;
 
 /// Maximum worklist/hierarchy steps per provenance or ancestor query.
 const MAX_STEPS: usize = 64;
@@ -90,6 +92,8 @@ struct ClassDef {
     static_methods: BTreeMap<Sym, Vec<FuncId>>,
     instance_getters: BTreeMap<Sym, Vec<FuncId>>,
     static_getters: BTreeMap<Sym, Vec<FuncId>>,
+    instance_setters: BTreeMap<Sym, Vec<FuncId>>,
+    static_setters: BTreeMap<Sym, Vec<FuncId>>,
 }
 
 /// Indexed property entries on an `Op::AllocObject` literal.
@@ -113,8 +117,10 @@ struct DualEnvStack {
 pub(crate) struct ClassHierarchyIndex<'m> {
     module: &'m Module,
     links: &'m ModuleLinkTable,
+    arkui: &'m ArkUiPropertyIndex,
     classes: Vec<ClassDef>,
     class_by_inst: Vec<Option<ClassDefId>>,
+    class_def_inst: Vec<Option<InstId>>,
     record_to_class_def: Vec<Option<ClassDefId>>,
     ctor_to_classes: Vec<Vec<ClassDefId>>,
     method_owner: Vec<Option<(ClassDefId, bool)>>,
@@ -160,8 +166,13 @@ struct EvalFrame {
 }
 
 impl<'m> ClassHierarchyIndex<'m> {
-    /// Construct the class/prototype/field/lexical-slot index over `module`.
-    pub(crate) fn build(module: &'m Module, links: &'m ModuleLinkTable) -> Self {
+    /// Construct the class/prototype/field/lexical-slot index over `module`
+    /// reusing a precomputed [`ArkUiPropertyIndex`].
+    pub(crate) fn build_with_arkui(
+        module: &'m Module,
+        links: &'m ModuleLinkTable,
+        arkui: &'m ArkUiPropertyIndex,
+    ) -> Self {
         let num_funcs = module.functions.len();
         let num_insts = module.insts.len();
 
@@ -181,6 +192,7 @@ impl<'m> ClassHierarchyIndex<'m> {
 
         let mut classes: Vec<ClassDef> = Vec::new();
         let mut class_by_inst: Vec<Option<ClassDefId>> = vec![None; num_insts];
+        let mut class_def_inst: Vec<Option<InstId>> = Vec::new();
         let mut record_to_class_def: Vec<Option<ClassDefId>> = vec![None; module.classes.len()];
         let mut ctor_to_classes: Vec<Vec<ClassDefId>> = vec![Vec::new(); num_funcs];
         let mut method_owner: Vec<Option<(ClassDefId, bool)>> = vec![None; num_funcs];
@@ -200,6 +212,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                     &mut ctor_to_classes,
                     &mut method_owner,
                 );
+                class_def_inst.push(None);
                 record_to_class_def[ci] = Some(cdef_id);
             }
         }
@@ -246,6 +259,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 &mut child_funcs_of[fi],
                                 iid,
                             );
+                            class_def_inst.push(Some(iid));
                             if let Some(slot) = class_by_inst.get_mut(iid.index()) {
                                 *slot = Some(cid);
                             }
@@ -268,6 +282,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 &mut child_funcs_of[fi],
                                 iid,
                             );
+                            class_def_inst.push(Some(iid));
                             if let Some(slot) = class_by_inst.get_mut(iid.index()) {
                                 *slot = Some(cid);
                             }
@@ -437,11 +452,62 @@ impl<'m> ClassHierarchyIndex<'m> {
             }
         }
 
+        // Attach `DefineGetterSetterByValue` accessors indexed on `Cls` / `Cls.prototype`.
+        for acc in arkui.class_accessors() {
+            if acc.attach_inst.is_none() {
+                continue;
+            }
+            let Some(cid) = class_by_inst.get(acc.class_site.index()).copied().flatten() else {
+                continue;
+            };
+            let cls = &mut classes[cid.index()];
+            if let Some(gfid) = acc.getter {
+                if let Some(slot) = method_owner.get_mut(gfid.index())
+                    && slot.is_none()
+                {
+                    *slot = Some((cid, acc.is_static));
+                }
+                if cls.is_sendable
+                    && let Some(slot) = enclosing_sendable_class.get_mut(gfid.index())
+                    && slot.is_none()
+                {
+                    *slot = Some(cid);
+                }
+                let map = if acc.is_static {
+                    &mut cls.static_getters
+                } else {
+                    &mut cls.instance_getters
+                };
+                map.entry(acc.prop).or_default().push(gfid);
+            }
+            if let Some(sfid) = acc.setter {
+                if let Some(slot) = method_owner.get_mut(sfid.index())
+                    && slot.is_none()
+                {
+                    *slot = Some((cid, acc.is_static));
+                }
+                if cls.is_sendable
+                    && let Some(slot) = enclosing_sendable_class.get_mut(sfid.index())
+                    && slot.is_none()
+                {
+                    *slot = Some(cid);
+                }
+                let map = if acc.is_static {
+                    &mut cls.static_setters
+                } else {
+                    &mut cls.instance_setters
+                };
+                map.entry(acc.prop).or_default().push(sfid);
+            }
+        }
+
         for cls in &mut classes {
             sort_dedup_method_map(&mut cls.instance_methods);
             sort_dedup_method_map(&mut cls.static_methods);
             sort_dedup_method_map(&mut cls.instance_getters);
             sort_dedup_method_map(&mut cls.static_getters);
+            sort_dedup_method_map(&mut cls.instance_setters);
+            sort_dedup_method_map(&mut cls.static_setters);
         }
         for prop in obj_lits.values_mut() {
             prop.methods.sort();
@@ -621,8 +687,10 @@ impl<'m> ClassHierarchyIndex<'m> {
         let mut index = ClassHierarchyIndex {
             module,
             links,
+            arkui,
             classes,
             class_by_inst,
+            class_def_inst,
             record_to_class_def,
             ctor_to_classes,
             method_owner,
@@ -713,12 +781,51 @@ impl<'m> ClassHierarchyIndex<'m> {
                         Prov::ClassInst(c) => {
                             let set = index.instance_fields.entry((c, name)).or_default();
                             changed |= union_prov_set(set, &val_provs);
+                            if let Some(cls_site) =
+                                index.class_def_inst.get(c.index()).copied().flatten()
+                                && let Some(bridge) = arkui.bridge_for(cls_site, name)
+                            {
+                                let bset = index
+                                    .instance_fields
+                                    .entry((c, bridge.backing_prop))
+                                    .or_default();
+                                changed |= union_prov_set(bset, &val_provs);
+                            }
                         }
                         Prov::ClassObj(c) => {
                             let set = index.static_fields.entry((c, name)).or_default();
                             changed |= union_prov_set(set, &val_provs);
                         }
                         _ => {}
+                    }
+                }
+            }
+            for (_call_iid, wsite) in arkui.wrapper_method_calls_iter() {
+                let WrapperMethodOp::Set(val_arg) = wsite.op else {
+                    continue;
+                };
+                let Some(ValueDef::Inst(recv_iid)) = module.value(wsite.recv).map(|v| v.def) else {
+                    continue;
+                };
+                let Some(Op::LoadProp {
+                    object: base_obj,
+                    name: backing_prop,
+                }) = module.inst(recv_iid).map(|i| &i.op)
+                else {
+                    continue;
+                };
+                let base_provs = index.infer_prov(wsite.func, *base_obj);
+                if !base_provs.iter().any(|p| matches!(p, Prov::ClassInst(_))) {
+                    continue;
+                }
+                let val_provs = index.infer_prov(wsite.func, val_arg);
+                if val_provs.is_empty() {
+                    continue;
+                }
+                for p in base_provs {
+                    if let Prov::ClassInst(c) = p {
+                        let bset = index.instance_fields.entry((c, *backing_prop)).or_default();
+                        changed |= union_prov_set(bset, &val_provs);
                     }
                 }
             }
@@ -1096,7 +1203,82 @@ impl<'m> ClassHierarchyIndex<'m> {
                                     frames[top_idx].truncated = true;
                                 }
                             }
-                            Op::Call { callee, kind, .. } => {
+                            Op::Call {
+                                callee, args, kind, ..
+                            } => {
+                                if let Some(wcall) = self.arkui.wrapper_call(iid) {
+                                    match wcall.kind {
+                                        ArkUiWrapperKind::ObservedLocal
+                                        | ArkUiWrapperKind::SynchedOneWay
+                                        | ArkUiWrapperKind::SynchedTwoWay
+                                        | ArkUiWrapperKind::SynchedObjectLink => {
+                                            if let Some(init_v) = wcall.init_arg {
+                                                frames[top_idx].work.push((func, init_v));
+                                            }
+                                        }
+                                        ArkUiWrapperKind::Consume { alias } => {
+                                            for prov_site in self.arkui.providers_for(alias) {
+                                                frames[top_idx]
+                                                    .work
+                                                    .push((prov_site.func, prov_site.value));
+                                            }
+                                        }
+                                        ArkUiWrapperKind::StorageBacked => {}
+                                    }
+                                    continue;
+                                }
+                                if let Some(raw_arg) = self.arkui.get_raw_object_arg(iid) {
+                                    frames[top_idx].work.push((func, raw_arg));
+                                    continue;
+                                }
+                                if self.arkui.is_observed_decorator_call(iid)
+                                    && let [arg0] = args.as_slice()
+                                {
+                                    frames[top_idx].work.push((func, *arg0));
+                                    continue;
+                                }
+                                if let Some(wsite) = self.arkui.wrapper_method_call(iid)
+                                    && wsite.op == WrapperMethodOp::Get
+                                {
+                                    frames[top_idx].work.push((func, wsite.recv));
+                                }
+                                if matches!(
+                                    kind,
+                                    CallKind::Super
+                                        | CallKind::SuperForwardAllArgs
+                                        | CallKind::SuperSpread
+                                        | CallKind::SuperArrow
+                                ) {
+                                    if let Some(cids) = self.ctor_to_classes.get(func.index()) {
+                                        for &cid in cids {
+                                            insert_prov(
+                                                &mut frames[top_idx].out,
+                                                Prov::ClassInst(cid),
+                                            );
+                                            if let Some(cls) = self.classes.get(cid.index()) {
+                                                for &sc in &cls.super_classes {
+                                                    if let Some(sctor) = self
+                                                        .classes
+                                                        .get(sc.index())
+                                                        .and_then(|s| s.ctor)
+                                                        && let Some(srets) =
+                                                            self.func_returns.get(sctor.index())
+                                                    {
+                                                        union_prov_set(
+                                                            &mut frames[top_idx].out,
+                                                            srets,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some((cid, false)) =
+                                        self.super_owner.get(func.index()).copied().flatten()
+                                    {
+                                        insert_prov(&mut frames[top_idx].out, Prov::ClassInst(cid));
+                                    }
+                                    continue;
+                                }
                                 let sub = (func, *callee);
                                 if let Some(cached) = memo.get(&sub).cloned() {
                                     self.apply_call_result(
@@ -1512,6 +1694,8 @@ fn index_static_class_data(
     let mut static_methods: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut instance_getters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut static_getters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+    let mut instance_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+    let mut static_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
 
     for &mfid in &cls_data.methods {
         let Some(fd) = module.func(mfid) else {
@@ -1542,7 +1726,14 @@ fn index_static_class_data(
             *slot = Some((cid, is_static));
         }
         match fd.kind {
-            FunctionKind::Setter => {}
+            FunctionKind::Setter => {
+                let map = if is_static {
+                    &mut static_setters
+                } else {
+                    &mut instance_setters
+                };
+                map.entry(fd.name).or_default().push(mfid);
+            }
             FunctionKind::Getter => {
                 let map = if is_static {
                     &mut static_getters
@@ -1574,6 +1765,8 @@ fn index_static_class_data(
         static_methods,
         instance_getters,
         static_getters,
+        instance_setters,
+        static_setters,
     });
     cid
 }
@@ -1615,6 +1808,8 @@ fn index_class_def(
     let mut static_methods: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut instance_getters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut static_getters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+    let mut instance_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+    let mut static_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
 
     if let Some(Const::ArrayLiteral(items)) = module.consts.get(members) {
         let tail_count = items
@@ -1667,7 +1862,14 @@ fn index_class_def(
                 push_unique_func(parent_children, *mfid);
 
                 match kind_opt {
-                    Some(FunctionKind::Setter) => {}
+                    Some(FunctionKind::Setter) => {
+                        let map = if is_static {
+                            &mut static_setters
+                        } else {
+                            &mut instance_setters
+                        };
+                        map.entry(*name_sym).or_default().push(*mfid);
+                    }
                     Some(FunctionKind::Getter) => {
                         let map = if is_static {
                             &mut static_getters
@@ -1715,6 +1917,8 @@ fn index_class_def(
         static_methods,
         instance_getters,
         static_getters,
+        instance_setters,
+        static_setters,
     });
     cid
 }
@@ -1745,7 +1949,14 @@ fn attach_class_member(
         *slot = Some(cid);
     }
     match module.func(mfid).map(|f| f.kind) {
-        Some(FunctionKind::Setter) => {}
+        Some(FunctionKind::Setter) => {
+            let map = if is_static {
+                &mut cls.static_setters
+            } else {
+                &mut cls.instance_setters
+            };
+            map.entry(name).or_default().push(mfid);
+        }
         Some(FunctionKind::Getter) => {
             let map = if is_static {
                 &mut cls.static_getters
@@ -1826,7 +2037,7 @@ fn compute_augmented_rpo(
         return Vec::new();
     };
     abcd_ir::cfg::compute_rpo_with(entry, &func.blocks, |bb| {
-        augmented_succs_with_map(module, exc_map, bb)
+        augmented_succs_throwing(module, exc_map, bb)
     })
 }
 
@@ -1900,7 +2111,7 @@ fn compute_func_env_stacks(
                     _ => {}
                 }
             }
-            for succ in augmented_succs_with_map(module, exc_map, b) {
+            for succ in augmented_succs_throwing(module, exc_map, b) {
                 let Some(&succ_idx) = block_to_rpo.get(&succ) else {
                     continue;
                 };

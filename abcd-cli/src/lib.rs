@@ -424,6 +424,9 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
     if let Some(b) = args.pta_budget {
         cfg.pta_step_budget = Some(b);
     }
+    if let Some(b) = args.ifds_budget {
+        cfg.ifds_step_budget = Some(b);
+    }
     if args.pta_budget.is_some() && cfg.alias_rung < 2 {
         return Err(CliError::User(format!(
             "--pta-budget requires --alias-rung 2, got effective alias rung {}",

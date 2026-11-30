@@ -36,7 +36,6 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-mod closed_dispatch;
 pub mod driver;
 pub mod fact;
 pub mod gap;
@@ -51,7 +50,7 @@ pub use driver::{
     PathStep, PreparedModule, SinkHit, SinkSpec, SourceSpec, TaintConfig, TaintReport, run_taint,
     run_taint_full, run_taint_prepared, run_taint_prepared_full,
 };
-pub use fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
+pub use fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 pub use gap::GapCallGraph;
 pub use ohos::{OHOS_PRESET_VERSION, apply_ohos_preset, ohos_preset};
 pub use oracle::Oracle;

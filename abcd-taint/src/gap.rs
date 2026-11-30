@@ -67,6 +67,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use abcd_analysis::callgraph::CallGraph;
+pub use abcd_analysis::dataflow::definitely_not_callable;
 use abcd_analysis::dataflow::ifds::CallGraphOracle;
 use abcd_ir::{Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
@@ -182,74 +183,6 @@ fn trace_value(
             },
         }
     }
-}
-
-/// Whether `value` PROVABLY is not callable: every leaf of its def
-/// chain (`Mov`/`Phi` pass through) is a non-function constant
-/// (`LoadConst`/`ValueDef::Const` of string/number/bool/null/undefined/
-/// bigint). Used by the eager gap scan to keep the honest-fallback
-/// counter meaningful: a callback-param slot filled with a CONSTANT
-/// (`String.prototype.replace`'s string-replacement form — the summary
-/// is dual-form, one key) is not an "unresolved callback" — it is not
-/// a callback at all, and counting it would dilute
-/// `gap_sites_unresolved` with sites that have no user code to spawn
-/// into. Conservative: anything not proven constant (global loads,
-/// params, call results — and MethodRef constants, which ARE callable)
-/// answers false.
-pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
-    fn const_not_callable(module: &Module, c: abcd_ir::ConstId) -> bool {
-        matches!(
-            module.consts.get(c),
-            Some(
-                Const::String(_)
-                    | Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Number(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
-                    | Const::Bool(_)
-                    | Const::Null
-                    | Const::LitNull(_)
-                    | Const::Undefined
-                    | Const::Hole
-                    | Const::BigInt(_)
-            )
-        )
-    }
-    let mut visiting = HashSet::new();
-    let mut stack = vec![value];
-    while let Some(cur) = stack.pop() {
-        if !visiting.insert(cur) {
-            continue; // a cycle carries no callable leaf
-        }
-        let Some(v) = module.value(cur) else {
-            return false;
-        };
-        match v.def {
-            ValueDef::Const(c) => {
-                if !const_not_callable(module, c) {
-                    return false;
-                }
-            }
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return false,
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) => stack.push(*src),
-                Some(Op::Phi { entries }) => {
-                    for (_, incoming) in entries.iter().rev() {
-                        stack.push(*incoming);
-                    }
-                }
-                Some(Op::LoadConst(c)) => {
-                    if !const_not_callable(module, *c) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            },
-        }
-    }
-    true
 }
 
 /// The solver-facing call-graph oracle with the gap edges merged in

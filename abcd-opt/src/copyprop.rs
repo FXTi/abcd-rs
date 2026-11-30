@@ -14,10 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use abcd_ir::{BlockId, FuncId, InstId, Module, Op, Ty, ValueId};
+use abcd_ir::{BlockId, FuncId, InstId, Module, Op, ValueId};
 
 use crate::FuncPass;
-use crate::const_eval::{prune_func_debug_data, replace_uses_map_in_func, resolve_subst};
+use crate::const_eval::{
+    compatible_subst_ty, prune_func_debug_data, replace_uses_map_in_func, resolve_subst,
+};
 
 /// The copy-propagation pass.
 pub struct CopyProp;
@@ -122,6 +124,11 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                     if is_trivial
                         && let Some(replacement) = unique
                         && owned_values.contains(&replacement)
+                        && let (Some(res_ty), Some(rep_ty)) = (
+                            module.value(result).map(|v| &v.ty),
+                            module.value(replacement).map(|v| &v.ty),
+                        )
+                        && compatible_subst_ty(res_ty, rep_ty)
                     {
                         subst.insert(result, replacement);
                         dead_insts.insert(inst_id);
@@ -136,8 +143,7 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                         module.value(result).map(|v| &v.ty),
                         module.value(resolved).map(|v| &v.ty),
                     ) {
-                        (Some(Ty::Static(a)), Some(Ty::Static(b))) => a == b,
-                        (Some(_), Some(_)) => true,
+                        (Some(res_ty), Some(rep_ty)) => compatible_subst_ty(res_ty, rep_ty),
                         _ => false,
                     };
                     if compatible_ty {

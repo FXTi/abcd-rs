@@ -10,10 +10,10 @@
 //! control-flow path.
 
 use crate::common;
-use abcd_file::{AccessFlags, Builder, CatchBlockDef, File, Type};
+use abcd_file::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
 use abcd_ir::verify_module;
 use abcd_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op};
-use abcd_isa::{Bytecode, Imm, Label, encode as encode_bytecodes};
+use abcd_isa::{Bytecode, EntityId, Imm, Label, encode as encode_bytecodes};
 use abcd_lift::lift_file;
 use abcd_lower::lower_function;
 use abcd_opt::optimize_module;
@@ -39,7 +39,13 @@ fn build_try_module() -> (Module, FuncId, BlockId, BlockId, BlockId) {
     {
         let mut b = V2Builder::new(&mut module, func);
         entry = b.entry();
-        // Entry (the try body): return the normal sentinel.
+        // Entry (the try body): execute a genuinely throwing operation, then
+        // return the normal sentinel.
+        let g = b.sym("maybeThrows");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         let normal = b.emit_number(NORMAL_SENTINEL as f64);
         b.emit_void(Op::Return {
             value: Some(normal),
@@ -178,23 +184,26 @@ fn optimize_still_removes_genuinely_dead_blocks() {
 /// Build a 12.x file whose global class carries one static method `f`:
 ///
 /// ```text
-/// 0: ldai 42        ; try body
-/// 1: jmp 4          ; normal path skips the handler
-/// 2: ldai 777       ; catch-all handler
-/// 3: return         ; handler return
-/// 4: return         ; normal return (acc = 42)
+/// 0: ldai 42             ; try body
+/// 1: stglobalvar 0, "g"  ; throwing global store (acc stays 42)
+/// 2: jmp 5               ; normal path skips the handler
+/// 3: ldai 777            ; catch-all handler
+/// 4: return              ; handler return
+/// 5: return              ; normal return (acc = 42)
 /// ```
 ///
-/// with a try region covering instructions 0..2 and a catch-all handler
-/// at instruction 2 (try metadata uses instruction BYTE offsets).
+/// with a try region covering instructions 0..3 and a catch-all handler
+/// at instruction 3 (try metadata uses instruction BYTE offsets).
 fn build_try_file() -> File {
     let mut builder = Builder::new();
     builder.set_api(12, "");
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
     let code_seq = [
         Bytecode::Ldai(Imm(NORMAL_SENTINEL)),
-        Bytecode::Jmp(Label(4)),
+        Bytecode::Stglobalvar(Imm(0), placeholder),
+        Bytecode::Jmp(Label(5)),
         Bytecode::Ldai(Imm(HANDLER_SENTINEL)),
         Bytecode::Return,
         Bytecode::Return,
@@ -207,14 +216,18 @@ fn build_try_file() -> File {
     builder.code_add_try_block(
         code,
         offsets[0],
-        offsets[2] - offsets[0],
+        offsets[3] - offsets[0],
         &[CatchBlockDef {
             type_class: None, // catch-all
-            handler_pc: offsets[2],
-            code_size: offsets[4] - offsets[2],
+            handler_pc: offsets[3],
+            code_size: offsets[5] - offsets[3],
         }],
     );
     builder.method_set_code(method, code);
+    let g_name = builder.add_string("g");
+    builder
+        .relocate_code_id(method, offsets[1], 0, CodeEntity::String(g_name))
+        .unwrap();
     builder.deduplicate();
     abcd_file::decode(&builder.finalize().unwrap()).unwrap()
 }
@@ -257,12 +270,21 @@ fn build_merge_candidate_module(distinct: bool) -> (Module, FuncId, BlockId, Blo
 
         bd.emit_void(Op::Branch { dest: a });
 
+        let g = bd.sym("mayThrow");
         bd.set_insert_block(a);
         let va = bd.emit_number(1.0);
+        let _ = bd.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         bd.emit_void(Op::Branch { dest: b });
 
         bd.set_insert_block(b);
         let vb = if distinct { bd.emit_number(2.0) } else { va };
+        let _ = bd.emit_val(Op::TryGetGlobal {
+            name: g,
+            default: None,
+        });
         bd.emit_void(Op::Branch { dest: c });
 
         bd.set_insert_block(c);

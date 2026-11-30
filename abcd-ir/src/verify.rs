@@ -130,8 +130,10 @@ pub enum VerifyErrorKind {
     /// CFG edge symmetry: the successor must list the edge.
     #[error("successor {0} is missing this block from its predecessors")]
     SuccessorMissingPred(BlockId),
-    /// Exceptional edges are first-class (T5): the handler must list
-    /// every protected block as an Exceptional predecessor.
+    /// Exceptional edges are first-class (`T5`, `#100`): every throwing
+    /// protected block (and any non-throwing protected block that retains an
+    /// `Exceptional` edge to another covering handler) must be listed as an
+    /// `Exceptional` predecessor.
     #[error(
         "handler {handler} is missing the exceptional predecessor edge from protected block {protected}"
     )]
@@ -222,8 +224,8 @@ pub enum VerifyErrorKind {
         /// The handler it was delivered at.
         handler: BlockId,
     },
-    /// Exception params on phi edges: the edge must leave the handler's
-    /// downstream.
+    /// Exception params on phi edges: valid on an incoming `Exceptional` edge
+    /// into `handler` itself or on an edge whose source is dominated by `handler`.
     #[error(
         "phi entry from {pred} uses exception value {value} delivered at handler {handler} (N45)"
     )]
@@ -651,6 +653,34 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
     }
     let entry = func.blocks[0];
 
+    let Some(exc_map) = ExceptionHandlerMap::build(module, func_id) else {
+        return report;
+    };
+
+    // Precompute per-block exceptional-edge requirement (`#100` `X2` + `X3`):
+    // a protected block `p` must wire `EdgeKind::Exceptional` to every covering
+    // handler iff `p` may throw OR `p` retains an `Exceptional` edge to at least
+    // one in-function covering handler (`X3` all-or-none consistency).
+    let mut requires_exc_edge = vec![false; func.blocks.len()];
+    for (bi, &p) in func.blocks.iter().enumerate() {
+        if exc_map.block_index(p) != Some(bi) {
+            continue;
+        }
+        if exc_map.block_index_may_throw(bi) {
+            requires_exc_edge[bi] = true;
+        } else {
+            let edge = Edge {
+                from: p,
+                kind: EdgeKind::Exceptional,
+            };
+            requires_exc_edge[bi] = exc_map.handlers_of_index(bi).iter().any(|h2| {
+                block_pred_sets
+                    .get(h2)
+                    .is_some_and(|pset| pset.contains(&edge))
+            });
+        }
+    }
+
     // ── Try-region structure (checked first; edge checks rely on it) ──
     for region in &func.try_regions {
         let mut seen = HashSet::new();
@@ -701,9 +731,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             } else if func_blocks.contains(&catch.handler) {
                 defined.insert(catch.exception);
             }
-            // Exceptional edges are first-class (T5): the handler lists
-            // every protected block as an Exceptional predecessor (using hoisted
-            // `block_pred_sets` rather than rebuilding `h_preds` per catch).
+            // Exceptional edges are first-class (`T5`, `#100` `X2` + `X3`):
+            // every throwing protected block (and any non-throwing protected
+            // block retaining an `Exceptional` edge to another covering handler)
+            // must be listed as an `Exceptional` predecessor.
             if let Some(handler) = module.block(catch.handler) {
                 let h_preds = block_pred_sets
                     .entry(catch.handler)
@@ -713,7 +744,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                         from: p,
                         kind: EdgeKind::Exceptional,
                     };
-                    if func_blocks.contains(&p) && !h_preds.contains(&edge) {
+                    if let Some(pi) = exc_map.block_index(p)
+                        && requires_exc_edge[pi]
+                        && !h_preds.contains(&edge)
+                    {
                         report.errors.push(err(
                             Some(catch.handler),
                             None,
@@ -727,10 +761,6 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             }
         }
     }
-
-    let Some(exc_map) = ExceptionHandlerMap::build(module, func_id) else {
-        return report;
-    };
 
     // ── Instruction ownership scan ───────────────────────────────────
     let mut seen_insts: HashSet<InstId> = HashSet::new();
@@ -1302,6 +1332,11 @@ fn verify_dominance(
                         ValueDef::Param(_) | ValueDef::Const(_) => {}
                         ValueDef::ExceptionParam(h) => {
                             if !defined.contains(val) {
+                                continue;
+                            }
+                            // VM exception dispatch delivers `ExceptionParam(h)` directly along
+                            // incoming `EdgeKind::Exceptional` edges into `h` itself (`#100`).
+                            if h == bb && edge.kind == EdgeKind::Exceptional {
                                 continue;
                             }
                             let Some(&hi) = index.get(&h) else {

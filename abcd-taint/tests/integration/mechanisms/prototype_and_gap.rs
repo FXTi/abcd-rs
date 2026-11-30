@@ -182,8 +182,18 @@ fn prototype_negative_control_user_object_pop() {
     let f = add_func_named(&mut m, "func_main_0");
     let entry = entry_of(&m, f);
     add_param(&mut m, f, 0);
-    let _p = add_param(&mut m, f, 1);
+    let p = add_param(&mut m, f, 1);
     let o = alloc_object(&mut m, entry);
+    let idx = load_number(&mut m, entry, 0.0);
+    emit_void(
+        &mut m,
+        entry,
+        Op::StorePropIdx {
+            object: o,
+            index: idx,
+            value: p,
+        },
+    );
     let r = method_call(&mut m, entry, o, "pop", vec![]);
     print_call(&mut m, entry, vec![r]);
     emit_void(&mut m, entry, Op::Return { value: None });
@@ -265,8 +275,18 @@ fn prototype_negative_caching() {
     let f = add_func_named(&mut m, "func_main_0");
     let entry = entry_of(&m, f);
     add_param(&mut m, f, 0);
-    let _p = add_param(&mut m, f, 1);
+    let p = add_param(&mut m, f, 1);
     let o1 = alloc_object(&mut m, entry);
+    let idx = load_number(&mut m, entry, 0.0);
+    emit_void(
+        &mut m,
+        entry,
+        Op::StorePropIdx {
+            object: o1,
+            index: idx,
+            value: p,
+        },
+    );
     let o2 = alloc_object(&mut m, entry);
     let r1 = method_call(&mut m, entry, o1, "pop", vec![]);
     let r2 = method_call(&mut m, entry, o2, "pop", vec![]);

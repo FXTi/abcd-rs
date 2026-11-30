@@ -967,6 +967,726 @@ fn exhaustive_bytecode_cannot_throw_ir_matches_op_effects_may_throw() {
 }
 
 #[test]
+fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
+    use Bytecode::*;
+    use abcd_file::{
+        AccessFlags, Class, EntityRef, Field, FieldValue, File, FileType,
+        FunctionKind as FileFunctionKind, LiteralArray, LiteralArrayIdx, LiteralValue, Method,
+        MethodIdx, ModuleData, ModuleRecord, SourceLang as FileSourceLang, StringPool,
+    };
+    use abcd_isa::{EntityId, EntityKind, Version};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        DynamicEcma,
+        DynamicWithEsModule,
+        StaticInstance,
+        StaticNoThis,
+    }
+
+    let eid = EntityId(0);
+    let r0 = Reg(0);
+    let r1 = Reg(1);
+    let i0 = Imm(0);
+    let i1 = Imm(1);
+    let lbl = Label(2);
+
+    // Explicit table of all bytecode shapes classified as `cannot_throw_ir(&bc) == true`,
+    // including `Nop`, control-flow transfers (`Jmp`, `Jeqz`, `Jnez`, `Return`,
+    // `Returnundefined`), boolean vs non-boolean branch accumulator inputs, `Ldthis`
+    // across dynamic/static/no-this modes, and mapped vs unmapped legacy module stores.
+    let table: Vec<(&str, Vec<Bytecode>, usize, Mode)> = vec![
+        ("nop", vec![Nop, Returnundefined], 0, Mode::DynamicEcma),
+        (
+            "debugger",
+            vec![Debugger, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "mov",
+            vec![Mov(r0, r1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        ("lda", vec![Lda(r0), Returnundefined], 0, Mode::DynamicEcma),
+        ("sta", vec![Sta(r0), Returnundefined], 0, Mode::DynamicEcma),
+        (
+            "setgeneratorstate",
+            vec![Setgeneratorstate(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "notifyconcurrentresult",
+            vec![CallruntimeNotifyconcurrentresult, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldundefined",
+            vec![Ldundefined, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldnull",
+            vec![Ldnull, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldtrue",
+            vec![Ldtrue, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldfalse",
+            vec![Ldfalse, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldhole",
+            vec![Ldhole, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        ("ldnan", vec![Ldnan, Returnundefined], 0, Mode::DynamicEcma),
+        (
+            "ldinfinity",
+            vec![Ldinfinity, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldsymbol",
+            vec![Ldsymbol, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldai",
+            vec![Ldai(Imm(42)), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "fldai",
+            vec![Fldai(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldastr",
+            vec![LdaStr(eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldbigint",
+            vec![Ldbigint(eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldthis_dyn",
+            vec![Ldthis, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldthis_static_instance",
+            vec![Ldthis, Returnundefined],
+            0,
+            Mode::StaticInstance,
+        ),
+        (
+            "ldthis_static_no_this",
+            vec![Ldthis, Returnundefined],
+            0,
+            Mode::StaticNoThis,
+        ),
+        (
+            "ldfunction",
+            vec![Ldfunction, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldnewtarget",
+            vec![Ldnewtarget, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldglobal",
+            vec![Ldglobal, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_ldlexenv",
+            vec![DeprecatedLdlexenv, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "istrue",
+            vec![Istrue, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "isfalse",
+            vec![Isfalse, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_istrue",
+            vec![CallruntimeIstrue(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_isfalse",
+            vec![CallruntimeIsfalse(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "typeof",
+            vec![Typeof(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "stricteq",
+            vec![Stricteq(i0, r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "strictnoteq",
+            vec![Strictnoteq(i0, r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createemptyobject",
+            vec![Createemptyobject, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createobjectwithbuffer",
+            vec![Createobjectwithbuffer(i0, eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createemptyarray",
+            vec![Createemptyarray(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createarraywithbuffer",
+            vec![Createarraywithbuffer(i0, eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_createarraywithbuffer",
+            vec![DeprecatedCreatearraywithbuffer(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_createobjectwithbuffer",
+            vec![DeprecatedCreateobjectwithbuffer(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_createobjecthavingmethod",
+            vec![DeprecatedCreateobjecthavingmethod(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "copyrestargs",
+            vec![Copyrestargs(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_copyrestargs",
+            vec![WideCopyrestargs(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "getunmappedargs",
+            vec![Getunmappedargs, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "definefunc",
+            vec![Definefunc(i0, eid, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createiterresultobj",
+            vec![Createiterresultobj(r0, r1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "creategeneratorobj",
+            vec![Creategeneratorobj(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "createasyncgeneratorobj",
+            vec![Createasyncgeneratorobj(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "getresumemode",
+            vec![Getresumemode, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_getresumemode",
+            vec![DeprecatedGetresumemode(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "asyncfunctionenter",
+            vec![Asyncfunctionenter, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "asyncfunctionresolve",
+            vec![Asyncfunctionresolve(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "asyncfunctionreject",
+            vec![Asyncfunctionreject(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "asyncgeneratorreject",
+            vec![Asyncgeneratorreject(r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_asyncfunctionresolve",
+            vec![
+                DeprecatedAsyncfunctionresolve(r0, r1, Reg(2)),
+                Returnundefined,
+            ],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_asyncfunctionreject",
+            vec![
+                DeprecatedAsyncfunctionreject(r0, r1, Reg(2)),
+                Returnundefined,
+            ],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_asyncgeneratorreject",
+            vec![DeprecatedAsyncgeneratorreject(r0, r1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "newlexenv",
+            vec![Newlexenv(i1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_newlexenv",
+            vec![WideNewlexenv(i1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "newlexenvwithname",
+            vec![Newlexenvwithname(i1, eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_newlexenvwithname",
+            vec![WideNewlexenvwithname(i1, eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_newsendableenv",
+            vec![CallruntimeNewsendableenv(i1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_widenewsendableenv",
+            vec![CallruntimeWidenewsendableenv(i1), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "poplexenv",
+            vec![Poplexenv, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_poplexenv",
+            vec![DeprecatedPoplexenv, Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldlexvar",
+            vec![Ldlexvar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_ldlexvar",
+            vec![WideLdlexvar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "stlexvar",
+            vec![Stlexvar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_stlexvar",
+            vec![WideStlexvar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_ldsendablevar",
+            vec![CallruntimeLdsendablevar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_wideldsendablevar",
+            vec![CallruntimeWideldsendablevar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_stsendablevar",
+            vec![CallruntimeStsendablevar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_widestsendablevar",
+            vec![CallruntimeWidestsendablevar(i0, i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_ldpatchvar",
+            vec![WideLdpatchvar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_stpatchvar",
+            vec![WideStpatchvar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_stlexvar",
+            vec![DeprecatedStlexvar(i0, i0, r0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_createprivateproperty",
+            vec![CallruntimeCreateprivateproperty(i1, eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "ldlocalmodulevar",
+            vec![Ldlocalmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_ldlocalmodulevar",
+            vec![WideLdlocalmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_ldsendablelocalmodulevar",
+            vec![CallruntimeLdsendablelocalmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_wideldsendablelocalmodulevar",
+            vec![CallruntimeWideldsendablelocalmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "callruntime_ldsendableclass",
+            vec![CallruntimeLdsendableclass(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "stmodulevar",
+            vec![Stmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "wide_stmodulevar",
+            vec![WideStmodulevar(i0), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_stmodulevar_unmapped",
+            vec![DeprecatedStmodulevar(eid), Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+        (
+            "deprecated_stmodulevar_mapped",
+            vec![DeprecatedStmodulevar(eid), Returnundefined],
+            0,
+            Mode::DynamicWithEsModule,
+        ),
+        (
+            "jmp",
+            vec![Ldundefined, Jmp(lbl), Return],
+            1,
+            Mode::DynamicEcma,
+        ),
+        (
+            "jeqz_non_bool_acc",
+            vec![Lda(r0), Jeqz(Label(3)), Returnundefined, Return],
+            1,
+            Mode::DynamicEcma,
+        ),
+        (
+            "jeqz_bool_acc",
+            vec![Ldtrue, Jeqz(Label(3)), Returnundefined, Return],
+            1,
+            Mode::DynamicEcma,
+        ),
+        (
+            "jnez_non_bool_acc",
+            vec![Lda(r0), Jnez(Label(3)), Returnundefined, Return],
+            1,
+            Mode::DynamicEcma,
+        ),
+        (
+            "jnez_bool_acc",
+            vec![Ldfalse, Jnez(Label(3)), Returnundefined, Return],
+            1,
+            Mode::DynamicEcma,
+        ),
+        ("return", vec![Lda(r0), Return], 1, Mode::DynamicEcma),
+        (
+            "returnundefined",
+            vec![Returnundefined],
+            0,
+            Mode::DynamicEcma,
+        ),
+    ];
+
+    let mut covered_variants = vec![false; 268];
+    for &(label, ref code, target_pc, mode) in &table {
+        let target_bc = &code[target_pc];
+        assert!(
+            cannot_throw_ir(target_bc),
+            "table entry `{label}` ({target_bc:?}) must satisfy cannot_throw_ir"
+        );
+        covered_variants[bytecode_variant_index(target_bc)] = true;
+
+        let mut strings = StringPool::default();
+        let desc = strings.get_or_intern("LTableSync;");
+        let helper_name = strings.get_or_intern("helper");
+        let test_name = strings.get_or_intern("test_fn");
+        let str_ent = strings.get_or_intern("123");
+        let mod_field = strings.get_or_intern(abcd_file::MODULE_RECORD_IDX_FIELD);
+
+        let (file_type, source_lang, access_flags) = match mode {
+            Mode::DynamicEcma | Mode::DynamicWithEsModule => (
+                FileType::Dynamic,
+                FileSourceLang::EcmaScript,
+                AccessFlags::PUBLIC | AccessFlags::STATIC,
+            ),
+            Mode::StaticInstance => (FileType::Static, FileSourceLang::ArkTs, AccessFlags::PUBLIC),
+            Mode::StaticNoThis => (
+                FileType::Static,
+                FileSourceLang::ArkTs,
+                AccessFlags::PUBLIC | AccessFlags::STATIC,
+            ),
+        };
+
+        let helper = Method {
+            name: helper_name,
+            offset: 0x100,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: FileFunctionKind::Function,
+            source_lang,
+            is_external: false,
+            return_type: None,
+            arg_types: Vec::new(),
+            body: Some(MethodBody {
+                entities: MethodEntities::new(),
+                num_vregs: 0,
+                num_args: 3,
+                code: MethodCode::Decoded(vec![Returnundefined]),
+                try_blocks: Vec::new(),
+                ic_size: None,
+            }),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        };
+        let entities = MethodEntities::from_iter([
+            ((EntityKind::StringId, 0), EntityRef::string(str_ent)),
+            ((EntityKind::MethodId, 0), EntityRef::Method(MethodIdx(0))),
+            (
+                (EntityKind::LiteralarrayId, 0),
+                EntityRef::LiteralArray(LiteralArrayIdx(0)),
+            ),
+        ]);
+        let test_m = Method {
+            name: test_name,
+            offset: 0x200,
+            access_flags,
+            function_kind: FileFunctionKind::Function,
+            source_lang,
+            is_external: false,
+            return_type: None,
+            arg_types: Vec::new(),
+            body: Some(MethodBody {
+                entities,
+                num_vregs: 8,
+                num_args: 3,
+                code: MethodCode::Decoded(code.clone()),
+                try_blocks: Vec::new(),
+                ic_size: None,
+            }),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        };
+        let fields = if matches!(mode, Mode::DynamicWithEsModule) {
+            vec![Field {
+                name: mod_field,
+                offset: 0,
+                field_type: abcd_file::Type::U32,
+                access_flags: AccessFlags::STATIC,
+                is_external: false,
+                initial_value: Some(FieldValue::ModuleData(ModuleData {
+                    source_offset: 0,
+                    requests: Vec::new(),
+                    records: vec![ModuleRecord::LocalExport {
+                        local_name: str_ent,
+                        export_name: str_ent,
+                    }],
+                })),
+                annotations: Default::default(),
+            }]
+        } else {
+            Vec::new()
+        };
+        let cls = Class {
+            descriptor: desc,
+            name: desc,
+            access_flags: AccessFlags::PUBLIC,
+            source_lang,
+            source_file: None,
+            is_external: false,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: vec![helper, test_m],
+            fields,
+            annotations: Default::default(),
+        };
+        let file = File {
+            version: Version::new(12, 0, 6, 0),
+            checksum: 0,
+            size: 0,
+            file_type,
+            strings,
+            classes: [(desc, cls)].into_iter().collect(),
+            literal_arrays: vec![LiteralArray::new(vec![
+                LiteralValue::String(str_ent),
+                LiteralValue::Integer(7),
+            ])],
+            literal_array_header_offsets: Vec::new(),
+        };
+
+        let ir = crate::lift_file(&file)
+            .unwrap_or_else(|e| panic!("table entry `{label}` failed to lift: {e}"));
+        let report = abcd_ir::verify_module(&ir);
+        assert!(
+            report.is_ok(),
+            "table entry `{label}` verifier errors: {:?}",
+            report.errors
+        );
+        let f = &ir.functions[1];
+        for &bb in &f.blocks {
+            for &iid in &ir.blocks[bb.index()].insts {
+                let op = &ir.insts[iid.index()].op;
+                assert!(
+                    !op.effects().may_throw,
+                    "table entry `{label}` ({target_bc:?}) emitted may_throw op {op:?}"
+                );
+            }
+        }
+    }
+
+    // Cross-check that `table` covers 100% of `cannot_throw_ir(&bc) == true` variants.
+    assert_eq!(
+        covered_variants.iter().filter(|&&b| b).count(),
+        87,
+        "every `cannot_throw_ir` variant (82 pure/env/alloc + 5 control-flow) must appear in `table`"
+    );
+}
+
+#[test]
 fn try_block_partition_point_matches_linear_overlap_across_straddling_and_nested_ranges() {
     use abcd_file::{
         AccessFlags, Class, File, FileType, FunctionKind as FileFunctionKind, Method,

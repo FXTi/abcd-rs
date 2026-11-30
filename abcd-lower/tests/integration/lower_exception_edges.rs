@@ -14,12 +14,12 @@
 use crate::common;
 use std::collections::HashMap;
 
-use abcd_file::{AccessFlags, Builder, CatchBlockDef, File, Type};
+use abcd_file::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
 use abcd_ir::{
-    BinOp, BlockId, Catch, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, TryRegion, ValueDef,
-    ValueId, verify_module,
+    BinOp, BlockId, Catch, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, TryRegion,
+    ValueDef, ValueId, verify_module,
 };
-use abcd_isa::{Bytecode, Imm, Label, Reg, encode as encode_bytecodes};
+use abcd_isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
 use abcd_lift::lift_file;
 use abcd_lower::regalloc::{self, RegAlloc, RegSlot};
 use abcd_lower::{fusion, isel, layout, lower_function};
@@ -29,12 +29,16 @@ use common::{Halt, Machine, V2Builder};
 /// Fake exception object delivered in acc by the simulated dispatch.
 const EXC_SENTINEL: i64 = 555;
 
+/// Placeholder string entity ID patched via `Builder::relocate_code_id`.
+const GLOBAL_PLACEHOLDER: EntityId = EntityId(u16::MAX as u32);
+
 // ─── Bytecode-fixture helpers ────────────────────────────────────────────────
 
 /// Build a 12.x file whose global class carries one static method `f` from
 /// the given bytecode sequence, with one catch-all try region covering
 /// instructions `[try_start, try_end)` and a handler at `[handler,
-/// handler_end)` (all instruction indices).
+/// handler_end)` (all instruction indices). Any `Bytecode::Stglobalvar(_, GLOBAL_PLACEHOLDER)`
+/// instruction is automatically relocated to the global string `"g"`.
 fn build_try_file(
     seq: &[Bytecode],
     num_vregs: u32,
@@ -64,6 +68,19 @@ fn build_try_file(
         }],
     );
     builder.method_set_code(method, code);
+    if seq
+        .iter()
+        .any(|bc| matches!(bc, Bytecode::Stglobalvar(_, id) if *id == GLOBAL_PLACEHOLDER))
+    {
+        let g_name = builder.add_string("g");
+        for (idx, bc) in seq.iter().enumerate() {
+            if matches!(bc, Bytecode::Stglobalvar(_, id) if *id == GLOBAL_PLACEHOLDER) {
+                builder
+                    .relocate_code_id(method, offsets[idx], 0, CodeEntity::String(g_name))
+                    .unwrap();
+            }
+        }
+    }
     builder.deduplicate();
     abcd_file::decode(&builder.finalize().unwrap()).unwrap()
 }
@@ -257,40 +274,44 @@ fn lifted_multi_pred_handler_seeds_acc_without_phi() {
 /// Lifted from:
 ///
 /// ```text
-/// 0: ldai 1           ; entry
-/// 1: jnez 6
-/// 2: ldai 43          ; b: x = 43
-/// 3: sta v0
-/// 4: ldai 88          ; b: acc = 88 at block end (stale-acc trap)
-/// 5: jmp 10
-/// 6: ldai 41          ; a: x = 41
-/// 7: sta v0
-/// 8: ldai 77          ; a: acc = 77 at block end (stale-acc trap)
-/// 9: jmp 10
-/// 10: ldai 999        ; join (NOT in try)
-/// 11: jmp 16
-/// 12: sta v1          ; handler: v1 = caught exception
-/// 13: lda v0          ;          acc = x as of the throw point
-/// 14: add2 0, v1      ;          acc = x + exception
-/// 15: return
-/// 16: ldai 7          ; normal end
+///  0: ldai 1               ; entry
+///  1: jnez 7
+///  2: ldai 43              ; b: x = 43
+///  3: sta v0
+///  4: ldai 88              ; b: acc = 88 at block end (stale-acc trap)
+///  5: stglobalvar 0, g     ; b: throwing op so `b` materializes Exceptional -> handler
+///  6: jmp 12
+///  7: ldai 41              ; a: x = 41
+///  8: sta v0
+///  9: ldai 77              ; a: acc = 77 at block end (stale-acc trap)
+/// 10: stglobalvar 0, g     ; a: throwing op so `a` materializes Exceptional -> handler
+/// 11: jmp 12
+/// 12: ldai 999             ; join (NOT in try)
+/// 13: jmp 18
+/// 14: sta v1               ; handler: v1 = caught exception
+/// 15: lda v0               ;          acc = x as of the throw point
+/// 16: add2 0, v1           ;          acc = x + exception
 /// 17: return
+/// 18: ldai 7               ; normal end
+/// 19: return
 /// ```
 #[test]
 fn dispatch_handler_sees_prethrow_variable_and_exception() {
     let seq = [
         Bytecode::Ldai(Imm(1)),
-        Bytecode::Jnez(Label(6)),
+        Bytecode::Jnez(Label(7)),
         Bytecode::Ldai(Imm(43)),
         Bytecode::Sta(Reg(0)),
         Bytecode::Ldai(Imm(88)),
-        Bytecode::Jmp(Label(10)),
+        Bytecode::Stglobalvar(Imm(0), GLOBAL_PLACEHOLDER),
+        Bytecode::Jmp(Label(12)),
         Bytecode::Ldai(Imm(41)),
         Bytecode::Sta(Reg(0)),
         Bytecode::Ldai(Imm(77)),
-        Bytecode::Jmp(Label(10)),
+        Bytecode::Stglobalvar(Imm(0), GLOBAL_PLACEHOLDER),
+        Bytecode::Jmp(Label(12)),
         Bytecode::Ldai(Imm(999)),
-        Bytecode::Jmp(Label(16)),
+        Bytecode::Jmp(Label(18)),
         Bytecode::Sta(Reg(1)),
         Bytecode::Lda(Reg(0)),
         Bytecode::Add2(Imm(0), Reg(1)),
@@ -298,7 +319,7 @@ fn dispatch_handler_sees_prethrow_variable_and_exception() {
         Bytecode::Ldai(Imm(7)),
         Bytecode::Return,
     ];
-    let file = build_try_file(&seq, 2, 2, 10, 12, 16);
+    let file = build_try_file(&seq, 2, 2, 12, 14, 18);
     let module = lift_file(&file).expect("try file must lift");
     assert!(
         verify_module(&module).is_ok(),
@@ -338,6 +359,195 @@ fn dispatch_handler_sees_prethrow_variable_and_exception() {
         "handler must compute x_prethrow + exception = 41 + {EXC_SENTINEL} \
          (bytecodes: {:?})",
         result.bytecodes
+    );
+}
+
+// ─── (c2) #100 e2e: mixed Normal + Exceptional handler Op::Phi over ExceptionParam ─
+
+/// Lifted mixed `Normal + Exceptional` handler whose leading accumulator `Op::Phi`
+/// merges `ValueDef::ExceptionParam(handler)` along `EdgeKind::Exceptional` and
+/// `42` along `EdgeKind::Normal`:
+///
+/// ```text
+///  0: ldai 1               ; entry -> takes normal branch to [5]
+///  1: jnez 5
+///  2: ldai 99              ; try body [2..5): stale acc = 99
+///  3: stglobalvar 0, g     ; throwing op -> Exceptional edge to handler [7]
+///  4: jmp 10
+///  5: ldai 42              ; normal branch -> Normal edge to handler [7] with acc = 42
+///  6: jmp 7
+///  7: sta v0               ; handler [7..10): Phi({Exceptional: ExceptionParam, Normal: 42})
+///  8: lda v0
+///  9: return
+/// 10: ldai 7               ; normal post-try exit
+/// 11: return
+/// ```
+#[test]
+fn lifted_mixed_normal_and_exceptional_handler_phi_preserves_both_paths() {
+    let seq = [
+        Bytecode::Ldai(Imm(1)),
+        Bytecode::Jnez(Label(5)),
+        Bytecode::Ldai(Imm(99)),
+        Bytecode::Stglobalvar(Imm(0), GLOBAL_PLACEHOLDER),
+        Bytecode::Jmp(Label(10)),
+        Bytecode::Ldai(Imm(42)),
+        Bytecode::Jmp(Label(7)),
+        Bytecode::Sta(Reg(0)),
+        Bytecode::Lda(Reg(0)),
+        Bytecode::Return,
+        Bytecode::Ldai(Imm(7)),
+        Bytecode::Return,
+    ];
+    let file = build_try_file(&seq, 1, 2, 5, 7, 10);
+    let module = lift_file(&file).expect("mixed try file must lift");
+    assert!(
+        verify_module(&module).is_ok(),
+        "lifted module must verify: {:?}",
+        verify_module(&module).errors
+    );
+    let func = func_by_name(&module, "f");
+    let handler = the_handler(&module, func);
+
+    // Confirm `abcd-lift` materialized an `Op::Phi` in `handler` carrying
+    // `ExceptionParam(handler)` on `Exceptional` and `42` on `Normal`.
+    let first_iid = module.blocks[handler.index()].insts[0];
+    let Op::Phi { entries } = &module.insts[first_iid.index()].op else {
+        panic!("expected accumulator Op::Phi at mixed handler head");
+    };
+    assert!(
+        entries.iter().any(|&(e, v)| {
+            e.kind == EdgeKind::Exceptional
+                && module.values[v.index()].def == ValueDef::ExceptionParam(handler)
+        }),
+        "expected Exceptional arm carrying ExceptionParam(handler): {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|&(e, v)| {
+            e.kind == EdgeKind::Normal
+                && matches!(
+                    module.values[v.index()].def,
+                    ValueDef::Inst(di)
+                        if matches!(module.insts[di.index()].op, Op::LoadConst(cid) if module.consts.get(cid) == Some(&Const::number(42.0)))
+                )
+        }),
+        "expected Normal arm carrying 42: {entries:?}"
+    );
+
+    // Regalloc must NOT emit a pre-throw `handler_phi_stores` copy of `ExceptionParam(handler)`.
+    let suppression = fusion::analyze(&module, &module.functions[func.index()].blocks);
+    let alloc = regalloc::allocate(&module, func, &suppression).expect("allocation must succeed");
+    assert!(
+        alloc.handler_phi_stores.is_empty(),
+        "ExceptionParam(handler) arm must be homed in handler prologue, not pre-throw: {:?}",
+        alloc.handler_phi_stores
+    );
+
+    let result = lower_function(&module, func).expect("mixed handler-phi function must lower");
+
+    // (a) Normal path entering at PC 0 takes `ldai 42; jmp handler` (skipping the
+    //     exception-entry `sta` prologue) and returns 42.
+    let mut norm_machine = Machine::new();
+    let norm_halt = norm_machine.run(&result.bytecodes);
+    assert_eq!(
+        norm_halt,
+        Halt::Return(42),
+        "normal path into mixed handler must return 42 (bytecodes: {:?})",
+        result.bytecodes
+    );
+
+    // (b) Simulated exception dispatch entering `handler_pc` with `acc = EXC_SENTINEL`
+    //     (even with stale vregs pre-populated) stores `acc` into `phi_home` and returns `EXC_SENTINEL`.
+    let handler_pc = result.try_blocks[0].catches[0].handler as usize;
+    let mut exc_machine = Machine::new()
+        .with_reg(0, 999)
+        .with_reg(1, 999)
+        .with_acc(EXC_SENTINEL);
+    let exc_halt = exc_machine.run_at(&result.bytecodes, handler_pc);
+    assert_eq!(
+        exc_halt,
+        Halt::Return(EXC_SENTINEL),
+        "exception dispatch into mixed handler must return EXC_SENTINEL (bytecodes: {:?})",
+        result.bytecodes
+    );
+}
+
+/// Simultaneous pre-throw vreg `Op::Phi` + `ExceptionParam(handler)` `Op::Phi`
+/// in a mixed `Normal + Exceptional` handler:
+/// - `Normal` entry (`v0 = 20, acc = 42 -> jmp handler`) skips the exception
+///   prologue and returns `20 + 42 = 62`.
+/// - `Exceptional` entry (`v0 = 10` written pre-throw via `handler_phi_stores`,
+///   `acc = EXC_SENTINEL` homed in handler prologue) returns `10 + EXC_SENTINEL`.
+#[test]
+fn lifted_mixed_handler_combines_prethrow_vreg_phi_and_exception_param_phi() {
+    //  0: ldai 0               ; entry -> falls through into protected try [2..7)
+    //  1: jnez 7
+    //  2: ldai 10              ; try [2..7): v0 = 10 (pre-throw vreg)
+    //  3: sta v0
+    //  4: ldai 99              ; stale acc = 99
+    //  5: stglobalvar 0, g     ; throwing op -> Exceptional edge to handler [11]
+    //  6: jmp 15
+    //  7: ldai 20              ; normal_to_handler [7..11): v0 = 20, acc = 42
+    //  8: sta v0
+    //  9: ldai 42
+    // 10: jmp 11
+    // 11: sta v1               ; handler [11..15): v1 = Phi(ExceptionParam, 42)
+    // 12: lda v0               ;                   v0 = Phi(10, 20)
+    // 13: add2 0, v1
+    // 14: return
+    // 15: ldai 7               ; normal post-try exit
+    // 16: return
+    let seq_try = [
+        Bytecode::Ldai(Imm(0)),
+        Bytecode::Jnez(Label(7)),
+        Bytecode::Ldai(Imm(10)),
+        Bytecode::Sta(Reg(0)),
+        Bytecode::Ldai(Imm(99)),
+        Bytecode::Stglobalvar(Imm(0), GLOBAL_PLACEHOLDER),
+        Bytecode::Jmp(Label(15)),
+        Bytecode::Ldai(Imm(20)),
+        Bytecode::Sta(Reg(0)),
+        Bytecode::Ldai(Imm(42)),
+        Bytecode::Jmp(Label(11)),
+        Bytecode::Sta(Reg(1)),
+        Bytecode::Lda(Reg(0)),
+        Bytecode::Add2(Imm(0), Reg(1)),
+        Bytecode::Return,
+        Bytecode::Ldai(Imm(7)),
+        Bytecode::Return,
+    ];
+    let file_try = build_try_file(&seq_try, 2, 2, 7, 11, 15);
+    let mod_try = lift_file(&file_try).expect("lift combined mixed handler (try path)");
+    assert!(verify_module(&mod_try).is_ok());
+    let res_try = lower_function(&mod_try, func_by_name(&mod_try, "f")).expect("lower");
+
+    let tb = &res_try.try_blocks[0];
+    let try_end = (tb.start + tb.len) as usize;
+    let handler_pc = tb.catches[0].handler as usize;
+    let mut exc_machine = Machine::new();
+    assert_eq!(
+        exc_machine.run_until(&res_try.bytecodes, 0, try_end),
+        Halt::Stopped
+    );
+    exc_machine.acc = EXC_SENTINEL;
+    assert_eq!(
+        exc_machine.run_at(&res_try.bytecodes, handler_pc),
+        Halt::Return(10 + EXC_SENTINEL),
+        "exceptional path must combine pre-throw v0=10 + EXC_SENTINEL: {:?}",
+        res_try.bytecodes
+    );
+
+    // Flip entry condition (`ldai 1`) to drive the normal `v0 = 20, acc = 42 -> jmp handler` path.
+    let mut seq_norm = seq_try;
+    seq_norm[0] = Bytecode::Ldai(Imm(1));
+    let file_norm = build_try_file(&seq_norm, 2, 2, 7, 11, 15);
+    let mod_norm = lift_file(&file_norm).expect("lift combined mixed handler (norm path)");
+    assert!(verify_module(&mod_norm).is_ok());
+    let res_norm = lower_function(&mod_norm, func_by_name(&mod_norm, "f")).expect("lower");
+    assert_eq!(
+        Machine::new().run(&res_norm.bytecodes),
+        Halt::Return(62),
+        "normal path into combined mixed handler must return 20 + 42 = 62: {:?}",
+        res_norm.bytecodes
     );
 }
 

@@ -255,6 +255,71 @@ pub fn allocate_with_options(
         }
     }
 
+    // Precompute normal and exceptional successor indices per RPO block so
+    // `is_exc_phi_entry` is available to both `used`-set collection and liveness.
+    let exc_map = ExceptionHandlerMap::build(module, func_id);
+    let mut normal_succ_indices: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    let mut exc_succ_indices: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    let mut has_normal_pred = vec![false; num_blocks];
+
+    for (b_idx, &bb) in rpo.iter().enumerate() {
+        if let Some(block) = module.block(bb) {
+            if block.preds.iter().any(|e| e.kind == EdgeKind::Normal) {
+                has_normal_pred[b_idx] = true;
+            }
+            if let Some(term_op) = block
+                .insts
+                .last()
+                .and_then(|&iid| module.inst(iid))
+                .map(|i| &i.op)
+            {
+                let (ns, nlen) = normal_succs_inline(term_op);
+                let out = &mut normal_succ_indices[b_idx];
+                for &succ_bb in &ns[..nlen] {
+                    if let Some(&si) = bb_to_idx.get(&succ_bb) {
+                        has_normal_pred[si] = true;
+                        if !out.contains(&si) {
+                            out.push(si);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref em) = exc_map {
+            let out = &mut exc_succ_indices[b_idx];
+            for &h_bb in em.handlers_of(bb) {
+                if let Some(&hi) = bb_to_idx.get(&h_bb)
+                    && !out.contains(&hi)
+                {
+                    out.push(hi);
+                }
+            }
+        }
+    }
+
+    // Classify whether an incoming `(edge, src)` to `b_idx` dispatches along
+    // an `Exceptional` edge vs a `Normal` edge (`phi_copies`).
+    let is_exc_phi_entry = |pred_bb: BlockId, b_idx: usize, kind: EdgeKind| -> bool {
+        if kind == EdgeKind::Exceptional {
+            return true;
+        }
+        if !is_handler_idx[b_idx] {
+            return false;
+        }
+        if let Some(&pred_idx) = bb_to_idx.get(&pred_bb) {
+            !normal_succ_indices[pred_idx].contains(&b_idx)
+                && exc_succ_indices[pred_idx].contains(&b_idx)
+        } else {
+            false
+        }
+    };
+    let is_own_exc_param = |b_idx: usize, bb: BlockId, v: ValueId| -> bool {
+        handler_exc_by_block[b_idx].contains(&v)
+            || module
+                .value(v)
+                .is_some_and(|val| val.def == ValueDef::ExceptionParam(bb))
+    };
+
     // Collect all allocatable SSA values in deterministic RPO order.
     let const_values = frame_init_consts(module, func_id);
     let mut entry_consts = const_values.clone();
@@ -285,12 +350,29 @@ pub fn allocate_with_options(
     }
 
     // Collect values with >= 1 effective non-suppressed use.
+    // An `ExceptionParam(bb)` appearing solely on an `Exceptional` arm of `bb`'s
+    // own `Op::Phi` is materialized directly from physical `acc` into `phi_home`
+    // in `bb`'s handler prologue (`#100`), never read from `exc`'s register home.
     let mut used: HashSet<ValueId> = HashSet::new();
-    for &bb in &rpo {
+    for (b_idx, &bb) in rpo.iter().enumerate() {
         let Some(block) = module.block(bb) else {
             continue;
         };
         for &inst_id in &block.insts {
+            if !suppression.insts.contains(&inst_id)
+                && let Some(Op::Phi { entries }) = module.inst(inst_id).map(|i| &i.op)
+            {
+                for &(edge, v) in entries {
+                    if suppression.values.contains(&v)
+                        || (is_exc_phi_entry(edge.from, b_idx, edge.kind)
+                            && is_own_exc_param(b_idx, bb, v))
+                    {
+                        continue;
+                    }
+                    used.insert(v);
+                }
+                continue;
+            }
             for_each_effective_use(module, suppression, inst_id, |v| {
                 used.insert(v);
             });
@@ -365,64 +447,6 @@ pub fn allocate_with_options(
     }
     let val_words = num_vals.div_ceil(64).max(1);
 
-    // Precompute normal and exceptional successor indices per RPO block.
-    let exc_map = ExceptionHandlerMap::build(module, func_id);
-    let mut normal_succ_indices: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
-    let mut exc_succ_indices: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
-    let mut has_normal_pred = vec![false; num_blocks];
-
-    for (b_idx, &bb) in rpo.iter().enumerate() {
-        if let Some(block) = module.block(bb) {
-            if block.preds.iter().any(|e| e.kind == EdgeKind::Normal) {
-                has_normal_pred[b_idx] = true;
-            }
-            if let Some(term_op) = block
-                .insts
-                .last()
-                .and_then(|&iid| module.inst(iid))
-                .map(|i| &i.op)
-            {
-                let (ns, nlen) = normal_succs_inline(term_op);
-                let out = &mut normal_succ_indices[b_idx];
-                for &succ_bb in &ns[..nlen] {
-                    if let Some(&si) = bb_to_idx.get(&succ_bb) {
-                        has_normal_pred[si] = true;
-                        if !out.contains(&si) {
-                            out.push(si);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ref em) = exc_map {
-            let out = &mut exc_succ_indices[b_idx];
-            for &h_bb in em.handlers_of(bb) {
-                if let Some(&hi) = bb_to_idx.get(&h_bb)
-                    && !out.contains(&hi)
-                {
-                    out.push(hi);
-                }
-            }
-        }
-    }
-
-    // Classify whether an incoming `(edge, src)` to `b_idx` dispatches along
-    // an `Exceptional` edge (`handler_phi_stores`) vs a `Normal` edge (`phi_copies`).
-    let is_exc_phi_entry = |pred_bb: BlockId, b_idx: usize, kind: EdgeKind| -> bool {
-        if !is_handler_idx[b_idx] {
-            return false;
-        }
-        if kind == EdgeKind::Exceptional {
-            return true;
-        }
-        if let Some(&pred_idx) = bb_to_idx.get(&pred_bb) {
-            !normal_succ_indices[pred_idx].contains(&b_idx)
-                && exc_succ_indices[pred_idx].contains(&b_idx)
-        } else {
-            false
-        }
-    };
-
     // Track defining block index per value bit for dominance & store-placement checks.
     let mut def_b_idx: Vec<Option<usize>> = vec![None; num_vals];
     let mut def_is_non_phi_in_block: Vec<Option<usize>> = vec![None; num_vals];
@@ -466,13 +490,19 @@ pub fn allocate_with_options(
 
     // CSSA Handler-Phi Isolation (`O(total_phi_inputs)`, zero quadratic scans):
     // Pin a dedicated home register `slot(p)` for each used handler `Phi` `p`
-    // that has >= 1 valid non-self `Exceptional` predecessor in `bb_to_idx`.
+    // that has >= 1 valid non-self, non-`ExceptionParam(bb)` `Exceptional`
+    // predecessor in `bb_to_idx`. `ExceptionParam(bb)` arms on `Exceptional`
+    // edges are materialized directly in `bb`'s handler prologue (`#100`).
     let mut is_pinned_handler_phi = vec![false; num_vals];
     let mut handler_phi_stores: Vec<(BlockId, ValueId, ValueId)> = Vec::new();
     let mut block_start_store_srcs: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
 
     for (b_idx, &bb) in rpo.iter().enumerate() {
-        if !is_handler_idx[b_idx] {
+        if !is_handler_idx[b_idx]
+            && !module
+                .block(bb)
+                .is_some_and(|b| b.preds.iter().any(|e| e.kind == EdgeKind::Exceptional))
+        {
             continue;
         }
         for_each_phi(module, bb, |inst| {
@@ -486,18 +516,22 @@ pub fn allocate_with_options(
             let Op::Phi { entries } = &inst.op else {
                 return;
             };
-            let has_valid_exc = entries.iter().any(|&(edge, src)| {
+            let has_prethrow_exc = entries.iter().any(|&(edge, src)| {
                 src != res
+                    && !is_own_exc_param(b_idx, bb, src)
                     && is_exc_phi_entry(edge.from, b_idx, edge.kind)
                     && bb_to_idx.contains_key(&edge.from)
                     && val_to_bit.contains_key(&src)
             });
-            if !has_valid_exc {
+            if !has_prethrow_exc {
                 return;
             }
             is_pinned_handler_phi[res_bit] = true;
             for &(edge, src) in entries {
-                if src == res || !is_exc_phi_entry(edge.from, b_idx, edge.kind) {
+                if src == res
+                    || is_own_exc_param(b_idx, bb, src)
+                    || !is_exc_phi_entry(edge.from, b_idx, edge.kind)
+                {
                     continue;
                 }
                 let Some(&pred_idx) = bb_to_idx.get(&edge.from) else {
@@ -538,7 +572,9 @@ pub fn allocate_with_options(
             }
         }
         for &src_bit in &block_start_store_srcs[b_idx] {
-            bit_set(&mut block_use[b_idx], src_bit);
+            if def_b_idx[src_bit] != Some(b_idx) {
+                bit_set(&mut block_use[b_idx], src_bit);
+            }
         }
         if b_idx == 0 {
             for &c in &const_values {
@@ -559,6 +595,12 @@ pub fn allocate_with_options(
                     && let Some(&r_bit) = val_to_bit.get(&res)
                 {
                     bit_set(&mut block_def[b_idx], r_bit);
+                    if entries.iter().any(|&(edge, src)| {
+                        is_exc_phi_entry(edge.from, b_idx, edge.kind)
+                            && is_own_exc_param(b_idx, bb, src)
+                    }) {
+                        bit_set(&mut handler_exc_bits[b_idx], r_bit);
+                    }
                 }
                 if node.result.is_some_and(|r| used.contains(&r)) {
                     for &(edge, val) in entries {
@@ -673,9 +715,7 @@ pub fn allocate_with_options(
             match &inst.op {
                 Op::Phi { entries } => {
                     for &(edge, src) in entries {
-                        if is_pinned_handler_phi[res_bit]
-                            && is_exc_phi_entry(edge.from, b_idx, edge.kind)
-                        {
+                        if is_exc_phi_entry(edge.from, b_idx, edge.kind) {
                             continue;
                         }
                         if let Some(&src_bit) = val_to_bit.get(&src) {

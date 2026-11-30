@@ -27,23 +27,25 @@
 //!   rules in `problem.rs` (b2).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::sync::Arc;
 
+use abcd_analysis::callgraph::{ClosedDispatchIndex, ClosedDispatchOracle};
 use abcd_analysis::dataflow::alias::Rung1AliasOracle;
 use abcd_analysis::dataflow::heap::{
     self, AliasOracle, AllocSiteSet, FieldChain, FieldKey, Rung0AliasOracle,
     SingletonSiteClassifier, SiteInfo,
 };
 use abcd_analysis::dataflow::pta::{EnvAnswer, Rung2AliasOracle};
-use abcd_ir::{InstId, Module, ValueId};
+use abcd_ir::{FuncId, InstId, Module, ValueId};
 
-use crate::fact::{TaintBase, TaintFact};
+use crate::fact::{HeapKey, TaintBase, TaintFact};
+use crate::problem::DetHashMap;
 
 /// Memoized local def-chain resolution cache (`ValueId -> SiteInfo`) shared by
 /// refined oracle arms (`Rung1`, `Rung2`) so fallback floor queries run in `O(1)`
-/// amortized instead of re-walking `Phi`/`Mov` def chains (`#78`, `#84`).
+/// amortized via deterministic integer hashing without `SipHasher` overhead (`#78`, `#84`, `#99`).
 #[derive(Default)]
-pub struct ResolveMemo(RefCell<HashMap<ValueId, SiteInfo>>);
+pub struct ResolveMemo(RefCell<DetHashMap<ValueId, SiteInfo>>);
 
 impl ResolveMemo {
     #[inline]
@@ -54,6 +56,28 @@ impl ResolveMemo {
         let info = heap::resolve_alloc_sites(module, value);
         self.0.borrow_mut().insert(value, info.clone());
         info
+    }
+
+    #[inline]
+    fn resolve_contains(&self, module: &Module, value: ValueId, site: InstId) -> bool {
+        if let Some(hit) = self.0.borrow().get(&value) {
+            return hit.sites.contains(site);
+        }
+        let info = heap::resolve_alloc_sites(module, value);
+        let matched = info.sites.contains(site);
+        self.0.borrow_mut().insert(value, info);
+        matched
+    }
+
+    #[inline]
+    fn resolve_intersects(&self, module: &Module, value: ValueId, target: &AllocSiteSet) -> bool {
+        if let Some(hit) = self.0.borrow().get(&value) {
+            return hit.sites.intersects(target);
+        }
+        let info = heap::resolve_alloc_sites(module, value);
+        let matched = info.sites.intersects(target);
+        self.0.borrow_mut().insert(value, info);
+        matched
     }
 }
 
@@ -192,6 +216,190 @@ impl<'m> Oracle<'m> {
         out
     }
 
+    /// Whether `site` is contained in `self.known_sites_at(value, at)`, evaluated
+    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`).
+    #[must_use]
+    pub fn known_sites_contain(&self, value: ValueId, at: InstId, site: InstId) -> bool {
+        match self {
+            Oracle::Rung0(o) => o.resolve(value).sites.contains(site),
+            Oracle::Rung1(o, memo) => {
+                memo.resolve_contains(o.module(), value, site)
+                    || o.query(value, at).sites.contains(site)
+            }
+            Oracle::Rung2(o, memo) => {
+                memo.resolve_contains(o.module(), value, site)
+                    || o.query(value, at).sites.contains(site)
+            }
+        }
+    }
+
+    /// Whether `target` intersects `self.known_sites_at(value, at)`, evaluated
+    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`).
+    #[must_use]
+    pub fn known_sites_intersect(&self, value: ValueId, at: InstId, target: &AllocSiteSet) -> bool {
+        if target.is_empty() {
+            return false;
+        }
+        match self {
+            Oracle::Rung0(o) => o.resolve(value).sites.intersects(target),
+            Oracle::Rung1(o, memo) => {
+                memo.resolve_intersects(o.module(), value, target)
+                    || o.query(value, at).sites.intersects(target)
+            }
+            Oracle::Rung2(o, memo) => {
+                memo.resolve_intersects(o.module(), value, target)
+                    || o.query(value, at).sites.intersects(target)
+            }
+        }
+    }
+
+    #[inline]
+    fn rung2_store_value_subsumed(
+        pta: &Rung2AliasOracle<'_>,
+        _memo: &ResolveMemo,
+        u: InstId,
+        key: FieldKey,
+        value: ValueId,
+        at: InstId,
+    ) -> bool {
+        if matches!(key, FieldKey::Named(sym) if !crate::problem::is_synthetic_slot_sym(sym))
+            && let Some(pta_val) = pta.scanned_concrete_sites_at(value)
+        {
+            return pta_val.contains(u);
+        }
+        let val_ans = pta.query(value, at);
+        val_ans.precise_for_keying() && val_ans.sites.contains(u)
+    }
+
+    /// Whether `self` is an uncapped whole-module [`Self::Rung2`] oracle whose
+    /// [`Rung2AliasOracle::scanned_concrete_sites_at`] for `value` contains `u`
+    /// whenever `u ∈ check_sites` (`#98`, `#99`).
+    #[must_use]
+    pub fn rung2_scanned_contains_site(
+        &self,
+        value: ValueId,
+        check_sites: &AllocSiteSet,
+        u: InstId,
+    ) -> bool {
+        if !check_sites.contains(u) {
+            return true;
+        }
+        let Oracle::Rung2(pta, _) = self else {
+            return false;
+        };
+        pta.scanned_concrete_sites_at(value)
+            .is_some_and(|pv| pv.contains(u))
+    }
+
+    /// Whether re-rooting atomic `Heap(u).fields` onto `(object, key)` at `at` is
+    /// already subsumed by surviving `Heap(u).fields` + Rung-2 PTA's recorded
+    /// property edge when `object` resolves exclusively to `{u}` (`#98`, `#99`).
+    #[must_use]
+    pub fn rung2_store_self_subsumed(
+        &self,
+        u: InstId,
+        object: ValueId,
+        key: FieldKey,
+        value: ValueId,
+        at: InstId,
+    ) -> bool {
+        let Oracle::Rung2(pta, memo) = self else {
+            return false;
+        };
+        let obj_ans = pta.query(object, at);
+        if !obj_ans.precise_for_keying() || obj_ans.sites.len() != 1 || !obj_ans.sites.contains(u) {
+            return false;
+        }
+        Self::rung2_store_value_subsumed(pta, memo, u, key, value, at)
+    }
+
+    /// Concrete Rung-2 object sites carried by `Local(value)` at store `object.key = value`
+    /// (`at`) when `value`'s concrete provenance is tracked by whole-module Rung-2 PTA (`#98`, `#99`).
+    #[must_use]
+    pub fn rung2_local_store_sites(
+        &self,
+        value: ValueId,
+        key: FieldKey,
+        at: InstId,
+        check_closed: Option<&AllocSiteSet>,
+    ) -> Option<AllocSiteSet> {
+        let Oracle::Rung2(pta, _) = self else {
+            return None;
+        };
+        let sites = if matches!(key, FieldKey::Named(sym) if !crate::problem::is_synthetic_slot_sym(sym))
+            && let Some(pta_val) = pta.scanned_concrete_sites_at(value)
+        {
+            pta_val
+        } else {
+            let val_ans = pta.query(value, at);
+            if !val_ans.precise_for_keying() {
+                return None;
+            }
+            val_ans.sites
+        };
+        if sites.is_empty() {
+            return None;
+        }
+        if let Some(cs) = check_closed
+            && !cs.iter().all(|s| sites.contains(s))
+        {
+            return None;
+        }
+        Some(sites)
+    }
+
+    /// Whether whole-module Rung-2 PTA recorded the concrete store edge from
+    /// incoming site `u` onto target site `w` at `object.key = value` (`at`; `#98`, `#99`).
+    #[must_use]
+    pub fn rung2_store_site_subsumed(
+        &self,
+        u: InstId,
+        w: InstId,
+        object: ValueId,
+        key: FieldKey,
+        value: ValueId,
+        at: InstId,
+    ) -> bool {
+        let Oracle::Rung2(pta, memo) = self else {
+            return false;
+        };
+        let obj_ok = if let Some(pta_obj) = pta.scanned_concrete_sites_at(object) {
+            pta_obj.contains(w)
+        } else {
+            let obj_ans = pta.query(object, at);
+            obj_ans.precise_for_keying() && obj_ans.sites.contains(w)
+        };
+        obj_ok && Self::rung2_store_value_subsumed(pta, memo, u, key, value, at)
+    }
+
+    /// Whether whole-module Rung-2 PTA recorded the concrete constructor property
+    /// store `this.key = value` (`at`) from incoming site `u` onto `CallKind::New`
+    /// site `w` (`#98`, `#99`).
+    #[must_use]
+    pub fn rung2_ctor_store_subsumed(
+        &self,
+        module: &abcd_ir::Module,
+        u: InstId,
+        w: InstId,
+        key: FieldKey,
+        value: ValueId,
+        at: InstId,
+    ) -> bool {
+        let Oracle::Rung2(pta, memo) = self else {
+            return false;
+        };
+        let Some(res_w) = module.inst(w).and_then(|i| i.result) else {
+            return false;
+        };
+        let w_ok = if let Some(pta_w) = pta.scanned_concrete_sites_at(res_w) {
+            pta_w.contains(w)
+        } else {
+            let w_ans = pta.query(res_w, w);
+            w_ans.precise_for_keying() && w_ans.sites.contains(w)
+        };
+        w_ok && Self::rung2_store_value_subsumed(pta, memo, u, key, value, at)
+    }
+
     /// The rung-2 environment-identity channel: the lexical environment
     /// a `GetLexVar`/`PutLexVar` at `at` with scope-chain `level`
     /// denotes. `None` on rungs 0/1 — the legacy `(level, slot)` keying
@@ -212,19 +420,56 @@ impl<'m> Oracle<'m> {
         }
     }
 
-    /// Return the Rung-2 points-to site set of `value` at `at` only when the
-    /// Rung-2 PTA answer is complete and free of unknown aliases (`precise_for_keying`).
+    /// Whether `func` may be invoked from outside the recorded call graph (`#98`).
+    /// Returns `true` conservatively on `Rung0` / `Rung1` (and whenever Rung-2 PTA
+    /// was capped or root-sliced).
     #[must_use]
-    pub(crate) fn rung2_precise_sites_at(
-        &self,
-        value: ValueId,
-        at: InstId,
-    ) -> Option<AllocSiteSet> {
+    #[inline]
+    pub fn is_func_externally_invocable(&self, func: FuncId) -> bool {
         match self {
-            Oracle::Rung2(o, _) => {
-                let ans = o.query(value, at);
-                ans.precise_for_keying().then_some(ans.sites)
-            }
+            Oracle::Rung2(o, _) => o.is_func_externally_invocable(func),
+            Oracle::Rung0(_) | Oracle::Rung1(..) => true,
+        }
+    }
+
+    /// Concrete keyed allocation sites recorded for `value` by uncapped whole-module
+    /// [`Self::Rung2`] (`None` on `Rung0`/`Rung1` or sliced/capped PTA; `#98`, `#99`).
+    #[must_use]
+    #[inline]
+    pub fn rung2_scanned_concrete_sites(&self, value: ValueId) -> Option<AllocSiteSet> {
+        match self {
+            Oracle::Rung2(pta, _) => pta.scanned_concrete_sites_at(value),
+            Oracle::Rung0(_) | Oracle::Rung1(..) => None,
+        }
+    }
+
+    /// Keying-precise allocation sites for `value` at `at` on [`Self::Rung2`]
+    /// (`Some(ans.sites)` iff `ans.precise_for_keying()`).
+    #[must_use]
+    #[inline]
+    pub fn rung2_precise_sites(&self, value: ValueId, at: InstId) -> Option<AllocSiteSet> {
+        let Oracle::Rung2(pta, _) = self else {
+            return None;
+        };
+        let ans = pta.query(value, at);
+        ans.precise_for_keying().then_some(ans.sites)
+    }
+
+    /// Whether `self` is an uncapped whole-module [`Self::Rung2`] oracle carrying
+    /// a precomputed [`ClosedDispatchIndex`] (`#98`).
+    #[must_use]
+    #[inline]
+    pub fn has_rung2_closed_dispatch(&self) -> bool {
+        matches!(self, Oracle::Rung2(o, _) if o.closed_dispatch().is_some())
+    }
+
+    /// Return the precomputed whole-module [`ClosedDispatchIndex`] cached inside
+    /// [`Rung2AliasOracle`], when available (`#98`).
+    #[must_use]
+    #[inline]
+    pub fn closed_dispatch(&self) -> Option<Arc<ClosedDispatchIndex>> {
+        match self {
+            Oracle::Rung2(o, _) => o.closed_dispatch().cloned(),
             Oracle::Rung0(_) | Oracle::Rung1(..) => None,
         }
     }
@@ -266,13 +511,59 @@ impl<'m> Oracle<'m> {
         for &k in taint.fields.elements() {
             chain = chain.pushed(k, cap);
         }
-        vec![TaintFact {
-            base: TaintBase::Heap(ans.sites),
-            fields: chain,
-        }]
+        if ans.sites.len() == 1
+            && let Some(site) = ans.sites.iter().next()
+        {
+            let weak = !self.is_concrete_singleton_site(site);
+            return vec![TaintFact {
+                base: TaintBase::Heap(HeapKey::Site { site, weak }),
+                fields: chain,
+            }];
+        }
+        ans.sites
+            .iter()
+            .map(|site| TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site)),
+                fields: chain.clone(),
+            })
+            .collect()
     }
 }
 
 /// Implement the [`AliasOracle`] policy marker seam (`design/analysis.md`) across
 /// all precision-ladder arms (`Rung0`, `Rung1`, `Rung2`).
 impl<F> AliasOracle<F> for Oracle<'_> {}
+
+impl ClosedDispatchOracle for Oracle<'_> {
+    fn precise_sites_at(&self, value: ValueId, at: InstId) -> Option<AllocSiteSet> {
+        match self {
+            Oracle::Rung0(o) => ClosedDispatchOracle::precise_sites_at(o, value, at),
+            Oracle::Rung1(o, _) => ClosedDispatchOracle::precise_sites_at(o, value, at),
+            Oracle::Rung2(o, _) => ClosedDispatchOracle::precise_sites_at(o, value, at),
+        }
+    }
+
+    fn may_sites_at(&self, value: ValueId, at: InstId) -> Option<AllocSiteSet> {
+        match self {
+            Oracle::Rung0(o) => ClosedDispatchOracle::may_sites_at(o, value, at),
+            Oracle::Rung1(o, _) => ClosedDispatchOracle::may_sites_at(o, value, at),
+            Oracle::Rung2(o, _) => ClosedDispatchOracle::may_sites_at(o, value, at),
+        }
+    }
+
+    fn site_may_escape_to_host(&self, site: InstId) -> Option<bool> {
+        match self {
+            Oracle::Rung0(o) => ClosedDispatchOracle::site_may_escape_to_host(o, site),
+            Oracle::Rung1(o, _) => ClosedDispatchOracle::site_may_escape_to_host(o, site),
+            Oracle::Rung2(o, _) => ClosedDispatchOracle::site_may_escape_to_host(o, site),
+        }
+    }
+
+    fn known_sites_ignoring_unknown(&self, value: ValueId, at: InstId) -> Option<AllocSiteSet> {
+        match self {
+            Oracle::Rung0(o) => ClosedDispatchOracle::known_sites_ignoring_unknown(o, value, at),
+            Oracle::Rung1(o, _) => ClosedDispatchOracle::known_sites_ignoring_unknown(o, value, at),
+            Oracle::Rung2(o, _) => ClosedDispatchOracle::known_sites_ignoring_unknown(o, value, at),
+        }
+    }
+}

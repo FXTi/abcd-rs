@@ -5,7 +5,7 @@ use abcd_ir::consts::Const;
 use abcd_ir::function::{Block, FunctionData, Inst, Value};
 use abcd_ir::module::{ClassData, FunctionKind, Modifiers};
 use abcd_ir::ty::Ty;
-use abcd_ir::{CallKind, ClassId, DefineClassData, ValueDef, ValueId};
+use abcd_ir::{BlockId, CallKind, ClassId, DefineClassData, ValueDef, ValueId};
 
 fn add_fn(
     m: &mut Module,
@@ -605,4 +605,1484 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
         rep_both.hits.iter().all(|h| h.seed.0 != synth_fid),
         "synthetic harness FuncId must still be scrubbed from user-facing seeds"
     );
+}
+
+#[test]
+fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
+    use abcd_ir::LexEnvKind;
+    use abcd_ir::module::{EsModule, ExportDecl};
+
+    let mut m = Module::new();
+    let rec_sym = m.sym.intern("Lpages;");
+    let mut cls_rec = ClassData::new(rec_sym, rec_sym);
+    let ds_exp = m.sym.intern("sharedDs");
+    cls_rec.es_module = Some(EsModule {
+        module_requests: Vec::new(),
+        imports: Vec::new(),
+        exports: vec![ExportDecl::Local {
+            local_name: ds_exp,
+            export_name: ds_exp,
+        }],
+    });
+    let cid = ClassId::new(0);
+    m.classes.push(cls_rec);
+
+    let s_secret = m.sym.intern("SECRET_SRC");
+    let s_sink = m.sym.intern("sink");
+    let s_load = m.sym.intern("loadData");
+    let s_reload = m.sym.intern("reload");
+    let s_for_each = m.sym.intern("forEach");
+
+    // `BaseDataSource.reload(this)` -> `this.loadData()` (shared polymorphic caller of A and B).
+    let (base_ctor, b_base_ctor, _) =
+        add_fn(&mut m, cid, "BaseDataSource", FunctionKind::Constructor, 3);
+    emit_void(&mut m, b_base_ctor, Op::Return { value: None });
+
+    let (reload_fn, b_reload, p_reload) = add_fn(&mut m, cid, "reload", FunctionKind::Function, 3);
+    let ld_callee = emit_val(
+        &mut m,
+        b_reload,
+        Op::LoadProp {
+            object: p_reload[2],
+            name: s_load,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_reload,
+        Op::Call {
+            callee: ld_callee,
+            this: Some(p_reload[2]),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_reload, Op::Return { value: None });
+
+    // Local synchronous arrow callback inside `SmartAlbumDataSource.loadData` reading `slot 1` (no sink).
+    let (local_arrow, b_arrow, _) = add_fn(&mut m, cid, "smartLocalArrow", FunctionKind::Arrow, 4);
+    let _ = emit_val(
+        &mut m,
+        b_arrow,
+        Op::GetLexVar {
+            level: 0,
+            slot: 1,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b_arrow, Op::Return { value: None });
+
+    // `SmartAlbumDataSource.loadData` (`A`): async method with local `NewLexEnv` + `PutLexVar(0, 1, secret)`
+    // + synchronous `arr.forEach(local_arrow)` reading `slot 1`.
+    let (ctor_a, b_ctor_a, _) = add_fn(
+        &mut m,
+        cid,
+        "SmartAlbumDataSource",
+        FunctionKind::Constructor,
+        3,
+    );
+    emit_void(&mut m, b_ctor_a, Op::Return { value: None });
+
+    let (load_a, b_load_a, _) = add_fn(&mut m, cid, "loadDataA", FunctionKind::Async, 3);
+    let _ = emit_val(&mut m, b_load_a, Op::AsyncFunctionEnter);
+    emit_void(
+        &mut m,
+        b_load_a,
+        Op::NewLexEnv {
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let secret_val = emit_val(
+        &mut m,
+        b_load_a,
+        Op::TryGetGlobal {
+            name: s_secret,
+            default: None,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_load_a,
+        Op::PutLexVar {
+            level: 0,
+            slot: 1,
+            value: secret_val,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let empty_arr_lit = m.consts.push_array(Vec::new());
+    let arr_v = emit_val(
+        &mut m,
+        b_load_a,
+        Op::AllocArray {
+            shape: Some(empty_arr_lit),
+        },
+    );
+    let fe_callee = emit_val(
+        &mut m,
+        b_load_a,
+        Op::LoadProp {
+            object: arr_v,
+            name: s_for_each,
+        },
+    );
+    let arrow_v = emit_val(
+        &mut m,
+        b_load_a,
+        Op::DefineFunc {
+            body: local_arrow,
+            captures: Vec::new(),
+            length: 1,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_load_a,
+        Op::Call {
+            callee: fe_callee,
+            this: Some(arr_v),
+            args: vec![arrow_v],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_load_a, Op::Return { value: None });
+
+    // `MoreAlbumsDataSource.loadData` (`B`, in the SAME ES module record `cid` and sharing `reload`!):
+    // reads imprecise `slot 0` (slot mismatch!) AND its own local `NewLexEnv` `slot 1`, passing both to `sink`.
+    let (ctor_b, b_ctor_b, _) = add_fn(
+        &mut m,
+        cid,
+        "MoreAlbumsDataSource",
+        FunctionKind::Constructor,
+        3,
+    );
+    emit_void(&mut m, b_ctor_b, Op::Return { value: None });
+
+    let (load_b, b_load_b, _) = add_fn(&mut m, cid, "loadDataB", FunctionKind::Async, 3);
+    let imp_slot0 = emit_val(
+        &mut m,
+        b_load_b,
+        Op::GetLexVar {
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_load_b,
+        Op::NewLexEnv {
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let own_slot1 = emit_val(
+        &mut m,
+        b_load_b,
+        Op::GetLexVar {
+            level: 0,
+            slot: 1,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let sink_b = emit_val(
+        &mut m,
+        b_load_b,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_load_b,
+        Op::Call {
+            callee: sink_b,
+            this: None,
+            args: vec![imp_slot0, own_slot1],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_load_b, Op::Return { value: None });
+
+    // Two `ViewPU` components `CompA` and `CompB` dispatched by `__abcd_ohos_harness__`.
+    let (comp_a_ctor, b_ca_ctor, _) = add_fn(&mut m, cid, "CompA", FunctionKind::Constructor, 3);
+    emit_void(&mut m, b_ca_ctor, Op::Return { value: None });
+    let (comp_a_appear, b_ca_app, _) =
+        add_fn(&mut m, cid, "aboutToAppearA", FunctionKind::Function, 3);
+    let cls_a_mod = emit_val(
+        &mut m,
+        b_ca_app,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: abcd_ir::ModuleVarKind::Local,
+        },
+    );
+    let ds_a = emit_val(
+        &mut m,
+        b_ca_app,
+        Op::Call {
+            callee: cls_a_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let rel_a = emit_val(
+        &mut m,
+        b_ca_app,
+        Op::LoadProp {
+            object: ds_a,
+            name: s_reload,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_ca_app,
+        Op::Call {
+            callee: rel_a,
+            this: Some(ds_a),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_ca_app, Op::Return { value: None });
+
+    let (comp_b_ctor, b_cb_ctor, _) = add_fn(&mut m, cid, "CompB", FunctionKind::Constructor, 3);
+    emit_void(&mut m, b_cb_ctor, Op::Return { value: None });
+    let (comp_b_appear, b_cb_app, _) =
+        add_fn(&mut m, cid, "aboutToAppearB", FunctionKind::Function, 3);
+    let cls_b_mod = emit_val(
+        &mut m,
+        b_cb_app,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: abcd_ir::ModuleVarKind::Local,
+        },
+    );
+    let ds_b = emit_val(
+        &mut m,
+        b_cb_app,
+        Op::Call {
+            callee: cls_b_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let rel_b = emit_val(
+        &mut m,
+        b_cb_app,
+        Op::LoadProp {
+            object: ds_b,
+            name: s_reload,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_cb_app,
+        Op::Call {
+            callee: rel_b,
+            this: Some(ds_b),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_cb_app, Op::Return { value: None });
+
+    // `func_main_0`: defines `BaseDataSource`, `SmartAlbumDataSource`, `MoreAlbumsDataSource`, `CompA`, `CompB`.
+    let (_main_fn, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let push_single_method_members =
+        |m: &mut Module, method_sym: abcd_ir::Sym, method_fid: FuncId| -> abcd_ir::ConstId {
+            let c_name = m.consts.push(Const::String(method_sym));
+            let c_ref = m.consts.push(Const::method_ref(method_fid));
+            let c_aff = m.consts.push(Const::Int32(2));
+            let c_cnt = m.consts.push(Const::Int32(1));
+            m.consts.push_array(vec![c_name, c_ref, c_aff, c_cnt])
+        };
+    let base_members = push_single_method_members(&mut m, s_reload, reload_fn);
+    let base_cls_v = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: base_ctor,
+            heritage: None,
+            members: base_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let a_members = push_single_method_members(&mut m, s_load, load_a);
+    let cls_a_v = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: ctor_a,
+            heritage: Some(base_cls_v),
+            members: a_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    emit_void(
+        &mut m,
+        b_main,
+        Op::StoreModuleVar {
+            index: 0,
+            value: cls_a_v,
+        },
+    );
+    let b_members = push_single_method_members(&mut m, s_load, load_b);
+    let cls_b_v = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: ctor_b,
+            heritage: Some(base_cls_v),
+            members: b_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    emit_void(
+        &mut m,
+        b_main,
+        Op::StoreModuleVar {
+            index: 1,
+            value: cls_b_v,
+        },
+    );
+
+    let s_viewpu = m.sym.intern("ViewPU");
+    let s_about = m.sym.intern("aboutToAppear");
+    let viewpu_v = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_viewpu,
+            default: None,
+        },
+    );
+    let ca_members = push_single_method_members(&mut m, s_about, comp_a_appear);
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: comp_a_ctor,
+            heritage: Some(viewpu_v),
+            members: ca_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let cb_members = push_single_method_members(&mut m, s_about, comp_b_appear);
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: comp_b_ctor,
+            heritage: Some(viewpu_v),
+            members: cb_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SECRET_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        ohos_lifecycle: true,
+        ..TaintConfig::default()
+    };
+    let rep = run_taint(&m, &cfg);
+    assert_eq!(rep.alias_rung_used, 2);
+    assert!(
+        rep.hits.is_empty(),
+        "function-local NewLexEnv in A.loadData must NOT leak to B.loadData: {:?}",
+        rep.hits
+    );
+}
+
+#[test]
+fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sink() {
+    use abcd_ir::module::{EsModule, ExportDecl, ImportDecl, ModuleRequest};
+    use abcd_ir::{LexEnvKind, ModuleVarKind};
+
+    #[derive(Clone, Copy)]
+    enum EscapeMode {
+        Global,
+        ModuleVar,
+        ComponentThis,
+        LoopReentry,
+    }
+
+    let run_case = |mode: EscapeMode| -> TaintReport {
+        let mut m = Module::new();
+        let a_sym = m.sym.intern("LcompA;");
+        let b_sym = m.sym.intern("LcompB;");
+        let a_req = m.sym.intern("./compA");
+        let exp_cb_sym = m.sym.intern("exportedCb");
+
+        let mut cls_a = ClassData::new(a_sym, a_sym);
+        cls_a.es_module = Some(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: exp_cb_sym,
+                export_name: exp_cb_sym,
+            }],
+        });
+        let cid_a = ClassId::new(0);
+        m.classes.push(cls_a);
+
+        let mut cls_b = ClassData::new(b_sym, b_sym);
+        cls_b.es_module = Some(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: a_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                module_request: a_req,
+                import_name: exp_cb_sym,
+                local_name: exp_cb_sym,
+            }],
+            exports: Vec::new(),
+        });
+        let cid_b = ClassId::new(1);
+        m.classes.push(cls_b);
+
+        let s_secret = m.sym.intern("SECRET_SRC");
+        let s_sink_a = m.sym.intern("sink_a");
+        let s_sink_b = m.sym.intern("sink_b");
+        let s_gcb = m.sym.intern("gCb");
+        let s_saved = m.sym.intern("savedCb");
+        let s_about = m.sym.intern("aboutToAppear");
+        let s_render = m.sym.intern("initialRender");
+        let s_show = m.sym.intern("onPageShow");
+        let s_viewpu = m.sym.intern("ViewPU");
+
+        // Escaped bare `DefineFunc` closure in `cid_a` capturing `slot 1` -> `sink_a(v)`.
+        let (esc_cb_a, b_esc_a, _) = add_fn(&mut m, cid_a, "escapedCbA", FunctionKind::Arrow, 3);
+        let cap_v = emit_val(
+            &mut m,
+            b_esc_a,
+            Op::GetLexVar {
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_a_fn = emit_val(
+            &mut m,
+            b_esc_a,
+            Op::TryGetGlobal {
+                name: s_sink_a,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_esc_a,
+            Op::Call {
+                callee: sink_a_fn,
+                this: None,
+                args: vec![cap_v],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_esc_a, Op::Return { value: None });
+
+        // Clean closure in `cid_b` -> `sink_b("clean")` for `ComponentThis` negative control.
+        let (clean_cb_b, b_clean_b, _) = add_fn(&mut m, cid_b, "cleanCbB", FunctionKind::Arrow, 3);
+        let s_clean = m.sym.intern("clean");
+        let c_clean = m.consts.push(Const::String(s_clean));
+        let v_clean = emit_val(&mut m, b_clean_b, Op::LoadConst(c_clean));
+        let sink_b_fn = emit_val(
+            &mut m,
+            b_clean_b,
+            Op::TryGetGlobal {
+                name: s_sink_b,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_clean_b,
+            Op::Call {
+                callee: sink_b_fn,
+                this: None,
+                args: vec![v_clean],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_clean_b, Op::Return { value: None });
+
+        let (ca_ctor, b_ca_ctor, _) = add_fn(&mut m, cid_a, "CompA", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ca_ctor, Op::Return { value: None });
+        let (ca_method, b_ca_m, p_ca_m) =
+            add_fn(&mut m, cid_a, "methodA", FunctionKind::Function, 3);
+        if matches!(mode, EscapeMode::LoopReentry) {
+            // Re-entering `owner` in harness loop invokes `globalThis.gCb()` BEFORE allocating fresh env!
+            let prev_cb = emit_val(
+                &mut m,
+                b_ca_m,
+                Op::TryGetGlobal {
+                    name: s_gcb,
+                    default: None,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                b_ca_m,
+                Op::Call {
+                    callee: prev_cb,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Dynamic,
+                },
+            );
+        }
+        emit_void(
+            &mut m,
+            b_ca_m,
+            Op::NewLexEnv {
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let secret = emit_val(
+            &mut m,
+            b_ca_m,
+            Op::TryGetGlobal {
+                name: s_secret,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_ca_m,
+            Op::PutLexVar {
+                level: 0,
+                slot: 1,
+                value: secret,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let cb_v = emit_val(
+            &mut m,
+            b_ca_m,
+            Op::DefineFunc {
+                body: esc_cb_a,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        match mode {
+            EscapeMode::Global | EscapeMode::LoopReentry => {
+                emit_void(
+                    &mut m,
+                    b_ca_m,
+                    Op::StoreGlobal {
+                        name: s_gcb,
+                        value: cb_v,
+                    },
+                );
+            }
+            EscapeMode::ModuleVar => {
+                emit_void(
+                    &mut m,
+                    b_ca_m,
+                    Op::StoreModuleVar {
+                        index: 0,
+                        value: cb_v,
+                    },
+                );
+            }
+            EscapeMode::ComponentThis => {
+                emit_void(
+                    &mut m,
+                    b_ca_m,
+                    Op::StoreProp {
+                        object: p_ca_m[2],
+                        name: s_saved,
+                        value: cb_v,
+                    },
+                );
+            }
+        }
+        emit_void(&mut m, b_ca_m, Op::Return { value: None });
+
+        let (ca_render, b_ca_r, p_ca_r) =
+            add_fn(&mut m, cid_a, "renderA", FunctionKind::Function, 3);
+        if matches!(mode, EscapeMode::ComponentThis) {
+            let fn_v = emit_val(
+                &mut m,
+                b_ca_r,
+                Op::LoadProp {
+                    object: p_ca_r[2],
+                    name: s_saved,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                b_ca_r,
+                Op::Call {
+                    callee: fn_v,
+                    this: Some(p_ca_r[2]),
+                    args: Vec::new(),
+                    kind: CallKind::Dynamic,
+                },
+            );
+        }
+        emit_void(&mut m, b_ca_r, Op::Return { value: None });
+
+        let (cb_ctor, b_cb_ctor, _) = add_fn(&mut m, cid_b, "CompB", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_cb_ctor, Op::Return { value: None });
+        let (cb_about, b_cb_ab, p_cb_ab) =
+            add_fn(&mut m, cid_b, "aboutB", FunctionKind::Function, 3);
+        if matches!(mode, EscapeMode::ComponentThis) {
+            let clean_v = emit_val(
+                &mut m,
+                b_cb_ab,
+                Op::DefineFunc {
+                    body: clean_cb_b,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_cb_ab,
+                Op::StoreProp {
+                    object: p_cb_ab[2],
+                    name: s_saved,
+                    value: clean_v,
+                },
+            );
+        }
+        emit_void(&mut m, b_cb_ab, Op::Return { value: None });
+
+        let (cb_render, b_cb_r, p_cb_r) =
+            add_fn(&mut m, cid_b, "renderB", FunctionKind::Function, 3);
+        match mode {
+            EscapeMode::Global => {
+                let fn_v = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::TryGetGlobal {
+                        name: s_gcb,
+                        default: None,
+                    },
+                );
+                let _ = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::Call {
+                        callee: fn_v,
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            EscapeMode::ModuleVar => {
+                let fn_v = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::LoadModuleVar {
+                        index: 0,
+                        kind: ModuleVarKind::External,
+                    },
+                );
+                let _ = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::Call {
+                        callee: fn_v,
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            EscapeMode::ComponentThis => {
+                let fn_v = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::LoadProp {
+                        object: p_cb_r[2],
+                        name: s_saved,
+                    },
+                );
+                let _ = emit_val(
+                    &mut m,
+                    b_cb_r,
+                    Op::Call {
+                        callee: fn_v,
+                        this: Some(p_cb_r[2]),
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            EscapeMode::LoopReentry => {}
+        }
+        emit_void(&mut m, b_cb_r, Op::Return { value: None });
+
+        // `cid_a::func_main_0` and `cid_b::func_main_0`.
+        let (_main_a, b_ma, _) = add_fn(&mut m, cid_a, "func_main_0", FunctionKind::Function, 3);
+        let vpu_a = emit_val(
+            &mut m,
+            b_ma,
+            Op::TryGetGlobal {
+                name: s_viewpu,
+                default: None,
+            },
+        );
+        let m1_sym = if matches!(mode, EscapeMode::LoopReentry) {
+            s_show
+        } else {
+            s_about
+        };
+        let c_m1_n = m.consts.push(Const::String(m1_sym));
+        let c_m1_r = m.consts.push(Const::method_ref(ca_method));
+        let c_m2_n = m.consts.push(Const::String(s_render));
+        let c_m2_r = m.consts.push(Const::method_ref(ca_render));
+        let c_aff = m.consts.push(Const::Int32(2));
+        let c_cnt2 = m.consts.push(Const::Int32(2));
+        let ca_members = m
+            .consts
+            .push_array(vec![c_m1_n, c_m1_r, c_aff, c_m2_n, c_m2_r, c_aff, c_cnt2]);
+        let _ = emit_val(
+            &mut m,
+            b_ma,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ca_ctor,
+                heritage: Some(vpu_a),
+                members: ca_members,
+                member_attrs: Vec::new(),
+                count: 2,
+            })),
+        );
+        emit_void(&mut m, b_ma, Op::Return { value: None });
+
+        let (_main_b, b_mb, _) = add_fn(&mut m, cid_b, "func_main_0", FunctionKind::Function, 3);
+        let vpu_b = emit_val(
+            &mut m,
+            b_mb,
+            Op::TryGetGlobal {
+                name: s_viewpu,
+                default: None,
+            },
+        );
+        let c_b1_n = m.consts.push(Const::String(s_about));
+        let c_b1_r = m.consts.push(Const::method_ref(cb_about));
+        let c_b2_n = m.consts.push(Const::String(s_render));
+        let c_b2_r = m.consts.push(Const::method_ref(cb_render));
+        let cb_members = m
+            .consts
+            .push_array(vec![c_b1_n, c_b1_r, c_aff, c_b2_n, c_b2_r, c_aff, c_cnt2]);
+        let _ = emit_val(
+            &mut m,
+            b_mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: cb_ctor,
+                heritage: Some(vpu_b),
+                members: cb_members,
+                member_attrs: Vec::new(),
+                count: 2,
+            })),
+        );
+        emit_void(&mut m, b_mb, Op::Return { value: None });
+
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "SECRET_SRC".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_a".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_b".to_owned(),
+                },
+            ],
+            ohos_lifecycle: true,
+            ..TaintConfig::default()
+        };
+        run_taint(&m, &cfg)
+    };
+
+    for (label, mode) in [
+        ("Global", EscapeMode::Global),
+        ("ModuleVar", EscapeMode::ModuleVar),
+        ("ComponentThis", EscapeMode::ComponentThis),
+        ("LoopReentry", EscapeMode::LoopReentry),
+    ] {
+        let rep = run_case(mode);
+        assert_eq!(rep.alias_rung_used, 2, "{label}: expected Rung 2");
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_a"),
+            "{label}: escaped closure capturing slot 1 must reach sink_a: {:?}",
+            rep.hits
+        );
+        assert!(
+            !rep.hits.iter().any(|h| h.sink == "sink_b"),
+            "{label}: CompA's closure must not cross-pollute CompB's sink_b: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
+    use abcd_ir::LexEnvKind;
+    use abcd_ir::module::{EsModule, ExportDecl, ImportDecl, ModuleRequest};
+    use abcd_ir::op::ModuleVarKind;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        NonOutliving,
+        HelperStoresOnThis,
+        ReturnedFromOwner,
+    }
+
+    let run_case = |mode: Mode| -> TaintReport {
+        let mut m = Module::new();
+        let spec_h = m.sym.intern("Lhelper;");
+        let req_h = m.sym.intern("./helper");
+        let spec_a = m.sym.intern("LcompA;");
+        let spec_b = m.sym.intern("LcompB;");
+        let s_svc = m.sym.intern("sharedSvc");
+
+        let mut cls_h = ClassData::new(spec_h, spec_h);
+        cls_h.es_module = Some(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_svc,
+                export_name: s_svc,
+            }],
+        });
+        let cid_h = ClassId::new(0);
+        m.classes.push(cls_h);
+
+        let mk_consumer_cls = |spec| {
+            let mut cls = ClassData::new(spec, spec);
+            cls.es_module = Some(EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: req_h,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    module_request: req_h,
+                    import_name: s_svc,
+                    local_name: s_svc,
+                }],
+                exports: Vec::new(),
+            });
+            cls
+        };
+        let cid_a = ClassId::new(1);
+        m.classes.push(mk_consumer_cls(spec_a));
+        let cid_b = ClassId::new(2);
+        m.classes.push(mk_consumer_cls(spec_b));
+
+        let s_viewpu = m.sym.intern("ViewPU");
+        let s_about = m.sym.intern("aboutToAppear");
+        let s_render = m.sym.intern("initialRender");
+        let s_load = m.sym.intern("loadData");
+        let s_run = m.sym.intern("run");
+        let s_saved = m.sym.intern("saved");
+        let s_promise = m.sym.intern("Promise");
+        let s_resolve = m.sym.intern("resolve");
+        let s_then = m.sym.intern("then");
+        let s_secret = m.sym.intern("SECRET_SRC");
+        let s_sink_then = m.sym.intern("sink_then");
+        let s_sink_help = m.sym.intern("sink_help");
+        let s_sink_imp = m.sym.intern("sink_imprecise");
+        let s_sink_b = m.sym.intern("sink_sibling_b");
+
+        // HelperSvc in `cid_h`: `run(cb)` calls `cb()` in NonOutliving, or stores `this.saved = cb` in HelperStoresOnThis.
+        let (h_ctor, b_h_ctor, _) =
+            add_fn(&mut m, cid_h, "HelperSvc", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_h_ctor, Op::Return { value: None });
+
+        let (h_run, b_h_run, p_h_run) = add_fn(&mut m, cid_h, "run", FunctionKind::Function, 4);
+        match mode {
+            Mode::NonOutliving => {
+                let _ = emit_val(
+                    &mut m,
+                    b_h_run,
+                    Op::Call {
+                        callee: p_h_run[3],
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            Mode::HelperStoresOnThis => {
+                emit_void(
+                    &mut m,
+                    b_h_run,
+                    Op::StoreProp {
+                        object: p_h_run[2],
+                        name: s_saved,
+                        value: p_h_run[3],
+                    },
+                );
+            }
+            Mode::ReturnedFromOwner => {}
+        }
+        emit_void(&mut m, b_h_run, Op::Return { value: None });
+
+        let (_main_h, b_mh, _) = add_fn(&mut m, cid_h, "func_main_0", FunctionKind::Function, 3);
+        let c_run_n = m.consts.push(Const::String(s_run));
+        let c_run_r = m.consts.push(Const::method_ref(h_run));
+        let c_aff = m.consts.push(Const::Int32(2));
+        let c_cnt1 = m.consts.push(Const::Int32(1));
+        let h_members = m.consts.push_array(vec![c_run_n, c_run_r, c_aff, c_cnt1]);
+        let h_cls_v = emit_val(
+            &mut m,
+            b_mh,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: h_ctor,
+                heritage: None,
+                members: h_members,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        let h_inst = emit_val(
+            &mut m,
+            b_mh,
+            Op::Call {
+                callee: h_cls_v,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_mh,
+            Op::StoreModuleVar {
+                index: 0,
+                value: h_inst,
+            },
+        );
+        emit_void(&mut m, b_mh, Op::Return { value: None });
+
+        // `cid_a`: `cb_then_a`, `cb_help_a`, non-descendant `sibling_imprecise_a`, `loadDataA`, `renderA`.
+        let (cb_then_a, b_then_a, _) = add_fn(&mut m, cid_a, "cbThenA", FunctionKind::Arrow, 4);
+        let cap_then = emit_val(
+            &mut m,
+            b_then_a,
+            Op::GetLexVar {
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_then_fn = emit_val(
+            &mut m,
+            b_then_a,
+            Op::TryGetGlobal {
+                name: s_sink_then,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_then_a,
+            Op::Call {
+                callee: sink_then_fn,
+                this: None,
+                args: vec![cap_then],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_then_a, Op::Return { value: None });
+
+        let (cb_help_a, b_help_a, _) = add_fn(&mut m, cid_a, "cbHelpA", FunctionKind::Arrow, 3);
+        let cap_help = emit_val(
+            &mut m,
+            b_help_a,
+            Op::GetLexVar {
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_help_fn = emit_val(
+            &mut m,
+            b_help_a,
+            Op::TryGetGlobal {
+                name: s_sink_help,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_help_a,
+            Op::Call {
+                callee: sink_help_fn,
+                this: None,
+                args: vec![cap_help],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_help_a, Op::Return { value: None });
+
+        // Non-descendant function in `cid_a` with an imprecise `GetLexVar(level=4, slot=1)`.
+        let (sib_imp_a, b_sib_a, _) =
+            add_fn(&mut m, cid_a, "sibImpreciseA", FunctionKind::Function, 3);
+        let imp_v = emit_val(
+            &mut m,
+            b_sib_a,
+            Op::GetLexVar {
+                level: 4,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_imp_fn = emit_val(
+            &mut m,
+            b_sib_a,
+            Op::TryGetGlobal {
+                name: s_sink_imp,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_sib_a,
+            Op::Call {
+                callee: sink_imp_fn,
+                this: None,
+                args: vec![imp_v],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_sib_a, Op::Return { value: None });
+
+        let (ca_ctor, b_ca_ctor, _) = add_fn(&mut m, cid_a, "CompA", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ca_ctor, Op::Return { value: None });
+
+        let (ca_load, b_ca_l, _) = add_fn(&mut m, cid_a, "loadDataA", FunctionKind::Function, 3);
+        emit_void(
+            &mut m,
+            b_ca_l,
+            Op::NewLexEnv {
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let secret = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::TryGetGlobal {
+                name: s_secret,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_ca_l,
+            Op::PutLexVar {
+                level: 0,
+                slot: 1,
+                value: secret,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_cb_then = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::DefineFunc {
+                body: cb_then_a,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let prom_g = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::TryGetGlobal {
+                name: s_promise,
+                default: None,
+            },
+        );
+        let res_fn = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::LoadProp {
+                object: prom_g,
+                name: s_resolve,
+            },
+        );
+        let c0 = m.consts.push(Const::Int32(0));
+        let v0 = emit_val(&mut m, b_ca_l, Op::LoadConst(c0));
+        let prom_v = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::Call {
+                callee: res_fn,
+                this: Some(prom_g),
+                args: vec![v0],
+                kind: CallKind::Dynamic,
+            },
+        );
+        let then_fn = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::LoadProp {
+                object: prom_v,
+                name: s_then,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::Call {
+                callee: then_fn,
+                this: Some(prom_v),
+                args: vec![v_cb_then],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let v_cb_help = emit_val(
+            &mut m,
+            b_ca_l,
+            Op::DefineFunc {
+                body: cb_help_a,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        match mode {
+            Mode::NonOutliving | Mode::HelperStoresOnThis => {
+                let svc_v = emit_val(
+                    &mut m,
+                    b_ca_l,
+                    Op::LoadModuleVar {
+                        index: 0,
+                        kind: ModuleVarKind::External,
+                    },
+                );
+                let run_v = emit_val(
+                    &mut m,
+                    b_ca_l,
+                    Op::LoadProp {
+                        object: svc_v,
+                        name: s_run,
+                    },
+                );
+                let _ = emit_val(
+                    &mut m,
+                    b_ca_l,
+                    Op::Call {
+                        callee: run_v,
+                        this: Some(svc_v),
+                        args: vec![v_cb_help],
+                        kind: CallKind::Dynamic,
+                    },
+                );
+                emit_void(&mut m, b_ca_l, Op::Return { value: None });
+            }
+            Mode::ReturnedFromOwner => {
+                emit_void(
+                    &mut m,
+                    b_ca_l,
+                    Op::Return {
+                        value: Some(v_cb_help),
+                    },
+                );
+            }
+        }
+
+        let (ca_render, b_ca_r, p_ca_r) =
+            add_fn(&mut m, cid_a, "renderA", FunctionKind::Function, 3);
+        let load_fn = emit_val(
+            &mut m,
+            b_ca_r,
+            Op::LoadProp {
+                object: p_ca_r[2],
+                name: s_load,
+            },
+        );
+        let ret_cb = emit_val(
+            &mut m,
+            b_ca_r,
+            Op::Call {
+                callee: load_fn,
+                this: Some(p_ca_r[2]),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        let c_sib = m.consts.push(Const::method_ref(sib_imp_a));
+        let v_sib = emit_val(&mut m, b_ca_r, Op::LoadConst(c_sib));
+        let _ = emit_val(
+            &mut m,
+            b_ca_r,
+            Op::Call {
+                callee: v_sib,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        match mode {
+            Mode::NonOutliving => {}
+            Mode::HelperStoresOnThis => {
+                let svc_v = emit_val(
+                    &mut m,
+                    b_ca_r,
+                    Op::LoadModuleVar {
+                        index: 0,
+                        kind: ModuleVarKind::External,
+                    },
+                );
+                let saved_fn = emit_val(
+                    &mut m,
+                    b_ca_r,
+                    Op::LoadProp {
+                        object: svc_v,
+                        name: s_saved,
+                    },
+                );
+                let _ = emit_val(
+                    &mut m,
+                    b_ca_r,
+                    Op::Call {
+                        callee: saved_fn,
+                        this: Some(svc_v),
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            Mode::ReturnedFromOwner => {
+                let _ = emit_val(
+                    &mut m,
+                    b_ca_r,
+                    Op::Call {
+                        callee: ret_cb,
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+        }
+        emit_void(&mut m, b_ca_r, Op::Return { value: None });
+
+        // `cid_b`: sibling caller of `sharedSvc.run(cb_help_b)` with clean local `NewLexEnv`.
+        let (cb_help_b, b_help_b, _) = add_fn(&mut m, cid_b, "cbHelpB", FunctionKind::Arrow, 3);
+        let cap_b = emit_val(
+            &mut m,
+            b_help_b,
+            Op::GetLexVar {
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_b_fn = emit_val(
+            &mut m,
+            b_help_b,
+            Op::TryGetGlobal {
+                name: s_sink_b,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_help_b,
+            Op::Call {
+                callee: sink_b_fn,
+                this: None,
+                args: vec![cap_b],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_help_b, Op::Return { value: None });
+
+        let (cb_ctor, b_cb_ctor, _) = add_fn(&mut m, cid_b, "CompB", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_cb_ctor, Op::Return { value: None });
+        let (cb_about, b_cb_ab, _) = add_fn(&mut m, cid_b, "aboutB", FunctionKind::Function, 3);
+        emit_void(
+            &mut m,
+            b_cb_ab,
+            Op::NewLexEnv {
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let s_clean = m.sym.intern("clean");
+        let c_clean = m.consts.push(Const::String(s_clean));
+        let v_clean = emit_val(&mut m, b_cb_ab, Op::LoadConst(c_clean));
+        emit_void(
+            &mut m,
+            b_cb_ab,
+            Op::PutLexVar {
+                level: 0,
+                slot: 1,
+                value: v_clean,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_cb_b = emit_val(
+            &mut m,
+            b_cb_ab,
+            Op::DefineFunc {
+                body: cb_help_b,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let svc_b = emit_val(
+            &mut m,
+            b_cb_ab,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let run_b = emit_val(
+            &mut m,
+            b_cb_ab,
+            Op::LoadProp {
+                object: svc_b,
+                name: s_run,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_cb_ab,
+            Op::Call {
+                callee: run_b,
+                this: Some(svc_b),
+                args: vec![v_cb_b],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_cb_ab, Op::Return { value: None });
+
+        let (_main_a, b_ma, _) = add_fn(&mut m, cid_a, "func_main_0", FunctionKind::Function, 3);
+        let vpu_a = emit_val(
+            &mut m,
+            b_ma,
+            Op::TryGetGlobal {
+                name: s_viewpu,
+                default: None,
+            },
+        );
+        let c_a1_n = m.consts.push(Const::String(s_load));
+        let c_a1_r = m.consts.push(Const::method_ref(ca_load));
+        let c_a2_n = m.consts.push(Const::String(s_render));
+        let c_a2_r = m.consts.push(Const::method_ref(ca_render));
+        let c_cnt2 = m.consts.push(Const::Int32(2));
+        let ca_members = m
+            .consts
+            .push_array(vec![c_a1_n, c_a1_r, c_aff, c_a2_n, c_a2_r, c_aff, c_cnt2]);
+        let _ = emit_val(
+            &mut m,
+            b_ma,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ca_ctor,
+                heritage: Some(vpu_a),
+                members: ca_members,
+                member_attrs: Vec::new(),
+                count: 2,
+            })),
+        );
+        emit_void(&mut m, b_ma, Op::Return { value: None });
+
+        let (_main_b, b_mb, _) = add_fn(&mut m, cid_b, "func_main_0", FunctionKind::Function, 3);
+        let vpu_b = emit_val(
+            &mut m,
+            b_mb,
+            Op::TryGetGlobal {
+                name: s_viewpu,
+                default: None,
+            },
+        );
+        let c_b1_n = m.consts.push(Const::String(s_about));
+        let c_b1_r = m.consts.push(Const::method_ref(cb_about));
+        let cb_members = m.consts.push_array(vec![c_b1_n, c_b1_r, c_aff, c_cnt1]);
+        let _ = emit_val(
+            &mut m,
+            b_mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: cb_ctor,
+                heritage: Some(vpu_b),
+                members: cb_members,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        emit_void(&mut m, b_mb, Op::Return { value: None });
+
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "SECRET_SRC".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_then".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_help".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_imprecise".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_sibling_b".to_owned(),
+                },
+            ],
+            ohos_lifecycle: true,
+            ..TaintConfig::default()
+        };
+        run_taint(&m, &cfg)
+    };
+
+    for (label, mode) in [
+        ("NonOutliving", Mode::NonOutliving),
+        ("HelperStoresOnThis", Mode::HelperStoresOnThis),
+        ("ReturnedFromOwner", Mode::ReturnedFromOwner),
+    ] {
+        let rep = run_case(mode);
+        assert_eq!(rep.alias_rung_used, 2, "{label}: expected Rung 2");
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_then"),
+            "{label}: Promise.prototype.then callback must receive slot 1 taint: {:?}",
+            rep.hits
+        );
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_help"),
+            "{label}: helper callback must fire sink_help: {:?}",
+            rep.hits
+        );
+        assert!(
+            !rep.hits.iter().any(|h| h.sink == "sink_imprecise"),
+            "{label}: non-descendant sibling imprecise GetLexVar must not be seeded: {:?}",
+            rep.hits
+        );
+        assert!(
+            !rep.hits.iter().any(|h| h.sink == "sink_sibling_b"),
+            "{label}: sibling caller of shared helper must not receive CompA's local env: {:?}",
+            rep.hits
+        );
+    }
 }

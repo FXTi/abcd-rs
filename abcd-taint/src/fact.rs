@@ -6,12 +6,13 @@
 //!
 //! - [`TaintBase::Local`] — an SSA value (the value *is* the taint
 //!   key, e.g. `x.f.g` rooted at local SSA value `x`).
-//! - [`TaintBase::Heap`] — a set of allocation sites (the rung-0 heap
-//!   key of `abcd-analysis::dataflow::heap`): taint written through
-//!   `obj.f = tainted` is re-keyed by the alloc sites of `obj`, so a
-//!   store through `x` and a load through `y` meet iff the def chains of
-//!   `x`/`y` share a site. Heap facts are function-global state: they
-//!   pass through calls, returns, and phis unchanged.
+//! - [`TaintBase::Heap`] — an atomic [`HeapKey`] (`Unknown` or a single
+//!   abstract allocation site `Site { site, weak }`): taint written through
+//!   `obj.f = tainted` is re-keyed onto each site of `obj`, so a store
+//!   through `x` and a load through `y` meet iff the def chains of `x`/`y`
+//!   share a site. Heap facts are function-global state: monotone atoms
+//!   route over the global state channel, while `D5`-killable concrete
+//!   singletons (`weak == false`) execute flow-sensitive strong updates.
 //! - [`TaintBase::Global`] — a named global binding (`StoreGlobal` /
 //!   `TryGetGlobal`). Globals are mutable across scripts, so global
 //!   facts are NEVER killed (always weak).
@@ -41,27 +42,139 @@
 //! real taint fact by construction and auto-propagated by the solver.
 
 use abcd_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
-use abcd_ir::{ClassId, Sym, ValueId};
+use abcd_ir::{ClassId, InstId, Sym, ValueId};
 
 /// Sentinel [`ValueId`] used in `TaintBase::Local(UNCAUGHT_EXCEPTION_VALUE)`
 /// to represent an in-flight uncaught exception value escaping across call
 /// frames without changing the [`TaintBase`] or [`Fact`] enum variants.
 pub const UNCAUGHT_EXCEPTION_VALUE: ValueId = ValueId::new(u32::MAX);
 
+/// Canonical atomic heap base key (`#98`, `#99`): eliminates set-valued
+/// `AllocSiteSet` subset multiplicity while preserving `D5` concrete-singleton
+/// strong-update soundness via `weak`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeapKey {
+    /// Unknown-receiver conservative floor (equivalent to legacy empty `AllocSiteSet`).
+    #[default]
+    Unknown,
+    /// Single abstract allocation site; `weak == true` marks an atom projected
+    /// from a multi-site (`len > 1`), non-singleton, or partly-unknown receiver
+    /// so `D5` concrete-singleton overwrites never strong-kill it.
+    Site {
+        /// Allocation-site instruction (`Alloc*`, `NewLexEnv`, `CallKind::New`, etc.).
+        site: InstId,
+        /// `true` when non-killable by `D5` strong updates.
+        weak: bool,
+    },
+}
+
+impl HeapKey {
+    /// Construct [`Self::Unknown`] (conservative unknown-receiver floor).
+    #[must_use]
+    #[inline]
+    pub const fn unknown() -> Self {
+        Self::Unknown
+    }
+
+    /// Construct a `D5`-killable concrete-singleton atom (`weak == false`).
+    #[must_use]
+    #[inline]
+    pub const fn strong(site: InstId) -> Self {
+        Self::Site { site, weak: false }
+    }
+
+    /// Construct a non-killable weak heap atom (`weak == true`).
+    #[must_use]
+    #[inline]
+    pub const fn weak(site: InstId) -> Self {
+        Self::Site { site, weak: true }
+    }
+
+    /// Return the single concrete allocation site, or `None` for [`Self::Unknown`].
+    #[must_use]
+    #[inline]
+    pub const fn site(self) -> Option<InstId> {
+        match self {
+            Self::Unknown => None,
+            Self::Site { site, .. } => Some(site),
+        }
+    }
+
+    /// Whether this key cannot be strong-killed by `D5` overwrites (`Unknown` or `weak == true`).
+    #[must_use]
+    #[inline]
+    pub const fn is_weak(self) -> bool {
+        matches!(self, Self::Unknown | Self::Site { weak: true, .. })
+    }
+
+    /// Whether this key is [`Self::Unknown`] (`0` concrete sites).
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Number of concrete allocation sites (`0` for [`Self::Unknown`], `1` for [`Self::Site`]).
+    #[must_use]
+    #[inline]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Unknown => 0,
+            Self::Site { .. } => 1,
+        }
+    }
+
+    /// Whether this key denotes concrete allocation site `q`.
+    #[must_use]
+    #[inline]
+    pub const fn contains(self, q: InstId) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Site { site, .. } => site.raw() == q.raw(),
+        }
+    }
+
+    /// Iterate over the `0` or `1` concrete allocation site in this key.
+    #[inline]
+    pub fn iter(self) -> std::option::IntoIter<InstId> {
+        self.site().into_iter()
+    }
+
+    /// Whether this key shares a concrete allocation site with `set`.
+    #[must_use]
+    #[inline]
+    pub fn intersects(self, set: &AllocSiteSet) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Site { site, .. } => set.contains(site),
+        }
+    }
+
+    /// Materialize this key as an inline 0-heap-allocation [`AllocSiteSet`].
+    #[must_use]
+    #[inline]
+    pub fn as_alloc_site_set(self) -> AllocSiteSet {
+        match self {
+            Self::Unknown => AllocSiteSet::new(),
+            Self::Site { site, .. } => AllocSiteSet::one(site),
+        }
+    }
+}
+
 /// The base of an access path (see module docs).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaintBase {
     /// An SSA value.
     Local(ValueId),
-    /// Heap objects by allocation site (rung-0 key).
-    Heap(AllocSiteSet),
+    /// Atomic heap allocation site (`Unknown` or single concrete `Site`).
+    Heap(HeapKey),
     /// A named global binding.
     Global(Sym),
     /// A per-record module-variable slot `(record ClassId, local_slot)`.
     ModuleVar(ClassId, u32),
-    /// A lexical-environment slot `(level, slot)` — function-agnostic
+    /// A lexical-environment slot `(env_id, slot)` — function-agnostic
     /// (see module docs).
-    LexVar(u16, u16),
+    LexVar(u32, u16),
 }
 
 /// A taint fact: `base` + k-capped field chain (access path).
@@ -85,7 +198,7 @@ impl TaintFact {
     /// This fact with one more field step, k-capped.
     pub fn pushed(&self, key: FieldKey, cap: usize) -> Self {
         TaintFact {
-            base: self.base.clone(),
+            base: self.base,
             fields: self.fields.pushed(key, cap),
         }
     }
@@ -101,7 +214,7 @@ impl TaintFact {
     /// This fact with the field chain replaced (call/return mapping).
     pub fn with_fields(&self, fields: FieldChain) -> Self {
         TaintFact {
-            base: self.base.clone(),
+            base: self.base,
             fields,
         }
     }

@@ -43,11 +43,14 @@
 //!   [`abcd_ir::UnOp::JumpEqz`] / [`abcd_ir::UnOp::JumpNez`] match ArkCompiler's
 //!   exact raw branch predicates (`R3-X1`); bitwise and shift folds apply
 //!   ECMA-262 `ToInt32` / `ToUint32` (`N42`), never Rust's saturating casts.
-//! - **SCCP exception soundness**: reachability traverses [`abcd_ir::cfg`]
-//!   exception-augmented edges (`ExceptionHandlerMap`, including blocks ending
-//!   in `Return`/`Unreachable`), seeds entry `CondBranch` edges accurately, and
-//!   forces [`abcd_ir::ValueDef::ExceptionParam`] plus handler-block phis to
-//!   lattice `Bottom`.
+//! - **SCCP & CFG exception soundness (`#100`, `X5`)**: reachability traverses
+//!   [`abcd_ir::ExceptionHandlerMap::throwing_handlers_of`] edges (including
+//!   throwing blocks ending in `Return`/`Unreachable`), seeds entry
+//!   `CondBranch` edges accurately, forces
+//!   [`abcd_ir::ValueDef::ExceptionParam`] plus handler-block phis to lattice
+//!   `Bottom`, and prunes non-throwing `EdgeKind::Exceptional` edges / catch
+//!   phi arms while preserving lexical `TryRegion::protected` coverage for all
+//!   live blocks.
 //! - **Effects-derived ADCE & `DebugData` hygiene**: instruction essentiality
 //!   derives solely from [`abcd_ir::Op::effects_in`] and
 //!   [`abcd_ir::Effects::is_removable_if_unused`] (`T3` / `R2-D2`), sweeping
@@ -100,6 +103,7 @@ pub fn optimize_func(module: &mut Module, func: FuncId) -> bool {
     if copyprop::CopyProp.run(module, func) {
         changed = true;
         let _ = dce::Adce.run(module, func);
+        let _ = dce::CfgSimplify.run(module, func);
     }
 
     changed

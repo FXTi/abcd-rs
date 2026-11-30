@@ -1,20 +1,25 @@
-//! Closed-provenance lattice types, method hierarchy lookup, async-resume pruning,
-//! and explicit-stack iterative provenance evaluation.
+//! Closed-provenance lattice types, method/getter hierarchy lookup,
+//! oracle site-to-provenance mapping, and iterative provenance evaluation (`#97`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use abcd_analysis::callgraph::CallGraph;
-use abcd_analysis::dataflow::heap::FieldKey;
-use abcd_analysis::dataflow::ifds::CallGraphOracle;
-use abcd_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use abcd_ir::op::SuperKey;
 use abcd_ir::{
-    BlockId, CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
+    CallKind, ClassId, Const, EdgeKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
     ValueId,
 };
 
-use crate::oracle::Oracle;
-use crate::problem::{StaticLexEnvTable, classify_dyn_prop_key, is_any_index_compatible_prop_str};
+use super::ClosedDispatchOracle;
+use super::harvest::ClosedHarvest;
+use crate::callgraph::CallGraph;
+use crate::callgraph::arkui_state::{ArkUiPropertyIndex, ArkUiWrapperKind, WrapperMethodOp};
+use crate::control::CoroutineIndex;
+use crate::dataflow::callable::{classify_dyn_prop_key, is_any_index_compatible_prop_str};
+use crate::dataflow::heap::{FieldKey, peel_movs};
+use crate::dataflow::ifds::CallGraphOracle;
+use crate::dataflow::lex_env::StaticLexEnvIndex;
+use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum ClosedProvItem {
@@ -24,22 +29,33 @@ pub(super) enum ClosedProvItem {
     ClassInstSubtree(u32),
     ObjLit(InstId),
     ModuleNs(ClassId),
+    ArkUiWrapper(InstId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SdkBaseKind {
+    ArkUiView,
+    OhosLifecycle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClosedSuperRef {
     Unresolved,
     Root,
+    KnownSdkBase(SdkBaseKind),
     ExternalBase,
     Internal(u32),
 }
 
 pub(super) struct ClosedClassInfo {
+    pub(super) def_inst: InstId,
     pub(super) ctor: FuncId,
     pub(super) enclosing_func: FuncId,
     pub(super) heritage: Option<ValueId>,
     pub(super) static_methods: BTreeMap<Sym, FuncId>,
     pub(super) instance_methods: BTreeMap<Sym, FuncId>,
+    pub(super) static_getters: BTreeMap<Sym, FuncId>,
+    pub(super) instance_getters: BTreeMap<Sym, FuncId>,
     pub(super) static_accessors: HashSet<Sym>,
     pub(super) instance_accessors: HashSet<Sym>,
     pub(super) ambiguous_static: HashSet<Sym>,
@@ -63,14 +79,43 @@ pub(super) struct ClosedObjLitInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClosedSelfSlot {
-    Lex(u16, u16),
+    Lex(u32, u16),
     Mod(ModuleSlotRef),
+}
+
+pub(super) type ClosedEvalMemo = HashMap<(FuncId, ValueId), Option<BTreeSet<ClosedProvItem>>>;
+
+pub(super) struct ClosedEvalCtx<'a> {
+    pub(super) module: &'a Module,
+    pub(super) links: &'a ModuleLinkTable,
+    pub(super) static_lex_env: &'a StaticLexEnvIndex,
+    pub(super) coroutines: &'a CoroutineIndex,
+    pub(super) arkui: &'a ArkUiPropertyIndex,
+    pub(super) callgraph: &'a CallGraph,
+    pub(super) oracle: &'a dyn ClosedDispatchOracle,
+    pub(super) harness_fid: Option<FuncId>,
+    pub(super) harvest: &'a ClosedHarvest,
+    pub(super) classes: &'a [ClosedClassInfo],
+    pub(super) method_this_open: &'a [bool],
+    pub(super) open_callable_written: &'a HashSet<Sym>,
+    pub(super) inst_callable_written: &'a [HashSet<Sym>],
+    pub(super) lex_slot_prov: &'a BTreeMap<(u32, u16), BTreeSet<ClosedProvItem>>,
+    pub(super) mod_slot_prov: &'a BTreeMap<ModuleSlotRef, BTreeSet<ClosedProvItem>>,
+    pub(super) static_field_prov: &'a BTreeMap<(u32, Sym), BTreeSet<ClosedProvItem>>,
+    pub(super) inst_field_prov: &'a BTreeMap<(u32, Sym), BTreeSet<ClosedProvItem>>,
+    pub(super) obj_lit_prop_prov: &'a BTreeMap<(InstId, Sym), BTreeSet<ClosedProvItem>>,
+    pub(super) param_prov: &'a BTreeMap<ValueId, BTreeSet<ClosedProvItem>>,
+    pub(super) wrapper_prov: &'a BTreeMap<InstId, BTreeSet<ClosedProvItem>>,
+    pub(super) func_ret_prov: &'a [Option<BTreeSet<ClosedProvItem>>],
+    pub(super) call_closed_callees: &'a BTreeMap<InstId, Vec<FuncId>>,
+    pub(super) memo: RefCell<ClosedEvalMemo>,
 }
 
 enum ClosedEvalCont {
     Root,
     LoadProp(Sym),
     NewCall,
+    WrapperGet,
 }
 
 enum ClosedEvalStep {
@@ -78,34 +123,15 @@ enum ClosedEvalStep {
     FinishCont { cont: ClosedEvalCont },
 }
 
-pub(super) fn edge_is_impossible_exceptional(module: &Module, edge: &abcd_ir::Edge) -> bool {
-    if edge.kind != abcd_ir::EdgeKind::Exceptional {
-        return false;
-    }
-    let Some(bb) = module.block(edge.from) else {
-        return false;
-    };
-    bb.insts.iter().all(|&iid| {
-        matches!(
-            module.inst(iid).map(|i| &i.op),
-            Some(
-                Op::Mov { .. }
-                    | Op::Phi { .. }
-                    | Op::LoadConst(_)
-                    | Op::Branch { .. }
-                    | Op::CondBranch { .. }
-                    | Op::PopLexEnv
-                    | Op::NewLexEnv { .. }
-                    | Op::NewLexEnvWithName { .. }
-                    | Op::AsyncFunctionEnter
-                    | Op::Unreachable
-            )
-        )
-    })
+pub(super) const MAX_CLOSED_PROV: usize = 64;
+pub(super) const MAX_CLASS_HIERARCHY: usize = 128;
+
+#[inline]
+pub(super) fn edge_is_pruned_exceptional(module: &Module, edge: &abcd_ir::Edge) -> bool {
+    edge.kind == EdgeKind::Exceptional && !abcd_ir::block_may_throw(module, edge.from)
 }
 
-pub(super) fn is_nullish_const_val(module: &Module, v: ValueId) -> bool {
-    let pv = crate::names::peel_movs_fast(module, v);
+fn is_nullish_const_peeled(module: &Module, pv: ValueId) -> bool {
     let cid = match module.value(pv).map(|val| val.def) {
         Some(ValueDef::Const(c)) => Some(c),
         Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
@@ -122,8 +148,11 @@ pub(super) fn is_nullish_const_val(module: &Module, v: ValueId) -> bool {
     })
 }
 
-pub(super) fn is_definitely_primitive_val(module: &Module, v: ValueId) -> bool {
-    let pv = crate::names::peel_movs_fast(module, v);
+pub(super) fn is_nullish_const_val(module: &Module, v: ValueId) -> bool {
+    is_nullish_const_peeled(module, peel_movs(module, v))
+}
+
+fn is_definitely_primitive_peeled(module: &Module, pv: ValueId) -> bool {
     let cid_opt = match module.value(pv).map(|val| val.def) {
         Some(ValueDef::Const(cid)) => Some(cid),
         Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
@@ -146,6 +175,7 @@ pub(super) fn is_definitely_primitive_val(module: &Module, v: ValueId) -> bool {
                     | Const::Bool(_)
                     | Const::Int8(_)
                     | Const::Int32(_)
+                    | Const::Float32(_)
                     | Const::Int64(_)
                     | Const::UInt64(_)
                     | Const::Number(_)
@@ -156,8 +186,12 @@ pub(super) fn is_definitely_primitive_val(module: &Module, v: ValueId) -> bool {
     })
 }
 
+pub(super) fn is_definitely_primitive_val(module: &Module, v: ValueId) -> bool {
+    is_definitely_primitive_peeled(module, peel_movs(module, v))
+}
+
 pub(super) fn is_fresh_plain_alloc_val(module: &Module, v: ValueId) -> bool {
-    let pv = crate::names::peel_movs_fast(module, v);
+    let pv = peel_movs(module, v);
     let Some(ValueDef::Inst(iid)) = module.value(pv).map(|val| val.def) else {
         return false;
     };
@@ -172,7 +206,7 @@ pub(super) fn is_fresh_plain_alloc_val(module: &Module, v: ValueId) -> bool {
 }
 
 pub(super) fn peel_closure_func_val(module: &Module, val: ValueId) -> Option<FuncId> {
-    let mut cur = crate::names::peel_movs_fast(module, val);
+    let mut cur = peel_movs(module, val);
     for _ in 0..4 {
         let v = module.value(cur)?;
         match v.def {
@@ -182,7 +216,7 @@ pub(super) fn peel_closure_func_val(module: &Module, val: ValueId) -> Option<Fun
             },
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
                 Some(Op::Mov { src } | Op::AllocClosure { func: src }) => {
-                    cur = crate::names::peel_movs_fast(module, *src);
+                    cur = peel_movs(module, *src);
                 }
                 Some(Op::DefineFunc { body, .. }) => return Some(*body),
                 Some(Op::LoadConst(cid)) => match module.consts.get(*cid) {
@@ -198,7 +232,7 @@ pub(super) fn peel_closure_func_val(module: &Module, val: ValueId) -> Option<Fun
 }
 
 pub(super) fn peel_method_or_closure_func(module: &Module, val: ValueId) -> Option<FuncId> {
-    let mut cur = crate::names::peel_movs_fast(module, val);
+    let mut cur = peel_movs(module, val);
     for _ in 0..8 {
         let v = module.value(cur)?;
         match v.def {
@@ -216,7 +250,7 @@ pub(super) fn peel_method_or_closure_func(module: &Module, val: ValueId) -> Opti
                     | Op::CreateAsyncGenerator { func: src }
                     | Op::DefineMethod { func: src, .. },
                 ) => {
-                    cur = crate::names::peel_movs_fast(module, *src);
+                    cur = peel_movs(module, *src);
                 }
                 Some(Op::DefineFunc { body, .. }) => return Some(*body),
                 Some(Op::LoadConst(cid)) => {
@@ -258,9 +292,6 @@ pub(super) fn is_numeric_or_obj_proto_sym(module: &Module, sym: Sym) -> bool {
     )
 }
 
-pub(super) const MAX_CLOSED_PROV: usize = 64;
-pub(super) const MAX_CLASS_HIERARCHY: usize = 128;
-
 pub(super) fn is_clean_external_base_val(
     module: &Module,
     links: &ModuleLinkTable,
@@ -268,7 +299,7 @@ pub(super) fn is_clean_external_base_val(
     enclosing_func: FuncId,
     hv: ValueId,
 ) -> bool {
-    let pv = crate::names::peel_movs_fast(module, hv);
+    let pv = peel_movs(module, hv);
     let Some(ValueDef::Inst(iid)) = module.value(pv).map(|v| v.def) else {
         return false;
     };
@@ -283,7 +314,7 @@ pub(super) fn is_clean_external_base_val(
             .external_load(f_cid, *index)
             .is_some_and(|t| t.slots.is_empty() && t.namespace_classes.is_empty()),
         Some(Op::LoadProp { object, .. }) => {
-            let po = crate::names::peel_movs_fast(module, *object);
+            let po = peel_movs(module, *object);
             let Some(ValueDef::Inst(oiid)) = module.value(po).map(|v| v.def) else {
                 return false;
             };
@@ -302,7 +333,7 @@ pub(super) fn is_clean_external_base_val(
 }
 
 pub(super) fn is_object_or_reflect_global(module: &Module, val: ValueId) -> bool {
-    let pv = crate::names::peel_movs_fast(module, val);
+    let pv = peel_movs(module, val);
     let Some(ValueDef::Inst(iid)) = module.value(pv).map(|v| v.def) else {
         return false;
     };
@@ -313,7 +344,7 @@ pub(super) fn is_object_or_reflect_global(module: &Module, val: ValueId) -> bool
         Some(Op::LoadProp { object, name })
             if matches!(module.sym.resolve(*name), Some("Object" | "Reflect")) =>
         {
-            let pg = crate::names::peel_movs_fast(module, *object);
+            let pg = peel_movs(module, *object);
             matches!(
                 module.value(pg).and_then(|v| match v.def {
                     ValueDef::Inst(giid) => module.inst(giid).map(|gi| &gi.op),
@@ -350,11 +381,9 @@ pub(super) fn merge_closed_prov_set(
     }
 }
 
-pub(crate) fn func_or_lit_defines_prop(
-    module: &Module,
-    fd: &abcd_ir::FunctionData,
-    prop: Sym,
-) -> bool {
+/// Whether `fd` defines or mutates property `prop` on any object or object literal.
+#[must_use]
+pub fn func_or_lit_defines_prop(module: &Module, fd: &abcd_ir::FunctionData, prop: Sym) -> bool {
     for &b in &fd.blocks {
         let Some(bb) = module.block(b) else { continue };
         for &iid in &bb.insts {
@@ -404,11 +433,10 @@ pub(crate) fn func_or_lit_defines_prop(
     false
 }
 
-pub(crate) fn is_closed_local_cb_arg(
-    module: &Module,
-    cb_val: ValueId,
-    gap_callees: &[FuncId],
-) -> bool {
+/// Whether `cb_val` traces exclusively through `Mov` / `Phi` / `AllocClosure`
+/// to local callable definitions contained in `gap_callees`.
+#[must_use]
+pub fn is_closed_local_cb_arg(module: &Module, cb_val: ValueId, gap_callees: &[FuncId]) -> bool {
     let mut stack = vec![cb_val];
     let mut visited = HashSet::new();
     let mut any_leaf = false;
@@ -450,106 +478,27 @@ pub(crate) fn is_closed_local_cb_arg(
     any_leaf
 }
 
-pub(super) fn compute_unused_await_resumes(
-    module: &Module,
-    links: &ModuleLinkTable,
-    await_resume: &HashMap<InstId, Vec<ValueId>>,
-) -> (HashSet<InstId>, HashSet<InstId>) {
-    let mut unused_resumes = HashSet::new();
-    let mut synth_rethrows = HashSet::new();
-    for &res_iid in await_resume.keys() {
-        let Some(rv) = module.inst(res_iid).and_then(|i| i.result) else {
-            continue;
-        };
-        let Some(fid) = links.inst_func(module, res_iid) else {
-            continue;
-        };
-        let Some(fd) = module.func(fid) else {
-            continue;
-        };
-        let mut mode_branch_targets: HashSet<BlockId> = HashSet::new();
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            let has_resume_mode = bb.insts.iter().any(|&i| {
-                matches!(
-                    module.inst(i).map(|ins| &ins.op),
-                    Some(Op::GetResumeMode { .. })
-                )
-            });
-            if has_resume_mode
-                && let Some(&last_i) = bb.insts.last()
-                && let Some(Op::CondBranch {
-                    true_dest,
-                    false_dest,
-                    ..
-                }) = module.inst(last_i).map(|ins| &ins.op)
-            {
-                mode_branch_targets.insert(*true_dest);
-                mode_branch_targets.insert(*false_dest);
-            }
+pub(super) fn is_subclass_or_eq(classes: &[ClosedClassInfo], sub: u32, anc: u32) -> bool {
+    let mut cur = sub;
+    let mut visited = HashSet::new();
+    while visited.len() < MAX_CLASS_HIERARCHY && visited.insert(cur) {
+        if cur == anc {
+            return true;
         }
-        let mut tracked_rvs = HashSet::from([rv]);
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &i in &bb.insts {
-                    if let Some(inst) = module.inst(i)
-                        && let Op::Mov { src } = &inst.op
-                        && tracked_rvs.contains(src)
-                        && let Some(r) = inst.result
-                    {
-                        changed |= tracked_rvs.insert(r);
-                    }
-                }
+        let Some(cls) = classes.get(cur as usize) else {
+            return false;
+        };
+        match cls.super_ref {
+            ClosedSuperRef::Internal(sup) => cur = sup,
+            ClosedSuperRef::Root
+            | ClosedSuperRef::KnownSdkBase(_)
+            | ClosedSuperRef::ExternalBase
+            | ClosedSuperRef::Unresolved => {
+                return false;
             }
-        }
-        let mut all_rethrow_only = true;
-        let mut local_rethrows = Vec::new();
-        'check_u: for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &i in &bb.insts {
-                let Some(inst) = module.inst(i) else {
-                    continue;
-                };
-                if matches!(inst.op, Op::Mov { .. }) {
-                    continue;
-                }
-                let uses_rv = tracked_rvs.iter().any(|&tv| inst.op.has_operand(tv));
-                if !uses_rv {
-                    continue;
-                }
-                let is_pure_reject_block = mode_branch_targets.contains(&b)
-                    && bb.insts.iter().all(|&bi| {
-                        matches!(
-                            module.inst(bi).map(|bins| &bins.op),
-                            Some(
-                                Op::Mov { .. }
-                                    | Op::LoadConst(_)
-                                    | Op::PopLexEnv
-                                    | Op::AsyncReject { .. }
-                                    | Op::Throw { .. }
-                                    | Op::Return { .. }
-                            )
-                        )
-                    });
-                if is_pure_reject_block
-                    && matches!(inst.op, Op::AsyncReject { .. } | Op::Throw { .. })
-                {
-                    local_rethrows.push(i);
-                } else {
-                    all_rethrow_only = false;
-                    break 'check_u;
-                }
-            }
-        }
-        if all_rethrow_only {
-            unused_resumes.insert(res_iid);
-            synth_rethrows.extend(local_rethrows);
         }
     }
-    (unused_resumes, synth_rethrows)
+    false
 }
 
 pub(super) fn lookup_closed_static_method(
@@ -580,12 +529,84 @@ pub(super) fn lookup_closed_static_method(
         }
         match cls.super_ref {
             ClosedSuperRef::Internal(sup) => cur = sup,
-            ClosedSuperRef::Root | ClosedSuperRef::ExternalBase | ClosedSuperRef::Unresolved => {
+            ClosedSuperRef::Root
+            | ClosedSuperRef::KnownSdkBase(_)
+            | ClosedSuperRef::ExternalBase
+            | ClosedSuperRef::Unresolved => {
                 return None;
             }
         }
     }
     None
+}
+
+/// Whether known SDK base class `kind` may define prototype member `prop_name`.
+fn sdk_base_may_define_prop(kind: SdkBaseKind, prop_name: &str) -> bool {
+    match kind {
+        SdkBaseKind::ArkUiView => true,
+        SdkBaseKind::OhosLifecycle => matches!(
+            prop_name,
+            "context"
+                | "launchWant"
+                | "lastRequestWant"
+                | "callee"
+                | "onCreate"
+                | "onDestroy"
+                | "onDestroyAsync"
+                | "onWindowStageCreate"
+                | "onWindowStageWillDestroy"
+                | "onWindowStageDestroy"
+                | "onWindowStageRestore"
+                | "onForeground"
+                | "onBackground"
+                | "onNewWant"
+                | "onContinue"
+                | "onSaveState"
+                | "onSaveStateAsync"
+                | "onShare"
+                | "onPrepareToTerminate"
+                | "onPrepareToTerminateAsync"
+                | "onBackPressed"
+                | "onSessionCreate"
+                | "onSessionDestroy"
+                | "onDump"
+                | "onConfigurationUpdate"
+                | "onConfigurationUpdated"
+                | "onMemoryLevel"
+                | "onAcceptWant"
+                | "onAcceptWantAsync"
+                | "onNewProcessRequest"
+                | "onNewProcessRequestAsync"
+                | "onConnect"
+                | "onConnectAsync"
+                | "onDisconnect"
+                | "onDisconnectAsync"
+                | "onRequest"
+                | "onReconnect"
+                | "onAddForm"
+                | "onCastToNormalForm"
+                | "onUpdateForm"
+                | "onChangeFormVisibility"
+                | "onFormEvent"
+                | "onRemoveForm"
+                | "onAcquireFormState"
+                | "onShareForm"
+                | "onAcquireFormData"
+                | "onStopForm"
+                | "onFormLocationChanged"
+                | "onSizeChanged"
+                | "onBackup"
+                | "onBackupEx"
+                | "onRestore"
+                | "onRestoreEx"
+                | "onProcess"
+                | "onRelease"
+                | "onWorkStart"
+                | "onWorkStop"
+                | "onStartContentEditing"
+                | "onCollaborate"
+        ),
+    }
 }
 
 pub(super) fn lookup_closed_inst_method(
@@ -658,6 +679,13 @@ pub(super) fn lookup_closed_inst_method(
                     }
                     break;
                 }
+                ClosedSuperRef::KnownSdkBase(kind) => {
+                    let prop_str = module.sym.resolve(prop)?;
+                    if !include_subs || sdk_base_may_define_prop(kind, prop_str) {
+                        return None;
+                    }
+                    break;
+                }
                 ClosedSuperRef::ExternalBase | ClosedSuperRef::Unresolved => return None,
             }
         }
@@ -665,64 +693,210 @@ pub(super) fn lookup_closed_inst_method(
     (!out.is_empty()).then_some(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat pre-indexed module tables passed directly into site-to-provenance mapper"
-)]
-pub(super) fn map_precise_sites_to_closed_prov(
-    module: &Module,
-    links: &ModuleLinkTable,
-    callgraph: &CallGraph,
-    oracle: &Oracle<'_>,
-    harness_fid: Option<FuncId>,
-    classes: &[ClosedClassInfo],
-    class_by_inst: &[Option<u32>],
-    ctor_owner: &[Option<u32>],
-    obj_lits: &BTreeMap<InstId, ClosedObjLitInfo>,
-    call_closed_callees: &BTreeMap<InstId, Vec<FuncId>>,
+fn lookup_closed_static_getter(
+    ctx: &ClosedEvalCtx<'_>,
+    cidx: u32,
+    prop: Sym,
+) -> Option<BTreeSet<ClosedProvItem>> {
+    if is_numeric_or_obj_proto_sym(ctx.module, prop) {
+        return None;
+    }
+    let mut cur = cidx;
+    let mut visited = HashSet::new();
+    while visited.len() < MAX_CLASS_HIERARCHY && visited.insert(cur) {
+        let cls = ctx.classes.get(cur as usize)?;
+        if !cls.class_obj_sealed
+            || ctx
+                .harvest
+                .static_written
+                .get(cur as usize)
+                .is_some_and(|w| w.contains(&prop))
+            || cls.ambiguous_static.contains(&prop)
+        {
+            return None;
+        }
+        if let Some(&gfid) = cls.static_getters.get(&prop) {
+            return ctx.func_ret_prov.get(gfid.index())?.clone();
+        }
+        if cls.static_accessors.contains(&prop) || cls.static_methods.contains_key(&prop) {
+            return None;
+        }
+        match cls.super_ref {
+            ClosedSuperRef::Internal(sup) => cur = sup,
+            ClosedSuperRef::Root
+            | ClosedSuperRef::KnownSdkBase(_)
+            | ClosedSuperRef::ExternalBase
+            | ClosedSuperRef::Unresolved => {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn lookup_closed_inst_getter(
+    ctx: &ClosedEvalCtx<'_>,
+    cidx: u32,
+    prop: Sym,
+    include_subs: bool,
+) -> Option<BTreeSet<ClosedProvItem>> {
+    if is_numeric_or_obj_proto_sym(ctx.module, prop) || ctx.open_callable_written.contains(&prop) {
+        return None;
+    }
+    let root_cls = ctx.classes.get(cidx as usize)?;
+    if !root_cls.class_inst_sealed || (include_subs && !root_cls.all_subclasses_sealed) {
+        return None;
+    }
+    let mut targets = vec![cidx];
+    if include_subs {
+        let mut q_idx = 0usize;
+        while q_idx < targets.len() {
+            if targets.len() > MAX_CLASS_HIERARCHY {
+                return None;
+            }
+            let cur_t = targets[q_idx];
+            q_idx += 1;
+            let t_cls = ctx.classes.get(cur_t as usize)?;
+            if !t_cls.class_inst_sealed {
+                return None;
+            }
+            for &sub in &t_cls.sub_classes {
+                if !targets.contains(&sub) {
+                    targets.push(sub);
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for start in targets {
+        let mut cur = start;
+        let mut visited = HashSet::new();
+        loop {
+            if visited.len() >= MAX_CLASS_HIERARCHY || !visited.insert(cur) {
+                return None;
+            }
+            let cls = ctx.classes.get(cur as usize)?;
+            if !cls.class_obj_sealed
+                || !cls.ctor_chain_well_behaved
+                || ctx
+                    .inst_callable_written
+                    .get(cur as usize)
+                    .is_some_and(|w| w.contains(&prop))
+                || cls.ambiguous_instance.contains(&prop)
+            {
+                return None;
+            }
+            // Fast reactive-bridge resolution (`this.<backing_prop>` -> `wrapper_prov`)
+            // plus general closed getter return provenance.
+            if let Some(bridge) = ctx.arkui.bridge_for(cls.def_inst, prop)
+                && bridge.class_site == cls.def_inst
+            {
+                let backing_set = ctx.inst_field_prov.get(&(cur, bridge.backing_prop))?;
+                for bitem in backing_set {
+                    let ClosedProvItem::ArkUiWrapper(w_iid) = *bitem else {
+                        return None;
+                    };
+                    let wp = ctx.wrapper_prov.get(&w_iid)?;
+                    out.extend(wp.iter().copied());
+                    if out.len() > MAX_CLOSED_PROV {
+                        return None;
+                    }
+                }
+                break;
+            }
+            if let Some(&gfid) = cls.instance_getters.get(&prop) {
+                let g_ret = ctx.func_ret_prov.get(gfid.index())?.as_ref()?;
+                out.extend(g_ret.iter().copied());
+                if out.len() > MAX_CLOSED_PROV {
+                    return None;
+                }
+                break;
+            }
+            if cls.instance_accessors.contains(&prop) || cls.instance_methods.contains_key(&prop) {
+                return None;
+            }
+            match cls.super_ref {
+                ClosedSuperRef::Internal(sup) => cur = sup,
+                ClosedSuperRef::Root
+                | ClosedSuperRef::KnownSdkBase(_)
+                | ClosedSuperRef::ExternalBase
+                | ClosedSuperRef::Unresolved => {
+                    return None;
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn map_precise_sites_to_closed_prov(
+    ctx: &ClosedEvalCtx<'_>,
     pv: ValueId,
     query_at: InstId,
 ) -> Option<BTreeSet<ClosedProvItem>> {
-    let sites = oracle.rung2_precise_sites_at(pv, query_at)?;
+    let sites = ctx.oracle.precise_sites_at(pv, query_at)?;
     if sites.is_empty() || sites.len() > MAX_CLOSED_PROV {
         return None;
     }
     let mut out = BTreeSet::new();
     for site_iid in sites.iter() {
-        if let Some(cidx) = class_by_inst.get(site_iid.index()).copied().flatten() {
+        if let Some(wcall) = ctx.arkui.wrapper_call(site_iid) {
+            if wcall.kind == ArkUiWrapperKind::StorageBacked
+                || ctx.harvest.unsealed_wrappers.contains(&site_iid)
+            {
+                return None;
+            }
+            out.insert(ClosedProvItem::ArkUiWrapper(site_iid));
+            continue;
+        }
+        if let Some(cidx) = ctx
+            .harvest
+            .class_by_inst
+            .get(site_iid.index())
+            .copied()
+            .flatten()
+        {
             out.insert(ClosedProvItem::ClassObj(cidx));
             continue;
         }
-        if obj_lits.get(&site_iid).is_some_and(|lit| lit.sealed) {
+        if ctx
+            .harvest
+            .obj_lits
+            .get(&site_iid)
+            .is_some_and(|lit| lit.sealed)
+        {
             out.insert(ClosedProvItem::ObjLit(site_iid));
             continue;
         }
-        let sinst = module.inst(site_iid)?;
+        let sinst = ctx.module.inst(site_iid)?;
         match &sinst.op {
             Op::DefineFunc { body, .. } => {
                 out.insert(ClosedProvItem::Callable(*body));
             }
             Op::AllocClosure { .. } => {
                 let sres = sinst.result?;
-                let mfid = peel_closure_func_val(module, sres)?;
+                let mfid = peel_closure_func_val(ctx.module, sres)?;
                 out.insert(ClosedProvItem::Callable(mfid));
             }
-            Op::LoadConst(cid) => match module.consts.get(*cid) {
+            Op::LoadConst(cid) => match ctx.module.consts.get(*cid) {
                 Some(Const::MethodRef { func: mfid, .. }) => {
                     out.insert(ClosedProvItem::Callable(*mfid));
                 }
                 _ => return None,
             },
             Op::GetModuleNamespace { index } => {
-                if !links.has_multi_record_esm() {
+                if !ctx.links.has_multi_record_esm() {
                     return None;
                 }
-                let sfid = links.inst_func(module, site_iid)?;
-                let scid = links
-                    .func_class(sfid)
-                    .unwrap_or_else(|| module.func(sfid).map_or(ClassId::new(0), |fd| fd.class_id));
-                let ncid = links.namespace_target(scid, *index)?;
-                if links.has_unresolved_star(ncid) {
+                let sfid = ctx.links.inst_func(ctx.module, site_iid)?;
+                let scid = ctx.links.func_class(sfid).unwrap_or_else(|| {
+                    ctx.module
+                        .func(sfid)
+                        .map_or(ClassId::new(0), |fd| fd.class_id)
+                });
+                let ncid = ctx.links.namespace_target(scid, *index)?;
+                if ctx.links.has_unresolved_star(ncid) {
                     return None;
                 }
                 out.insert(ClosedProvItem::ModuleNs(ncid));
@@ -731,17 +905,20 @@ pub(super) fn map_precise_sites_to_closed_prov(
                 kind: CallKind::New,
                 ..
             } => {
-                let in_harness = links.inst_func(module, site_iid) == harness_fid;
-                if !call_closed_callees.contains_key(&site_iid) && !in_harness {
+                let in_harness = ctx.links.inst_func(ctx.module, site_iid) == ctx.harness_fid;
+                let cals = if let Some(closed_cals) = ctx.call_closed_callees.get(&site_iid) {
+                    closed_cals.as_slice()
+                } else if in_harness {
+                    ctx.callgraph.callees_of_call_at(site_iid)
+                } else {
                     return None;
-                }
-                let cals = callgraph.callees_of_call_at(site_iid);
+                };
                 if cals.is_empty() {
                     return None;
                 }
                 for &cf in cals {
-                    let cidx = ctor_owner.get(cf.index()).copied().flatten()?;
-                    let cls = classes.get(cidx as usize)?;
+                    let cidx = ctx.harvest.ctor_owner.get(cf.index()).copied().flatten()?;
+                    let cls = ctx.classes.get(cidx as usize)?;
                     if !cls.ctor_chain_well_behaved || (in_harness && !cls.class_obj_sealed) {
                         return None;
                     }
@@ -757,43 +934,43 @@ pub(super) fn map_precise_sites_to_closed_prov(
     (!out.is_empty()).then_some(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat pre-indexed module tables passed directly into iterative provenance evaluator"
-)]
 pub(super) fn eval_closed_prov_iter(
-    module: &Module,
-    links: &ModuleLinkTable,
-    static_lex_env: &StaticLexEnvTable,
-    callgraph: &CallGraph,
-    oracle: &Oracle<'_>,
-    harness_fid: Option<FuncId>,
-    func_entry_inst: &[Option<InstId>],
-    unmapped_lex_put_classes: &HashSet<ClassId>,
-    classes: &[ClosedClassInfo],
-    class_by_inst: &[Option<u32>],
-    method_owner: &[Option<(u32, bool)>],
-    ctor_owner: &[Option<u32>],
-    this_param_of: &[Option<ValueId>],
-    static_written: &[HashSet<Sym>],
-    open_callable_written: &HashSet<Sym>,
-    inst_callable_written: &[HashSet<Sym>],
-    obj_lits: &BTreeMap<InstId, ClosedObjLitInfo>,
-    lex_slot_prov: &BTreeMap<(u16, u16), BTreeSet<ClosedProvItem>>,
-    mod_slot_prov: &BTreeMap<ModuleSlotRef, BTreeSet<ClosedProvItem>>,
-    static_field_prov: &BTreeMap<(u32, Sym), BTreeSet<ClosedProvItem>>,
-    inst_field_prov: &BTreeMap<(u32, Sym), BTreeSet<ClosedProvItem>>,
-    obj_lit_prop_prov: &BTreeMap<(InstId, Sym), BTreeSet<ClosedProvItem>>,
-    param_prov: &BTreeMap<ValueId, BTreeSet<ClosedProvItem>>,
-    func_ret_prov: &[Option<BTreeSet<ClosedProvItem>>],
-    func_ret_nullish_only: &[bool],
-    call_closed_callees: &BTreeMap<InstId, Vec<FuncId>>,
-    observed_decorator_calls: &HashSet<InstId>,
+    ctx: &ClosedEvalCtx<'_>,
+    self_slot: Option<ClosedSelfSlot>,
+    root_func: FuncId,
+    root_val: ValueId,
+) -> Option<BTreeSet<ClosedProvItem>> {
+    let module = ctx.module;
+    let root_pv = peel_movs(module, root_val);
+    if is_nullish_const_peeled(module, root_pv) {
+        return Some(BTreeSet::new());
+    }
+    if is_definitely_primitive_peeled(module, root_pv) {
+        return None;
+    }
+    if self_slot.is_none()
+        && let Some(cached) = ctx.memo.borrow().get(&(root_func, root_pv))
+    {
+        return cached.clone();
+    }
+    let res = eval_closed_prov_uncached(ctx, self_slot, root_func, root_pv);
+    if self_slot.is_none() {
+        ctx.memo
+            .borrow_mut()
+            .insert((root_func, root_pv), res.clone());
+    }
+    res
+}
+
+fn eval_closed_prov_uncached(
+    ctx: &ClosedEvalCtx<'_>,
     self_slot: Option<ClosedSelfSlot>,
     root_func: FuncId,
     root_val: ValueId,
 ) -> Option<BTreeSet<ClosedProvItem>> {
     const MAX_EVAL_STEPS: usize = 128;
+    let module = ctx.module;
+    let links = ctx.links;
     let mut steps = vec![
         ClosedEvalStep::FinishCont {
             cont: ClosedEvalCont::Root,
@@ -806,6 +983,7 @@ pub(super) fn eval_closed_prov_iter(
     let mut accum_stack: Vec<BTreeSet<ClosedProvItem>> = vec![BTreeSet::new()];
     let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
     let mut hit_self_slot = false;
+    let mut hit_clean_nullish = false;
     let mut budget = 0usize;
 
     while let Some(step) = steps.pop() {
@@ -821,7 +999,8 @@ pub(super) fn eval_closed_prov_iter(
                         return None;
                     }
                     if final_set.is_empty() {
-                        return (self_slot.is_some() && hit_self_slot).then_some(final_set);
+                        return ((self_slot.is_some() && hit_self_slot) || hit_clean_nullish)
+                            .then_some(final_set);
                     }
                     return Some(final_set);
                 }
@@ -835,11 +1014,28 @@ pub(super) fn eval_closed_prov_iter(
                         let ClosedProvItem::ClassObj(cidx) = item else {
                             return None;
                         };
-                        let cls = classes.get(cidx as usize)?;
+                        let cls = ctx.classes.get(cidx as usize)?;
                         if !cls.ctor_chain_well_behaved {
                             return None;
                         }
                         parent.insert(ClosedProvItem::ClassInstExact(cidx));
+                        if parent.len() > MAX_CLOSED_PROV {
+                            return None;
+                        }
+                    }
+                }
+                ClosedEvalCont::WrapperGet => {
+                    let w_set = accum_stack.pop()?;
+                    if w_set.is_empty() {
+                        return None;
+                    }
+                    let parent = accum_stack.last_mut()?;
+                    for item in w_set {
+                        let ClosedProvItem::ArkUiWrapper(w_iid) = item else {
+                            return None;
+                        };
+                        let wp = ctx.wrapper_prov.get(&w_iid)?;
+                        parent.extend(wp.iter().copied());
                         if parent.len() > MAX_CLOSED_PROV {
                             return None;
                         }
@@ -850,6 +1046,7 @@ pub(super) fn eval_closed_prov_iter(
                     if obj_set.is_empty() {
                         return None;
                     }
+                    let at_root = accum_stack.len() == 1;
                     let parent = accum_stack.last_mut()?;
                     for item in obj_set {
                         match item {
@@ -862,7 +1059,7 @@ pub(super) fn eval_closed_prov_iter(
                                     && !slots.is_empty()
                                 {
                                     for sr in slots {
-                                        let sp = mod_slot_prov.get(sr)?;
+                                        let sp = ctx.mod_slot_prov.get(sr)?;
                                         parent.extend(sp.iter().copied());
                                     }
                                 } else if let Some(sub_cids) = links
@@ -883,48 +1080,61 @@ pub(super) fn eval_closed_prov_iter(
                             ClosedProvItem::ClassObj(cidx) => {
                                 if let Some(mfid) = lookup_closed_static_method(
                                     module,
-                                    classes,
-                                    static_written,
+                                    ctx.classes,
+                                    &ctx.harvest.static_written,
                                     cidx,
                                     prop,
                                 ) {
                                     parent.insert(ClosedProvItem::Callable(mfid));
+                                } else if let Some(gset) =
+                                    lookup_closed_static_getter(ctx, cidx, prop)
+                                {
+                                    parent.extend(gset);
                                 } else {
-                                    let fp = static_field_prov.get(&(cidx, prop))?;
+                                    let fp = ctx.static_field_prov.get(&(cidx, prop))?;
                                     parent.extend(fp.iter().copied());
                                 }
                             }
                             ClosedProvItem::ClassInstExact(cidx) => {
                                 if let Some(mset) = lookup_closed_inst_method(
                                     module,
-                                    classes,
-                                    open_callable_written,
-                                    inst_callable_written,
+                                    ctx.classes,
+                                    ctx.open_callable_written,
+                                    ctx.inst_callable_written,
                                     cidx,
                                     prop,
                                     false,
                                 ) {
                                     parent.extend(mset);
+                                } else if let Some(gset) =
+                                    lookup_closed_inst_getter(ctx, cidx, prop, false)
+                                {
+                                    parent.extend(gset);
                                 } else {
-                                    let fp = inst_field_prov.get(&(cidx, prop))?;
+                                    let fp = ctx.inst_field_prov.get(&(cidx, prop))?;
                                     parent.extend(fp.iter().copied());
                                 }
                             }
                             ClosedProvItem::ClassInstSubtree(cidx) => {
                                 if let Some(mset) = lookup_closed_inst_method(
                                     module,
-                                    classes,
-                                    open_callable_written,
-                                    inst_callable_written,
+                                    ctx.classes,
+                                    ctx.open_callable_written,
+                                    ctx.inst_callable_written,
                                     cidx,
                                     prop,
                                     true,
                                 ) {
                                     parent.extend(mset);
-                                } else if classes
+                                } else if let Some(gset) =
+                                    lookup_closed_inst_getter(ctx, cidx, prop, true)
+                                {
+                                    parent.extend(gset);
+                                } else if ctx
+                                    .classes
                                     .get(cidx as usize)
                                     .is_some_and(|c| c.all_subclasses_sealed)
-                                    && let Some(fp) = inst_field_prov.get(&(cidx, prop))
+                                    && let Some(fp) = ctx.inst_field_prov.get(&(cidx, prop))
                                 {
                                     parent.extend(fp.iter().copied());
                                 } else {
@@ -935,11 +1145,11 @@ pub(super) fn eval_closed_prov_iter(
                                 if is_numeric_or_obj_proto_sym(module, prop) {
                                     return None;
                                 }
-                                let info = obj_lits.get(&lit_iid)?;
+                                let info = ctx.harvest.obj_lits.get(&lit_iid)?;
                                 if !info.sealed || info.invalid_props.contains(&prop) {
                                     return None;
                                 }
-                                if let Some(p) = obj_lit_prop_prov.get(&(lit_iid, prop)) {
+                                if let Some(p) = ctx.obj_lit_prop_prov.get(&(lit_iid, prop)) {
                                     parent.extend(p.iter().copied());
                                 } else if info.methods.contains_key(&prop)
                                     || info.stores.get(&prop).is_some_and(|st| {
@@ -947,9 +1157,13 @@ pub(super) fn eval_closed_prov_iter(
                                     })
                                 {
                                     return None;
+                                } else if at_root {
+                                    hit_clean_nullish = true;
                                 }
                             }
-                            ClosedProvItem::Callable(_) => return None,
+                            ClosedProvItem::Callable(_) | ClosedProvItem::ArkUiWrapper(_) => {
+                                return None;
+                            }
                         }
                         if parent.len() > MAX_CLOSED_PROV {
                             return None;
@@ -958,8 +1172,11 @@ pub(super) fn eval_closed_prov_iter(
                 }
             },
             ClosedEvalStep::EnterVal { func, val } => {
-                let pv = crate::names::peel_movs_fast(module, val);
-                if is_nullish_const_val(module, pv) {
+                let pv = peel_movs(module, val);
+                if is_nullish_const_peeled(module, pv) {
+                    if accum_stack.len() == 1 {
+                        hit_clean_nullish = true;
+                    }
                     continue;
                 }
                 if !visited.insert((func, pv)) {
@@ -971,23 +1188,15 @@ pub(super) fn eval_closed_prov_iter(
                 let v = module.value(pv)?;
                 let query_at = match v.def {
                     ValueDef::Inst(diid) => Some(diid),
-                    _ => func_entry_inst.get(func.index()).copied().flatten(),
+                    _ => ctx
+                        .harvest
+                        .func_entry_inst
+                        .get(func.index())
+                        .copied()
+                        .flatten(),
                 };
                 if let Some(qat) = query_at
-                    && let Some(r2_set) = map_precise_sites_to_closed_prov(
-                        module,
-                        links,
-                        callgraph,
-                        oracle,
-                        harness_fid,
-                        classes,
-                        class_by_inst,
-                        ctor_owner,
-                        obj_lits,
-                        call_closed_callees,
-                        pv,
-                        qat,
-                    )
+                    && let Some(r2_set) = map_precise_sites_to_closed_prov(ctx, pv, qat)
                 {
                     let top = accum_stack.last_mut()?;
                     top.extend(r2_set);
@@ -999,19 +1208,39 @@ pub(super) fn eval_closed_prov_iter(
                 match v.def {
                     ValueDef::Const(cid) => match module.consts.get(cid) {
                         Some(Const::MethodRef { func: mfid, .. }) => {
-                            let top = accum_stack.last_mut()?;
-                            top.insert(ClosedProvItem::Callable(*mfid));
+                            accum_stack
+                                .last_mut()?
+                                .insert(ClosedProvItem::Callable(*mfid));
                         }
                         _ => return None,
                     },
                     ValueDef::Param(_) => {
-                        if this_param_of.get(func.index()).copied().flatten() == Some(pv) {
+                        if ctx
+                            .harvest
+                            .this_param_of
+                            .get(func.index())
+                            .copied()
+                            .flatten()
+                            == Some(pv)
+                        {
+                            if ctx
+                                .method_this_open
+                                .get(func.index())
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                return None;
+                            }
                             let top = accum_stack.last_mut()?;
-                            if let Some((cidx, is_static)) =
-                                method_owner.get(func.index()).copied().flatten()
+                            if let Some((cidx, is_static)) = ctx
+                                .harvest
+                                .method_owner
+                                .get(func.index())
+                                .copied()
+                                .flatten()
                             {
                                 if is_static {
-                                    let cls = classes.get(cidx as usize)?;
+                                    let cls = ctx.classes.get(cidx as usize)?;
                                     if !cls.class_obj_sealed {
                                         return None;
                                     }
@@ -1027,7 +1256,8 @@ pub(super) fn eval_closed_prov_iter(
                                             let cur_c = subs[qi];
                                             qi += 1;
                                             top.insert(ClosedProvItem::ClassObj(cur_c));
-                                            for &sc in &classes.get(cur_c as usize)?.sub_classes {
+                                            for &sc in &ctx.classes.get(cur_c as usize)?.sub_classes
+                                            {
                                                 if !subs.contains(&sc) {
                                                     subs.push(sc);
                                                 }
@@ -1040,18 +1270,18 @@ pub(super) fn eval_closed_prov_iter(
                                     top.insert(ClosedProvItem::ClassInstSubtree(cidx));
                                 }
                             } else if let Some(cidx) =
-                                ctor_owner.get(func.index()).copied().flatten()
+                                ctx.harvest.ctor_owner.get(func.index()).copied().flatten()
                             {
                                 top.insert(ClosedProvItem::ClassInstSubtree(cidx));
                             } else {
-                                let pp = param_prov.get(&pv)?;
+                                let pp = ctx.param_prov.get(&pv)?;
                                 top.extend(pp.iter().copied());
                                 if top.len() > MAX_CLOSED_PROV {
                                     return None;
                                 }
                             }
                         } else {
-                            let pp = param_prov.get(&pv)?;
+                            let pp = ctx.param_prov.get(&pv)?;
                             let top = accum_stack.last_mut()?;
                             top.extend(pp.iter().copied());
                             if top.len() > MAX_CLOSED_PROV {
@@ -1061,12 +1291,29 @@ pub(super) fn eval_closed_prov_iter(
                     }
                     ValueDef::ExceptionParam(_) => return None,
                     ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                        Some(Op::Mov { src } | Op::AllocClosure { func: src }) => {
+                        Some(
+                            Op::Mov { src }
+                            | Op::AllocClosure { func: src }
+                            | Op::Await { value: src }
+                            | Op::AwaitUncaught { value: src, .. },
+                        ) => {
                             steps.push(ClosedEvalStep::EnterVal { func, val: *src });
+                        }
+                        Some(Op::ResumeGenerator { .. }) => {
+                            if ctx.coroutines.is_pairing_incomplete(iid) {
+                                return None;
+                            }
+                            let awaited = ctx.coroutines.awaited_values(iid);
+                            if awaited.is_empty() {
+                                return None;
+                            }
+                            for &av in awaited.iter().rev() {
+                                steps.push(ClosedEvalStep::EnterVal { func, val: av });
+                            }
                         }
                         Some(Op::Phi { entries }) => {
                             for (edge, inc) in entries.iter().rev() {
-                                if !edge_is_impossible_exceptional(module, edge) {
+                                if !edge_is_pruned_exceptional(module, edge) {
                                     steps.push(ClosedEvalStep::EnterVal { func, val: *inc });
                                 }
                             }
@@ -1085,23 +1332,28 @@ pub(super) fn eval_closed_prov_iter(
                                 .insert(ClosedProvItem::Callable(*body));
                         }
                         Some(Op::DefineClass(_) | Op::DefineSendableClass(_)) => {
-                            let cidx = class_by_inst.get(iid.index()).copied().flatten()?;
+                            let cidx = ctx
+                                .harvest
+                                .class_by_inst
+                                .get(iid.index())
+                                .copied()
+                                .flatten()?;
                             accum_stack
                                 .last_mut()?
                                 .insert(ClosedProvItem::ClassObj(cidx));
                         }
                         Some(Op::AllocObject { .. }) => {
-                            if obj_lits.get(&iid).is_some_and(|o| o.sealed) {
+                            if ctx.harvest.obj_lits.get(&iid).is_some_and(|o| o.sealed) {
                                 accum_stack.last_mut()?.insert(ClosedProvItem::ObjLit(iid));
                             } else {
                                 return None;
                             }
                         }
                         Some(Op::GetLexVar { slot, kind, .. }) if *kind != LexEnvKind::Patch => {
-                            if unmapped_lex_put_classes.contains(&f_cid) {
+                            if ctx.harvest.unmapped_lex_put_classes.contains(&f_cid) {
                                 return None;
                             }
-                            let eids = static_lex_env.env_ids_at(iid);
+                            let eids = ctx.static_lex_env.env_ids_at(iid);
                             if eids.is_empty() {
                                 return None;
                             }
@@ -1112,7 +1364,7 @@ pub(super) fn eval_closed_prov_iter(
                                     hit_self_slot = true;
                                     continue;
                                 }
-                                let sp = lex_slot_prov.get(&(eid, *slot))?;
+                                let sp = ctx.lex_slot_prov.get(&(eid, *slot))?;
                                 top.extend(sp.iter().copied());
                                 if top.len() > MAX_CLOSED_PROV {
                                     return None;
@@ -1134,7 +1386,7 @@ pub(super) fn eval_closed_prov_iter(
                                     hit_self_slot = true;
                                     continue;
                                 }
-                                let sp = mod_slot_prov.get(&sr)?;
+                                let sp = ctx.mod_slot_prov.get(&sr)?;
                                 top.extend(sp.iter().copied());
                             } else {
                                 let t = links.external_load(f_cid, *index)?;
@@ -1149,7 +1401,7 @@ pub(super) fn eval_closed_prov_iter(
                                         hit_self_slot = true;
                                         continue;
                                     }
-                                    let sp = mod_slot_prov.get(&sr)?;
+                                    let sp = ctx.mod_slot_prov.get(&sr)?;
                                     top.extend(sp.iter().copied());
                                 }
                                 for &ncid in &t.namespace_classes {
@@ -1186,18 +1438,22 @@ pub(super) fn eval_closed_prov_iter(
                             key: SuperKey::Name(name),
                             ..
                         }) => {
-                            let (owner_cidx, is_static) =
-                                method_owner.get(func.index()).copied().flatten().or_else(
-                                    || {
-                                        ctor_owner
-                                            .get(func.index())
-                                            .copied()
-                                            .flatten()
-                                            .map(|c| (c, false))
-                                    },
-                                )?;
+                            let (owner_cidx, is_static) = ctx
+                                .harvest
+                                .method_owner
+                                .get(func.index())
+                                .copied()
+                                .flatten()
+                                .or_else(|| {
+                                    ctx.harvest
+                                        .ctor_owner
+                                        .get(func.index())
+                                        .copied()
+                                        .flatten()
+                                        .map(|c| (c, false))
+                                })?;
                             let ClosedSuperRef::Internal(sup_cidx) =
-                                classes.get(owner_cidx as usize)?.super_ref
+                                ctx.classes.get(owner_cidx as usize)?.super_ref
                             else {
                                 return None;
                             };
@@ -1205,8 +1461,8 @@ pub(super) fn eval_closed_prov_iter(
                             if is_static {
                                 let mfid = lookup_closed_static_method(
                                     module,
-                                    classes,
-                                    static_written,
+                                    ctx.classes,
+                                    &ctx.harvest.static_written,
                                     sup_cidx,
                                     *name,
                                 )?;
@@ -1214,9 +1470,9 @@ pub(super) fn eval_closed_prov_iter(
                             } else {
                                 let mset = lookup_closed_inst_method(
                                     module,
-                                    classes,
-                                    open_callable_written,
-                                    inst_callable_written,
+                                    ctx.classes,
+                                    ctx.open_callable_written,
+                                    ctx.inst_callable_written,
                                     sup_cidx,
                                     *name,
                                     false,
@@ -1225,69 +1481,108 @@ pub(super) fn eval_closed_prov_iter(
                             }
                         }
                         Some(Op::Call {
-                            kind: CallKind::New,
-                            callee,
-                            ..
+                            kind, callee, args, ..
                         }) => {
-                            accum_stack.push(BTreeSet::new());
-                            steps.push(ClosedEvalStep::FinishCont {
-                                cont: ClosedEvalCont::NewCall,
-                            });
-                            steps.push(ClosedEvalStep::EnterVal { func, val: *callee });
-                        }
-                        Some(Op::Call {
-                            kind:
-                                CallKind::Super | CallKind::SuperForwardAllArgs | CallKind::SuperSpread,
-                            ..
-                        }) => {
-                            let cidx =
-                                ctor_owner
-                                    .get(func.index())
-                                    .copied()
-                                    .flatten()
-                                    .or_else(|| {
-                                        method_owner
-                                            .get(func.index())
-                                            .copied()
-                                            .flatten()
-                                            .map(|(c, _)| c)
-                                    })?;
-                            if !classes.get(cidx as usize)?.ctor_chain_well_behaved {
-                                return None;
+                            if let Some(wcall) = ctx.arkui.wrapper_call(iid) {
+                                if wcall.kind == ArkUiWrapperKind::StorageBacked
+                                    || ctx.harvest.unsealed_wrappers.contains(&iid)
+                                {
+                                    return None;
+                                }
+                                accum_stack
+                                    .last_mut()?
+                                    .insert(ClosedProvItem::ArkUiWrapper(iid));
+                                continue;
                             }
-                            accum_stack
-                                .last_mut()?
-                                .insert(ClosedProvItem::ClassInstSubtree(cidx));
-                        }
-                        Some(Op::Call {
-                            kind: CallKind::Direct | CallKind::Dynamic | CallKind::SuperArrow,
-                            args,
-                            ..
-                        }) => {
-                            if observed_decorator_calls.contains(&iid)
+                            if let Some(raw_arg) = ctx.arkui.get_raw_object_arg(iid) {
+                                steps.push(ClosedEvalStep::EnterVal { func, val: raw_arg });
+                                continue;
+                            }
+                            if ctx.arkui.is_observed_decorator_call(iid)
                                 && let [arg0] = args.as_slice()
                             {
                                 steps.push(ClosedEvalStep::EnterVal { func, val: *arg0 });
                                 continue;
                             }
-                            let callees = call_closed_callees.get(&iid)?;
-                            if callees.is_empty() {
-                                return None;
-                            }
-                            let top = accum_stack.last_mut()?;
-                            for &cf in callees {
-                                if func_ret_nullish_only
-                                    .get(cf.index())
-                                    .copied()
-                                    .unwrap_or(false)
-                                {
-                                    continue;
+                            match kind {
+                                CallKind::New => {
+                                    accum_stack.push(BTreeSet::new());
+                                    steps.push(ClosedEvalStep::FinishCont {
+                                        cont: ClosedEvalCont::NewCall,
+                                    });
+                                    steps.push(ClosedEvalStep::EnterVal { func, val: *callee });
                                 }
-                                let rp = func_ret_prov.get(cf.index())?.as_ref()?;
-                                top.extend(rp.iter().copied());
-                                if top.len() > MAX_CLOSED_PROV {
-                                    return None;
+                                CallKind::Super
+                                | CallKind::SuperForwardAllArgs
+                                | CallKind::SuperSpread => {
+                                    let cidx = ctx
+                                        .harvest
+                                        .ctor_owner
+                                        .get(func.index())
+                                        .copied()
+                                        .flatten()
+                                        .or_else(|| {
+                                            ctx.harvest
+                                                .method_owner
+                                                .get(func.index())
+                                                .copied()
+                                                .flatten()
+                                                .map(|(c, _)| c)
+                                        })?;
+                                    if !ctx.classes.get(cidx as usize)?.ctor_chain_well_behaved {
+                                        return None;
+                                    }
+                                    accum_stack
+                                        .last_mut()?
+                                        .insert(ClosedProvItem::ClassInstSubtree(cidx));
                                 }
+                                CallKind::Direct
+                                | CallKind::Dynamic
+                                | CallKind::SuperArrow
+                                | CallKind::Apply => {
+                                    if !ctx.arkui.is_indirect_callback_call(iid)
+                                        && let Some(callees) = ctx.call_closed_callees.get(&iid)
+                                    {
+                                        if callees.is_empty() {
+                                            return None;
+                                        }
+                                        let at_root = accum_stack.len() == 1;
+                                        let top = accum_stack.last_mut()?;
+                                        for &cf in callees {
+                                            if ctx
+                                                .harvest
+                                                .func_ret_nullish_only
+                                                .get(cf.index())
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                if at_root {
+                                                    hit_clean_nullish = true;
+                                                }
+                                                continue;
+                                            }
+                                            let rp = ctx.func_ret_prov.get(cf.index())?.as_ref()?;
+                                            top.extend(rp.iter().copied());
+                                            if top.len() > MAX_CLOSED_PROV {
+                                                return None;
+                                            }
+                                        }
+                                    } else if let Some(wsite) = ctx.arkui.wrapper_method_call(iid)
+                                        && wsite.op == WrapperMethodOp::Get
+                                    {
+                                        accum_stack.push(BTreeSet::new());
+                                        steps.push(ClosedEvalStep::FinishCont {
+                                            cont: ClosedEvalCont::WrapperGet,
+                                        });
+                                        steps.push(ClosedEvalStep::EnterVal {
+                                            func,
+                                            val: wsite.recv,
+                                        });
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
                             }
                         }
                         _ => return None,

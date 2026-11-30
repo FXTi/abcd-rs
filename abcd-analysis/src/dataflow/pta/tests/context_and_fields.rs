@@ -281,17 +281,17 @@ fn field_buckets_are_object_and_kind_sensitive() {
 fn dynamic_store_reaches_named_and_index_reads() {
     let mut m = mk_module();
     let main = add_func_named(&mut m, "main");
+    let k_dyn = add_param(&mut m, main, 0);
     let entry = entry_of(&m, main);
     let a_sym = intern(&mut m, "a");
     let o = alloc_object(&mut m, entry);
-    let k = load_number(&mut m, entry, 0.0);
     let v = alloc_object(&mut m, entry);
     emit_void(
         &mut m,
         entry,
         Op::StorePropDyn {
             object: o,
-            key: k,
+            key: k_dyn,
             value: v,
         },
     );
@@ -594,18 +594,23 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
     assert_eq!(std::mem::size_of::<Obj>(), 16);
     assert_eq!(std::mem::size_of::<Ptr>(), 24);
 
-    // Order isomorphism between `Option<InstId>` and `PackedCtx`.
+    // Order isomorphism between `Option<InstId>` and `PackedCtx` (`raw < u32::MAX - 1`),
+    // plus `PackedCtx::COLLAPSED = u32::MAX` (`!COLLAPSED.is_none()`).
+    assert!(!PackedCtx::COLLAPSED.is_none());
+    assert!(PackedCtx::COLLAPSED.is_some());
+    assert_eq!(PackedCtx::some(InstId::new(u32::MAX - 1)), None);
     let opts: [Option<InstId>; 4] = [
         None,
         Some(InstId::new(0)),
         Some(InstId::new(1)),
-        Some(InstId::new(u32::MAX - 1)),
+        Some(InstId::new(u32::MAX - 2)),
     ];
     for i in 0..opts.len() {
         for j in 0..opts.len() {
-            let pa = opts[i].map_or(PackedCtx::NONE, PackedCtx::some);
-            let pb = opts[j].map_or(PackedCtx::NONE, PackedCtx::some);
+            let pa = opts[i].map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
+            let pb = opts[j].map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
             assert_eq!(opts[i].cmp(&opts[j]), pa.cmp(&pb));
+            assert!(pa < PackedCtx::COLLAPSED);
         }
     }
 
@@ -779,26 +784,8 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
         },
     );
 
-    // Filler field stores on `holder2` (`ObjLoc::Site(holder2)` > `ObjLoc::Site(arr1)`)
-    // so `step_budget` fires AFTER `pta_call` resolves `heap_fn` and BEFORE `arr3[0]` propagates.
-    let holder2 = alloc_object(&mut m, b);
-    let filler_val = alloc_object(&mut m, b);
-    for idx in 0..16 {
-        let p_sym = intern(&mut m, &format!("pad_{idx}"));
-        emit_void(
-            &mut m,
-            b,
-            Op::StoreProp {
-                object: holder2,
-                name: p_sym,
-                value: filler_val,
-            },
-        );
-    }
-
-    // 3. Late PTA-dependent call (`arr3[0]`) that remains `UnknownCallees` when capped,
-    //    plus a second closed call passing `loaded_late` into `closed_fn` to verify
-    //    `compute_externally_invocable` keeps `closed_fn`'s parameter conservative under `capped`.
+    // 16-hop `Mov` chain before `arr3[0] = cur_late` so `step_budget` fires
+    // causally AFTER `pta_call` resolves `heap_fn` and BEFORE `arr3[0]` propagates.
     let arr3 = alloc_array(&mut m, b);
     let def_late = emit(
         &mut m,
@@ -809,13 +796,17 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
             length: 0,
         },
     );
+    let mut cur_late = def_late;
+    for _ in 0..16 {
+        cur_late = emit(&mut m, b, Op::Mov { src: cur_late });
+    }
     emit_void(
         &mut m,
         b,
         Op::StorePropDyn {
             object: arr3,
             key: zero,
-            value: def_late,
+            value: cur_late,
         },
     );
     let loaded_late = emit(

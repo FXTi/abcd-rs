@@ -499,3 +499,170 @@ fn decoy_user_harness_name_is_not_treated_as_singleton_root() {
     );
     assert!(!cls.is_concrete_singleton_site(decoy_site));
 }
+
+#[test]
+fn peel_movs_zero_hop_multi_hop_and_cyclic_chains() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let b = entry_of(&m, f);
+
+    // 1. 0-hop values: non-Mov instruction, Param, Const, and out-of-bounds ValueId.
+    let root_obj = alloc_object(&mut m, b);
+    let param_v = add_param(&mut m, f, 0);
+    let const_v = const_undefined(&mut m);
+    let oob_v = ValueId::new(999_999);
+    assert_eq!(peel_movs(&m, root_obj), root_obj);
+    assert_eq!(peel_movs(&m, param_v), param_v);
+    assert_eq!(peel_movs(&m, const_v), const_v);
+    assert_eq!(peel_movs(&m, oob_v), oob_v);
+
+    // 2. Multi-hop chains (1..=6 hops).
+    let mut chain_cur = root_obj;
+    for _ in 0..6 {
+        chain_cur = emit(&mut m, b, Op::Mov { src: chain_cur });
+        assert_eq!(peel_movs(&m, chain_cur), root_obj);
+    }
+
+    // 3. Malformed cyclic `Op::Mov` graphs:
+    //    (a) 1-node self-cycle `self_mov = Mov(self_mov)`
+    let self_mov = emit(&mut m, b, Op::Mov { src: root_obj });
+    let ValueDef::Inst(self_iid) = m.value(self_mov).unwrap().def else {
+        panic!("expected Inst");
+    };
+    m.inst_mut(self_iid).unwrap().op = Op::Mov { src: self_mov };
+    assert_eq!(peel_movs(&m, self_mov), self_mov);
+
+    //    (b) 2-node cycle `cyc2_a <-> cyc2_b` plus tail `tail -> cyc2_b`
+    let cyc2_a = emit(&mut m, b, Op::Mov { src: root_obj });
+    let cyc2_b = emit(&mut m, b, Op::Mov { src: cyc2_a });
+    let tail_into_cyc2 = emit(&mut m, b, Op::Mov { src: cyc2_b });
+    let ValueDef::Inst(cyc2_a_iid) = m.value(cyc2_a).unwrap().def else {
+        panic!("expected Inst");
+    };
+    m.inst_mut(cyc2_a_iid).unwrap().op = Op::Mov { src: cyc2_b };
+    let expected_cyc2 = cyc2_a.min(cyc2_b);
+    assert_eq!(peel_movs(&m, cyc2_a), expected_cyc2);
+    assert_eq!(peel_movs(&m, cyc2_b), expected_cyc2);
+    assert_eq!(peel_movs(&m, tail_into_cyc2), expected_cyc2);
+
+    //    (c) 3-node cycle `c0 -> c1 -> c2 -> c0`
+    let c0 = emit(&mut m, b, Op::Mov { src: root_obj });
+    let c1 = emit(&mut m, b, Op::Mov { src: c0 });
+    let c2 = emit(&mut m, b, Op::Mov { src: c1 });
+    let ValueDef::Inst(c0_iid) = m.value(c0).unwrap().def else {
+        panic!("expected Inst");
+    };
+    m.inst_mut(c0_iid).unwrap().op = Op::Mov { src: c2 };
+    let expected_cyc3 = c0.min(c1).min(c2);
+    assert_eq!(peel_movs(&m, c0), expected_cyc3);
+    assert_eq!(peel_movs(&m, c1), expected_cyc3);
+    assert_eq!(peel_movs(&m, c2), expected_cyc3);
+
+    emit_void(&mut m, b, Op::Return { value: None });
+}
+
+#[test]
+fn value_has_local_phi_matches_resolve_alloc_sites_has_phi() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let b = entry_of(&m, f);
+    let t = add_block(&mut m, f);
+    let e = add_block(&mut m, f);
+    let join = add_block(&mut m, f);
+
+    let param_v = add_param(&mut m, f, 0);
+    let const_v = const_undefined(&mut m);
+    let root_obj = alloc_object(&mut m, b);
+    let mut mov_chain = Vec::new();
+    let mut cur = root_obj;
+    for _ in 0..5 {
+        cur = emit(&mut m, b, Op::Mov { src: cur });
+        mov_chain.push(cur);
+    }
+
+    // Malformed `Mov` cycles (`self_mov`, `cyc_a <-> cyc_b`, `tail -> cyc_b`).
+    let self_mov = emit(&mut m, b, Op::Mov { src: root_obj });
+    let ValueDef::Inst(self_iid) = m.value(self_mov).unwrap().def else {
+        panic!("expected Inst");
+    };
+    m.inst_mut(self_iid).unwrap().op = Op::Mov { src: self_mov };
+
+    let cyc_a = emit(&mut m, b, Op::Mov { src: root_obj });
+    let cyc_b = emit(&mut m, b, Op::Mov { src: cyc_a });
+    let cyc_tail = emit(&mut m, b, Op::Mov { src: cyc_b });
+    let ValueDef::Inst(cyc_a_iid) = m.value(cyc_a).unwrap().def else {
+        panic!("expected Inst");
+    };
+    m.inst_mut(cyc_a_iid).unwrap().op = Op::Mov { src: cyc_b };
+
+    let cond = load_number(&mut m, b, 1.0);
+    emit_void(
+        &mut m,
+        b,
+        Op::CondBranch {
+            cond,
+            true_dest: t,
+            false_dest: e,
+        },
+    );
+    link(&mut m, b, t);
+    link(&mut m, b, e);
+
+    let left_obj = alloc_object(&mut m, t);
+    emit_void(&mut m, t, Op::Branch { dest: join });
+    link(&mut m, t, join);
+
+    let right_obj = alloc_object(&mut m, e);
+    emit_void(&mut m, e, Op::Branch { dest: join });
+    link(&mut m, e, join);
+
+    let phi_v = emit(
+        &mut m,
+        join,
+        Op::Phi {
+            entries: vec![
+                (
+                    abcd_ir::Edge {
+                        from: t,
+                        kind: EdgeKind::Normal,
+                    },
+                    left_obj,
+                ),
+                (
+                    abcd_ir::Edge {
+                        from: e,
+                        kind: EdgeKind::Normal,
+                    },
+                    right_obj,
+                ),
+            ],
+        },
+    );
+    let mov_phi_1 = emit(&mut m, join, Op::Mov { src: phi_v });
+    let mov_phi_2 = emit(&mut m, join, Op::Mov { src: mov_phi_1 });
+    emit_void(&mut m, join, Op::Return { value: None });
+
+    for &v in &[param_v, const_v, root_obj, ValueId::new(999_999)] {
+        assert!(!value_has_local_phi(&m, v));
+        assert_eq!(
+            value_has_local_phi(&m, v),
+            resolve_alloc_sites(&m, v).has_phi
+        );
+    }
+    for &v in &mov_chain {
+        assert!(!value_has_local_phi(&m, v));
+        assert_eq!(
+            value_has_local_phi(&m, v),
+            resolve_alloc_sites(&m, v).has_phi
+        );
+    }
+    for &v in &[
+        phi_v, mov_phi_1, mov_phi_2, self_mov, cyc_a, cyc_b, cyc_tail,
+    ] {
+        assert!(value_has_local_phi(&m, v));
+        assert_eq!(
+            value_has_local_phi(&m, v),
+            resolve_alloc_sites(&m, v).has_phi
+        );
+    }
+}

@@ -431,7 +431,9 @@ fn foreign_handler_and_missing_exceptional_pred_are_errors() {
     let gx = entry_of(&m, g);
     emit_void(&mut m, gx, Op::Return { value: None });
     let t = add_block(&mut m, f);
-    emit_void(&mut m, t, Op::Return { value: None });
+    let v_err = load_number(&mut m, t, 1.0);
+    emit_void(&mut m, t, Op::Throw { value: v_err });
+    emit_void(&mut m, t, Op::Unreachable);
     // Case 1: handler is another function's block, no exceptional edge.
     let exc = add_exception_param(&mut m, gx);
     m.func_mut(f).unwrap().try_regions.push(TryRegion {
@@ -482,6 +484,190 @@ fn foreign_handler_and_missing_exceptional_pred_are_errors() {
         format!(
             "verify error in FuncId(0) {gx}: handler {gx} is missing the exceptional predecessor edge from protected block {t}"
         )
+    );
+}
+
+/// `#100`: a `TryRegion` with throwing `p1` (wired with `Exceptional`) and
+/// non-throwing `p2` (`Op::Mov` + `Op::Return`, WITHOUT `Exceptional`) verifies
+/// clean, pre-throw defs in `p1` dominate `h` without phantom edges from `p2`,
+/// and a dead zero-pred handler with `Op::Phi` on a completely non-throwing
+/// `TryRegion` does not false-fire `ZeroPredPhi` (`N27`).
+#[test]
+fn pruned_non_throwing_protected_block_and_dead_handler_phi_verify_clean() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let cond = add_param(&mut m, f, 0);
+    let p1 = add_block(&mut m, f);
+    let p2 = add_block(&mut m, f);
+    let h = add_block(&mut m, f);
+    let h_dead = add_block(&mut m, f);
+
+    link(&mut m, entry, p1);
+    link(&mut m, entry, p2);
+    emit_void(
+        &mut m,
+        entry,
+        Op::CondBranch {
+            cond,
+            true_dest: p1,
+            false_dest: p2,
+        },
+    );
+
+    // `p1` throws and defines `pre_throw` prior to its first throwing op;
+    // `p1` is the ONLY actual `Exceptional` predecessor of `h`.
+    let pre_throw = load_number(&mut m, p1, 42.0);
+    emit_void(&mut m, p1, Op::Throw { value: pre_throw });
+    emit_void(&mut m, p1, Op::Unreachable);
+    link_exc(&mut m, p1, h);
+
+    // `p2` is non-throwing (`Op::Mov` + `Op::Return`), stays in `protected`,
+    // and intentionally omits `EdgeKind::Exceptional` to `h`.
+    let moved = emit(&mut m, p2, Op::Mov { src: cond });
+    emit_void(&mut m, p2, Op::Return { value: Some(moved) });
+
+    // `h` uses `pre_throw` defined in `p1` (not defined along `entry -> p2`!).
+    let exc = add_exception_param(&mut m, h);
+    let combined = add(&mut m, h, pre_throw, exc);
+    emit_void(
+        &mut m,
+        h,
+        Op::Return {
+            value: Some(combined),
+        },
+    );
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![p1, p2],
+        catches: vec![Catch {
+            handler: h,
+            exception: exc,
+            type_class: None,
+        }],
+    });
+
+    // Completely non-throwing `TryRegion` protecting `[p2]` whose unreferenced
+    // dead zero-pred handler `h_dead` carries an empty `Op::Phi`.
+    let exc_dead = add_exception_param(&mut m, h_dead);
+    let dead_phi = emit(&mut m, h_dead, Op::Phi { entries: vec![] });
+    emit_void(
+        &mut m,
+        h_dead,
+        Op::Return {
+            value: Some(dead_phi),
+        },
+    );
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![p2],
+        catches: vec![Catch {
+            handler: h_dead,
+            exception: exc_dead,
+            type_class: None,
+        }],
+    });
+
+    let r = verify_module(&m);
+    assert!(
+        r.is_ok(),
+        "pruned non-throwing protected block and dead handler phi must verify clean: {:?}",
+        r.errors
+    );
+}
+
+/// `#100` (`X2`): a throwing protected block missing `EdgeKind::Exceptional`
+/// still produces `MissingExceptionalPred`.
+#[test]
+fn throwing_protected_block_missing_exceptional_pred_is_error() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let p1 = add_block(&mut m, f);
+    let h = add_block(&mut m, f);
+    link(&mut m, entry, p1);
+    emit_void(&mut m, entry, Op::Branch { dest: p1 });
+
+    let v = load_number(&mut m, p1, 1.0);
+    emit_void(&mut m, p1, Op::Throw { value: v });
+    emit_void(&mut m, p1, Op::Unreachable);
+    emit_void(&mut m, h, Op::Return { value: None });
+
+    let exc = add_exception_param(&mut m, h);
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![p1],
+        catches: vec![Catch {
+            handler: h,
+            exception: exc,
+            type_class: None,
+        }],
+    });
+
+    let r = verify_func(&m, f);
+    expect_error(
+        &r,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::MissingExceptionalPred { handler, protected }
+                    if *handler == h && *protected == p1
+            )
+        },
+        "MissingExceptionalPred(throwing p1 -> h)",
+    );
+}
+
+/// `#100` (`X3`): a non-throwing protected block covered by two handlers
+/// `[h1, h2]` that wires `EdgeKind::Exceptional` to `h1` while omitting `h2`
+/// violates per-block all-or-none consistency and reports
+/// `MissingExceptionalPred` on `h2`.
+#[test]
+fn non_throwing_protected_block_partial_handler_wiring_violates_x3() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let p0 = add_param(&mut m, f, 0);
+    let p = add_block(&mut m, f);
+    let h1 = add_block(&mut m, f);
+    let h2 = add_block(&mut m, f);
+    link(&mut m, entry, p);
+    emit_void(&mut m, entry, Op::Branch { dest: p });
+
+    let moved = emit(&mut m, p, Op::Mov { src: p0 });
+    emit_void(&mut m, p, Op::Return { value: Some(moved) });
+    emit_void(&mut m, h1, Op::Return { value: None });
+    emit_void(&mut m, h2, Op::Return { value: None });
+
+    // Wire `p ~exc~> h1`, but omit `p ~exc~> h2`.
+    link_exc(&mut m, p, h1);
+    let exc1 = add_exception_param(&mut m, h1);
+    let exc2 = add_exception_param(&mut m, h2);
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![p],
+        catches: vec![Catch {
+            handler: h1,
+            exception: exc1,
+            type_class: None,
+        }],
+    });
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![p],
+        catches: vec![Catch {
+            handler: h2,
+            exception: exc2,
+            type_class: None,
+        }],
+    });
+
+    let r = verify_func(&m, f);
+    expect_error(
+        &r,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::MissingExceptionalPred { handler, protected }
+                    if *handler == h2 && *protected == p
+            )
+        },
+        "MissingExceptionalPred(X3 partial wiring -> h2)",
     );
 }
 

@@ -151,6 +151,9 @@ fn json_report_is_machine_readable() {
     assert!(v["summary_hits"].is_object());
     assert!(v["summary_misses"].is_object());
     assert!(v["path_edges"].is_u64());
+    assert!(v["ifds_steps"].is_u64());
+    assert_eq!(v["ifds_capped"], false);
+    assert!(v["config"].get("ifds_step_budget").is_none());
     assert!(v["alias_rung_used"].is_u64());
 }
 
@@ -560,6 +563,7 @@ fn hand_built_report(
             max_field_chain: 5,
             alias_rung: 2,
             pta_step_budget: None,
+            ifds_step_budget: None,
         },
         hits: vec![taint::HitReport {
             sink: "print".to_string(),
@@ -589,6 +593,8 @@ fn hand_built_report(
         gap_sites_unresolved: 0,
         alias_rung_used: 2,
         pta_root_sliced: false,
+        ifds_steps: 0,
+        ifds_capped: false,
     }
 }
 
@@ -994,8 +1000,9 @@ fn cli_taint_alias_rung_and_pta_budget_override_config() {
 #[test]
 fn taint_surfaces_pta_root_sliced_ohos_lifecycle_and_any_param_from_summaries() {
     // 1. Build a 513-function .abc (`func_main_0` + 512 unreferenced helpers)
-    // so demand-driven Rung-2 PTA root slicing activates (`pta_root_sliced == true`),
-    // while also exercising `ohos_lifecycle = false` and `any_param_from:1` summary flows.
+    // so whole-module adaptive Rung-2 PTA (`#98`) runs across the entire module
+    // (`pta_root_sliced == false`), while also exercising `ohos_lifecycle = false`
+    // and `any_param_from:1` summary flows.
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -1068,24 +1075,24 @@ fn taint_surfaces_pta_root_sliced_ohos_lifecycle_and_any_param_from_summaries() 
     );
     let rep = run(&large_abc, &cfg_hit);
     assert!(
-        rep.pta_root_sliced,
-        "513-fn module must set pta_root_sliced"
+        !rep.pta_root_sliced,
+        "whole-module adaptive Rung-2 PTA (#98) must report pta_root_sliced == false"
     );
     assert!(!rep.config.ohos_lifecycle);
     assert_eq!(rep.hits.len(), 1, "{rep:?}");
 
     let text = taint::render_text(&rep);
-    assert!(text.contains("pta root sliced: true\n"), "{text}");
+    assert!(text.contains("pta root sliced: false\n"), "{text}");
 
     let json: serde_json::Value =
         serde_json::from_str(&taint::render(&[rep], true).unwrap()).unwrap();
-    assert_eq!(json["pta_root_sliced"], true);
+    assert_eq!(json["pta_root_sliced"], false);
     assert_eq!(json["config"]["ohos_lifecycle"], false);
 
     // Starting at index 2 (`any_param_from:2`) skips arg 1 (`TAINT`), yielding 0 hits.
     let cfg_miss = cfg_hit.replace("any_param_from:1", "any_param_from:2");
     let rep_miss = run(&large_abc, &cfg_miss);
-    assert!(rep_miss.pta_root_sliced);
+    assert!(!rep_miss.pta_root_sliced);
     assert_eq!(rep_miss.hits.len(), 0, "{rep_miss:?}");
 }
 
@@ -1276,4 +1283,119 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
             "must never render `<sym N>` in json={json_flag}:\n{stdout}"
         );
     }
+}
+
+// ---- `--ifds-budget` & `ifds_step_budget` (#99) ----
+
+#[test]
+fn taint_ifds_step_budget_toml_and_cli_surface_loud_cap_telemetry() {
+    let abc = pta_taint_abc();
+
+    // 1. Uncapped run: `ifds_capped == false`, `ifds_step_budget == None`,
+    //    `ifds steps:      <N>\n` without the CAPPED banner, and 1 sink hit.
+    let uncapped = run(&abc, TAINT_TO_PRINT);
+    assert!(!uncapped.ifds_capped, "{uncapped:?}");
+    assert!(uncapped.ifds_steps > 1, "{uncapped:?}");
+    assert_eq!(uncapped.config.ifds_step_budget, None);
+    assert_eq!(uncapped.hits.len(), 1);
+    let uncapped_text = taint::render_text(&uncapped);
+    assert!(!uncapped_text.contains("ifds budget:"), "{uncapped_text}");
+    assert!(
+        uncapped_text.contains(&format!("ifds steps:      {}\n", uncapped.ifds_steps)),
+        "{uncapped_text}"
+    );
+    assert!(!uncapped_text.contains("CAPPED"), "{uncapped_text}");
+    let uncapped_json: serde_json::Value =
+        serde_json::from_str(&taint::render(std::slice::from_ref(&uncapped), true).unwrap())
+            .unwrap();
+    assert_eq!(uncapped_json["ifds_steps"], uncapped.ifds_steps);
+    assert_eq!(uncapped_json["ifds_capped"], false);
+    assert!(uncapped_json["config"].get("ifds_step_budget").is_none());
+
+    // 2. TOML `ifds_step_budget = 1`: `ifds_capped == true`, `ifds_steps == 1`,
+    //    loud `(CAPPED — incomplete under-approximation)` banner in text, and JSON fields.
+    let capped = run(&abc, &format!("ifds_step_budget = 1\n{TAINT_TO_PRINT}"));
+    assert!(capped.ifds_capped, "{capped:?}");
+    assert_eq!(capped.ifds_steps, 1);
+    assert_eq!(capped.config.ifds_step_budget, Some(1));
+    assert_eq!(capped.hits.len(), 0, "1 IFDS step stops before sink");
+    let capped_text = taint::render_text(&capped);
+    assert!(
+        capped_text.contains("ifds budget:     1\n"),
+        "{capped_text}"
+    );
+    assert!(
+        capped_text.contains("ifds steps:      1 (CAPPED — incomplete under-approximation)\n"),
+        "{capped_text}"
+    );
+    let capped_json: serde_json::Value =
+        serde_json::from_str(&taint::render(&[capped], true).unwrap()).unwrap();
+    assert_eq!(capped_json["config"]["ifds_step_budget"], 1);
+    assert_eq!(capped_json["ifds_steps"], 1);
+    assert_eq!(capped_json["ifds_capped"], true);
+
+    // 3. Ordering check when BOTH `pta_step_budget` and `ifds_step_budget` are set:
+    //    `ifds budget:` appears immediately after `pta budget:`.
+    let both = run(
+        &abc,
+        &format!("pta_step_budget = 100000\nifds_step_budget = 1\n{TAINT_TO_PRINT}"),
+    );
+    let both_text = taint::render_text(&both);
+    assert!(
+        both_text.contains("pta budget:      100000\nifds budget:     1\n"),
+        "{both_text}"
+    );
+
+    // 4. End-to-end CLI `--ifds-budget 1` subprocess (text + `--json` + override over TOML):
+    let dir = common::tempdir("taint-ifds-budget-cli");
+    let abc_path = dir.join("pta_taint.abc");
+    std::fs::write(&abc_path, &abc).unwrap();
+    let cfg_path = dir.join("taint.toml");
+    std::fs::write(&cfg_path, TAINT_TO_PRINT).unwrap();
+
+    let cli_text_out = std::process::Command::new(env!("CARGO_BIN_EXE_abcd"))
+        .args([
+            "taint",
+            abc_path.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--ifds-budget",
+            "1",
+        ])
+        .output()
+        .expect("spawn abcd taint --ifds-budget 1");
+    assert!(
+        cli_text_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cli_text_out.stderr)
+    );
+    let cli_text = String::from_utf8(cli_text_out.stdout).expect("utf8 stdout");
+    assert!(cli_text.contains("ifds budget:     1\n"), "{cli_text}");
+    assert!(
+        cli_text.contains("ifds steps:      1 (CAPPED — incomplete under-approximation)\n"),
+        "{cli_text}"
+    );
+
+    let cli_json_out = std::process::Command::new(env!("CARGO_BIN_EXE_abcd"))
+        .args([
+            "taint",
+            abc_path.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--ifds-budget",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("spawn abcd taint --ifds-budget 1 --json");
+    assert!(
+        cli_json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cli_json_out.stderr)
+    );
+    let cli_json: serde_json::Value =
+        serde_json::from_slice(&cli_json_out.stdout).expect("valid json stdout");
+    assert_eq!(cli_json["config"]["ifds_step_budget"], 1);
+    assert_eq!(cli_json["ifds_steps"], 1);
+    assert_eq!(cli_json["ifds_capped"], true);
 }

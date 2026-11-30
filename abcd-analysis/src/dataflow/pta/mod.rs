@@ -5,130 +5,68 @@
 //! ## Core algorithmic model
 //!
 //! An Andersen-style, subset-based, **field-sensitive, 1-call-site
-//! context-sensitive** pointer analysis over the whole module:
+//! context-sensitive** pointer analysis (with optional adaptive `1-CFA -> 0-CFA`
+//! collapsing above [`PtaConfig::context_collapse_threshold`] into
+//! `PackedCtx::COLLAPSED`) over the whole module or a demand-driven root slice
+//! ([`PtaSession`]):
 //!
 //! - **Abstract objects keyed by `(alloc InstId, context)`**: each allocation
 //!   site has a unique, stable [`InstId`] paired with a **1-call-site**
 //!   context (`None` = the module-wide base activation; `Some(call)` = the
-//!   activation entered through `call`), `k`-limited to depth 1. Deeper
-//!   call-string contexts and receiver-object sensitivity are intentionally
-//!   out of scope at this rung (`design/analysis.md`).
+//!   activation entered through `call`; `COLLAPSED` = shared recorded `0-CFA`
+//!   activation for high-fan-in callees), `k`-limited to depth 1.
 //! - **On-the-fly call-graph/PTA co-evolution**: a call
 //!   site's callee value gaining a closure object wires the edge
 //!   (arguments → parameters through the N66 frame-slot model, callee
 //!   returns → the call result) and activates the callee body under
-//!   `Some(call)`; new edges feed propagation and new points-to feeds
-//!   resolution in ONE worklist. The output [`CallGraph`] therefore
-//!   resolves callees loaded from object fields, array elements, global
-//!   bindings, and own-property method stores through value flow.
+//!   `Some(call)` (or `COLLAPSED`); new edges feed propagation and new
+//!   points-to feeds resolution in ONE worklist.
 //! - **Per-object field sensitivity**: each abstract
 //!   object has three field buckets — `Named(Sym)`, `Index`
 //!   (integer-index stores), `Dynamic` (computed-key stores) — matching
-//!   the [`crate::dataflow::heap::FieldKey`] vocabulary. Reads are
-//!   may-conservative across buckets: a named read sees `Named ∪
-//!   Dynamic`, an index read sees `Index ∪ Dynamic`, a computed read
-//!   sees every bucket (re-armed when a new bucket appears on an object
-//!   it already read).
+//!   the [`crate::dataflow::heap::FieldKey`] vocabulary, plus slot-preserving
+//!   property copies across `CopyDataProps`, `Object.assign`, and correlated
+//!   `dst[k] = src[k]` dynamic loops (`#98`).
 //! - **Two-half delta worklist propagation**: a new `(pointer, object)` fact
-//!   replays down every existing out-edge, and a new edge `s → t`
-//!   immediately emits `(t, o)` for every object already in `s`.
-//!   Statement-level handlers (stores/loads/calls) are indexed by base
-//!   pointer and fire once per `(handler, object)` pair without whole-graph
-//!   re-sweeps.
-//! - **Scope gating**: the module is the whole program;
-//!   every function gets a base (`None`-context) activation so alloc
-//!   sites in never-called code still key objects, and context-variant
-//!   activations appear only through resolved edges. Framework/native
-//!   behavior enters only through explicit downstream summaries or lifecycle
-//!   harnesses ([`crate::ohos_lifecycle`]), never by reaching outside the
-//!   module.
-//!
-//! ## Bytecode-native function values
-//!
-//! There is **no CHA fallback**: dynamic Panda-bytecode values carry no
-//! declared receiver types, so the call graph uses ONE resolution mechanism
-//! — points-to on the callee value. Function values are first-class heap
-//! objects: `AllocClosure`/`CreateGenerator`/`DefineFunc`/
-//! `LoadConst(MethodRef)`/`LoadFunction` seed *callable* abstract objects
-//! whose body drives call resolution. Allocation seeding covers all four
-//! keyed `Alloc*` ops (`AllocObject`, `AllocArray`, `AllocClosure`,
-//! `AllocRegExp`), so object and array literals that never touch `new` are
-//! first-class allocations.
-//!
-//! ## The soundness contract (rung-0 floor, unchanged)
-//!
-//! [`Rung2AliasOracle::site_info_at`] returns the PTA answer only when it
-//! is complete (no `Obj::Unknown` in the value's set, no unkeyed
-//! objects, no cap cut); anything else degrades to the rung-0 local
-//! def-chain answer — the ladder's rule that climbing can only make
-//! keying *more* precise, never less sound. `Unknown` is seeded by:
-//! `TryGetGlobal` results (host bindings/absence), parameters of base
-//! activations (unrecorded callers), calls whose callee set contains
-//! `Unknown` (partial resolution), and loads whose field buckets stayed
-//! empty (inherited/reflected/native properties — the documented
-//! reflection gap). Parameter answers use the **balanced discipline**:
-//! when a function has recorded call-site contexts, its parameter's
-//! answer is the union over those contexts only (the base activation's
-//! `Unknown` is the "called from nowhere recorded" marker and applies
-//! only when no recorded context exists).
-//!
-//! ## Lexical environments (b2)
-//!
-//! `GetLexVar`/`PutLexVar` carry no environment operand, so environment
-//! identity is reconstructed by a dedicated flow analysis (the
-//! `EnvTables` built by [`analyze`]): `NewLexEnv`/
-//! `NewLexEnvWithName` instructions are environment allocation sites; a
-//! forward per-function dataflow tracks the environment stack at every
-//! instruction (push on `NewLexEnv`, pop on `PopLexEnv`); a closure's
-//! captured chain is the stack at its `AllocClosure`/`DefineFunc` site,
-//! computed to a fixed point over the module (recursion merges — the
-//! documented context-insensitivity of this channel). The rung-2 oracle
-//! exposes it as [`Rung2AliasOracle::lex_env_at`]; the taint layer keys
-//! lexical-slot facts by environment site instead of the
-//! function-agnostic `(level, slot)` pair, which is what separates b2's
-//! two colliding captures.
-//!
-//! ## Determinism and budgets (N20)
-//!
-//! All sets and maps are `BTree*`; the worklist pops the minimum
-//! `(pointer, object)` pair; activations are scanned in `(FuncId,
-//! context)` order; handler ids are assigned in scan order. Two runs
-//! over the same module are byte-identical (the corpus smoke pins it).
-//! The engine is finite by construction (objects = sites × contexts,
-//! pointers bounded likewise), so the fixed point always terminates; a
-//! generous [`PtaConfig::step_budget`] guards pathological inputs — a
-//! cut sets [`PtaStats::capped`] and the driver degrades to rung 1
-//! (sound, loud).
-
-use std::collections::BTreeSet;
-use std::sync::Arc;
+//!   replays down every existing out-edge (skipping already-known facts before
+//!   worklist insertion), and a new edge `s → t` immediately emits `(t, o)` for
+//!   every object in `s \ t`.
 
 #[cfg(doc)]
 use abcd_ir::Op;
-use abcd_ir::{ClassId, FuncId, InstId, Module, Sym, ValueDef, ValueId};
+use abcd_ir::{ClassId, FuncId, InstId, Module, Sym, ValueId};
 
 use crate::callgraph::CallGraph;
-use crate::dataflow::heap::SingletonSiteClassifier;
+use crate::callgraph::arkui_state::StorageChannel;
 use crate::module_link::ModuleLinkTable;
 #[cfg(doc)]
 use crate::module_link::ModuleSlotRef;
 
+mod arkui;
+mod arkui_storage;
+mod arkui_storage_canary;
+mod bitset;
+mod ctor_return;
 mod env;
+mod escape;
+mod graph;
 mod oracle;
 mod scan;
+mod session;
 mod solver;
 #[cfg(test)]
 mod tests;
+mod this_filter;
+
+use arkui_storage_canary::StorageCanaryGroup;
+pub(crate) use bitset::{DeltaScratch, HybridBitSet, WordAcc};
 
 pub use env::EnvAnswer;
 pub use oracle::{Rung2AliasOracle, Rung2Tables};
+pub use session::PtaSession;
 
-use env::{EnvAnalysisOut, EnvState, env_analysis};
 #[cfg(test)]
 use env::{EnvChain, join_chains};
-use oracle::{INCOMPLETE_ANSWER_SLOT, NON_HEAP_ANSWER_SLOT};
-use scan::{SliceInit, compute_sliced_bfs};
-use solver::Pta;
 
 /// Default propagation-step budget (worklist pops). Generous — corpus
 /// modules are small; the cap exists so a pathological module degrades
@@ -141,6 +79,16 @@ pub const DEFAULT_STEP_BUDGET: usize = 25_000_000;
 /// so deep `GetLexVar` levels answer unknown (sound).
 pub const DEFAULT_MAX_ENV_DEPTH: usize = 32;
 
+/// Default distinct-call-site fan-in threshold above which a callee's recorded
+/// `1-CFA` activations collapse into a single shared `PackedCtx::COLLAPSED`
+/// (`0-CFA`) activation (`#98`).
+pub const DEFAULT_CONTEXT_COLLAPSE_THRESHOLD: usize = 16;
+
+/// Whole-module function-count threshold above which any finite-threshold
+/// whole-module PTA (`context_collapse_threshold.is_some()`) adaptively
+/// collapses into `0-CFA` (`Some(0)`) up front (`#98`).
+const WHOLE_MODULE_0CFA_FUNC_THRESHOLD: usize = 16_384;
+
 /// Maximum static forward call-graph / module-import BFS hops in root-sliced PTA.
 const MAX_SLICED_BASE_HOP: u8 = 3;
 
@@ -150,22 +98,38 @@ const MAX_SLICED_DYN_HOP: u8 = 5;
 /// Maximum non-root / non-harness-seed functions added by `compute_sliced_bfs`.
 const MAX_SLICED_EXTRA_FUNCS: usize = 768;
 
+/// Maximum non-primitive write sites on a [`StorageChannel`] before dynamic-key
+/// reads switch from materializing exact concrete `Obj` sets in
+/// [`ObjLoc::ArkUiStorageAll`] to the thresholded canary model.
+const MAX_EXACT_STORAGE_ALL_WRITES: usize = 64;
+
+/// Maximum dynamic-key write pressure (`caller_fan_in + dyn_write_sites`) on a
+/// [`StorageChannel`] before `key: None` writes switch from pouring concrete
+/// `Obj` sets through [`ObjLoc::ArkUiStorageDyn`] into every constant-key reader
+/// to the thresholded canary model.
+const MAX_EXACT_STORAGE_DYN_WRITES: usize = 8;
+
 /// The 1-call-site calling context: `None` is the module-wide base
 /// activation, `Some(call)` the activation entered through `call`.
 pub type Ctx = Option<InstId>;
 
-/// Order-isomorphic 4-byte representation of [`Ctx`] (`Option<InstId>`; `#84.3a`):
-/// `0` encodes `None` and `x + 1` encodes `Some(InstId(x))` (`x < u32::MAX`).
+/// Compact 4-byte calling-context representation (`#84.3a`, `#98`):
+/// - `0` (`NONE`) encodes the unrecorded base context (`None`),
+/// - `x + 1` (`1..=u32::MAX - 1`) encodes `Some(InstId(x))` (`x < u32::MAX - 1`),
+/// - `u32::MAX` (`COLLAPSED`) encodes the shared recorded `0-CFA` context for
+///   collapsed high-fan-in callees (`COLLAPSED.is_none() == false` so `#104`
+///   unscanned-base soundness invariants remain exact).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PackedCtx(u32);
 
 impl PackedCtx {
     const NONE: Self = Self(0);
+    const COLLAPSED: Self = Self(u32::MAX);
 
     #[inline]
-    fn some(call: InstId) -> Self {
-        debug_assert!(call.raw() < u32::MAX);
-        Self(call.raw() + 1)
+    fn some(call: InstId) -> Option<Self> {
+        let raw = call.raw();
+        (raw < u32::MAX - 1).then_some(Self(raw + 1))
     }
 
     #[inline]
@@ -228,6 +192,26 @@ enum ObjLoc {
     SuperProto(InstId, PackedCtx),
     /// Superclass constructor view for `super.prop` inside static methods of `(site, ctx)`.
     SuperStatic(InstId, PackedCtx),
+    /// Virtual ancestor provider channel for ArkUI `@Provide(alias)` / `@Consume(alias)`
+    /// (`true` = recorded/entry activation, `false` = unrecorded `PackedCtx::NONE` activation).
+    ArkUiProvide(Sym, bool),
+    /// Imperative/reactive `AppStorage` or `LocalStorage` constant-key channel.
+    ArkUiStorageNamed(StorageChannel, Sym, bool),
+    /// Imperative/reactive `AppStorage` or `LocalStorage` dynamic-key write channel.
+    ArkUiStorageDyn(StorageChannel, bool),
+    /// Imperative/reactive `AppStorage` or `LocalStorage` catch-all bucket for
+    /// dynamic-key reads on `StorageChannel` (exact bucket below threshold;
+    /// top-level canary location above threshold).
+    ArkUiStorageAll(StorageChannel, bool),
+    /// Deeper (`Read::All` computed-key load) canary location derived from a
+    /// mega [`StorageChannel`] `All` bucket.
+    ArkUiStorageAllDeep(StorageChannel),
+    /// Deeper (`Read::All` computed-key load) canary location derived from a
+    /// mega [`StorageChannel`] `Dyn` (`key: None`) bucket.
+    ArkUiStorageDynDeep(StorageChannel),
+    /// Canonical module namespace object for internal record `ClassId`
+    /// (`import * as ns` and `export * as ns`).
+    ModuleNs(ClassId),
 }
 
 /// An abstract heap object.
@@ -251,9 +235,9 @@ enum Obj {
         /// The function body, when this object is callable (closures,
         /// `DefineFunc` values, pooled method references).
         callable: PackedFunc,
-        /// Whether the site is one of the four rung-0 keyed `Alloc*`
-        /// kinds (`AllocObject`/`AllocArray`/`AllocClosure`/`AllocRegExp`
-        /// plus synthetic `New`/`CopyRestArgs`/`GetUnmappedArgs`/
+        /// Whether the site is keyed in [`Rung2Tables`] (the four rung-0
+        /// `Alloc*` kinds, `DefineClass` / `DefineSendableClass`, and
+        /// synthetic `New` / `CopyRestArgs` / `GetUnmappedArgs` /
         /// `CreateObjectWithExcludedKeys` allocations).
         keyed: bool,
     },
@@ -303,6 +287,9 @@ enum Slot {
     Dynamic,
     /// An ECMAScript private field `(optional NewLexEnv site, slot)` (`StorePrivate` / `LoadPrivate`).
     Private((PackedCtx, u16)),
+    /// Internal reactive value slot of an ArkUI wrapper cell (`ObservedProperty*PU`,
+    /// `SynchedProperty*PU`, `initializeConsume`, or [`ObjLoc::ArkUiProvide`]).
+    ArkUiWrapperVal,
 }
 
 /// A pointer (a node of the pointer-flow graph).
@@ -316,6 +303,10 @@ enum Ptr {
     SuperCtor(InstId, PackedCtx),
     /// Dynamic `super` property receiver pointer for `(method_or_ctor_fn)`.
     SuperPropBase(FuncId),
+    /// Custom non-`this` / non-`super()` object return of constructor `(func, ctx)`.
+    CtorCustomRet(FuncId, PackedCtx),
+    /// Custom non-`this` object return flowing out of a `super(...)` call `(call_site, caller_ctx)`.
+    SuperCustomRet(InstId, PackedCtx),
     /// A named global binding (the module-global object's field — d4).
     Global(Sym),
     /// Computed/indexed stores on `globalThis`.
@@ -356,16 +347,26 @@ enum Read {
 /// callee pointer.
 #[derive(Clone, Copy, Debug)]
 enum Handler {
-    /// `object.slot = value`: on object `o`, edge `value → o.slot`.
-    Store { value: Ptr, slot: Slot },
+    /// `object.slot = value`: on object `o`, edge `value → o.slot`
+    /// (`is_own_define = true` skips prototype/own setter invocation).
+    Store {
+        value: Ptr,
+        slot: Slot,
+        is_own_define: bool,
+    },
     /// `result = object[read]`: on object `o`, edges `o.bucket → result`.
     Load { result: Ptr, read: Read },
     /// `object(...)`: on callable object, wire the call edge.
     Call { call: InstId, caller_ctx: PackedCtx },
-    /// Copy own data properties from `src` (`base` of handler) onto `dst_base`
-    /// (`CopyDataProps` / `CreateObjectWithExcludedKeys`), skipping excluded
-    /// constant property names stored in `Pta::copy_excluded[excl_idx]`.
-    CopyProps { dst_base: Ptr, excl_idx: u32 },
+    /// Copy public properties from `src` (`base` of handler) onto `dst_base`
+    /// (`CopyDataProps`, `CreateObjectWithExcludedKeys`, `Object.assign`, and
+    /// correlated `dst[k] = src[k]`), skipping excluded constant property names
+    /// stored in `Pta::copy_excluded[excl_idx]`.
+    CopyProps {
+        dst_base: Ptr,
+        excl_idx: u32,
+        invoke_accessors: bool,
+    },
     /// Copy all public buckets written on `src_loc` onto `dst_obj` (skipping
     /// `copy_excluded[excl_idx]` and, when `respect_own_methods` is `true`, any
     /// method explicitly declared on `dst_obj` so subclass overrides shadow base
@@ -374,6 +375,7 @@ enum Handler {
         src_loc: ObjLoc,
         excl_idx: u32,
         respect_own_methods: bool,
+        invoke_accessors: bool,
     },
     /// Wire `DefineClass` / `DefineSendableClass` `(sub_site, sub_ctx)`
     /// prototype, static, and super-constructor inheritance from `heritage` (`base` of handler).
@@ -390,9 +392,80 @@ enum Handler {
     /// Seed `Obj::Unknown` into wildcard element/property slots (`Index`,
     /// `Dynamic`) of an object escaping into an incomplete/external call.
     TaintEscape,
+    /// Seed `Obj::Unknown` into `Slot::Dynamic` (and `Ptr::GlobalDynamic` on
+    /// `GlobalThis`) when copying properties from an `Obj::Unknown` /
+    /// `Obj::GlobalThis` source (`#98`).
+    TaintDynamic { from_global: bool },
     /// Seed `Obj::Unknown` into `Slot::Index` only on an `AllocArray` receiver
     /// of an inherited `Array.prototype` method call, preserving named slots.
     TaintEscapeIndex,
+    /// Initialize or sync an ArkUI wrapper cell `cell_loc` from `base` (`initVal` or parent wrapper).
+    ArkUiInitWrapper { cell_loc: ObjLoc, two_way: bool },
+    /// Register `base` (`val` or wrapper) onto `@Provide(alias)`.
+    ArkUiProvide { alias: Sym, is_recorded: bool },
+    /// Unwrap `base` (either a reactive wrapper cell or raw object) into `dst`.
+    ArkUiUnwrapVal { dst: Ptr },
+    /// Write `value` through any reactive wrapper cell arriving on `base` (`this.<backing_prop>`).
+    ArkUiWriteThroughWrapper { value: Ptr },
+    /// `result = recv.get()` / `recv.getUnmonitored()` when `recv` is an ArkUI wrapper cell.
+    ArkUiWrapperGet { result: Ptr },
+    /// `recv.set(value)` / `recv.reset(value)` when `recv` is an ArkUI wrapper cell.
+    ArkUiWrapperSet { value: Ptr },
+    /// `DefineGetterSetterByValue` with constant property name `prop`.
+    AttachAccessor {
+        prop: Sym,
+        getter: PackedFunc,
+        setter: PackedFunc,
+    },
+    /// ArkUI `Context.animateTo` and `LazyForEach.create` callback/datasource dispatch (`#98`).
+    ArkUiCall(arkui::ArkUiCallHandler),
+    /// Transitively activate callables, classes, and public fields of an escaped
+    /// object at `PackedCtx::NONE` without seeding `Obj::Unknown` into `Index`/`Dynamic`.
+    ActivateEscaped,
+    /// Registered on `dst` of `CopyDataProps` / `Object.assign` / correlated
+    /// dynamic copy: taints/activates `src_ptr` when `dst` receives `Unknown` or `GlobalThis`.
+    EscapeSrcIfOpenDst { src_ptr: Ptr },
+    /// Registered on `obj` of a syntactically sealed `DefineGetterSetterByValue`:
+    /// activates `getter`/`setter` at `PackedCtx::NONE` if `obj` receives `Unknown` or `GlobalThis`.
+    ActivateSealedAccessorIfOpen {
+        getter_ptr: Ptr,
+        setter_ptr: Ptr,
+        getter_fn: PackedFunc,
+        setter_fn: PackedFunc,
+    },
+    /// Receiver-class `this` filter on polymorphic instance method call `recv.<prop>(...)`.
+    FilterThis { dst: Ptr, prop: Sym, callee: FuncId },
+    /// Copy public properties of `new LocalStorage(initObj)`'s `initObj` into `ArkUiStorage*`.
+    ArkUiStorageInitObj { is_recorded: bool },
+    /// Dynamic `LocalStorage` instance method candidate (`s.get(k)`, `s.setOrCreate(k, v)`, …).
+    ArkUiDynamicStorageCall {
+        call_site: InstId,
+        caller_ctx: PackedCtx,
+        is_recorded: bool,
+        next_dyn_hop: u8,
+    },
+    /// Traverse `arg0` (and nested public data/getter return objects) of an
+    /// unshadowed 1-arg `JSON.stringify(arg0)` call without marking plain objects
+    /// host-escaped (`tainted_locs`), while soundly firing any `toJSON` methods
+    /// or own getters (`#98`).
+    JsonStringifyVal {
+        call_site: InstId,
+        caller_ctx: PackedCtx,
+    },
+    /// Invoke a callable arriving on `recv_obj.toJSON` during `JSON.stringify`
+    /// with `this = recv_obj` and traverse its return value via `stringify_hid`.
+    JsonStringifyToJson {
+        call_site: InstId,
+        caller_ctx: PackedCtx,
+        recv_obj: Obj,
+        stringify_hid: u32,
+    },
+    /// Record an object written into a mega storage canary group (`All(ch)` or
+    /// `Dyn(ch)`) without pouring concrete `Obj`s into reader `pts` sets.
+    RecordMegaStorageObj {
+        group: StorageCanaryGroup,
+        is_recorded: bool,
+    },
 }
 
 /// Engine configuration.
@@ -408,6 +481,10 @@ pub struct PtaConfig {
     /// [`crate::ohos_lifecycle::EntryModel::harness_func`], when present
     /// (`None` treats every function as a normal user function; `#75`).
     pub harness_func: Option<FuncId>,
+    /// Optional distinct-call-site fan-in threshold above which a callee's
+    /// recorded `1-CFA` activations collapse into `PackedCtx::COLLAPSED`
+    /// (`None` disables collapsing; `Some(0)` collapses all callees; `#98`).
+    pub context_collapse_threshold: Option<usize>,
 }
 
 impl Default for PtaConfig {
@@ -416,6 +493,7 @@ impl Default for PtaConfig {
             step_budget: DEFAULT_STEP_BUDGET,
             max_env_depth: DEFAULT_MAX_ENV_DEPTH,
             harness_func: None,
+            context_collapse_threshold: Some(DEFAULT_CONTEXT_COLLAPSE_THRESHOLD),
         }
     }
 }
@@ -436,6 +514,8 @@ pub struct PtaStats {
     pub call_sites_partial: usize,
     /// Fixed-point rounds of the lexical-environment capture analysis.
     pub env_rounds: usize,
+    /// Number of callees collapsed into `PackedCtx::COLLAPSED` (`0-CFA`; `#98`).
+    pub collapsed_0cfa_funcs: usize,
     /// The step budget fired (the driver degrades to rung 1).
     pub capped: bool,
     /// `true` whenever `roots: Option<&[FuncId]>` excluded at least one
@@ -446,9 +526,9 @@ pub struct PtaStats {
 /// The outcome of [`analyze`]: the co-evolved call graph plus the
 /// query tables and counters.
 pub struct PtaOutcome {
-    graph: CallGraph,
-    tables: Rung2Tables,
-    stats: PtaStats,
+    pub(super) graph: CallGraph,
+    pub(super) tables: Rung2Tables,
+    pub(super) stats: PtaStats,
 }
 
 impl PtaOutcome {
@@ -481,25 +561,9 @@ pub fn analyze(module: &Module, base: &CallGraph, config: &PtaConfig) -> PtaOutc
 /// [`ModuleLinkTable`].
 ///
 /// - When `roots` is `None`, runs whole-module PTA (identical to [`analyze`]).
-/// - When `roots` is `Some(root_funcs)`:
-///   - Seeds initial `(func, None)` activations ONLY for `func` in `root_funcs`
-///     (filtering `!f.is_external && !f.blocks.is_empty()`).
-///   - Expands on-the-fly during `scan(func, ctx)`:
-///     1. For every [`Op::Call`] at `iid`: in addition to registering `Handler::Call`,
-///        wires every callee `&callee` already resolved in `base.callees_of_call_at(iid)`
-///        via `wire_call(iid, ctx, callee)` — EXCEPT when `config.harness_func == Some(func)`,
-///        only wire harness calls whose target `callee` is either in `root_keep`
-///        (the `root_funcs` set) OR is called with `args` containing a non-[`Op::LoadConst`]
-///        operand (e.g. Ability/ExtensionAbility `onCreate(want)` lifecycle calls)
-///        OR shares its concrete `this` receiver with such an Ability/rooted call or
-///        `StoreProp(inst, "context", ...)`.
-///     2. For [`Op::DefineFunc`] and [`Op::DefineMethod`] scanned in an active
-///        function: activates `(body, None)` so closures passed as callbacks to
-///        external/SDK functions are scanned.
-///     3. For [`Op::LoadModuleVar`] and [`Op::GetModuleNamespace`]: for every
-///        referenced [`ModuleSlotRef`], activates `(def_fn, None)` for all
-///        `&(def_fn, _)` in [`ModuleLinkTable::stored_values`] so imported modules
-///        initialize on demand.
+/// - When `roots` is `Some(root_funcs)`, runs demand-driven expansion from
+///   `root_funcs` via [`PtaSession`] without artificial root-count hop cliffs
+///   (`#98`).
 pub fn analyze_with_links_and_roots(
     module: &Module,
     links: &ModuleLinkTable,
@@ -507,101 +571,7 @@ pub fn analyze_with_links_and_roots(
     config: &PtaConfig,
     roots: Option<&[FuncId]>,
 ) -> PtaOutcome {
-    let root_sliced = roots.is_some_and(|root_funcs| {
-        let rk: BTreeSet<FuncId> = root_funcs.iter().copied().collect();
-        module.functions.iter().enumerate().any(|(fi, fd)| {
-            !fd.is_external && !fd.blocks.is_empty() && !rk.contains(&FuncId::new(fi as u32))
-        })
-    });
-    let mut steps = 0usize;
-    let EnvAnalysisOut {
-        env_stack_at,
-        env_sites,
-        const_method_refs,
-        rounds: env_rounds,
-        capped: env_capped,
-    } = env_analysis(module, config.max_env_depth, config.step_budget, &mut steps);
-    if env_capped {
-        let mut answer_slot = vec![INCOMPLETE_ANSWER_SLOT; module.values.len()];
-        for (v, slot) in answer_slot.iter_mut().enumerate() {
-            if matches!(
-                module.value(ValueId::new(v as u32)).map(|val| val.def),
-                Some(ValueDef::Const(_))
-            ) {
-                *slot = NON_HEAP_ANSWER_SLOT;
-            }
-        }
-        let empty_env = Arc::new(EnvState::default());
-        let singletons =
-            SingletonSiteClassifier::build_with_links(module, links, base, config.harness_func);
-        return PtaOutcome {
-            graph: base.clone(),
-            tables: Rung2Tables {
-                answer_slot,
-                answer_entries: Vec::new(),
-                env_stack_at: vec![empty_env; module.insts.len()],
-                env_sites,
-                singletons,
-            },
-            stats: PtaStats {
-                env_rounds,
-                capped: true,
-                root_sliced,
-                ..PtaStats::default()
-            },
-        };
-    }
-
-    let slice_init = roots.map(|root_funcs| {
-        let max_base_hop = if root_funcs.len() > 128 {
-            1
-        } else {
-            MAX_SLICED_BASE_HOP
-        };
-        let max_dyn_hop = if root_funcs.len() > 128 {
-            2
-        } else {
-            MAX_SLICED_DYN_HOP
-        };
-        let rk: BTreeSet<FuncId> = root_funcs.iter().copied().collect();
-        let (slice_allow, func_hop) = compute_sliced_bfs(
-            module,
-            links,
-            base,
-            &env_stack_at,
-            root_funcs,
-            &rk,
-            max_base_hop,
-            config.harness_func,
-        );
-        SliceInit {
-            root_keep: rk,
-            slice_allow,
-            func_hop,
-            max_dyn_hop,
-        }
-    });
-    let mut engine = Pta::new(
-        module,
-        links,
-        base,
-        config,
-        &env_stack_at,
-        slice_init,
-        const_method_refs,
-    );
-    engine.run(roots, &mut steps);
-    let (graph, answer_slot, answer_entries, singletons, stats) =
-        engine.into_solved(env_rounds, root_sliced, roots);
-    PtaOutcome {
-        graph,
-        tables: Rung2Tables {
-            answer_slot,
-            answer_entries,
-            env_stack_at,
-            env_sites,
-            singletons,
-        },
-        stats,
-    }
+    let mut session = PtaSession::new(module, links, base, config);
+    session.expand_roots(roots);
+    session.finish()
 }

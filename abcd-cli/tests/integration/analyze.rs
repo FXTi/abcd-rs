@@ -622,6 +622,7 @@ fn alias_rungs_progressively_refine_call_graph_and_report_pta_telemetry() {
     let r2_json: serde_json::Value =
         serde_json::from_str(&analyze::render(&[r2], true).unwrap()).unwrap();
     assert_eq!(r2_json["pta"]["alias_rung_used"], 2);
+    assert_eq!(r2_json["pta"]["collapsed_0cfa_funcs"], 0);
     assert_eq!(r2_json["pta"]["capped"], false);
     assert_eq!(r2_json["pta"]["root_sliced"], false);
 }
@@ -767,4 +768,73 @@ fn pta_report_surfaces_root_sliced_true_in_text_and_json() {
     let json: serde_json::Value =
         serde_json::from_str(&analyze::render(&[rep], true).unwrap()).unwrap();
     assert_eq!(json["pta"]["root_sliced"], true);
+}
+
+#[test]
+fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
+    // Build a module where `func_main_0` invokes `shared_callee()` from 18
+    // distinct call sites (`> DEFAULT_CONTEXT_COLLAPSE_THRESHOLD = 16`),
+    // triggering adaptive 1-CFA -> 0-CFA collapsing (`collapsed_0cfa_funcs == 1`).
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let cls = b.add_global_class();
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+
+    let (callee_code, _) = abcd_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let callee = b.class_add_method(
+        cls,
+        "shared_callee",
+        proto,
+        AccessFlags::STATIC,
+        &callee_code,
+        1,
+        3,
+    );
+
+    let mut insns = vec![
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
+        Bytecode::Sta(Reg(0)),
+    ];
+    for slot in 0..18u8 {
+        insns.push(Bytecode::Lda(Reg(0)));
+        insns.push(Bytecode::Callarg0(Imm(slot as i64 + 1)));
+    }
+    insns.push(Bytecode::Returnundefined);
+
+    let (main_code, main_offsets) = abcd_isa::encode(&insns).unwrap();
+    let main = b.class_add_method(
+        cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &main_code,
+        2,
+        3,
+    );
+    b.relocate_code_id(main, main_offsets[0], 0, CodeEntity::Method(callee))
+        .unwrap();
+    b.deduplicate();
+    let abc = b.finalize().expect("high-fan-in abc must finalize");
+
+    let rep = analyze(
+        &abc,
+        "fanin.abc",
+        AnalyzeOptions {
+            callgraph: false,
+            dominators: false,
+            alias_rung: 2,
+            pta_budget: None,
+        },
+    );
+    let pta = rep.pta.expect("rung 2 emits PtaReport");
+    assert_eq!(pta.alias_rung_used, 2);
+    assert_eq!(pta.collapsed_0cfa_funcs, 1, "{pta:?}");
+    assert!(!pta.capped);
+
+    let json: serde_json::Value =
+        serde_json::from_str(&analyze::render(&[rep], true).unwrap()).unwrap();
+    assert_eq!(json["pta"]["collapsed_0cfa_funcs"], 1);
+    assert_eq!(json["pta"]["alias_rung_used"], 2);
+    assert_eq!(json["pta"]["capped"], false);
 }

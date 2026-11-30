@@ -36,6 +36,49 @@ const SYNTHETIC_DESCRIPTORS: &[&str] = &[
     "L_ESConcurrentModuleRequestsAnnotation;",
 ];
 
+fn for_each_transitive_dynamic_import_slot(
+    namespace_exports: &BTreeMap<ClassId, BTreeMap<Sym, Vec<ModuleSlotRef>>>,
+    slot_stores: &BTreeMap<ModuleSlotRef, Vec<(FuncId, ValueId)>>,
+    namespace_submodules: &BTreeMap<ClassId, BTreeMap<Sym, Vec<ClassId>>>,
+    roots: &[ClassId],
+    mut visit: impl FnMut(ModuleSlotRef),
+) {
+    let mut visited = BTreeSet::new();
+    let mut work: Vec<ClassId> = roots.to_vec();
+    while let Some(cid) = work.pop() {
+        if !visited.insert(cid) {
+            continue;
+        }
+        if let Some(exp_map) = namespace_exports.get(&cid) {
+            for slots in exp_map.values() {
+                for &sr in slots {
+                    visit(sr);
+                }
+            }
+        }
+        for (&sr, _) in slot_stores.range(
+            ModuleSlotRef {
+                class_id: cid,
+                slot: 0,
+            }..=ModuleSlotRef {
+                class_id: cid,
+                slot: u32::MAX,
+            },
+        ) {
+            visit(sr);
+        }
+        if let Some(sub_map) = namespace_submodules.get(&cid) {
+            for sub_cids in sub_map.values() {
+                for &sub_cid in sub_cids {
+                    if !visited.contains(&sub_cid) {
+                        work.push(sub_cid);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A resolved local module-variable slot `(record class, 0-based local slot)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModuleSlotRef {
@@ -92,6 +135,19 @@ pub struct ModuleLinkTable {
     /// ESM record `ClassId`s whose transitive `export * from` graph reaches an
     /// unresolved external module request.
     unresolved_star_classes: BTreeSet<ClassId>,
+    /// Normalized logical path per non-SDK record `ClassId` for specifier resolution.
+    class_rel_path: BTreeMap<ClassId, String>,
+    /// Candidate module specifier lookup keys → internal record `ClassId`.
+    key_to_class: HashMap<String, ClassId>,
+    /// Bundled OHPM package subpath lookup keys → matching internal record `ClassId`s.
+    ohpm_subpath_classes: BTreeMap<String, Vec<ClassId>>,
+    /// Per-instruction resolved internal target `ClassId`s for `Op::DynamicImport` (`#97`).
+    dynamic_import_targets: BTreeMap<InstId, Box<[ClassId]>>,
+    /// Exported / stored `ModuleSlotRef`s reachable from resolved internal `Op::DynamicImport`s.
+    dynamic_import_slots: BTreeSet<ModuleSlotRef>,
+    /// `true` when any `Op::DynamicImport` has a non-constant specifier or a
+    /// relative specifier from a record without a logical path.
+    has_unknown_dynamic_import: bool,
     /// Whether this module carries multi-record `--merge-abc` ES module tables.
     has_multi_record_esm: bool,
 }
@@ -122,6 +178,7 @@ impl ModuleLinkTable {
         let mut json_by_class: BTreeMap<ClassId, ConstId> = BTreeMap::new();
         let mut class_rel_path: BTreeMap<ClassId, String> = BTreeMap::new();
         let mut key_to_class: HashMap<String, ClassId> = HashMap::new();
+        let mut ohpm_subpath_classes: BTreeMap<String, Vec<ClassId>> = BTreeMap::new();
         let mut esm_record_count = 0usize;
 
         for (ci, cls) in module.classes.iter().enumerate() {
@@ -155,10 +212,19 @@ impl ModuleLinkTable {
             let raw_name = strip_descriptor(desc);
             if !raw_name.is_empty() && !is_sdk_specifier(raw_name) {
                 let norm = normalize_logical_path(raw_name);
+                if let Some(ohpm_subpath) = extract_ohpm_subpath(&norm) {
+                    record_ohpm_subpath_keys(&mut ohpm_subpath_classes, cid, ohpm_subpath);
+                }
                 class_rel_path.insert(cid, norm.clone());
                 for k in candidate_keys(raw_name, &norm) {
                     key_to_class.entry(k).or_insert(cid);
                 }
+            }
+        }
+
+        for (k, cids) in &ohpm_subpath_classes {
+            if cids.len() == 1 {
+                key_to_class.entry(k.clone()).or_insert(cids[0]);
             }
         }
 
@@ -179,8 +245,10 @@ impl ModuleLinkTable {
             local_name_to_slot.insert(cid, map);
         }
 
-        // Collect all `Op::StoreModuleVar` stores per `(ClassId, slot)`.
+        // Collect all `Op::StoreModuleVar` stores per `(ClassId, slot)` and
+        // `Op::DynamicImport` sites across `module.functions`.
         let mut slot_stores: BTreeMap<ModuleSlotRef, Vec<(FuncId, ValueId)>> = BTreeMap::new();
+        let mut dyn_imports: Vec<(InstId, ClassId, ValueId)> = Vec::new();
         for (fi, f) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
             let cid = f.class_id;
@@ -190,64 +258,27 @@ impl ModuleLinkTable {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    if let Op::StoreModuleVar { index, value } = &inst.op {
-                        slot_stores
-                            .entry(ModuleSlotRef {
-                                class_id: cid,
-                                slot: *index,
-                            })
-                            .or_default()
-                            .push((fid, *value));
+                    match &inst.op {
+                        Op::StoreModuleVar { index, value } => {
+                            slot_stores
+                                .entry(ModuleSlotRef {
+                                    class_id: cid,
+                                    slot: *index,
+                                })
+                                .or_default()
+                                .push((fid, *value));
+                        }
+                        Op::DynamicImport { specifier } => {
+                            dyn_imports.push((iid, cid, *specifier));
+                        }
+                        _ => {}
                     }
                 }
             }
         }
 
-        let lookup_candidates = |candidates: &[String]| -> Option<ClassId> {
-            if let Some(cid) = candidates.iter().find_map(|c| key_to_class.get(c).copied()) {
-                return Some(cid);
-            }
-            for c in candidates {
-                if let Some(&cid) = key_to_class
-                    .get(&format!("{c}/index"))
-                    .or_else(|| key_to_class.get(&format!("{c}.index")))
-                {
-                    return Some(cid);
-                }
-                if let Some(stem) = c
-                    .strip_suffix("/index")
-                    .or_else(|| c.strip_suffix(".index"))
-                    && let Some(&cid) = key_to_class.get(stem)
-                {
-                    return Some(cid);
-                }
-            }
-            None
-        };
-
         let resolve_spec = |from_cid: ClassId, spec_sym: Sym| -> Option<ClassId> {
-            let raw = sym_str(module, spec_sym);
-            if raw.is_empty() || is_sdk_specifier(raw) {
-                return None;
-            }
-            if raw.starts_with("./") || raw.starts_with("../") {
-                let base = class_rel_path.get(&from_cid)?;
-                let resolved = if base.contains('/') {
-                    resolve_posix_relative(base, raw)?
-                } else {
-                    resolve_dot_relative(base, raw)?
-                };
-                let stripped = strip_known_ext(&resolved);
-                let mut rel_candidates = Vec::with_capacity(3);
-                push_unique(&mut rel_candidates, resolved.clone());
-                push_unique(&mut rel_candidates, stripped.to_owned());
-                if base.contains('/') {
-                    push_unique(&mut rel_candidates, stripped.replace('/', "."));
-                }
-                return lookup_candidates(&rel_candidates);
-            }
-            let candidates = collect_candidates(raw, None);
-            lookup_candidates(&candidates)
+            resolve_spec_with(module, &class_rel_path, &key_to_class, from_cid, spec_sym)
         };
 
         let mut exports_by_class: BTreeMap<ClassId, ClassExportIndex<'_>> = BTreeMap::new();
@@ -440,7 +471,7 @@ impl ModuleLinkTable {
             }
         }
 
-        ModuleLinkTable {
+        let mut table = ModuleLinkTable {
             func_class,
             block_func,
             external_loads,
@@ -451,17 +482,65 @@ impl ModuleLinkTable {
             slot_stores,
             init_order,
             unresolved_star_classes,
+            class_rel_path,
+            key_to_class,
+            ohpm_subpath_classes,
+            dynamic_import_targets: BTreeMap::new(),
+            dynamic_import_slots: BTreeSet::new(),
+            has_unknown_dynamic_import: false,
             has_multi_record_esm: esm_record_count > 0,
+        };
+        for (inst_id, from_cid, spec_val) in dyn_imports {
+            table.record_dynamic_import(module, inst_id, from_cid, spec_val);
         }
+        table
     }
 
-    /// Extend `func_class` and `block_func` in `O(Δ)` for functions and basic
-    /// blocks appended to `module` after this table was built (for example, via
+    /// Extend `func_class`, `block_func`, `slot_stores`, and `Op::DynamicImport`
+    /// tracking in `O(Δ)` for functions and basic blocks appended to `module`
+    /// after this table was built (for example, via
     /// [`crate::ohos_lifecycle::EntryPlan::append`]; `#71`).
     pub fn extend_appended(&mut self, module: &Module) {
         let old_funcs = self.func_class.len();
-        if module.blocks.len() > self.block_func.len() {
+        let old_blocks = self.block_func.len();
+        if module.blocks.len() > old_blocks {
             self.block_func.resize(module.blocks.len(), None);
+        }
+        let mut new_dyn_imports: Vec<(InstId, ClassId, ValueId)> = Vec::new();
+        if module.blocks.len() > old_blocks {
+            let existing_limit = old_funcs.min(module.functions.len());
+            for (fi, f) in module.functions[..existing_limit].iter().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                for &b in &f.blocks {
+                    if b.index() < old_blocks {
+                        continue;
+                    }
+                    if let Some(slot) = self.block_func.get_mut(b.index()) {
+                        *slot = Some(fid);
+                    }
+                    if let Some(bb) = module.block(b) {
+                        for &iid in &bb.insts {
+                            if let Some(inst) = module.inst(iid) {
+                                match &inst.op {
+                                    Op::StoreModuleVar { index, value } => {
+                                        self.slot_stores
+                                            .entry(ModuleSlotRef {
+                                                class_id: f.class_id,
+                                                slot: *index,
+                                            })
+                                            .or_default()
+                                            .push((fid, *value));
+                                    }
+                                    Op::DynamicImport { specifier } => {
+                                        new_dyn_imports.push((iid, f.class_id, *specifier));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if module.functions.len() > old_funcs {
             self.func_class.reserve(module.functions.len() - old_funcs);
@@ -472,9 +551,199 @@ impl ModuleLinkTable {
                     if let Some(slot) = self.block_func.get_mut(b.index()) {
                         *slot = Some(fid);
                     }
+                    if let Some(bb) = module.block(b) {
+                        for &iid in &bb.insts {
+                            if let Some(inst) = module.inst(iid) {
+                                match &inst.op {
+                                    Op::StoreModuleVar { index, value } => {
+                                        self.slot_stores
+                                            .entry(ModuleSlotRef {
+                                                class_id: f.class_id,
+                                                slot: *index,
+                                            })
+                                            .or_default()
+                                            .push((fid, *value));
+                                    }
+                                    Op::DynamicImport { specifier } => {
+                                        new_dyn_imports.push((iid, f.class_id, *specifier));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        for (inst_id, from_cid, spec_val) in new_dyn_imports {
+            self.record_dynamic_import(module, inst_id, from_cid, spec_val);
+        }
+    }
+
+    fn record_dynamic_import(
+        &mut self,
+        module: &Module,
+        inst_id: InstId,
+        from_cid: ClassId,
+        specifier: ValueId,
+    ) {
+        let Some(spec_sym) = crate::dataflow::callable::const_string_sym(module, specifier) else {
+            self.has_unknown_dynamic_import = true;
+            return;
+        };
+        let raw = sym_str(module, spec_sym);
+        if raw.is_empty() || is_sdk_specifier(raw) {
+            return;
+        }
+        let mut matched_targets: BTreeSet<ClassId> = BTreeSet::new();
+        if let Some(target_cid) = resolve_spec_with(
+            module,
+            &self.class_rel_path,
+            &self.key_to_class,
+            from_cid,
+            spec_sym,
+        ) {
+            matched_targets.insert(target_cid);
+        }
+        if !(raw.starts_with("./") || raw.starts_with("../")) {
+            for cand in collect_candidates(raw, None) {
+                for probe in [
+                    Some(cand.as_str()),
+                    cand.strip_suffix("/index")
+                        .or_else(|| cand.strip_suffix(".index")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(cids) = self.ohpm_subpath_classes.get(probe) {
+                        matched_targets.extend(cids.iter().copied());
+                    }
+                    let low = probe.to_ascii_lowercase();
+                    if low != probe
+                        && let Some(cids) = self.ohpm_subpath_classes.get(&low)
+                    {
+                        matched_targets.extend(cids.iter().copied());
+                    }
+                }
+            }
+        }
+        if matched_targets.is_empty() {
+            if raw.starts_with("./") || raw.starts_with("../") {
+                if !self.class_rel_path.contains_key(&from_cid) {
+                    self.has_unknown_dynamic_import = true;
+                }
+                return;
+            }
+            if raw.starts_with("@bundle:")
+                || raw.starts_with("@package:")
+                || raw.starts_with("@app:")
+                || raw.starts_with("@normalized:")
+                || raw.starts_with('&')
+            {
+                return;
+            }
+            let spec_clean = strip_known_ext(raw)
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            let mut full_suffixes: Vec<&str> = Vec::new();
+            let mut scoped_suffixes: Vec<&str> = Vec::new();
+            if !spec_clean.is_empty() && spec_clean != "index" {
+                full_suffixes.push(&spec_clean);
+                if let Some(stem) = spec_clean.strip_suffix("/index")
+                    && !stem.is_empty()
+                    && stem != "index"
+                {
+                    full_suffixes.push(stem);
+                }
+            }
+            if spec_clean.starts_with('@')
+                && let Some((_, rest)) = spec_clean.split_once('/')
+                && !rest.is_empty()
+                && rest != "index"
+            {
+                scoped_suffixes.push(rest);
+                if let Some(rstem) = rest.strip_suffix("/index")
+                    && !rstem.is_empty()
+                    && rstem != "index"
+                {
+                    scoped_suffixes.push(rstem);
+                }
+            }
+            for (&cid, norm) in &self.class_rel_path {
+                let is_pkg = norm.starts_with("pkg_modules/") || norm.contains("/pkg_modules/");
+                let norm_low = norm.to_ascii_lowercase();
+                let collapsed = collapse_src_main(&norm_low);
+                let views = [Some(norm_low.as_str()), collapsed.as_deref()];
+                let hit = views.into_iter().flatten().any(|v| {
+                    let v_stem = v.strip_suffix("/index").unwrap_or(v);
+                    full_suffixes
+                        .iter()
+                        .chain(scoped_suffixes.iter().filter(|s| is_pkg || s.contains('/')))
+                        .any(|&suf| {
+                            (is_pkg || suf.contains('/'))
+                                && (v == suf
+                                    || v_stem == suf
+                                    || v.ends_with(&format!("/{suf}"))
+                                    || v_stem.ends_with(&format!("/{suf}")))
+                        })
+                });
+                if hit {
+                    matched_targets.insert(cid);
+                }
+            }
+            if matched_targets.is_empty() {
+                return;
+            }
+        }
+
+        let targets: Box<[ClassId]> = matched_targets.into_iter().collect();
+        for_each_transitive_dynamic_import_slot(
+            &self.namespace_exports,
+            &self.slot_stores,
+            &self.namespace_submodules,
+            &targets,
+            |sr| {
+                self.dynamic_import_slots.insert(sr);
+            },
+        );
+        self.dynamic_import_targets.insert(inst_id, targets);
+    }
+
+    pub(crate) fn collect_dynamic_import_slots_into(
+        &self,
+        roots: &[ClassId],
+        out: &mut HashSet<ModuleSlotRef>,
+    ) {
+        for_each_transitive_dynamic_import_slot(
+            &self.namespace_exports,
+            &self.slot_stores,
+            &self.namespace_submodules,
+            roots,
+            |sr| {
+                out.insert(sr);
+            },
+        );
+    }
+
+    /// Resolved internal target record [`ClassId`]s for an [`Op::DynamicImport`]
+    /// instruction `inst`, in deterministic ascending [`ClassId`] order (`#97`).
+    #[must_use]
+    pub fn dynamic_import_targets(&self, inst: InstId) -> Option<&[ClassId]> {
+        self.dynamic_import_targets.get(&inst).map(Box::as_ref)
+    }
+
+    /// Whether any [`Op::DynamicImport`] in the module has a non-constant specifier
+    /// or an unresolvable relative specifier from a record without a logical path (`#97`).
+    #[must_use]
+    #[inline]
+    pub fn has_unknown_dynamic_import(&self) -> bool {
+        self.has_unknown_dynamic_import
+    }
+
+    /// Whether `slot` may be dynamically loaded via `import(...)` (`Op::DynamicImport`).
+    #[must_use]
+    pub fn is_module_slot_dynamically_imported(&self, slot: ModuleSlotRef) -> bool {
+        self.has_unknown_dynamic_import || self.dynamic_import_slots.contains(&slot)
     }
 
     /// Borrow the dense `BlockId::index() -> Option<FuncId>` ownership slice (`#78`).
@@ -1058,6 +1327,62 @@ impl<'a> ExportResolveCtx<'a> {
     }
 }
 
+fn lookup_candidates_in(
+    key_to_class: &HashMap<String, ClassId>,
+    candidates: &[String],
+) -> Option<ClassId> {
+    if let Some(cid) = candidates.iter().find_map(|c| key_to_class.get(c).copied()) {
+        return Some(cid);
+    }
+    for c in candidates {
+        if let Some(&cid) = key_to_class
+            .get(&format!("{c}/index"))
+            .or_else(|| key_to_class.get(&format!("{c}.index")))
+        {
+            return Some(cid);
+        }
+        if let Some(stem) = c
+            .strip_suffix("/index")
+            .or_else(|| c.strip_suffix(".index"))
+            && let Some(&cid) = key_to_class.get(stem)
+        {
+            return Some(cid);
+        }
+    }
+    None
+}
+
+fn resolve_spec_with(
+    module: &Module,
+    class_rel_path: &BTreeMap<ClassId, String>,
+    key_to_class: &HashMap<String, ClassId>,
+    from_cid: ClassId,
+    spec_sym: Sym,
+) -> Option<ClassId> {
+    let raw = sym_str(module, spec_sym);
+    if raw.is_empty() || is_sdk_specifier(raw) {
+        return None;
+    }
+    if raw.starts_with("./") || raw.starts_with("../") {
+        let base = class_rel_path.get(&from_cid)?;
+        let resolved = if base.contains('/') {
+            resolve_posix_relative(base, raw)?
+        } else {
+            resolve_dot_relative(base, raw)?
+        };
+        let stripped = strip_known_ext(&resolved);
+        let mut rel_candidates = Vec::with_capacity(3);
+        push_unique(&mut rel_candidates, resolved.clone());
+        push_unique(&mut rel_candidates, stripped.to_owned());
+        if base.contains('/') {
+            push_unique(&mut rel_candidates, stripped.replace('/', "."));
+        }
+        return lookup_candidates_in(key_to_class, &rel_candidates);
+    }
+    let candidates = collect_candidates(raw, None);
+    lookup_candidates_in(key_to_class, &candidates)
+}
+
 fn sym_str(module: &Module, sym: Sym) -> &str {
     module.sym.resolve(sym).unwrap_or("")
 }
@@ -1103,6 +1428,62 @@ fn normalize_logical_path(raw: &str) -> String {
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .collect();
     strip_known_ext(&segs.join("/")).to_owned()
+}
+
+fn extract_ohpm_subpath(norm: &str) -> Option<&str> {
+    if !(norm.starts_with("pkg_modules/.ohpm/") || norm.contains("/pkg_modules/.ohpm/")) {
+        return None;
+    }
+    let (_, after) = norm.rsplit_once("/pkg_modules/")?;
+    (!after.is_empty()).then_some(after)
+}
+
+fn collapse_src_main(path: &str) -> Option<String> {
+    for marker in ["/src/main/ets/", "/src/main/js/"] {
+        if let Some((prefix, tail)) = path.split_once(marker)
+            && !prefix.is_empty()
+            && !tail.is_empty()
+        {
+            return Some(format!("{prefix}/{tail}"));
+        }
+    }
+    None
+}
+
+fn record_ohpm_subpath_keys(
+    ohpm_subpath_classes: &mut BTreeMap<String, Vec<ClassId>>,
+    cid: ClassId,
+    after: &str,
+) {
+    let mut insert_one = |k: String| {
+        if k.is_empty() {
+            return;
+        }
+        let list = ohpm_subpath_classes.entry(k).or_default();
+        if !list.contains(&cid) {
+            list.push(cid);
+        }
+    };
+    let collapsed = collapse_src_main(after);
+    for view in [Some(after), collapsed.as_deref()].into_iter().flatten() {
+        insert_one(view.to_owned());
+        insert_one(view.replace('/', "."));
+        let low = view.to_ascii_lowercase();
+        if low != view {
+            insert_one(low.clone());
+            insert_one(low.replace('/', "."));
+        }
+        if view.len() > 6 && view[view.len() - 6..].eq_ignore_ascii_case("/index") {
+            let stem = &view[..view.len() - 6];
+            insert_one(stem.to_owned());
+            insert_one(stem.replace('/', "."));
+            let stem_low = stem.to_ascii_lowercase();
+            if stem_low != stem {
+                insert_one(stem_low.clone());
+                insert_one(stem_low.replace('/', "."));
+            }
+        }
+    }
 }
 
 fn push_unique(out: &mut Vec<String>, candidate: String) {

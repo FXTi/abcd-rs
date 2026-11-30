@@ -859,3 +859,119 @@ fn decoy_user_function_named_ohos_harness_does_not_spoof_entry_plan() {
     assert_eq!(noop.entry_funcs, vec![f_main]);
     assert_eq!(links.func_class(f_decoy), Some(ClassId::new(1)));
 }
+
+#[test]
+fn steady_state_dispatch_tree_is_logarithmic_and_single_hop_to_loop_head() {
+    use std::collections::VecDeque;
+
+    let mut m = Module::new();
+    let d = m.sym.intern("L@bundle:com.app/entry/ets/pages/BigView;");
+    let n = m.sym.intern("@bundle:com.app/entry/ets/pages/BigView");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d, n));
+
+    let (ctor, b_ctor, _) = add_fn(&mut m, cid, "BigView", FunctionKind::Constructor, 3);
+    emit_inst_void(&mut m, b_ctor, Op::Return { value: None });
+
+    let s_obs = m.sym.intern("observeComponentCreation2");
+    let mut builder_fids = Vec::new();
+    for idx in 0..17 {
+        let (bfid, b_bb, b_p) = add_fn(
+            &mut m,
+            cid,
+            &format!("SectionBuilder_{idx}"),
+            FunctionKind::Function,
+            3,
+        );
+        let _ = emit_inst_val(
+            &mut m,
+            b_bb,
+            Op::LoadProp {
+                object: b_p[2],
+                name: s_obs,
+            },
+        );
+        emit_inst_void(&mut m, b_bb, Op::Return { value: None });
+        builder_fids.push(bfid);
+    }
+
+    let (_, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let s_viewpu = m.sym.intern("ViewPU");
+    let h_view = emit_inst_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_viewpu,
+            default: None,
+        },
+    );
+    let mut mem_elems = Vec::new();
+    for (idx, &bfid) in builder_fids.iter().enumerate() {
+        let ms = m.sym.intern(&format!("SectionBuilder_{idx}"));
+        mem_elems.push(m.consts.intern(Const::String(ms)));
+        mem_elems.push(m.consts.intern(Const::method_ref(bfid)));
+    }
+    let mem = m.consts.push_array(mem_elems);
+    let _ = emit_inst_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(abcd_ir::DefineClassData {
+            ctor,
+            heritage: Some(h_view),
+            members: mem,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    emit_inst_void(&mut m, b_main, Op::Return { value: None });
+
+    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let rep = verify_module(&aug);
+    assert!(rep.errors.is_empty(), "verify errors: {:?}", rep.errors);
+
+    let hfd = aug.func(harness_fid).expect("harness func");
+    let b_loop_head = hfd.blocks[1];
+
+    // Every steady-state call block must jump directly back to `b_loop_head` in 1 hop.
+    let mut steady_call_blocks = Vec::new();
+    for &b in &hfd.blocks[3..] {
+        let bb = aug.block(b).unwrap();
+        let has_call = bb
+            .insts
+            .iter()
+            .any(|&i| matches!(aug.inst(i).map(|ins| &ins.op), Some(Op::Call { .. })));
+        if has_call {
+            steady_call_blocks.push(b);
+            let last_iid = *bb.insts.last().unwrap();
+            assert_eq!(
+                aug.inst(last_iid).map(|ins| &ins.op),
+                Some(&Op::Branch { dest: b_loop_head }),
+                "steady-state call block {b:?} must branch directly to b_loop_head"
+            );
+        }
+    }
+    assert_eq!(steady_call_blocks.len(), 17);
+
+    // BFS block distance from `b_loop_head` to every `call_block` is `<= 1 + ceil(log2(17)) == 6`
+    // (instead of `17` in a linear daisy chain).
+    let mut dist = std::collections::HashMap::new();
+    let mut q = VecDeque::new();
+    dist.insert(b_loop_head, 0usize);
+    q.push_back(b_loop_head);
+    while let Some(cur) = q.pop_front() {
+        let d_cur = dist[&cur];
+        for succ in crate::control::block_succs(&aug, cur) {
+            if let std::collections::hash_map::Entry::Vacant(e) = dist.entry(succ) {
+                e.insert(d_cur + 1);
+                q.push_back(succ);
+            }
+        }
+    }
+    for &cb in &steady_call_blocks {
+        let hops = dist[&cb];
+        assert!(
+            hops <= 6,
+            "expected balanced binary dispatch tree depth <= 6 for K=17, got {hops}"
+        );
+    }
+}

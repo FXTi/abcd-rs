@@ -128,9 +128,11 @@ pub struct Catch {
     pub type_class: Option<ClassId>,
 }
 
-/// A structured try region (`design/ir.md`): both structure (for lowering) and
-/// the source of [`EdgeKind::Exceptional`] edges — every protected block has
-/// an exceptional edge to every catch handler of the region.
+/// A structured try region (`design/ir.md`): both lexical coverage (for
+/// bytecode try-range lowering) and the source of [`EdgeKind::Exceptional`]
+/// edges — every throwing protected block carries an exceptional edge to every
+/// catch handler of the region, while non-throwing blocks may stay in
+/// `protected` without dead exceptional edges (`#100`).
 ///
 /// [`FunctionData::try_regions`] are ordered in **inner-first dispatch
 /// priority** (`R2-M7`): when nested regions protect the same block, earlier

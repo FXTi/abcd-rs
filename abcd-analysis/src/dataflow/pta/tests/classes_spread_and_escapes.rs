@@ -1511,3 +1511,408 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
         UpdateKind::Weak
     );
 }
+
+#[test]
+fn define_class_and_sendable_class_are_keyed_while_define_func_stays_unkeyed_in_rung2() {
+    use crate::dataflow::heap::{AllocSiteSet, UpdateKind, resolve_alloc_sites, update_kind};
+
+    let inst_of = |m: &Module, v: ValueId| -> InstId {
+        match m.value(v).unwrap().def {
+            abcd_ir::ValueDef::Inst(i) => i,
+            other => panic!("expected inst: {other:?}"),
+        }
+    };
+
+    let mut m = mk_module();
+    let singleton_sym = intern(&mut m, "singleton");
+    let m_sym = intern(&mut m, "m");
+
+    let (cls_ctor, _) = add_static_func(&mut m, "MyService", 0);
+    {
+        let b = entry_of(&m, cls_ctor);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let (cls_method, _) = add_static_func(&mut m, "MyService_m", 0);
+    {
+        let b = entry_of(&m, cls_method);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let (sendable_ctor, _) = add_static_func(&mut m, "SendableCfg", 0);
+    {
+        let b = entry_of(&m, sendable_ctor);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_body, _) = add_static_func(&mut m, "helper_fn", 0);
+    {
+        let b = entry_of(&m, fn_body);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let main = add_func_named(&mut m, "func_main_0");
+    let b = entry_of(&m, main);
+
+    let c_m_s = m.consts.intern(Const::String(m_sym));
+    let c_m_ref = m.consts.intern(Const::method_ref(cls_method));
+    let cls_mem = m.consts.push_array(vec![c_m_s, c_m_ref]);
+    let cls_val = emit(
+        &mut m,
+        b,
+        Op::DefineClass(Box::new(abcd_ir::DefineClassData {
+            ctor: cls_ctor,
+            heritage: None,
+            members: cls_mem,
+            member_attrs: vec![abcd_ir::MemberAttrs {
+                is_static: false,
+                kind: abcd_ir::FunctionKind::Function,
+            }],
+            count: 1,
+        })),
+    );
+    let cls_iid = inst_of(&m, cls_val);
+
+    // `Cls.singleton = new Cls(); let s = Cls.singleton;`
+    let new_inst = emit(
+        &mut m,
+        b,
+        Op::Call {
+            callee: cls_val,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let new_iid = inst_of(&m, new_inst);
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreProp {
+            object: cls_val,
+            name: singleton_sym,
+            value: new_inst,
+        },
+    );
+    let loaded_singleton = emit(
+        &mut m,
+        b,
+        Op::LoadProp {
+            object: cls_val,
+            name: singleton_sym,
+        },
+    );
+    // Prototype `MethodRef` stays unkeyed (`keyed: false`), unlike `cls_val` itself.
+    let loaded_method = emit(
+        &mut m,
+        b,
+        Op::LoadProp {
+            object: new_inst,
+            name: m_sym,
+        },
+    );
+
+    let empty_mem = m.consts.push_array(Vec::new());
+    let sendable_val = emit(
+        &mut m,
+        b,
+        Op::DefineSendableClass(Box::new(abcd_ir::DefineClassData {
+            ctor: sendable_ctor,
+            heritage: None,
+            members: empty_mem,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    let sendable_iid = inst_of(&m, sendable_val);
+
+    let def_fn_val = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            body: fn_body,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let gen_val = emit(&mut m, b, Op::CreateGenerator { func: def_fn_val });
+
+    let ret_iid = emit_void(
+        &mut m,
+        b,
+        Op::Return {
+            value: Some(loaded_singleton),
+        },
+    );
+
+    // Rung-0 `resolve_alloc_sites` preserves its 4-op `Alloc*` contract.
+    assert!(resolve_alloc_sites(&m, cls_val).has_unknown);
+    assert!(resolve_alloc_sites(&m, def_fn_val).has_unknown);
+
+    let out = run(&m);
+    let (_, tables, stats) = out.into_parts();
+    assert!(tables.closed_dispatch().is_some());
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+    assert!(oracle.closed_dispatch().is_some());
+
+    // Rung-2 PTA keys `DefineClass` and `DefineSendableClass` precisely!
+    let cls_ans = oracle.query(cls_val, ret_iid);
+    assert!(!cls_ans.has_unknown, "{cls_ans:?}");
+    assert_eq!(cls_ans.sites, AllocSiteSet::one(cls_iid));
+    let cls_site_info = oracle.site_info_at(cls_val, ret_iid);
+    assert!(!cls_site_info.has_unknown && !cls_site_info.has_phi);
+    assert_eq!(update_kind(&cls_site_info), UpdateKind::Strong);
+
+    let sing_ans = oracle.query(loaded_singleton, ret_iid);
+    assert!(!sing_ans.has_unknown, "{sing_ans:?}");
+    assert_eq!(sing_ans.sites, AllocSiteSet::one(new_iid));
+
+    let send_ans = oracle.query(sendable_val, ret_iid);
+    assert!(!send_ans.has_unknown, "{send_ans:?}");
+    assert_eq!(send_ans.sites, AllocSiteSet::one(sendable_iid));
+
+    // `DefineFunc`, `CreateGenerator`, and `MethodRef` remain unkeyed (`has_unknown == true`).
+    let fn_ans = oracle.query(def_fn_val, ret_iid);
+    assert!(fn_ans.has_unknown && fn_ans.sites.is_empty(), "{fn_ans:?}");
+    let gen_ans = oracle.query(gen_val, ret_iid);
+    assert!(
+        gen_ans.has_unknown && gen_ans.sites.is_empty(),
+        "{gen_ans:?}"
+    );
+    let method_ans = oracle.query(loaded_method, ret_iid);
+    assert!(method_ans.has_unknown && method_ans.sites.is_empty());
+}
+
+#[test]
+fn rung2_oracle_is_func_externally_invocable_classifies_closed_vs_open_targets() {
+    let mut m = mk_module();
+    let ext_reg = add_func_named(&mut m, "extRegister");
+    m.func_mut(ext_reg).unwrap().is_external = true;
+    m.func_mut(ext_reg).unwrap().blocks.clear();
+
+    let run_sym = intern(&mut m, "run");
+    let dyn_sym = intern(&mut m, "dynHook");
+
+    // 1. Closed internal helper function.
+    let (closed_helper, _) = add_static_func(&mut m, "closed_helper", 0);
+    {
+        let b = entry_of(&m, closed_helper);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. Closed internal class constructor + method.
+    let (closed_ctor, _) = add_static_func(&mut m, "ClosedSvc", 0);
+    {
+        let b = entry_of(&m, closed_ctor);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let (closed_method, _) = add_static_func(&mut m, "ClosedSvc_run", 0);
+    {
+        let b = entry_of(&m, closed_method);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3. Escaped callback passed to external `extRegister`.
+    let (escaped_cb, _) = add_static_func(&mut m, "escaped_cb", 0);
+    {
+        let b = entry_of(&m, escaped_cb);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 4. Target of an incomplete (`Phi` with `TryGetGlobal`) call site.
+    let (incomplete_target, _) = add_static_func(&mut m, "incomplete_target", 0);
+    {
+        let b = entry_of(&m, incomplete_target);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 5. Uncalled / unscanned dead function.
+    let (uncalled_fn, _) = add_static_func(&mut m, "uncalled_fn", 0);
+    {
+        let b = entry_of(&m, uncalled_fn);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let main = add_func_named(&mut m, "func_main_0");
+    {
+        let b_entry = entry_of(&m, main);
+        let b_left = add_block(&mut m, main);
+        let b_right = add_block(&mut m, main);
+        let b_join = add_block(&mut m, main);
+
+        // Call `closed_helper()`.
+        let ch_clo = closure_of(&mut m, b_entry, closed_helper);
+        let _ = emit(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: ch_clo,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        // Construct `new ClosedSvc()` and call `svc.run()`.
+        let c_run_s = m.consts.intern(Const::String(run_sym));
+        let c_run_m = m.consts.intern(Const::method_ref(closed_method));
+        let svc_mem = m.consts.push_array(vec![c_run_s, c_run_m]);
+        let svc_cls = emit(
+            &mut m,
+            b_entry,
+            Op::DefineClass(Box::new(abcd_ir::DefineClassData {
+                ctor: closed_ctor,
+                heritage: None,
+                members: svc_mem,
+                member_attrs: vec![abcd_ir::MemberAttrs {
+                    is_static: false,
+                    kind: abcd_ir::FunctionKind::Function,
+                }],
+                count: 1,
+            })),
+        );
+        let svc_inst = emit(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: svc_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let svc_run = emit(
+            &mut m,
+            b_entry,
+            Op::LoadProp {
+                object: svc_inst,
+                name: run_sym,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: svc_run,
+                this: Some(svc_inst),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        // Escape `escaped_cb` to `extRegister(escaped_cb)`.
+        let ext_callee = load_method_ref(&mut m, b_entry, ext_reg);
+        let esc_clo = closure_of(&mut m, b_entry, escaped_cb);
+        let _ = emit(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: ext_callee,
+                this: None,
+                args: vec![esc_clo],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let cond = load_number(&mut m, b_entry, 1.0);
+        emit_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond,
+                true_dest: b_left,
+                false_dest: b_right,
+            },
+        );
+        link(&mut m, b_entry, b_left);
+        link(&mut m, b_entry, b_right);
+
+        let inc_clo = closure_of(&mut m, b_left, incomplete_target);
+        emit_void(&mut m, b_left, Op::Branch { dest: b_join });
+        link(&mut m, b_left, b_join);
+
+        let unk_cal = emit(
+            &mut m,
+            b_right,
+            Op::TryGetGlobal {
+                name: dyn_sym,
+                default: None,
+            },
+        );
+        emit_void(&mut m, b_right, Op::Branch { dest: b_join });
+        link(&mut m, b_right, b_join);
+
+        let phi_cal = emit(
+            &mut m,
+            b_join,
+            Op::Phi {
+                entries: vec![
+                    (
+                        abcd_ir::Edge {
+                            from: b_left,
+                            kind: abcd_ir::EdgeKind::Normal,
+                        },
+                        inc_clo,
+                    ),
+                    (
+                        abcd_ir::Edge {
+                            from: b_right,
+                            kind: abcd_ir::EdgeKind::Normal,
+                        },
+                        unk_cal,
+                    ),
+                ],
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_join,
+            Op::Call {
+                callee: phi_cal,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_join, Op::Return { value: None });
+    }
+
+    let out = run(&m);
+    assert!(!out.stats().capped && !out.stats().root_sliced);
+    let (_, tables, stats) = out.into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    assert!(!oracle.is_func_externally_invocable(closed_helper));
+    assert!(!oracle.is_func_externally_invocable(closed_ctor));
+    assert!(!oracle.is_func_externally_invocable(closed_method));
+
+    assert!(oracle.is_func_externally_invocable(main));
+    assert!(oracle.is_func_externally_invocable(escaped_cb));
+    assert!(oracle.is_func_externally_invocable(incomplete_target));
+    assert!(oracle.is_func_externally_invocable(uncalled_fn));
+    assert!(oracle.is_func_externally_invocable(ext_reg));
+    assert!(oracle.is_func_externally_invocable(FuncId::new(9_999)));
+
+    // Root-sliced mode (`stats.root_sliced == true` because `uncalled_fn` is outside `roots`)
+    // conservatively answers `true` for every function.
+    let links = ModuleLinkTable::build(&m);
+    let base_cg = CallGraph::build_with_links(&m, &links);
+    let (_, sliced_tables, sliced_stats) =
+        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), Some(&[main]))
+            .into_parts();
+    assert!(sliced_stats.root_sliced);
+    let sliced_oracle = Rung2AliasOracle::new(&m, sliced_tables, sliced_stats);
+    assert!(sliced_oracle.closed_dispatch().is_none());
+    assert!(sliced_oracle.is_func_externally_invocable(closed_helper));
+    assert!(sliced_oracle.is_func_externally_invocable(closed_method));
+
+    // Step-budget-capped mode (`stats.capped == true`) conservatively answers `true`.
+    let capped_cfg = PtaConfig {
+        step_budget: 1,
+        ..PtaConfig::default()
+    };
+    let (_, capped_tables, capped_stats) =
+        analyze_with_links_and_roots(&m, &links, &base_cg, &capped_cfg, None).into_parts();
+    assert!(capped_stats.capped);
+    let capped_oracle = Rung2AliasOracle::new(&m, capped_tables, capped_stats);
+    assert!(capped_oracle.closed_dispatch().is_none());
+    assert!(capped_oracle.is_func_externally_invocable(closed_helper));
+    assert!(capped_oracle.is_func_externally_invocable(closed_method));
+}

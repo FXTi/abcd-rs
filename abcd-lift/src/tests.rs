@@ -31,7 +31,7 @@ fn lift_file_shrinks_arena_and_per_function_capacities() {
     for idx in 0..8 {
         let (insns, offsets) = encode_bytecodes(&[
             Bytecode::Lda(Reg(0)),
-            Bytecode::Return,
+            Bytecode::Throw,
             Bytecode::Sta(Reg(1)),
             Bytecode::Lda(Reg(1)),
             Bytecode::Return,
@@ -256,7 +256,7 @@ fn build_rich_parallel_fixture() -> File {
             code: MethodCode::Decoded(vec![
                 Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)), // 0 (try)
                 Bytecode::Sta(Reg(0)),                                // 1
-                Bytecode::Lda(Reg(0)),                                // 2
+                Bytecode::Add2(Imm(0), Reg(0)),                       // 2 (may_throw)
                 Bytecode::Return,                                     // 3
                 Bytecode::Sta(Reg(1)),                                // 4 (catch)
                 Bytecode::Lda(Reg(1)),                                // 5
@@ -417,9 +417,9 @@ fn build_rich_parallel_fixture() -> File {
             num_vregs: 2,
             num_args: 3,
             code: MethodCode::Decoded(vec![
-                Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)), // 0 (try)
+                Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)), // 0 (try: non-throwing block)
                 Bytecode::Jnez(Label(3)),                             // 1
-                Bytecode::Createemptyobject,                          // 2
+                Bytecode::Callarg0(Imm(0)),                           // 2 (try: throwing block)
                 Bytecode::Return,                                     // 3
                 Bytecode::Return,                                     // 4 (catch 1)
                 Bytecode::Returnundefined,                            // 5 (catch 2)

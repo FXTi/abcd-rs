@@ -1,46 +1,52 @@
 //! Module, global, lexical, property, and heap-site reader/writer cones for [`TaintProblem`].
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use abcd_analysis::dataflow::heap::{FieldKey, is_keyed_alloc};
+use abcd_analysis::callgraph::ClosedDispatchIndex;
+use abcd_analysis::dataflow::heap::{AllocSiteSet, FieldKey, is_keyed_alloc};
 use abcd_analysis::dataflow::ifds::CallGraphOracle;
 use abcd_ir::op::SuperKey;
 use abcd_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
-use crate::closed_dispatch::ClosedDispatchIndex;
-use crate::names::{
-    call_base_value, call_method_leaf, callee_name_candidates_indexed, quick_callee_leaf_sym,
-    resolve_namespace_classes_cached,
-};
+use crate::names::{call_base_value, resolve_namespace_classes_cached};
 use crate::oracle::Oracle;
 
+use super::arkui::{
+    APP_STORAGE_ANY_SYM, LOCAL_STORAGE_ANY_SYM, PROVIDE_ANY_SYM, is_app_storage_sym,
+    is_local_storage_sym, is_provide_sym, is_storage_sym,
+};
 use super::escape::LocalSiteEscape;
-use super::indexes::{classify_dyn_prop_key, is_any_index_compatible_prop_str, is_global_object};
-use super::lex_env::is_synthetic_slot_sym;
+use super::indexes::{
+    collect_class_static_method_sites, is_any_index_compatible_prop_str, is_global_object,
+    is_plain_shallow_src, propagate_shallow_copy_store_edges,
+};
+use super::lex_env::DYN_GLOBAL_ANY_SYM;
 use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, param_binding};
+
+pub(super) use super::cones_prop::PropTouchIndex;
 
 pub(super) struct GlobalReaderIndex {
     pub(super) by_sym: HashMap<Sym, Vec<FuncId>>,
     pub(super) dyn_global_readers: Vec<FuncId>,
 }
 
-pub(super) struct PropTouchIndex {
-    pub(super) by_prop: HashMap<Sym, Vec<FuncId>>,
-    pub(super) writers_by_prop: HashMap<Sym, Vec<FuncId>>,
-    pub(super) dyn_funcs: Vec<FuncId>,
-    pub(super) unk_readers_by_prop: HashMap<Sym, Vec<FuncId>>,
-    pub(super) unk_named_wild_funcs: Vec<FuncId>,
-    pub(super) unk_idx_funcs: Vec<FuncId>,
-}
-
 pub(super) struct HeapSiteIndex {
     pub(super) by_site: HashMap<InstId, Vec<FuncId>>,
-    pub(super) store_edges: HashMap<InstId, Vec<InstId>>,
+    pub(super) sink_or_sum_by_site: HashMap<InstId, Vec<FuncId>>,
+    /// Public container edges plus closure `[[Environment]]` capture edges for
+    /// cross-phase `OhosHarness` reachability (`HarnessHeapEscape`).
+    pub(super) harness_store_edges: HashMap<InstId, Vec<InstId>>,
+    pub(super) summary_elem_edges: HashMap<InstId, Box<[InstId]>>,
+    pub(super) summary_elem_reach_memo: RefCell<HashMap<InstId, AllocSiteSet>>,
     pub(super) class_def_sites: HashMap<ClassId, Vec<InstId>>,
     pub(super) unknown_deref_cone: FuncBitSet,
     pub(super) unknown_index_deref_cone: FuncBitSet,
     pub(super) imprecise_lex_cone: FuncBitSet,
     pub(super) escaped_sites: HashSet<InstId>,
+    pub(super) unknown_shallow_srcs: HashSet<InstId>,
+    pub(super) shallow_copy_fwd: HashMap<InstId, Box<[InstId]>>,
     pub(super) is_rung2_oracle: bool,
 }
 
@@ -188,7 +194,7 @@ impl<'m> TaintProblem<'m> {
         };
         for (fi, f) in self.module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() {
+            if Some(fid) == self.harness.fid || f.blocks.is_empty() || !self.active_funcs.get(fi) {
                 continue;
             }
             let mut has_dyn = false;
@@ -222,6 +228,11 @@ impl<'m> TaintProblem<'m> {
                 dyn_global_readers.push(fid);
             }
         }
+        for &(psym, rfid) in self.arkui.provide_global_readers() {
+            if Some(rfid) != self.harness.fid {
+                push_sym_fn(&mut by_sym, psym, rfid);
+            }
+        }
         *self.global_reader_index.borrow_mut() = Some(GlobalReaderIndex {
             by_sym,
             dyn_global_readers,
@@ -239,16 +250,89 @@ impl<'m> TaintProblem<'m> {
         {
             let idx_borrow = self.global_reader_index.borrow();
             if let Some(idx) = idx_borrow.as_ref() {
-                if let Some(funcs) = idx.by_sym.get(&sym) {
+                if sym == DYN_GLOBAL_ANY_SYM {
+                    for (&ksym, funcs) in &idx.by_sym {
+                        if is_provide_sym(ksym) || is_storage_sym(ksym) {
+                            continue;
+                        }
+                        for &fid in funcs {
+                            if fid.index() < n_funcs && reach.set(fid.index()) {
+                                fn_queue.push_back(fid);
+                            }
+                        }
+                    }
+                } else if let Some(funcs) = idx.by_sym.get(&sym) {
                     for &fid in funcs {
                         if fid.index() < n_funcs && reach.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
                 }
-                for &fid in &idx.dyn_global_readers {
-                    if fid.index() < n_funcs && reach.set(fid.index()) {
-                        fn_queue.push_back(fid);
+                if is_provide_sym(sym) {
+                    for &fid in self.arkui.dynamic_consumer_funcs() {
+                        if Some(fid) != self.harness.fid
+                            && fid.index() < n_funcs
+                            && reach.set(fid.index())
+                        {
+                            fn_queue.push_back(fid);
+                        }
+                    }
+                    if sym == PROVIDE_ANY_SYM {
+                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
+                            if is_provide_sym(rsym)
+                                && Some(rfid) != self.harness.fid
+                                && rfid.index() < n_funcs
+                                && reach.set(rfid.index())
+                            {
+                                fn_queue.push_back(rfid);
+                            }
+                        }
+                    }
+                } else if is_app_storage_sym(sym) {
+                    for &fid in self.arkui.dynamic_app_storage_reader_funcs() {
+                        if Some(fid) != self.harness.fid
+                            && fid.index() < n_funcs
+                            && reach.set(fid.index())
+                        {
+                            fn_queue.push_back(fid);
+                        }
+                    }
+                    if sym == APP_STORAGE_ANY_SYM {
+                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
+                            if is_app_storage_sym(rsym)
+                                && Some(rfid) != self.harness.fid
+                                && rfid.index() < n_funcs
+                                && reach.set(rfid.index())
+                            {
+                                fn_queue.push_back(rfid);
+                            }
+                        }
+                    }
+                } else if is_local_storage_sym(sym) {
+                    for &fid in self.arkui.dynamic_local_storage_reader_funcs() {
+                        if Some(fid) != self.harness.fid
+                            && fid.index() < n_funcs
+                            && reach.set(fid.index())
+                        {
+                            fn_queue.push_back(fid);
+                        }
+                    }
+                    if sym == LOCAL_STORAGE_ANY_SYM {
+                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
+                            if is_local_storage_sym(rsym)
+                                && Some(rfid) != self.harness.fid
+                                && rfid.index() < n_funcs
+                                && reach.set(rfid.index())
+                            {
+                                fn_queue.push_back(rfid);
+                            }
+                        }
+                    }
+                } else {
+                    for &fid in &idx.dyn_global_readers {
+                        if fid.index() < n_funcs && reach.set(fid.index()) {
+                            fn_queue.push_back(fid);
+                        }
                     }
                 }
             }
@@ -268,7 +352,7 @@ impl<'m> TaintProblem<'m> {
         let mut fn_queue = VecDeque::new();
         for (fi, f) in self.module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() {
+            if Some(fid) == self.harness.fid || f.blocks.is_empty() || !self.active_funcs.get(fi) {
                 continue;
             }
             'scan_l: for &b in &f.blocks {
@@ -305,20 +389,38 @@ impl<'m> TaintProblem<'m> {
         if self.closed_dispatch.borrow().is_some() {
             return;
         }
+        if let Some(cd) = self.oracle.borrow().closed_dispatch() {
+            *self.closed_dispatch.borrow_mut() = Some(cd);
+            return;
+        }
         let built = {
             let oracle_ref = self.oracle.borrow();
-            ClosedDispatchIndex::build_index(
-                self.module,
-                &self.links,
-                &self.static_lex_env,
-                self.callgraph,
-                &oracle_ref,
-                &self.await_resume,
-                self.harness.fid,
-                self.has_dyn_global_store,
-            )
+            if let Some(arkui_idx) = self.arkui.prop_index() {
+                ClosedDispatchIndex::build_with_arkui(
+                    self.module,
+                    &self.links,
+                    &self.static_lex_env,
+                    &self.coroutine_idx,
+                    arkui_idx,
+                    self.callgraph,
+                    &*oracle_ref,
+                    self.harness.fid,
+                    self.has_dyn_global_store,
+                )
+            } else {
+                ClosedDispatchIndex::build(
+                    self.module,
+                    &self.links,
+                    &self.static_lex_env,
+                    &self.coroutine_idx,
+                    self.callgraph,
+                    &*oracle_ref,
+                    self.harness.fid,
+                    self.has_dyn_global_store,
+                )
+            }
         };
-        *self.closed_dispatch.borrow_mut() = Some(built);
+        *self.closed_dispatch.borrow_mut() = Some(Arc::new(built));
     }
 
     pub(super) fn call_resolution_incomplete(&self, call: InstId) -> bool {
@@ -347,835 +449,6 @@ impl<'m> TaintProblem<'m> {
             .is_some_and(|idx| idx.is_call_closed(call))
     }
 
-    pub(super) fn call_matches_sink_leaf(
-        &self,
-        caller: FuncId,
-        call: InstId,
-        inst: &abcd_ir::Inst,
-    ) -> bool {
-        if self.sink_leaves.is_empty() {
-            return false;
-        }
-        let Op::Call { callee, .. } = &inst.op else {
-            return false;
-        };
-        if let Some(leaf) = call_method_leaf(self.module, inst)
-            && self
-                .module
-                .sym
-                .resolve(leaf)
-                .map(|s| s.rsplit('.').next().unwrap_or(s))
-                .is_some_and(|l| self.sink_leaves.contains(l))
-        {
-            return true;
-        }
-        if self.callgraph.callees_of_call_at(call).iter().any(|&f| {
-            self.module
-                .func(f)
-                .and_then(|fd| self.module.sym.resolve(fd.name))
-                .map(|s| s.rsplit('.').next().unwrap_or(s))
-                .is_some_and(|l| self.sink_leaves.contains(l))
-        }) {
-            return true;
-        }
-        if let Some(leaf_sym) =
-            quick_callee_leaf_sym(self.module, &self.links, &self.prop_stores, caller, *callee)
-        {
-            return self
-                .module
-                .sym
-                .resolve(leaf_sym)
-                .map(|s| s.rsplit('.').next().unwrap_or(s))
-                .is_some_and(|l| self.sink_leaves.contains(l));
-        }
-        callee_name_candidates_indexed(
-            self.module,
-            &self.links,
-            Some(&self.prop_stores),
-            caller,
-            *callee,
-        )
-        .iter()
-        .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
-    }
-
-    pub(super) fn ensure_this_ret_or_esc(&self) {
-        if self.this_ret_or_esc.borrow().is_some() {
-            return;
-        }
-        const MAX_FORMALS: usize = 15;
-        let n_funcs = self.module.functions.len();
-        let mut func_ret_mask = vec![0u16; n_funcs];
-        let mut func_esc_mask = vec![0u16; n_funcs];
-        let mut queue = VecDeque::with_capacity(n_funcs);
-        let mut in_queue = vec![false; n_funcs];
-
-        for (fi, fd) in self.module.functions.iter().enumerate() {
-            let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || fd.is_external || fd.blocks.is_empty() {
-                continue;
-            }
-            if matches!(param_binding(self.module, fid), ParamBinding::OverApproxAll) {
-                func_ret_mask[fi] = u16::MAX;
-                func_esc_mask[fi] = u16::MAX;
-                continue;
-            }
-            in_queue[fi] = true;
-            queue.push_back(fid);
-        }
-
-        while let Some(cur_fid) = queue.pop_front() {
-            let fi = cur_fid.index();
-            in_queue[fi] = false;
-            let Some(fd) = self.module.func(cur_fid) else {
-                continue;
-            };
-            let ParamBinding::Precise {
-                this_slot,
-                formal_base,
-            } = param_binding(self.module, cur_fid)
-            else {
-                continue;
-            };
-            let mut val_mask: HashMap<ValueId, u16> = HashMap::new();
-            if let Some(ts) = this_slot
-                && let Some(&tv) = fd.params.get(ts)
-            {
-                val_mask.insert(tv, 1u16);
-            }
-            for (i, &pv) in fd
-                .params
-                .iter()
-                .skip(formal_base)
-                .take(MAX_FORMALS)
-                .enumerate()
-            {
-                val_mask
-                    .entry(pv)
-                    .and_modify(|m| *m |= 1u16 << (1 + i))
-                    .or_insert(1u16 << (1 + i));
-            }
-            if val_mask.is_empty() {
-                continue;
-            }
-
-            let mut local_changed = true;
-            while local_changed {
-                local_changed = false;
-                for &b in &fd.blocks {
-                    let Some(bb) = self.module.block(b) else {
-                        continue;
-                    };
-                    for &iid in &bb.insts {
-                        let Some(inst) = self.module.inst(iid) else {
-                            continue;
-                        };
-                        let Some(res) = inst.result else {
-                            continue;
-                        };
-                        let mut add_m = 0u16;
-                        match &inst.op {
-                            Op::Mov { src }
-                            | Op::Await { value: src }
-                            | Op::AwaitUncaught { value: src, .. } => {
-                                add_m |= val_mask.get(src).copied().unwrap_or(0);
-                            }
-                            Op::Phi { entries } => {
-                                for (_, inc) in entries {
-                                    add_m |= val_mask.get(inc).copied().unwrap_or(0);
-                                }
-                            }
-                            Op::ResumeGenerator { .. } => {
-                                if let Some(avs) = self.await_resume.get(&iid) {
-                                    for av in avs {
-                                        add_m |= val_mask.get(av).copied().unwrap_or(0);
-                                    }
-                                }
-                            }
-                            Op::Call {
-                                this, args, kind, ..
-                            } => {
-                                let base_m = call_base_value(self.module, inst)
-                                    .and_then(|bv| val_mask.get(&bv).copied())
-                                    .unwrap_or(0);
-                                let mut all_ops_m = base_m;
-                                inst.op.for_each_operand(|ov| {
-                                    all_ops_m |= val_mask.get(&ov).copied().unwrap_or(0);
-                                });
-                                if all_ops_m != 0 {
-                                    let site_cls = self.compute_class(iid, true).0;
-                                    if let SiteClass::Summary { name, .. } = site_cls {
-                                        let ret_flow =
-                                            self.registry.peek(&name, args.len()).is_some_and(
-                                                |sum| {
-                                                    sum.flows.iter().any(|f| {
-                                                        matches!(
-                                                        f.to,
-                                                        crate::summary::Endpoint::Return
-                                                            | crate::summary::Endpoint::ReturnField(
-                                                                _
-                                                            )
-                                                    )
-                                                    }) || sum.callback.as_ref().is_some_and(|g| {
-                                                        g.return_to_result.is_some()
-                                                    })
-                                                },
-                                            );
-                                        if ret_flow
-                                            || (self.call_has_body_callee(iid)
-                                                && self.call_resolution_incomplete(iid)
-                                                && self.config.native_identity)
-                                        {
-                                            add_m |= all_ops_m;
-                                        }
-                                    } else if self.call_has_body_callee(iid)
-                                        && !self.call_resolution_incomplete(iid)
-                                        && !self.gap_edges.contains_key(&iid)
-                                        && !self.source_cb_edges.contains_key(&iid)
-                                        && !matches!(
-                                            kind,
-                                            CallKind::Apply
-                                                | CallKind::SuperSpread
-                                                | CallKind::NewSpread
-                                        )
-                                    {
-                                        for &sub_fid in self.callgraph.callees_of_call_at(iid) {
-                                            let sr = func_ret_mask
-                                                .get(sub_fid.index())
-                                                .copied()
-                                                .unwrap_or(0);
-                                            if sr == 0 {
-                                                continue;
-                                            }
-                                            if (sr & 1) != 0
-                                                && !matches!(
-                                                    kind,
-                                                    CallKind::New | CallKind::NewSpread
-                                                )
-                                            {
-                                                let tm = this
-                                                    .and_then(|t| val_mask.get(&t).copied())
-                                                    .unwrap_or(0)
-                                                    | base_m;
-                                                add_m |= tm;
-                                                if *kind == CallKind::SuperForwardAllArgs {
-                                                    if this_slot.is_some() {
-                                                        add_m |= 1u16;
-                                                    }
-                                                    if let Some(&a0) = args.first() {
-                                                        add_m |=
-                                                            val_mask.get(&a0).copied().unwrap_or(0);
-                                                    }
-                                                }
-                                            }
-                                            for i in 0..MAX_FORMALS {
-                                                if (sr & (1u16 << (1 + i))) == 0 {
-                                                    continue;
-                                                }
-                                                if *kind == CallKind::SuperForwardAllArgs {
-                                                    add_m |= 1u16 << (1 + i);
-                                                } else if let Some(&av) = args.get(i) {
-                                                    add_m |=
-                                                        val_mask.get(&av).copied().unwrap_or(0);
-                                                }
-                                            }
-                                        }
-                                    } else if self.config.native_identity {
-                                        add_m |= all_ops_m;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if add_m != 0 {
-                            let entry = val_mask.entry(res).or_insert(0);
-                            if (*entry | add_m) != *entry {
-                                *entry |= add_m;
-                                local_changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mask_of = |v: ValueId| -> u16 { val_mask.get(&v).copied().unwrap_or(0) };
-            let mut ret_m = func_ret_mask[fi];
-            let mut esc_m = func_esc_mask[fi];
-            for &b in &fd.blocks {
-                let Some(bb) = self.module.block(b) else {
-                    continue;
-                };
-                for &iid in &bb.insts {
-                    let Some(inst) = self.module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Return { value: Some(rv) }
-                        | Op::AsyncResolve { value: rv, .. }
-                        | Op::AsyncGeneratorResolve { value: rv, .. } => {
-                            ret_m |= mask_of(*rv);
-                        }
-                        Op::Return { value: None }
-                        | Op::Mov { .. }
-                        | Op::Phi { .. }
-                        | Op::Await { .. }
-                        | Op::AwaitUncaught { .. }
-                        | Op::ResumeGenerator { .. }
-                        | Op::LoadConst(_)
-                        | Op::Branch { .. }
-                        | Op::CondBranch { .. }
-                        | Op::ThrowUndefinedIfHole { .. }
-                        | Op::ThrowUndefinedIfHoleWithName { .. }
-                        | Op::ThrowIfNotObject { .. }
-                        | Op::NewLexEnv { .. }
-                        | Op::NewLexEnvWithName { .. }
-                        | Op::PopLexEnv
-                        | Op::GetLexVar { .. }
-                        | Op::LoadModuleVar { .. }
-                        | Op::GetModuleNamespace { .. }
-                        | Op::TryGetGlobal { .. }
-                        | Op::LoadGlobalObject
-                        | Op::AsyncFunctionEnter
-                        | Op::Unreachable
-                        | Op::LoadProp { .. }
-                        | Op::LoadPropIdx { .. }
-                        | Op::LoadPrivate { .. }
-                        | Op::LoadSuper {
-                            key: SuperKey::Name(_),
-                            ..
-                        }
-                        | Op::GetIterator { .. }
-                        | Op::GetAsyncIterator { .. }
-                        | Op::GetPropIterator { .. } => {}
-                        Op::LoadPropDyn { key, .. }
-                        | Op::LoadSuper {
-                            key: SuperKey::Dynamic(key),
-                            ..
-                        } => {
-                            esc_m |= mask_of(*key);
-                        }
-                        Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } => {
-                            let opaque = !self.call_has_body_callee(iid)
-                                || self.call_resolution_incomplete(iid)
-                                || self.call_matches_sink_leaf(cur_fid, iid, inst)
-                                || self.gap_edges.contains_key(&iid)
-                                || self.source_cb_edges.contains_key(&iid)
-                                || matches!(
-                                    self.compute_class(iid, true).0,
-                                    SiteClass::Summary { .. }
-                                )
-                                || matches!(
-                                    kind,
-                                    CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
-                                );
-                            if opaque {
-                                if let Some(bv) = call_base_value(self.module, inst) {
-                                    esc_m |= mask_of(bv);
-                                }
-                                inst.op.for_each_operand(|ov| esc_m |= mask_of(ov));
-                            } else {
-                                esc_m |= mask_of(*callee);
-                                let base_m = call_base_value(self.module, inst).map_or(0, mask_of);
-                                for &sub_fid in self.callgraph.callees_of_call_at(iid) {
-                                    let se = func_esc_mask
-                                        .get(sub_fid.index())
-                                        .copied()
-                                        .unwrap_or(u16::MAX);
-                                    if let Some(vops) = self.variadic_ops.get(&sub_fid) {
-                                        for (ai, &av) in args.iter().enumerate() {
-                                            if vops
-                                                .iter()
-                                                .any(|&(_, ms)| ms.is_none_or(|s| ai >= s as usize))
-                                            {
-                                                esc_m |= mask_of(av);
-                                            }
-                                        }
-                                    }
-                                    if *kind == CallKind::SuperForwardAllArgs {
-                                        if (se & 1) != 0 {
-                                            if this_slot.is_some() {
-                                                esc_m |= 1u16;
-                                            }
-                                            esc_m |= this.map_or(0, mask_of)
-                                                | args.first().copied().map_or(0, mask_of);
-                                        }
-                                        for i in 0..MAX_FORMALS {
-                                            if (se & (1u16 << (1 + i))) != 0 {
-                                                esc_m |= 1u16 << (1 + i);
-                                            }
-                                        }
-                                    } else {
-                                        if !matches!(kind, CallKind::New | CallKind::NewSpread)
-                                            && (se & 1) != 0
-                                        {
-                                            esc_m |= this.map_or(0, mask_of) | base_m;
-                                        }
-                                        for (i, &av) in args.iter().enumerate() {
-                                            let m = mask_of(av);
-                                            if m != 0
-                                                && (i >= MAX_FORMALS
-                                                    || (se & (1u16 << (1 + i))) != 0)
-                                            {
-                                                esc_m |= m;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            inst.op.for_each_operand(|ov| esc_m |= mask_of(ov));
-                        }
-                    }
-                }
-            }
-            if ret_m != func_ret_mask[fi] || esc_m != func_esc_mask[fi] {
-                func_ret_mask[fi] = ret_m;
-                func_esc_mask[fi] = esc_m;
-                for &call_iid in self.callgraph.callers_of(cur_fid) {
-                    if let Some(cinst) = self.module.inst(call_iid)
-                        && let Some(cf) = self.links.func_of_block(cinst.block)
-                        && Some(cf) != self.harness.fid
-                        && cf.index() < n_funcs
-                        && !in_queue[cf.index()]
-                    {
-                        in_queue[cf.index()] = true;
-                        queue.push_back(cf);
-                    }
-                }
-            }
-        }
-
-        let mut out = FuncBitSet::new(n_funcs);
-        for fi in 0..n_funcs {
-            if ((func_ret_mask[fi] | func_esc_mask[fi]) & 1) != 0 {
-                let _ = out.set(fi);
-            }
-        }
-        *self.this_ret_or_esc.borrow_mut() = Some(out);
-    }
-
-    pub(super) fn can_callee_touch_this_prop(&self, prop: Sym, callee: FuncId) -> bool {
-        if self.in_path_replay || self.can_callee_touch_prop(prop, callee) {
-            return true;
-        }
-        self.ensure_this_ret_or_esc();
-        self.this_ret_or_esc
-            .borrow()
-            .as_ref()
-            .is_none_or(|bits| bits.get(callee.index()))
-    }
-
-    /// Whether a bodyless call site resolves statically to a registered
-    /// non-escaping void summary (`flows.is_empty() && callback.is_none()`) or a
-    /// known pure logging sink (`@ohos.hilog.*`, `console.*`).
-    pub(super) fn is_known_non_escaping_void_call(
-        &self,
-        caller_fid: FuncId,
-        call_iid: InstId,
-        inst: &abcd_ir::Inst,
-    ) -> bool {
-        let Op::Call { callee, args, .. } = &inst.op else {
-            return false;
-        };
-        let caller_cid = self
-            .links
-            .func_class(caller_fid)
-            .or_else(|| self.module.func(caller_fid).map(|f| f.class_id))
-            .unwrap_or(ClassId::new(0));
-        // Require the callee def-chain to consist solely of clean static globals,
-        // external module/namespace imports, `LoadProp`, `Mov`, and closed `Phi`s
-        // (so `Phi(console.log, dynamicFn)` can never masquerade as pure logging).
-        {
-            let mut stack = vec![*callee];
-            let mut visited = HashSet::new();
-            let mut any_leaf = false;
-            while let Some(raw_v) = stack.pop() {
-                let cur = crate::names::peel_movs_fast(self.module, raw_v);
-                if !visited.insert(cur) {
-                    continue;
-                }
-                if visited.len() > 16 {
-                    return false;
-                }
-                let Some(ValueDef::Inst(diid)) = self.module.value(cur).map(|v| v.def) else {
-                    return false;
-                };
-                match self.module.inst(diid).map(|i| &i.op) {
-                    Some(Op::LoadProp { object, .. }) => stack.push(*object),
-                    Some(Op::Phi { entries }) if !entries.is_empty() => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
-                        }
-                    }
-                    Some(Op::TryGetGlobal { name, .. }) => {
-                        if self.has_dyn_global_store || self.global_stores.contains_key(name) {
-                            return false;
-                        }
-                        any_leaf = true;
-                    }
-                    Some(Op::LoadModuleVar { index, kind }) if !kind.is_local() => {
-                        if !self
-                            .links
-                            .external_load(caller_cid, *index)
-                            .is_some_and(|t| t.slots.is_empty())
-                        {
-                            return false;
-                        }
-                        any_leaf = true;
-                    }
-                    Some(Op::GetModuleNamespace { index }) => {
-                        if self.links.namespace_target(caller_cid, *index).is_some() {
-                            return false;
-                        }
-                        any_leaf = true;
-                    }
-                    _ => return false,
-                }
-            }
-            if !any_leaf {
-                return false;
-            }
-        }
-
-        let is_logging_name = |cand: &str| -> bool {
-            let is_hilog_m = |m: &str| {
-                matches!(
-                    m,
-                    "debug" | "info" | "warn" | "error" | "fatal" | "isLoggable"
-                )
-            };
-            let is_console_m = |m: &str| {
-                matches!(
-                    m,
-                    "log"
-                        | "info"
-                        | "warn"
-                        | "error"
-                        | "debug"
-                        | "trace"
-                        | "dir"
-                        | "assert"
-                        | "time"
-                        | "timeEnd"
-                        | "timeLog"
-                        | "count"
-                        | "countReset"
-                        | "group"
-                        | "groupCollapsed"
-                        | "groupEnd"
-                )
-            };
-            cand.strip_prefix("@ohos.hilog.").is_some_and(is_hilog_m)
-                || cand
-                    .strip_prefix("@kit.PerformanceAnalysisKit.hilog.")
-                    .is_some_and(is_hilog_m)
-                || cand
-                    .strip_prefix("@kit.PerformanceAnalysisKit.")
-                    .is_some_and(is_hilog_m)
-                || cand.strip_prefix("console.").is_some_and(is_console_m)
-        };
-        let is_void_summary = |cand: &str| -> bool {
-            self.registry
-                .peek(cand, args.len())
-                .is_some_and(|s| s.flows.is_empty() && s.callback.is_none())
-        };
-
-        if let SiteClass::Summary { name, .. } = self.compute_class(call_iid, true).0
-            && is_void_summary(&name)
-        {
-            return true;
-        }
-        let cands = callee_name_candidates_indexed(
-            self.module,
-            &self.links,
-            Some(&self.prop_stores),
-            caller_fid,
-            *callee,
-        );
-        !cands.is_empty()
-            && cands
-                .iter()
-                .all(|c| is_logging_name(c.as_str()) || is_void_summary(c.as_str()))
-    }
-
-    pub(super) fn ensure_prop_touch_index(&self) {
-        if self.prop_touch_index.borrow().is_some() {
-            return;
-        }
-        let is_rung0 = matches!(*self.oracle.borrow(), Oracle::Rung0(_));
-        let mut by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
-        let mut writers_by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
-        let mut dyn_funcs: Vec<FuncId> = Vec::new();
-        let mut unk_readers_by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
-        let mut unk_named_wild_funcs: Vec<FuncId> = Vec::new();
-        let mut unk_idx_funcs: Vec<FuncId> = Vec::new();
-        let push_prop_fn = |map: &mut HashMap<Sym, Vec<FuncId>>, sym: Sym, fid: FuncId| {
-            let list = map.entry(sym).or_default();
-            if list.last() != Some(&fid) {
-                list.push(fid);
-            }
-        };
-        let recv_has_unknown = |recv: ValueId, iid: InstId| -> bool {
-            is_rung0
-                || (self.oracle.borrow().site_info_at(recv, iid).has_unknown
-                    && !self.cannot_be_user_heap_site(recv)
-                    && self.fresh_result_site(recv).is_none()
-                    && self.closed_param_sites(recv).is_none())
-        };
-        for (fi, f) in self.module.functions.iter().enumerate() {
-            let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() {
-                continue;
-            }
-            let mut has_dyn = false;
-            let mut has_unk_named_wild = false;
-            let mut has_unk_idx = false;
-            for &b in &f.blocks {
-                let Some(bb) = self.module.block(b) else {
-                    continue;
-                };
-                for &iid in &bb.insts {
-                    let Some(inst) = self.module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::LoadProp { object: recv, name }
-                        | Op::LoadSuper {
-                            key: SuperKey::Name(name),
-                            this_value: recv,
-                        } => {
-                            push_prop_fn(&mut by_prop, *name, fid);
-                            if recv_has_unknown(*recv, iid) {
-                                push_prop_fn(&mut unk_readers_by_prop, *name, fid);
-                            }
-                        }
-                        Op::StoreProp { name, .. }
-                        | Op::StoreOwnPropName { name, .. }
-                        | Op::StoreSuper {
-                            key: SuperKey::Name(name),
-                            ..
-                        } => {
-                            push_prop_fn(&mut by_prop, *name, fid);
-                            push_prop_fn(&mut writers_by_prop, *name, fid);
-                        }
-                        Op::LoadPrivate { obj, .. } => {
-                            let unk = recv_has_unknown(*obj, iid);
-                            for &psym in self.private_fields.syms_at(iid) {
-                                push_prop_fn(&mut by_prop, psym, fid);
-                                if unk {
-                                    push_prop_fn(&mut unk_readers_by_prop, psym, fid);
-                                }
-                            }
-                        }
-                        Op::StorePrivate { .. } | Op::DefinePrivate { .. } => {
-                            for &psym in self.private_fields.syms_at(iid) {
-                                push_prop_fn(&mut by_prop, psym, fid);
-                                push_prop_fn(&mut writers_by_prop, psym, fid);
-                            }
-                        }
-                        Op::LoadPropDyn { object: recv, key } => {
-                            match classify_dyn_prop_key(self.module, *key) {
-                                FieldKey::Named(name) => {
-                                    push_prop_fn(&mut by_prop, name, fid);
-                                    if recv_has_unknown(*recv, iid) {
-                                        push_prop_fn(&mut unk_readers_by_prop, name, fid);
-                                    }
-                                }
-                                FieldKey::AnyIndex => {
-                                    has_dyn = true;
-                                    if !has_unk_idx && recv_has_unknown(*recv, iid) {
-                                        has_unk_idx = true;
-                                    }
-                                }
-                                FieldKey::AnyDynamic => {
-                                    has_dyn = true;
-                                    if !has_unk_named_wild && recv_has_unknown(*recv, iid) {
-                                        has_unk_named_wild = true;
-                                    }
-                                }
-                            }
-                        }
-                        Op::StorePropDyn { key, .. } | Op::StoreOwnPropDyn { key, .. } => {
-                            if let FieldKey::Named(name) = classify_dyn_prop_key(self.module, *key)
-                            {
-                                push_prop_fn(&mut by_prop, name, fid);
-                                push_prop_fn(&mut writers_by_prop, name, fid);
-                            }
-                        }
-                        Op::LoadSuper {
-                            key: SuperKey::Dynamic(_),
-                            this_value: recv,
-                        }
-                        | Op::CopyDataProps { src: recv, .. }
-                        | Op::CreateObjectWithExcludedKeys { obj: recv, .. } => {
-                            has_dyn = true;
-                            if !has_unk_named_wild && recv_has_unknown(*recv, iid) {
-                                has_unk_named_wild = true;
-                            }
-                        }
-                        Op::LoadPropIdx { object: recv, .. } => {
-                            has_dyn = true;
-                            if !has_unk_idx && recv_has_unknown(*recv, iid) {
-                                has_unk_idx = true;
-                            }
-                        }
-                        Op::GetIterator { .. } | Op::ArraySpread { .. } => {
-                            has_dyn = true;
-                        }
-                        Op::Call { args, .. } => {
-                            if self.call_matches_sink_leaf(fid, iid, inst) {
-                                has_dyn = true;
-                            } else if let SiteClass::Summary { name, .. } =
-                                self.compute_class(iid, true).0
-                                && self.registry.peek(&name, args.len()).is_some_and(|sum| {
-                                    !sum.flows.is_empty()
-                                        || sum
-                                            .callback
-                                            .as_ref()
-                                            .is_some_and(|g| !g.enter.is_empty())
-                                })
-                            {
-                                has_dyn = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if has_dyn {
-                dyn_funcs.push(fid);
-            }
-            if has_unk_named_wild {
-                unk_named_wild_funcs.push(fid);
-            }
-            if has_unk_idx {
-                unk_idx_funcs.push(fid);
-            }
-        }
-        *self.prop_touch_index.borrow_mut() = Some(PropTouchIndex {
-            by_prop,
-            writers_by_prop,
-            dyn_funcs,
-            unk_readers_by_prop,
-            unk_named_wild_funcs,
-            unk_idx_funcs,
-        });
-    }
-
-    pub(super) fn can_callee_write_prop(&self, prop: Sym, callee: FuncId) -> bool {
-        if let Some(reach) = self.prop_write_cone.borrow().get(&prop) {
-            return reach.get(callee.index());
-        }
-        self.ensure_prop_touch_index();
-        let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
-        {
-            let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref()
-                && let Some(funcs) = idx.writers_by_prop.get(&prop)
-            {
-                for &fid in funcs {
-                    if fid.index() < n_funcs && reach.set(fid.index()) {
-                        fn_queue.push_back(fid);
-                    }
-                }
-            }
-        }
-        self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
-        self.prop_write_cone.borrow_mut().insert(prop, reach);
-        ans
-    }
-
-    pub(super) fn can_callee_touch_prop(&self, prop: Sym, callee: FuncId) -> bool {
-        if let Some(reach) = self.prop_touch_cone.borrow().get(&prop) {
-            return reach.get(callee.index());
-        }
-        self.ensure_prop_touch_index();
-
-        let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
-        {
-            let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if !is_synthetic_slot_sym(prop) {
-                    for &fid in &idx.dyn_funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
-                            fn_queue.push_back(fid);
-                        }
-                    }
-                }
-                if let Some(funcs) = idx.by_prop.get(&prop) {
-                    for &fid in funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
-                            fn_queue.push_back(fid);
-                        }
-                    }
-                }
-            }
-        }
-        self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
-        self.prop_touch_cone.borrow_mut().insert(prop, reach);
-        ans
-    }
-
-    pub(super) fn can_callee_unknown_read_named_prop(&self, prop: Sym, callee: FuncId) -> bool {
-        if let Some(reach) = self.prop_unknown_cone.borrow().get(&prop) {
-            return reach.get(callee.index());
-        }
-        self.ensure_prop_touch_index();
-
-        let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
-        let is_synth = is_synthetic_slot_sym(prop);
-        let may_be_numeric = !is_synth
-            && self
-                .module
-                .sym
-                .resolve(prop)
-                .is_none_or(is_any_index_compatible_prop_str);
-        {
-            let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if !is_synth {
-                    for &fid in &idx.unk_named_wild_funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
-                            fn_queue.push_back(fid);
-                        }
-                    }
-                    if may_be_numeric {
-                        for &fid in &idx.unk_idx_funcs {
-                            if fid.index() < n_funcs && reach.set(fid.index()) {
-                                fn_queue.push_back(fid);
-                            }
-                        }
-                    }
-                }
-                if let Some(funcs) = idx.unk_readers_by_prop.get(&prop) {
-                    for &fid in funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
-                            fn_queue.push_back(fid);
-                        }
-                    }
-                }
-            }
-        }
-        self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
-        self.prop_unknown_cone.borrow_mut().insert(prop, reach);
-        ans
-    }
-
     pub(super) fn ensure_heap_site_index(&self) {
         if self.heap_site_index.borrow().is_some() {
             return;
@@ -1183,6 +456,8 @@ impl<'m> TaintProblem<'m> {
         let n_funcs = self.module.functions.len();
         let is_rung2_oracle = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
         let mut by_site: HashMap<InstId, Vec<FuncId>> = HashMap::new();
+        let mut sink_or_sum_by_site: HashMap<InstId, Vec<FuncId>> = HashMap::new();
+        let mut raw_summary_elem_edges: HashMap<InstId, Vec<InstId>> = HashMap::new();
         let mut unknown_deref_cone = FuncBitSet::new(n_funcs);
         let mut unk_queue = VecDeque::new();
         let mut unknown_index_deref_cone = FuncBitSet::new(n_funcs);
@@ -1191,15 +466,37 @@ impl<'m> TaintProblem<'m> {
         let mut lex_queue = VecDeque::new();
         let mut escaped_sites: HashSet<InstId> = HashSet::new();
         let mut esc_queue: VecDeque<InstId> = VecDeque::new();
+        let mut deferred_closed_unk: Vec<(FuncId, bool, AllocSiteSet)> = Vec::new();
         let mut store_edges: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        let mut env_capture_edges: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        let mut json_stringify_roots: Vec<InstId> = Vec::new();
+        let (to_json_sites, object_proto_has_to_json) = if is_rung2_oracle {
+            self.ensure_to_json_hazard_sites();
+            self.to_json_hazard
+                .borrow()
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| (HashSet::new(), false))
+        } else {
+            (HashSet::new(), false)
+        };
         let mut class_def_sites: HashMap<ClassId, Vec<InstId>> = HashMap::new();
         let mut static_method_class_sites: HashMap<FuncId, Vec<InstId>> = HashMap::new();
         let mut unk_module_slots: HashSet<(ClassId, u32)> = HashSet::new();
         let mut val_used_meaningfully: Vec<bool> = Vec::new();
+        let non_plain_data_sites = if is_rung2_oracle {
+            self.collect_non_plain_data_sites()
+        } else {
+            HashSet::new()
+        };
+        let mut shallow_copy_edges: Vec<(InstId, InstId)> = Vec::new();
+        let mut unknown_shallow_srcs: Vec<InstId> = Vec::new();
         if is_rung2_oracle {
             for (fi, f) in self.module.functions.iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
-                let skip_unk = Some(fid) == self.harness.fid || f.blocks.is_empty();
+                let skip_unk = Some(fid) == self.harness.fid
+                    || f.blocks.is_empty()
+                    || !self.active_funcs.get(fi);
                 for &b in &f.blocks {
                     let Some(bb) = self.module.block(b) else {
                         continue;
@@ -1211,59 +508,12 @@ impl<'m> TaintProblem<'m> {
                         match &inst.op {
                             Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                                 class_def_sites.entry(f.class_id).or_default().push(iid);
-                                match self.module.consts.get(cls.members) {
-                                    Some(Const::ArrayLiteral(items)) => {
-                                        let mut has_pending_name = false;
-                                        let mut pair_idx = 0usize;
-                                        for &item_cid in items {
-                                            match self.module.consts.get(item_cid) {
-                                                Some(Const::String(_)) => has_pending_name = true,
-                                                Some(Const::MethodRef { func: mfid, .. }) => {
-                                                    let is_static = cls
-                                                        .member_attrs
-                                                        .get(pair_idx)
-                                                        .is_some_and(|attr| attr.is_static);
-                                                    if has_pending_name && is_static {
-                                                        let entry = static_method_class_sites
-                                                            .entry(*mfid)
-                                                            .or_default();
-                                                        if !entry.contains(&iid) {
-                                                            entry.push(iid);
-                                                        }
-                                                    }
-                                                    has_pending_name = false;
-                                                    pair_idx += 1;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    Some(Const::ObjectLiteral { keys, values }) => {
-                                        for (idx, (&k_cid, &v_cid)) in
-                                            keys.iter().zip(values.iter()).enumerate()
-                                        {
-                                            if let (
-                                                Some(Const::String(_)),
-                                                Some(Const::MethodRef { func: mfid, .. }),
-                                            ) = (
-                                                self.module.consts.get(k_cid),
-                                                self.module.consts.get(v_cid),
-                                            ) && cls
-                                                .member_attrs
-                                                .get(idx)
-                                                .is_some_and(|attr| attr.is_static)
-                                            {
-                                                let entry = static_method_class_sites
-                                                    .entry(*mfid)
-                                                    .or_default();
-                                                if !entry.contains(&iid) {
-                                                    entry.push(iid);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                collect_class_static_method_sites(
+                                    self.module,
+                                    cls,
+                                    iid,
+                                    &mut static_method_class_sites,
+                                );
                             }
                             Op::LoadModuleVar { index, kind } if !skip_unk => {
                                 let is_unk = inst.result.is_none_or(|rv| {
@@ -1282,25 +532,23 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::GetModuleNamespace { index } if !skip_unk => {
-                                if let Some(ns_cid) =
-                                    self.links.namespace_target(f.class_id, *index)
-                                    && let Some(ns_map) = self.links.namespace_exports(ns_cid)
-                                {
-                                    for slots in ns_map.values() {
-                                        for sr in slots {
-                                            unk_module_slots.insert((sr.class_id, sr.slot));
-                                        }
-                                    }
-                                }
+                                self.collect_unk_namespace_slots(
+                                    f,
+                                    f.class_id,
+                                    inst.result,
+                                    *index,
+                                    &mut unk_module_slots,
+                                );
                             }
                             _ => {}
                         }
                     }
                 }
             }
-            self.ensure_closed_dispatch();
-            let cd_borrow = self.closed_dispatch.borrow();
-            let unused_resumes = cd_borrow.as_ref().map(|idx| &idx.unused_await_resumes);
+            for list in static_method_class_sites.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
             let mut direct_uses = vec![false; self.module.values.len()];
             for inst in &self.module.insts {
                 if !matches!(
@@ -1314,8 +562,8 @@ impl<'m> TaintProblem<'m> {
                     });
                 }
             }
-            for (&res_iid, awaited_vals) in &self.await_resume {
-                if unused_resumes.is_some_and(|u| u.contains(&res_iid)) {
+            for (&res_iid, awaited_vals) in self.coroutine_idx.await_resume_map() {
+                if self.is_truly_unused_await_resume(res_iid) {
                     continue;
                 }
                 if self
@@ -1393,7 +641,7 @@ impl<'m> TaintProblem<'m> {
                     for cs in dst_known.iter() {
                         let list = edges.entry(cs).or_default();
                         for vs in val_known.iter() {
-                            if !list.contains(&vs) {
+                            if list.last() != Some(&vs) {
                                 list.push(vs);
                             }
                         }
@@ -1429,7 +677,7 @@ impl<'m> TaintProblem<'m> {
                         for cs in static_cls_roots {
                             let list = edges.entry(cs).or_default();
                             for vs in val_known.iter() {
-                                if !list.contains(&vs) {
+                                if list.last() != Some(&vs) {
                                     list.push(vs);
                                 }
                             }
@@ -1440,10 +688,10 @@ impl<'m> TaintProblem<'m> {
 
         for (fi, f) in self.module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() {
+            if Some(fid) == self.harness.fid || f.blocks.is_empty() || !self.active_funcs.get(fi) {
                 continue;
             }
-            let f_is_main = self.module.sym.resolve(f.name) == Some("func_main_0");
+            let f_is_main = self.func_is_main_0.get(fi);
             let this_param = match param_binding(self.module, fid) {
                 ParamBinding::Precise {
                     this_slot: Some(ts),
@@ -1452,6 +700,9 @@ impl<'m> TaintProblem<'m> {
                 _ => None,
             };
             let static_cls_sites = static_method_class_sites.get(&fid).map(Vec::as_slice);
+            let fn_ext_invocable = is_rung2_oracle
+                && Some(fid) != self.harness.fid
+                && self.oracle.borrow().is_func_externally_invocable(fid);
             let mut has_unknown_deref = false;
             let mut has_unknown_index_deref = false;
             let mut has_imprecise_lex = false;
@@ -1469,19 +720,26 @@ impl<'m> TaintProblem<'m> {
                         && (is_keyed_alloc(&inst.op)
                             || matches!(
                                 inst.op,
-                                Op::Call {
-                                    kind: CallKind::New | CallKind::NewSpread,
-                                    ..
-                                } | Op::CreateObjectWithExcludedKeys { .. }
+                                Op::DefineClass(_)
+                                    | Op::DefineSendableClass(_)
+                                    | Op::Call {
+                                        kind: CallKind::New | CallKind::NewSpread,
+                                        ..
+                                    }
+                                    | Op::CreateObjectWithExcludedKeys { .. }
                             ))
+                        && !self.arkui.is_local_storage_new_call(iid)
                         && !self.oracle.borrow().is_analyzed_alloc_site(iid, res_v)
                         && self.classify_local_site_escape(iid) != LocalSiteEscape::DirectOnly
                         && escaped_sites.insert(iid)
                     {
                         esc_queue.push_back(iid);
                     }
-                    let record_deref =
-                        |v: ValueId, by_site: &mut HashMap<InstId, Vec<FuncId>>, unk: &mut bool| {
+                    let mut record_deref =
+                        |v: ValueId,
+                         by_site: &mut HashMap<InstId, Vec<FuncId>>,
+                         also_idx: bool,
+                         unk: &mut bool| {
                             let (info, may) = {
                                 let oracle = self.oracle.borrow();
                                 (oracle.site_info_at(v, iid), oracle.may_sites_at(v, iid))
@@ -1492,6 +750,11 @@ impl<'m> TaintProblem<'m> {
                             for s in may.iter() {
                                 push_fn(by_site, s, fid);
                             }
+                            if info.has_unknown {
+                                for s in self.oracle.borrow().known_sites_at(v, iid).iter() {
+                                    push_fn(by_site, s, fid);
+                                }
+                            }
                             if info.has_unknown && !self.cannot_be_user_heap_site(v) {
                                 if let Some(fs) = self.fresh_result_site(v) {
                                     push_fn(by_site, fs, fid);
@@ -1499,6 +762,7 @@ impl<'m> TaintProblem<'m> {
                                     for cs in closed.iter() {
                                         push_fn(by_site, cs, fid);
                                     }
+                                    deferred_closed_unk.push((fid, also_idx, closed));
                                 } else {
                                     *unk = true;
                                 }
@@ -1534,22 +798,24 @@ impl<'m> TaintProblem<'m> {
 
                     match &inst.op {
                         Op::LoadProp { object, name } => {
-                            let is_num = self
-                                .module
-                                .sym
-                                .resolve(*name)
-                                .is_none_or(is_any_index_compatible_prop_str);
-                            let mut u = false;
-                            record_deref(*object, &mut by_site, &mut u);
-                            if u {
-                                has_unknown_deref = true;
-                                if is_num {
-                                    has_unknown_index_deref = true;
+                            if !self.is_immutable_builtin_numeric_load(iid) {
+                                let is_num = self
+                                    .module
+                                    .sym
+                                    .resolve(*name)
+                                    .is_none_or(is_any_index_compatible_prop_str);
+                                let mut u = false;
+                                record_deref(*object, &mut by_site, is_num, &mut u);
+                                if u {
+                                    has_unknown_deref = true;
+                                    if is_num {
+                                        has_unknown_index_deref = true;
+                                    }
                                 }
                             }
                         }
                         Op::LoadPrivate { obj: object, .. } => {
-                            record_deref(*object, &mut by_site, &mut has_unknown_deref);
+                            record_deref(*object, &mut by_site, false, &mut has_unknown_deref);
                         }
                         Op::LoadSuper {
                             key,
@@ -1557,7 +823,7 @@ impl<'m> TaintProblem<'m> {
                         } => {
                             let is_dyn = matches!(key, SuperKey::Dynamic(_));
                             let mut u = false;
-                            record_deref(*object, &mut by_site, &mut u);
+                            record_deref(*object, &mut by_site, is_dyn, &mut u);
                             if u {
                                 has_unknown_deref = true;
                                 if is_dyn {
@@ -1566,7 +832,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::LoadPropDyn { object, key } => {
-                            let fk = classify_dyn_prop_key(self.module, *key);
+                            let fk = self.classify_dyn_prop_key_precise(*key);
                             let is_idx = match fk {
                                 FieldKey::Named(name) => self
                                     .module
@@ -1576,7 +842,7 @@ impl<'m> TaintProblem<'m> {
                                 FieldKey::AnyIndex | FieldKey::AnyDynamic => true,
                             };
                             let mut u = false;
-                            record_deref(*object, &mut by_site, &mut u);
+                            record_deref(*object, &mut by_site, is_idx, &mut u);
                             if u {
                                 has_unknown_deref = true;
                                 if is_idx {
@@ -1584,37 +850,96 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
-                        Op::LoadPropIdx { object, .. }
-                        | Op::GetIterator { obj: object }
-                        | Op::CreateObjectWithExcludedKeys { obj: object, .. } => {
+                        Op::LoadPropIdx { object, .. } | Op::GetIterator { obj: object } => {
                             let mut u = false;
-                            record_deref(*object, &mut by_site, &mut u);
+                            record_deref(*object, &mut by_site, true, &mut u);
                             if u {
                                 has_unknown_deref = true;
                                 has_unknown_index_deref = true;
                             }
                         }
-                        Op::CopyDataProps { dst, src } | Op::ArraySpread { dst, src, .. } => {
+                        Op::CreateObjectWithExcludedKeys { obj: src, .. } => {
                             let mut u = false;
-                            record_deref(*src, &mut by_site, &mut u);
+                            record_deref(*src, &mut by_site, true, &mut u);
                             if u {
                                 has_unknown_deref = true;
                                 has_unknown_index_deref = true;
                             }
-                            record_container_write(
-                                *dst,
-                                *src,
-                                iid,
-                                &mut by_site,
-                                fid,
-                                f.class_id,
-                                f_is_main,
-                                this_param,
-                                static_cls_sites,
-                                &mut escaped_sites,
-                                &mut esc_queue,
-                                &mut store_edges,
-                            );
+                            if inst.result.is_some() {
+                                push_fn(&mut by_site, iid, fid);
+                                let src_known = self.oracle.borrow().known_sites_at(*src, iid);
+                                for vs in src_known.iter() {
+                                    push_fn(&mut by_site, vs, fid);
+                                    if is_rung2_oracle {
+                                        if is_plain_shallow_src(
+                                            self.module,
+                                            &non_plain_data_sites,
+                                            vs,
+                                            false,
+                                        ) {
+                                            shallow_copy_edges.push((iid, vs));
+                                        } else {
+                                            let list = store_edges.entry(iid).or_default();
+                                            if list.last() != Some(&vs) {
+                                                list.push(vs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Op::CopyDataProps { dst, src } | Op::ArraySpread { dst, src, .. } => {
+                            let mut u = false;
+                            record_deref(*src, &mut by_site, true, &mut u);
+                            if u {
+                                has_unknown_deref = true;
+                                has_unknown_index_deref = true;
+                            }
+                            let array_only = matches!(inst.op, Op::ArraySpread { .. });
+                            let (dst_info, dst_known, src_known) = {
+                                let oracle = self.oracle.borrow();
+                                (
+                                    oracle.site_info_at(*dst, iid),
+                                    oracle.known_sites_at(*dst, iid),
+                                    oracle.known_sites_at(*src, iid),
+                                )
+                            };
+                            for s in dst_info.sites.iter() {
+                                push_fn(&mut by_site, s, fid);
+                            }
+                            for s in dst_known.iter() {
+                                push_fn(&mut by_site, s, fid);
+                            }
+                            for s in src_known.iter() {
+                                push_fn(&mut by_site, s, fid);
+                            }
+                            if is_rung2_oracle {
+                                for vs in src_known.iter() {
+                                    if is_plain_shallow_src(
+                                        self.module,
+                                        &non_plain_data_sites,
+                                        vs,
+                                        array_only,
+                                    ) {
+                                        for cs in dst_known.iter() {
+                                            shallow_copy_edges.push((cs, vs));
+                                        }
+                                        if dst_info.has_unknown {
+                                            unknown_shallow_srcs.push(vs);
+                                        }
+                                    } else {
+                                        for cs in dst_known.iter() {
+                                            let list = store_edges.entry(cs).or_default();
+                                            if list.last() != Some(&vs) {
+                                                list.push(vs);
+                                            }
+                                        }
+                                        if dst_info.has_unknown && escaped_sites.insert(vs) {
+                                            esc_queue.push_back(vs);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Op::StoreProp { object, value, .. }
                         | Op::StoreOwnPropName { object, value, .. }
@@ -1636,8 +961,23 @@ impl<'m> TaintProblem<'m> {
                         | Op::SetObjectWithProto {
                             proto: value,
                             obj: object,
+                        } => {
+                            record_container_write(
+                                *object,
+                                *value,
+                                iid,
+                                &mut by_site,
+                                fid,
+                                f.class_id,
+                                f_is_main,
+                                this_param,
+                                static_cls_sites,
+                                &mut escaped_sites,
+                                &mut esc_queue,
+                                &mut store_edges,
+                            );
                         }
-                        | Op::DefineMethod {
+                        Op::DefineMethod {
                             object,
                             func: value,
                             ..
@@ -1656,17 +996,42 @@ impl<'m> TaintProblem<'m> {
                                 &mut esc_queue,
                                 &mut store_edges,
                             );
+                            if is_rung2_oracle {
+                                crate::problem::transfer::record_active_env_store_edges(
+                                    self,
+                                    iid,
+                                    Some(*object),
+                                    &mut store_edges,
+                                    &mut env_capture_edges,
+                                );
+                            }
                         }
-                        Op::AllocClosure { .. } | Op::DefineFunc { .. } => {
-                            if is_rung2_oracle
-                                && let Some(env) = self.oracle.borrow().lex_env_at(iid, 0)
-                            {
-                                let list = store_edges.entry(iid).or_default();
-                                for es in env.sites.iter() {
-                                    if !list.contains(&es) {
-                                        list.push(es);
-                                    }
-                                }
+                        Op::AllocClosure { .. }
+                        | Op::DefineFunc { .. }
+                        | Op::DefineClass(_)
+                        | Op::DefineSendableClass(_)
+                        | Op::CreateGenerator { .. }
+                        | Op::CreateAsyncGenerator { .. } => {
+                            if is_rung2_oracle {
+                                crate::problem::transfer::record_active_env_store_edges(
+                                    self,
+                                    iid,
+                                    None,
+                                    &mut store_edges,
+                                    &mut env_capture_edges,
+                                );
+                            }
+                        }
+                        Op::Return { value: Some(rv) }
+                        | Op::AsyncResolve { value: rv, .. }
+                        | Op::AsyncReject { value: rv, .. }
+                        | Op::AsyncGeneratorResolve { value: rv, .. }
+                        | Op::AsyncGeneratorReject { value: rv, .. }
+                        | Op::SuspendGenerator { value: rv, .. }
+                        | Op::CreateIterResultObj { value: rv, .. } => {
+                            if fn_ext_invocable {
+                                record_val_sites(*rv, &mut by_site);
+                                mark_val_escaped(*rv, iid, &mut escaped_sites, &mut esc_queue);
                             }
                         }
                         Op::StoreGlobal { value, .. }
@@ -1692,35 +1057,298 @@ impl<'m> TaintProblem<'m> {
                             args,
                             kind,
                         } => {
+                            if is_rung2_oracle {
+                                self.record_arkui_call_store_edges(
+                                    iid,
+                                    &mut store_edges,
+                                    &mut escaped_sites,
+                                    &mut esc_queue,
+                                );
+                            }
+                            if let Some(h_sites) = self.arkui.handle_get_sites_at(iid) {
+                                for &hs in h_sites {
+                                    push_fn(&mut by_site, hs, fid);
+                                    push_fn(&mut sink_or_sum_by_site, hs, fid);
+                                }
+                            }
+                            if let Some((h_sites, _)) = self.arkui.handle_set_call(iid) {
+                                for &hs in h_sites {
+                                    push_fn(&mut by_site, hs, fid);
+                                }
+                            }
                             if matches!(
                                 kind,
                                 CallKind::Apply | CallKind::NewSpread | CallKind::SuperSpread
                             ) && let Some(&arr) = args.first()
                             {
                                 let mut u = false;
-                                record_deref(arr, &mut by_site, &mut u);
+                                record_deref(arr, &mut by_site, true, &mut u);
                                 if u {
                                     has_unknown_deref = true;
                                     has_unknown_index_deref = true;
                                 }
                             }
-                            let is_summary = matches!(
-                                self.compute_class(iid, true).0,
-                                SiteClass::Summary { .. }
-                            );
+                            let (
+                                is_summary,
+                                is_object_assign,
+                                is_json_stringify,
+                                is_prim_summary,
+                                is_non_storing_ui_summary,
+                                summary_has_transfer,
+                                summary_mutates_elems,
+                            ) = match self.compute_class(iid, true).0 {
+                                SiteClass::Summary { name, .. } => {
+                                    let is_obj_assign = name.as_ref() == "Object.assign";
+                                    let is_jstr = Self::is_json_stringify_summary(&name);
+                                    let is_prim = Self::is_primitive_or_fresh_summary(&name);
+                                    let is_ui_non_store =
+                                        Self::is_non_storing_ui_summary_name(&name)
+                                            || self.arkui.is_non_storing_view_call(iid);
+                                    let leaf = name.rsplit('.').next().unwrap_or(&name);
+                                    let sum_opt = self.registry.peek(&name, args.len());
+                                    let has_transfer = sum_opt.is_some_and(|s| {
+                                        !s.flows.is_empty() || s.callback.is_some()
+                                    });
+                                    let mutates = !is_obj_assign
+                                        && !is_prim
+                                        && !is_ui_non_store
+                                        && (matches!(
+                                            leaf,
+                                            "push" | "unshift" | "splice" | "fill" | "set" | "add"
+                                        ) || sum_opt.is_some_and(|s| {
+                                            s.flows.iter().any(|fl| {
+                                                fl.is_alias
+                                                    || matches!(
+                                                        fl.to,
+                                                        crate::summary::Endpoint::Base
+                                                            | crate::summary::Endpoint::Field(_)
+                                                            | crate::summary::Endpoint::Param(_)
+                                                    )
+                                            })
+                                        }));
+                                    (
+                                        true,
+                                        is_obj_assign,
+                                        is_jstr,
+                                        is_prim,
+                                        is_ui_non_store,
+                                        has_transfer,
+                                        mutates,
+                                    )
+                                }
+                                _ => (
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    self.arkui.is_non_storing_view_call(iid),
+                                    false,
+                                    false,
+                                ),
+                            };
+                            if is_json_stringify && is_rung2_oracle {
+                                let has_callable_replacer = args.get(1).is_some_and(|&rep_v| {
+                                    !crate::gap::definitely_not_callable(self.module, rep_v)
+                                });
+                                if has_callable_replacer {
+                                    if let Some(&v0) = args.first() {
+                                        mark_val_escaped(
+                                            v0,
+                                            iid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                    mark_val_escaped(
+                                        args[1],
+                                        iid,
+                                        &mut escaped_sites,
+                                        &mut esc_queue,
+                                    );
+                                } else if let Some(&v0) = args.first() {
+                                    if object_proto_has_to_json {
+                                        mark_val_escaped(
+                                            v0,
+                                            iid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    } else if !to_json_sites.is_empty() {
+                                        let known = self.oracle.borrow().known_sites_at(v0, iid);
+                                        for s in known.iter() {
+                                            json_stringify_roots.push(s);
+                                        }
+                                    }
+                                }
+                            }
                             let unmodeled_ext = (!self.call_has_body_callee(iid)
                                 || self.call_resolution_incomplete(iid))
-                                && !is_summary;
+                                && !is_summary
+                                && !self.arkui.is_non_host_escaping_call(iid);
                             let has_variadic_callee = self
                                 .callgraph
                                 .callees_of_call_at(iid)
                                 .iter()
                                 .any(|c| self.variadic_ops.contains_key(c));
+                            let matches_sink_leaf = self.call_matches_sink_leaf(fid, iid, inst);
+                            let ext_void = is_rung2_oracle
+                                && !self.call_has_body_callee(iid)
+                                && !self.gap_edges.contains_key(&iid)
+                                && !self.source_cb_edges.contains_key(&iid)
+                                && self.is_known_non_escaping_void_call(fid, iid, inst)
+                                && inst.result.is_none_or(|rv| {
+                                    !val_used_meaningfully
+                                        .get(rv.index())
+                                        .copied()
+                                        .unwrap_or(false)
+                                });
+                            let is_summary_elem_store = is_summary && summary_mutates_elems;
+                            let may_store_in_container =
+                                is_summary_elem_store || (unmodeled_ext && !ext_void);
+                            if is_object_assign {
+                                if args.len() >= 2 && is_rung2_oracle {
+                                    let dst_v = args[0];
+                                    let (c_known, c_info, res_unk) = {
+                                        let oracle = self.oracle.borrow();
+                                        let r_unk = inst.result.is_some_and(|rv| {
+                                            val_used_meaningfully
+                                                .get(rv.index())
+                                                .copied()
+                                                .unwrap_or(false)
+                                                && oracle.site_info_at(rv, iid).has_unknown
+                                        });
+                                        (
+                                            oracle.known_sites_at(dst_v, iid),
+                                            oracle.site_info_at(dst_v, iid),
+                                            r_unk,
+                                        )
+                                    };
+                                    let dst_unk = res_unk
+                                        || (c_info.has_unknown
+                                            && !self.cannot_be_user_heap_site(dst_v)
+                                            && self.fresh_result_site(dst_v).is_none());
+                                    let mut val_sites = Vec::new();
+                                    {
+                                        let oracle = self.oracle.borrow();
+                                        for &av in &args[1..] {
+                                            val_sites.extend(oracle.known_sites_at(av, iid).iter());
+                                        }
+                                    }
+                                    val_sites.sort_unstable();
+                                    val_sites.dedup();
+                                    for vs in val_sites {
+                                        if is_plain_shallow_src(
+                                            self.module,
+                                            &non_plain_data_sites,
+                                            vs,
+                                            false,
+                                        ) {
+                                            for cs in c_known.iter() {
+                                                shallow_copy_edges.push((cs, vs));
+                                            }
+                                            if dst_unk {
+                                                unknown_shallow_srcs.push(vs);
+                                            }
+                                        } else {
+                                            for cs in c_known.iter() {
+                                                let list = store_edges.entry(cs).or_default();
+                                                if list.last() != Some(&vs) {
+                                                    list.push(vs);
+                                                }
+                                            }
+                                            if dst_unk && escaped_sites.insert(vs) {
+                                                esc_queue.push_back(vs);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ((is_summary
+                                && !is_prim_summary
+                                && !is_non_storing_ui_summary)
+                                || may_store_in_container)
+                                && !args.is_empty()
+                                && is_rung2_oracle
+                            {
+                                let mut add_summary_edges =
+                                    |container_v: ValueId, val_slice: &[ValueId]| {
+                                        let (c_known, c_info) = {
+                                            let oracle = self.oracle.borrow();
+                                            (
+                                                oracle.known_sites_at(container_v, iid),
+                                                oracle.site_info_at(container_v, iid),
+                                            )
+                                        };
+                                        if !c_known.is_empty() {
+                                            let mut val_sites = Vec::new();
+                                            {
+                                                let oracle = self.oracle.borrow();
+                                                for &av in val_slice {
+                                                    val_sites.extend(
+                                                        oracle.known_sites_at(av, iid).iter(),
+                                                    );
+                                                }
+                                            }
+                                            val_sites.sort_unstable();
+                                            val_sites.dedup();
+                                            if !val_sites.is_empty() {
+                                                for cs in c_known.iter() {
+                                                    let list = store_edges.entry(cs).or_default();
+                                                    let mut elem_list = if is_summary_elem_store {
+                                                        Some(
+                                                            raw_summary_elem_edges
+                                                                .entry(cs)
+                                                                .or_default(),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                    for &vs in &val_sites {
+                                                        if list.last() != Some(&vs) {
+                                                            list.push(vs);
+                                                        }
+                                                        if vs != cs
+                                                            && let Some(el) = elem_list.as_mut()
+                                                            && el.last() != Some(&vs)
+                                                        {
+                                                            el.push(vs);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (may_store_in_container && !c_known.is_empty())
+                                            || (c_info.has_unknown
+                                                && !self.cannot_be_user_heap_site(container_v)
+                                                && self.fresh_result_site(container_v).is_none())
+                                        {
+                                            for &av in val_slice {
+                                                mark_val_escaped(
+                                                    av,
+                                                    iid,
+                                                    &mut escaped_sites,
+                                                    &mut esc_queue,
+                                                );
+                                            }
+                                        }
+                                    };
+                                if let Some(t) = this {
+                                    add_summary_edges(*t, args);
+                                }
+                                if let Some(bv) = call_base_value(self.module, inst)
+                                    && Some(bv) != *this
+                                {
+                                    add_summary_edges(bv, args);
+                                }
+                                if args.len() >= 2 {
+                                    add_summary_edges(args[0], &args[1..]);
+                                }
+                            }
                             if unmodeled_ext
                                 || is_summary
                                 || has_variadic_callee
-                                || self.call_matches_sink_leaf(fid, iid, inst)
+                                || matches_sink_leaf
                                 || self.gap_edges.contains_key(&iid)
+                                || self.arkui.is_modeled_arkui_call(iid)
                             {
                                 record_val_sites(*callee, &mut by_site);
                                 if let Some(t) = this {
@@ -1733,53 +1361,89 @@ impl<'m> TaintProblem<'m> {
                                     record_val_sites(a, &mut by_site);
                                 }
                             }
-                            let ext_void = is_rung2_oracle
-                                && !self.call_has_body_callee(iid)
-                                && !self.gap_edges.contains_key(&iid)
-                                && !self.source_cb_edges.contains_key(&iid)
-                                && self.is_known_non_escaping_void_call(fid, iid, inst)
-                                && inst.result.is_none_or(|rv| {
-                                    !val_used_meaningfully
-                                        .get(rv.index())
-                                        .copied()
-                                        .unwrap_or(false)
-                                });
-                            if unmodeled_ext && !ext_void {
-                                mark_val_escaped(*callee, iid, &mut escaped_sites, &mut esc_queue);
+                            if summary_has_transfer
+                                || matches_sink_leaf
+                                || has_variadic_callee
+                                || self.gap_edges.contains_key(&iid)
+                                || self.arkui.is_modeled_arkui_call(iid)
+                            {
+                                record_val_sites(*callee, &mut sink_or_sum_by_site);
                                 if let Some(t) = this {
-                                    mark_val_escaped(*t, iid, &mut escaped_sites, &mut esc_queue);
+                                    record_val_sites(*t, &mut sink_or_sum_by_site);
                                 }
                                 if let Some(bv) = call_base_value(self.module, inst) {
-                                    mark_val_escaped(bv, iid, &mut escaped_sites, &mut esc_queue);
+                                    record_val_sites(bv, &mut sink_or_sum_by_site);
                                 }
-                                if matches!(
-                                    kind,
-                                    CallKind::Apply | CallKind::NewSpread | CallKind::SuperSpread
-                                ) && args.len() == 1
-                                {
-                                    // `Apply`/`*Spread` unpacks `args[0]` into positional args;
-                                    // the temporary `AllocArray` buffer itself is not passed.
-                                    if is_rung2_oracle {
-                                        let known =
-                                            self.oracle.borrow().known_sites_at(args[0], iid);
-                                        for s in known.iter() {
-                                            if matches!(
-                                                self.module.inst(s).map(|i| &i.op),
-                                                Some(Op::AllocArray { .. })
-                                            ) || escaped_sites.insert(s)
-                                            {
-                                                esc_queue.push_back(s);
-                                            }
-                                        }
-                                    }
+                                for &a in args {
+                                    record_val_sites(a, &mut sink_or_sum_by_site);
+                                }
+                            }
+                            if unmodeled_ext {
+                                if ext_void {
+                                    self.mark_closure_args_escaped(
+                                        iid,
+                                        args,
+                                        &mut escaped_sites,
+                                        &mut esc_queue,
+                                    );
                                 } else {
-                                    for &a in args {
+                                    mark_val_escaped(
+                                        *callee,
+                                        iid,
+                                        &mut escaped_sites,
+                                        &mut esc_queue,
+                                    );
+                                    if let Some(t) = this {
                                         mark_val_escaped(
-                                            a,
+                                            *t,
                                             iid,
                                             &mut escaped_sites,
                                             &mut esc_queue,
                                         );
+                                    }
+                                    if let Some(bv) = call_base_value(self.module, inst) {
+                                        mark_val_escaped(
+                                            bv,
+                                            iid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                    if matches!(
+                                        kind,
+                                        CallKind::Apply
+                                            | CallKind::NewSpread
+                                            | CallKind::SuperSpread
+                                    ) && args.len() == 1
+                                    {
+                                        // `Apply`/`*Spread` unpacks `args[0]` into positional args;
+                                        // the temporary `AllocArray` buffer itself is not passed.
+                                        if is_rung2_oracle {
+                                            let known =
+                                                self.oracle.borrow().known_sites_at(args[0], iid);
+                                            for s in known.iter() {
+                                                if matches!(
+                                                    self.module.inst(s).map(|i| &i.op),
+                                                    Some(
+                                                        Op::AllocArray { .. }
+                                                            | Op::CopyRestArgs { .. }
+                                                            | Op::GetUnmappedArgs
+                                                    )
+                                                ) || escaped_sites.insert(s)
+                                                {
+                                                    esc_queue.push_back(s);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for &a in args {
+                                            mark_val_escaped(
+                                                a,
+                                                iid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1790,7 +1454,14 @@ impl<'m> TaintProblem<'m> {
                                     push_fn(&mut by_site, s, fid);
                                 }
                                 if env.has_unknown || env.sites.is_empty() {
-                                    has_imprecise_lex = true;
+                                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
+                                    if !static_sites.is_empty() {
+                                        for &s in static_sites {
+                                            push_fn(&mut by_site, s, fid);
+                                        }
+                                    } else {
+                                        has_imprecise_lex = true;
+                                    }
                                 }
                             }
                         }
@@ -1801,19 +1472,38 @@ impl<'m> TaintProblem<'m> {
                                     push_fn(&mut by_site, s, fid);
                                 }
                                 if env.has_unknown || env.sites.is_empty() {
-                                    mark_val_escaped(
-                                        *value,
-                                        iid,
-                                        &mut escaped_sites,
-                                        &mut esc_queue,
-                                    );
+                                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
+                                    if !static_sites.is_empty() {
+                                        for &cs in static_sites {
+                                            push_fn(&mut by_site, cs, fid);
+                                        }
+                                        if is_rung2_oracle {
+                                            let val_known =
+                                                self.oracle.borrow().known_sites_at(*value, iid);
+                                            for &cs in static_sites {
+                                                let list = store_edges.entry(cs).or_default();
+                                                for vs in val_known.iter() {
+                                                    if list.last() != Some(&vs) {
+                                                        list.push(vs);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        mark_val_escaped(
+                                            *value,
+                                            iid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
                                 } else if is_rung2_oracle {
                                     let val_known =
                                         self.oracle.borrow().known_sites_at(*value, iid);
                                     for cs in env.sites.iter() {
                                         let list = store_edges.entry(cs).or_default();
                                         for vs in val_known.iter() {
-                                            if !list.contains(&vs) {
+                                            if list.last() != Some(&vs) {
                                                 list.push(vs);
                                             }
                                         }
@@ -1840,12 +1530,360 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
+        for &(csym, wiid, wval) in self.arkui.channel_value_operands() {
+            let mut w_sites = {
+                let oracle = self.oracle.borrow();
+                let mut s = oracle.known_sites_at(wval, wiid);
+                s.union_with(&oracle.site_info_at(wval, wiid).sites);
+                s.union_with(&oracle.may_sites_at(wval, wiid));
+                s
+            };
+            if let Some(fs) = self.fresh_result_site(wval) {
+                w_sites.insert(fs);
+            } else if let Some(closed) = self.closed_param_sites(wval) {
+                w_sites.union_with(&closed);
+            }
+            if w_sites.is_empty() {
+                continue;
+            }
+            let readers = self.arkui.readers_of_channel(csym);
+            for rfid in readers {
+                if Some(rfid) == self.harness.fid || !self.active_funcs.get(rfid.index()) {
+                    continue;
+                }
+                for ws in w_sites.iter() {
+                    push_fn(&mut by_site, ws, rfid);
+                    push_fn(&mut sink_or_sum_by_site, ws, rfid);
+                }
+            }
+        }
+        if is_rung2_oracle {
+            self.record_arkui_handle_prop_store_edges(&mut store_edges);
+        }
+
+        let mut summary_elem_edges: HashMap<InstId, Box<[InstId]>> = HashMap::new();
+        if is_rung2_oracle {
+            for &(cons_iid, prov_iid, prov_val) in self.arkui.consume_provider_links() {
+                let val_known = self.oracle.borrow().known_sites_at(prov_val, prov_iid);
+                {
+                    let clist = store_edges.entry(cons_iid).or_default();
+                    if clist.last() != Some(&prov_iid) {
+                        clist.push(prov_iid);
+                    }
+                    for vs in val_known.iter() {
+                        if clist.last() != Some(&vs) {
+                            clist.push(vs);
+                        }
+                    }
+                }
+                let plist = store_edges.entry(prov_iid).or_default();
+                if plist.last() != Some(&cons_iid) {
+                    plist.push(cons_iid);
+                }
+                for vs in val_known.iter() {
+                    if plist.last() != Some(&vs) {
+                        plist.push(vs);
+                    }
+                }
+            }
+            for &(child_w_site, init_v) in self.arkui.synched_two_way_inits() {
+                let p_known = self.oracle.borrow().known_sites_at(init_v, child_w_site);
+                for pw in p_known.iter() {
+                    store_edges.entry(pw).or_default().push(child_w_site);
+                    store_edges.entry(child_w_site).or_default().push(pw);
+                }
+            }
+            for list in store_edges.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            propagate_shallow_copy_store_edges(
+                &shallow_copy_edges,
+                &unknown_shallow_srcs,
+                &mut store_edges,
+                &mut escaped_sites,
+                &mut esc_queue,
+            );
+            if !raw_summary_elem_edges.is_empty() {
+                summary_elem_edges.reserve(raw_summary_elem_edges.len());
+                for (cs, mut list) in raw_summary_elem_edges {
+                    list.sort_unstable();
+                    list.dedup();
+                    if !list.is_empty() {
+                        summary_elem_edges.insert(cs, list.into_boxed_slice());
+                    }
+                }
+                crate::problem::transfer::propagate_summary_elem_readers(
+                    &summary_elem_edges,
+                    &mut by_site,
+                );
+            }
+        }
+
+        if !json_stringify_roots.is_empty() && !to_json_sites.is_empty() {
+            let mut visited: HashSet<InstId> = HashSet::new();
+            let mut q: VecDeque<InstId> = json_stringify_roots.into_iter().collect();
+            while let Some(cur) = q.pop_front() {
+                if !visited.insert(cur) {
+                    continue;
+                }
+                if to_json_sites.contains(&cur) && escaped_sites.insert(cur) {
+                    esc_queue.push_back(cur);
+                }
+                if let Some(children) = store_edges.get(&cur) {
+                    for &ch in children {
+                        if !visited.contains(&ch) {
+                            q.push_back(ch);
+                        }
+                    }
+                }
+            }
+        }
+
+        let unwrap_callable_site_func = |site: InstId| -> Option<FuncId> {
+            let inst = self.module.inst(site)?;
+            match &inst.op {
+                Op::DefineFunc { body, .. } => Some(*body),
+                Op::AllocClosure { func }
+                | Op::DefineMethod { func, .. }
+                | Op::CreateGenerator { func }
+                | Op::CreateAsyncGenerator { func } => {
+                    let pf = crate::names::peel_movs_fast(self.module, *func);
+                    match self.module.value(pf)?.def {
+                        ValueDef::Const(cid) => match self.module.consts.get(cid) {
+                            Some(Const::MethodRef { func: f, .. }) => Some(*f),
+                            _ => None,
+                        },
+                        ValueDef::Inst(fiid) => match &self.module.inst(fiid)?.op {
+                            Op::DefineFunc { body, .. } => Some(*body),
+                            Op::LoadConst(cid) => match self.module.consts.get(*cid) {
+                                Some(Const::MethodRef { func: f, .. }) => Some(*f),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let mut scanned_esc_funcs = FuncBitSet::new(n_funcs);
+        let mut ext_fn_queue: VecDeque<(FuncId, bool)> = VecDeque::new();
         while let Some(cs) = esc_queue.pop_front() {
-            if let Some(children) = store_edges.get(&cs) {
-                for &vs in children {
+            if let Some(children) = store_edges.get(&cs).cloned() {
+                for vs in children {
                     if escaped_sites.insert(vs) {
                         esc_queue.push_back(vs);
                     }
+                }
+            }
+            if is_rung2_oracle
+                && let Some(cb_fid) = unwrap_callable_site_func(cs)
+                && cb_fid.index() < n_funcs
+                && Some(cb_fid) != self.harness.fid
+                && !self.active_funcs.get(cb_fid.index())
+                && scanned_esc_funcs.set(cb_fid.index())
+            {
+                ext_fn_queue.push_back((cb_fid, true));
+                while let Some((efid, ext_ret)) = ext_fn_queue.pop_front() {
+                    let Some(ef) = self.module.func(efid) else {
+                        continue;
+                    };
+                    for &eb in &ef.blocks {
+                        let Some(ebb) = self.module.block(eb) else {
+                            continue;
+                        };
+                        for &eiid in &ebb.insts {
+                            let Some(einst) = self.module.inst(eiid) else {
+                                continue;
+                            };
+                            match &einst.op {
+                                Op::Return { value: Some(rv) }
+                                | Op::AsyncResolve { value: rv, .. }
+                                | Op::AsyncReject { value: rv, .. }
+                                | Op::AsyncGeneratorResolve { value: rv, .. }
+                                | Op::AsyncGeneratorReject { value: rv, .. }
+                                | Op::SuspendGenerator { value: rv, .. }
+                                | Op::CreateIterResultObj { value: rv, .. } => {
+                                    if ext_ret {
+                                        mark_val_escaped(
+                                            *rv,
+                                            eiid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                }
+                                Op::StoreGlobal { value, .. }
+                                | Op::StoreGlobalRecord { value, .. }
+                                | Op::TryStoreGlobal { value, .. }
+                                | Op::Throw { value } => {
+                                    mark_val_escaped(
+                                        *value,
+                                        eiid,
+                                        &mut escaped_sites,
+                                        &mut esc_queue,
+                                    );
+                                }
+                                Op::StoreModuleVar { index, value } => {
+                                    if unk_module_slots.contains(&(ef.class_id, *index)) {
+                                        mark_val_escaped(
+                                            *value,
+                                            eiid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                }
+                                Op::StoreProp { object, value, .. }
+                                | Op::StoreOwnPropName { object, value, .. }
+                                | Op::StorePropIdx { object, value, .. }
+                                | Op::StoreOwnPropIdx { object, value, .. }
+                                | Op::StorePropDyn { object, value, .. }
+                                | Op::StoreOwnPropDyn { object, value, .. }
+                                | Op::StorePrivate {
+                                    obj: object, value, ..
+                                }
+                                | Op::DefinePrivate {
+                                    obj: object, value, ..
+                                }
+                                | Op::StoreSuper {
+                                    this_value: object,
+                                    value,
+                                    ..
+                                }
+                                | Op::SetObjectWithProto {
+                                    proto: value,
+                                    obj: object,
+                                }
+                                | Op::DefineMethod {
+                                    object,
+                                    func: value,
+                                    ..
+                                } => {
+                                    let (dst_unk, dst_known, val_known) = {
+                                        let oracle = self.oracle.borrow();
+                                        (
+                                            oracle.site_info_at(*object, eiid).has_unknown,
+                                            oracle.known_sites_at(*object, eiid),
+                                            oracle.known_sites_at(*value, eiid),
+                                        )
+                                    };
+                                    if dst_unk {
+                                        for s in val_known.iter() {
+                                            if escaped_sites.insert(s) {
+                                                esc_queue.push_back(s);
+                                            }
+                                        }
+                                    }
+                                    for dcs in dst_known.iter() {
+                                        let is_already_esc = escaped_sites.contains(&dcs);
+                                        let list = store_edges.entry(dcs).or_default();
+                                        for vs in val_known.iter() {
+                                            if !list.contains(&vs) {
+                                                list.push(vs);
+                                            }
+                                            if is_already_esc && escaped_sites.insert(vs) {
+                                                esc_queue.push_back(vs);
+                                            }
+                                        }
+                                    }
+                                }
+                                Op::Call {
+                                    callee, this, args, ..
+                                } => {
+                                    for &cal in self.callgraph.callees_of_call_at(eiid) {
+                                        if cal.index() < n_funcs
+                                            && Some(cal) != self.harness.fid
+                                            && !self.active_funcs.get(cal.index())
+                                            && self.module.func(cal).is_some_and(|fd| {
+                                                !fd.is_external && !fd.blocks.is_empty()
+                                            })
+                                            && scanned_esc_funcs.set(cal.index())
+                                        {
+                                            let cal_ext = self
+                                                .oracle
+                                                .borrow()
+                                                .is_func_externally_invocable(cal);
+                                            ext_fn_queue.push_back((cal, cal_ext));
+                                        }
+                                    }
+                                    let is_sum = matches!(
+                                        self.compute_class(eiid, true).0,
+                                        SiteClass::Summary { .. }
+                                    );
+                                    let unmod_ext = (!self.call_has_body_callee(eiid)
+                                        || self.call_resolution_incomplete(eiid))
+                                        && !is_sum
+                                        && !self.arkui.is_non_host_escaping_call(eiid);
+                                    if unmod_ext {
+                                        mark_val_escaped(
+                                            *callee,
+                                            eiid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                        if let Some(t) = this {
+                                            mark_val_escaped(
+                                                *t,
+                                                eiid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
+                                        }
+                                        if let Some(bv) = call_base_value(self.module, einst) {
+                                            mark_val_escaped(
+                                                bv,
+                                                eiid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
+                                        }
+                                        for &a in args {
+                                            mark_val_escaped(
+                                                a,
+                                                eiid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut harness_store_edges = store_edges;
+        for (src_s, mut cap_envs) in env_capture_edges {
+            if cap_envs.is_empty() {
+                continue;
+            }
+            let list = harness_store_edges.entry(src_s).or_default();
+            list.append(&mut cap_envs);
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        let has_multi_esm = self.links.has_multi_record_esm();
+        for (fid, also_idx, closed) in deferred_closed_unk {
+            let any_unk = closed.iter().any(|cs| {
+                self.classify_local_site_escape(cs) != LocalSiteEscape::DirectOnly
+                    && (!is_rung2_oracle
+                        || (!self.is_variadic_args_site(cs)
+                            && (!has_multi_esm || escaped_sites.contains(&cs))))
+            });
+            if any_unk {
+                if unknown_deref_cone.set(fid.index()) {
+                    unk_queue.push_back(fid);
+                }
+                if also_idx && unknown_index_deref_cone.set(fid.index()) {
+                    unk_idx_queue.push_back(fid);
                 }
             }
         }
@@ -1854,231 +1892,37 @@ impl<'m> TaintProblem<'m> {
         self.expand_backward_callers(&mut unknown_index_deref_cone, &mut unk_idx_queue);
         self.expand_backward_callers(&mut imprecise_lex_cone, &mut lex_queue);
 
+        let mut raw_copy_fwd: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        for &(dst_s, src_s) in &shallow_copy_edges {
+            if dst_s != src_s {
+                raw_copy_fwd.entry(src_s).or_default().push(dst_s);
+            }
+        }
+        let shallow_copy_fwd: HashMap<InstId, Box<[InstId]>> = raw_copy_fwd
+            .into_iter()
+            .map(|(src_s, mut dsts)| {
+                dsts.sort_unstable();
+                dsts.dedup();
+                (src_s, dsts.into_boxed_slice())
+            })
+            .collect();
+        let unknown_shallow_srcs_set: HashSet<InstId> = unknown_shallow_srcs.into_iter().collect();
+
         *self.heap_site_index.borrow_mut() = Some(HeapSiteIndex {
             by_site,
-            store_edges,
+            sink_or_sum_by_site,
+            harness_store_edges,
+            summary_elem_edges,
+            summary_elem_reach_memo: RefCell::new(HashMap::new()),
             class_def_sites,
             unknown_deref_cone,
             unknown_index_deref_cone,
             imprecise_lex_cone,
             escaped_sites,
+            unknown_shallow_srcs: unknown_shallow_srcs_set,
+            shallow_copy_fwd,
             is_rung2_oracle,
         });
-    }
-
-    #[inline]
-    pub(super) fn is_env_alloc_site(&self, site: InstId) -> bool {
-        matches!(
-            self.module.inst(site).map(|i| &i.op),
-            Some(Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. })
-        ) || self.oracle.borrow().is_env_site(site)
-    }
-
-    #[inline]
-    pub(super) fn is_variadic_args_site(&self, site: InstId) -> bool {
-        matches!(
-            self.module.inst(site).map(|i| &i.op),
-            Some(Op::GetUnmappedArgs | Op::CopyRestArgs { .. })
-        )
-    }
-
-    pub(super) fn is_func_main_0_site(&self, site: InstId) -> bool {
-        self.links
-            .inst_func(self.module, site)
-            .and_then(|fid| self.module.func(fid))
-            .and_then(|fd| self.module.sym.resolve(fd.name))
-            == Some("func_main_0")
-    }
-
-    pub(super) fn can_callee_read_env_of_class(&self, env_cid: ClassId, callee: FuncId) -> bool {
-        if let Some(reach) = self.env_class_cone.borrow().get(&env_cid) {
-            return reach.get(callee.index());
-        }
-        let n_funcs = self.module.functions.len();
-        let is_rung2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
-        for (fi, f) in self.module.functions.iter().enumerate() {
-            let fid = FuncId::new(fi as u32);
-            if Some(fid) == self.harness.fid || f.blocks.is_empty() || f.class_id != env_cid {
-                continue;
-            }
-            'scan_env: for &b in &f.blocks {
-                let Some(bb) = self.module.block(b) else {
-                    continue;
-                };
-                for &iid in &bb.insts {
-                    if let Some(Op::GetLexVar { level, .. }) = self.module.inst(iid).map(|i| &i.op)
-                    {
-                        let imprecise = !is_rung2
-                            || self
-                                .oracle
-                                .borrow()
-                                .lex_env_at(iid, *level)
-                                .is_none_or(|env| env.has_unknown || env.sites.is_empty());
-                        if imprecise {
-                            let _ = reach.set(fi);
-                            fn_queue.push_back(fid);
-                            break 'scan_env;
-                        }
-                    }
-                }
-            }
-        }
-        self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
-        self.env_class_cone.borrow_mut().insert(env_cid, reach);
-        ans
-    }
-
-    pub(super) fn ensure_outside_site_cone(&self, site: InstId) {
-        if self.outside_site_cone.borrow().contains_key(&site) {
-            return;
-        }
-        self.ensure_heap_site_index();
-        let n_funcs = self.module.functions.len();
-        let Some(owner) = self.links.inst_func(self.module, site) else {
-            self.outside_site_cone
-                .borrow_mut()
-                .insert(site, FuncBitSet::new_all_set(n_funcs));
-            return;
-        };
-        if self.is_func_main_0_site(site) || Some(owner) == self.harness.fid {
-            let _ = self.explicit_callee_uses_heap_site(site, owner);
-            let full = self
-                .heap_site_cone
-                .borrow()
-                .get(&site)
-                .cloned()
-                .unwrap_or_else(|| FuncBitSet::new_all_set(n_funcs));
-            self.outside_site_cone.borrow_mut().insert(site, full);
-            return;
-        }
-        let is_env = self.is_env_alloc_site(site);
-        let is_rung2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
-        let mut owner_reenters = false;
-        if !is_env && !is_rung2 {
-            owner_reenters = true;
-        } else if !is_env && let Some(fd) = self.module.func(owner) {
-            let entry_iid = fd
-                .blocks
-                .first()
-                .and_then(|&b| self.module.block(b))
-                .and_then(|bb| bb.insts.first().copied())
-                .unwrap_or(site);
-            for &p in &fd.params {
-                if self
-                    .oracle
-                    .borrow()
-                    .known_sites_at(p, entry_iid)
-                    .contains(site)
-                {
-                    owner_reenters = true;
-                    break;
-                }
-            }
-            if !owner_reenters {
-                'check_lex: for &b in &fd.blocks {
-                    let Some(bb) = self.module.block(b) else {
-                        continue;
-                    };
-                    for &iid in &bb.insts {
-                        if let Some(inst) = self.module.inst(iid)
-                            && matches!(
-                                inst.op,
-                                Op::GetLexVar { .. }
-                                    | Op::LoadModuleVar { .. }
-                                    | Op::GetModuleNamespace { .. }
-                                    | Op::TryGetGlobal { .. }
-                            )
-                            && let Some(rv) = inst.result
-                            && self.oracle.borrow().known_sites_at(rv, iid).contains(site)
-                        {
-                            owner_reenters = true;
-                            break 'check_lex;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut queue = VecDeque::new();
-        {
-            let idx_borrow = self.heap_site_index.borrow();
-            if let Some(funcs) = idx_borrow.as_ref().and_then(|idx| idx.by_site.get(&site)) {
-                for &fid in funcs {
-                    if (fid != owner || owner_reenters)
-                        && fid.index() < n_funcs
-                        && reach.set(fid.index())
-                    {
-                        queue.push_back(fid);
-                    }
-                }
-            }
-        }
-        if is_env {
-            let env_cid_opt = self.links.inst_class(self.module, site);
-            for (fi, f) in self.module.functions.iter().enumerate() {
-                let fid = FuncId::new(fi as u32);
-                if fid == owner
-                    || Some(fid) == self.harness.fid
-                    || f.blocks.is_empty()
-                    || (self.links.has_multi_record_esm() && Some(f.class_id) != env_cid_opt)
-                {
-                    continue;
-                }
-                'scan_imp: for &b in &f.blocks {
-                    let Some(bb) = self.module.block(b) else {
-                        continue;
-                    };
-                    for &iid in &bb.insts {
-                        if let Some(Op::GetLexVar { level, .. }) =
-                            self.module.inst(iid).map(|i| &i.op)
-                        {
-                            let imprecise = !is_rung2
-                                || self
-                                    .oracle
-                                    .borrow()
-                                    .lex_env_at(iid, *level)
-                                    .is_none_or(|env| env.has_unknown || env.sites.is_empty());
-                            if imprecise {
-                                if reach.set(fi) {
-                                    queue.push_back(fid);
-                                }
-                                break 'scan_imp;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        while let Some(curr) = queue.pop_front() {
-            for &call_iid in self.callgraph.callers_of(curr) {
-                if let Some(inst) = self.module.inst(call_iid)
-                    && let Some(cf) = self.links.func_of_block(inst.block)
-                    && Some(cf) != self.harness.fid
-                    && (cf != owner || owner_reenters)
-                    && cf.index() < n_funcs
-                    && reach.set(cf.index())
-                {
-                    queue.push_back(cf);
-                }
-            }
-            if let Some(gap_callers) = self.rev_gap_callers.get(&curr) {
-                for &cf in gap_callers {
-                    if Some(cf) != self.harness.fid
-                        && (cf != owner || owner_reenters)
-                        && cf.index() < n_funcs
-                        && reach.set(cf.index())
-                    {
-                        queue.push_back(cf);
-                    }
-                }
-            }
-        }
-        self.outside_site_cone.borrow_mut().insert(site, reach);
     }
 
     pub(super) fn explicit_callee_uses_heap_site(&self, site: InstId, callee: FuncId) -> bool {
@@ -2103,6 +1947,38 @@ impl<'m> TaintProblem<'m> {
         self.expand_backward_callers(&mut reach, &mut fn_queue);
         let ans = reach.get(callee.index());
         self.heap_site_cone.borrow_mut().insert(site, reach);
+        ans
+    }
+
+    pub(super) fn callee_passes_site_to_sink_or_summary(
+        &self,
+        site: InstId,
+        callee: FuncId,
+    ) -> bool {
+        self.ensure_heap_site_index();
+        if let Some(reach) = self.sink_or_sum_site_cone.borrow().get(&site) {
+            return reach.get(callee.index());
+        }
+
+        let n_funcs = self.module.functions.len();
+        let mut reach = FuncBitSet::new(n_funcs);
+        let mut fn_queue = VecDeque::new();
+        {
+            let idx_borrow = self.heap_site_index.borrow();
+            if let Some(funcs) = idx_borrow
+                .as_ref()
+                .and_then(|idx| idx.sink_or_sum_by_site.get(&site))
+            {
+                for &fid in funcs {
+                    if fid.index() < n_funcs && reach.set(fid.index()) {
+                        fn_queue.push_back(fid);
+                    }
+                }
+            }
+        }
+        self.expand_backward_callers(&mut reach, &mut fn_queue);
+        let ans = reach.get(callee.index());
+        self.sink_or_sum_site_cone.borrow_mut().insert(site, reach);
         ans
     }
 }

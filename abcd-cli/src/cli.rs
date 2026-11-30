@@ -216,7 +216,7 @@ pub struct AnalyzeArgs {
     pub select: SelectArgs,
 }
 
-/// `abcd taint <input> [--config <PATH>] [--preset <NAME>] [--link-modules] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--json]`.
+/// `abcd taint <input> [--config <PATH>] [--preset <NAME>] [--link-modules] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--ifds-budget <STEPS>] [--json]`.
 #[derive(Debug, Args)]
 pub struct TaintArgs {
     /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
@@ -244,6 +244,9 @@ pub struct TaintArgs {
     /// Override `TaintConfig::pta_step_budget` when supplied.
     #[arg(long = "pta-budget", value_name = "STEPS")]
     pub pta_budget: Option<usize>,
+    /// Override `TaintConfig::ifds_step_budget` when supplied.
+    #[arg(long = "ifds-budget", value_name = "STEPS")]
+    pub ifds_budget: Option<usize>,
     /// Emit a machine-readable JSON report instead of text.
     #[arg(long)]
     pub json: bool,
@@ -553,6 +556,7 @@ mod tests {
         assert!(!a.link_modules);
         assert_eq!(a.alias_rung, None);
         assert_eq!(a.pta_budget, None);
+        assert_eq!(a.ifds_budget, None);
         assert!(a.json);
     }
 
@@ -590,6 +594,8 @@ mod tests {
                 rung,
                 "--pta-budget",
                 "42",
+                "--ifds-budget",
+                "99",
             ])
             .unwrap();
             let Command::Taint(a) = cli.command else {
@@ -597,6 +603,7 @@ mod tests {
             };
             assert_eq!(a.alias_rung, Some(rung.parse().unwrap()));
             assert_eq!(a.pta_budget, Some(42));
+            assert_eq!(a.ifds_budget, Some(99));
         }
         assert!(
             parse(&[
@@ -619,6 +626,30 @@ mod tests {
                 "ohos",
                 "--pta-budget",
                 "bad",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "abcd",
+                "taint",
+                "m.abc",
+                "--preset",
+                "ohos",
+                "--ifds-budget",
+                "bad",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "abcd",
+                "taint",
+                "m.abc",
+                "--preset",
+                "ohos",
+                "--ifds-budget",
+                "-1",
             ])
             .is_err()
         );

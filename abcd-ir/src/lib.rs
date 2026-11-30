@@ -81,8 +81,9 @@ pub mod ty;
 pub mod verify;
 
 pub use cfg::{
-    DomTree, ExceptionHandlerMap, IndexedDom, augmented_succs, augmented_succs_with_map,
-    block_succs, compute_rpo, compute_rpo_with, inst_succs, normal_succs_inline,
+    DomTree, ExceptionHandlerMap, IndexedDom, augmented_succs, augmented_succs_throwing,
+    augmented_succs_with_map, block_may_throw, block_succs, compute_rpo, compute_rpo_with,
+    inst_succs, normal_succs_inline,
 };
 pub use consts::{Const, ConstPool, ConstPoolOverflow, LitMethodKind, TypedArrayTag};
 pub use effects::{AllocKind, CallEffect, Effects, MemClasses};
@@ -97,8 +98,9 @@ pub use module::{
     ImportDecl, Modifiers, Module, ModuleRequest, Signature, SourceLang,
 };
 pub use op::{
-    Arity, BinOp, CallKind, CmpOp, DefineClassData, LexEnvKind, MemberAttrs, ModuleVarKind, Op,
-    OwnStoreKind, PropKey, SuperCheck, SuperKey, UnOp,
+    Arity, AsyncSettlement, BinOp, CallKind, CmpOp, CoroutinePayloadKind, DefineClassData,
+    LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, SuperCheck,
+    SuperKey, UnOp,
 };
 pub use remap::{FragmentRemapper, IdRemapper, modules_structurally_eq, remap_module_body};
 pub use symbol::{SymbolTable, SymbolTableOverflow};

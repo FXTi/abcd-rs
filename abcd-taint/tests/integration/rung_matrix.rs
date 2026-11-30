@@ -470,12 +470,31 @@ fn lexvar_precise_env_channel_rung2() {
 }
 
 /// The rung-2 environment channel, imprecise-reader fallback: the
-/// reader has NO environment (its captured chain is empty), so a
-/// `GetLexVar` matches ANY env-keyed fact (the may-direction rule).
+/// reader `r` is lexically nested inside `w` via `MethodRef` (so PTA and
+/// `StaticLexEnvIndex` leave `r`'s captured chain empty) and returned out
+/// of `w`, so `GetLexVar` matches `w`'s env-keyed fact via the may-direction rule.
 #[test]
 fn lexvar_imprecise_reader_fallback_rung2() {
     let mut m = mk_module();
-    // w(t) { NewLexEnv; E[0] = t; } — the precise writer.
+    // r() { x = GetLexVar(0,0); print(x) } — nested via MethodRef inside `w`
+    // so `r`'s captured chain is empty (imprecise GetLexVar).
+    let r = add_func_named(&mut m, "r");
+    m.func_mut(r).unwrap().modifiers = abcd_ir::Modifiers::STATIC;
+    {
+        let b = entry_of(&m, r);
+        let x = emit(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                level: 0,
+                slot: 0,
+                kind: abcd_ir::LexEnvKind::Plain,
+            },
+        );
+        print_call(&mut m, b, vec![x]);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    // w(t) { NewLexEnv; E[0] = t; return MethodRef(r); } — the precise writer.
     let w = add_func_named(&mut m, "w");
     m.func_mut(w).unwrap().modifiers = abcd_ir::Modifiers::STATIC;
     {
@@ -502,32 +521,15 @@ fn lexvar_imprecise_reader_fallback_rung2() {
                 kind: abcd_ir::LexEnvKind::Plain,
             },
         );
-        emit_void(&mut m, b, Op::Return { value: None });
-    }
-    // r() { x = GetLexVar(0,0); print(x) } — no env anywhere in r's
-    // captured chain (defined before any NewLexEnv).
-    let r = add_func_named(&mut m, "r");
-    m.func_mut(r).unwrap().modifiers = abcd_ir::Modifiers::STATIC;
-    {
-        let b = entry_of(&m, r);
-        let x = emit(
-            &mut m,
-            b,
-            Op::GetLexVar {
-                level: 0,
-                slot: 0,
-                kind: abcd_ir::LexEnvKind::Plain,
-            },
-        );
-        print_call(&mut m, b, vec![x]);
-        emit_void(&mut m, b, Op::Return { value: None });
+        let rv = load_method_ref(&mut m, b, r);
+        emit_void(&mut m, b, Op::Return { value: Some(rv) });
     }
     let f = add_func_named(&mut m, "func_main_0");
     let entry = entry_of(&m, f);
     add_param(&mut m, f, 0);
     let p = add_param(&mut m, f, 1);
     let wv = load_method_ref(&mut m, entry, w);
-    push_inst(
+    let rv = emit(
         &mut m,
         entry,
         Op::Call {
@@ -537,7 +539,6 @@ fn lexvar_imprecise_reader_fallback_rung2() {
             kind: CallKind::Direct,
         },
     );
-    let rv = load_method_ref(&mut m, entry, r);
     push_inst(
         &mut m,
         entry,
@@ -545,7 +546,7 @@ fn lexvar_imprecise_reader_fallback_rung2() {
             callee: rv,
             this: None,
             args: vec![],
-            kind: CallKind::Direct,
+            kind: CallKind::Dynamic,
         },
     );
     emit_void(&mut m, entry, Op::Return { value: None });

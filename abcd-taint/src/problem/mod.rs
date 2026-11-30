@@ -31,24 +31,72 @@
 //! Everything else is pass-through (facts survive) plus the generic
 //! operand→result rule.
 
+mod arkui;
+mod arkui_hierarchy;
+mod arkui_ohos;
+mod arkui_storage;
+mod arkui_storage_wrappers;
+mod arkui_view;
+mod channel;
+mod channel_index;
 mod classify;
 mod cones;
+mod cones_prop;
+mod corridor;
+mod corridor_harness;
+mod dyn_key;
 mod escape;
+mod harness_escape;
 mod ifds;
 mod indexes;
 mod lex_env;
 mod liveness;
+mod sparse;
+mod store_widen;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_arkui_storage;
+#[cfg(test)]
+mod tests_arkui_storage_wrappers;
+#[cfg(test)]
+mod tests_arkui_view;
+#[cfg(test)]
+mod tests_scaling;
+#[cfg(test)]
+mod tests_sparse;
+#[cfg(test)]
+mod tests_wave10_precision;
+#[cfg(test)]
+mod tests_wave11_precision;
+#[cfg(test)]
+mod tests_wave19_scaling;
+#[cfg(test)]
+mod tests_wave21_sparse;
+#[cfg(test)]
+mod tests_wave23_convergence;
+#[cfg(test)]
+mod tests_wave24_scc_widen;
+#[cfg(test)]
+mod tests_wave27_channel;
 mod transfer;
+mod uncaught;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use abcd_analysis::callgraph::CallGraph;
-use abcd_analysis::dataflow::heap::{AllocSiteSet, Rung0AliasOracle, SingletonSiteClassifier};
+use abcd_analysis::callgraph::{CallGraph, ClosedDispatchIndex};
+use abcd_analysis::control::CoroutineIndex;
+use abcd_analysis::dataflow::StaticLexEnvIndex;
+use abcd_analysis::dataflow::heap::{
+    AllocSiteSet, FieldKey, Rung0AliasOracle, SingletonSiteClassifier,
+};
 use abcd_analysis::dataflow::ifds::CallGraphOracle;
+pub(crate) use abcd_analysis::dataflow::{FuncBitSet, ParamBinding, param_binding};
 use abcd_analysis::module_link::ModuleLinkTable;
 use abcd_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
@@ -60,29 +108,32 @@ use crate::oracle::Oracle;
 use crate::prototype::FamilyAnswer;
 use crate::summary::SummaryRegistry;
 
+use self::arkui::ArkUiTaintIndex;
 use self::cones::{GlobalReaderIndex, HeapSiteIndex, PropTouchIndex};
-use self::escape::{HarnessHeapEscape, LocalSiteEscape};
+use self::corridor::CorridorState;
+use self::dyn_key::DynKeyWriteIndex;
+use self::harness_escape::HarnessHeapEscape;
+#[cfg(test)]
+use self::indexes::classify_dyn_prop_key;
 use self::indexes::{
-    HarnessGuard, build_exception_indexes, build_func_has_return, build_global_stores_map,
-    build_harness_guard, build_variadic_ops_index, const_string_sym,
-};
-pub(crate) use self::indexes::{
-    classify_dyn_prop_key, is_any_index_compatible_prop_str, is_global_object,
+    HarnessGuard, build_exception_indexes, build_func_has_return,
+    build_func_has_super_forward_args, build_func_is_main_0, build_global_stores_map,
+    build_harness_guard, build_variadic_ops_index, const_string_sym, is_global_object,
     resolve_global_sources, resolve_module_import_sources, resolve_namespace_import_sources,
 };
-use self::lex_env::PrivateFieldIndex;
-pub(crate) use self::lex_env::StaticLexEnvTable;
+pub(crate) use self::lex_env::is_synthetic_slot_sym;
+use self::lex_env::{LexEnvReaderIndex, PrivateFieldIndex};
 use self::liveness::{
     FuncAliasLoads, LocalLiveness, ValueAliasLoads, build_jsbridge_prop_index,
     collect_jsbridge_seeds,
 };
-use crate::closed_dispatch::ClosedDispatchIndex;
+use self::uncaught::UncaughtState;
 
 /// How a call site is handled — the fallback ladder, memoized per site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SiteClass {
     /// A summary applies (registry hit).
-    Summary { name: String, exclusive: bool },
+    Summary { name: Rc<str>, exclusive: bool },
     /// No summary; at least one resolved callee has a body — normal
     /// IFDS steps into it.
     BodyStep,
@@ -93,110 +144,64 @@ pub(super) enum SiteClass {
     UnknownKeep,
 }
 
-/// How caller operands bind to callee params (N66; the frame-slot model
-/// itself lives in `abcd_analysis::frame` — the alias engine's
-/// interprocedural hops consume the same model).
-///
-/// When the annotation is ABSENT on a `<static>` callee the vendored
-/// default is `callType = 0xF` — all three implicit slots — which is
-/// exactly the es2abc corpus shape (every corpus function declares
-/// `num_args = 3 + formals` and reads its first formal from `a3`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ParamBinding {
-    /// The frame-slot model resolved: `this` → `this_slot`, args[i] →
-    /// `params[formal_base + i]` (left-aligned formals).
-    Precise {
-        /// Index of the this slot, when the callee has one.
-        this_slot: Option<usize>,
-        /// First formal's index in `params` (= implicit slot count).
-        formal_base: usize,
-    },
-    /// No reliable slot model (NON-STATIC callee without a callType
-    /// annotation — inline REFUSES these, but taint must never silently
-    /// drop a flow — or a callee with fewer params than its implicit
-    /// slots, e.g. hand-built test modules): conservative
-    /// over-approximation — a tainted `this`/arg taints EVERY param.
-    OverApproxAll,
-}
-
-/// Resolve the param binding for `callee`.
-pub(crate) fn param_binding(module: &Module, callee: FuncId) -> ParamBinding {
-    let Some(fd) = module.func(callee) else {
-        return ParamBinding::OverApproxAll;
-    };
-    let Some(slots) = abcd_analysis::frame::frame_slots_of(module, callee) else {
-        return ParamBinding::OverApproxAll;
-    };
-    if fd.params.len() < slots.implicit_count() {
-        return ParamBinding::OverApproxAll;
-    }
-    ParamBinding::Precise {
-        this_slot: slots.this_index(),
-        formal_base: slots.implicit_count(),
-    }
-}
-
 type ModuleSlotUsers = HashMap<(ClassId, u32), Vec<FuncId>>;
 type JsBridgePropIndex = HashMap<ValueId, Vec<(Sym, ValueId)>>;
-type VariadicOpsMap = HashMap<FuncId, Box<[(InstId, Option<u16>)]>>;
+type VariadicOpsMap = DetHashMap<FuncId, Box<[(InstId, Option<u16>)]>>;
 
-/// Compact `[u64]` bitset indexed by `FuncId::index()` (`8x` denser than `Vec<bool>`; `#78`).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FuncBitSet(Box<[u64]>);
+/// Deterministic fixed-seed integer mixer for lookup-only internal memo tables
+/// (`N20`-safe, zero `unsafe`, zero `RandomState` SipHash overhead).
+#[derive(Default)]
+pub(crate) struct DetIntHasher(u64);
 
-impl FuncBitSet {
-    #[inline]
-    pub(crate) fn new(n_funcs: usize) -> Self {
-        Self(vec![0u64; n_funcs.div_ceil(64)].into_boxed_slice())
-    }
+impl DetIntHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
 
     #[inline]
-    pub(crate) fn new_all_set(n_funcs: usize) -> Self {
-        let mut words = vec![!0u64; n_funcs.div_ceil(64)];
-        let rem = n_funcs % 64;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
-        }
-        Self(words.into_boxed_slice())
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, fi: usize) -> bool {
-        self.0
-            .get(fi / 64)
-            .is_some_and(|&w| ((w >> (fi % 64)) & 1) != 0)
-    }
-
-    /// Set bit `fi` if within allocated words; returns `true` iff bit `fi` transitioned `0 -> 1`.
-    #[inline]
-    pub(crate) fn set(&mut self, fi: usize) -> bool {
-        let Some(w) = self.0.get_mut(fi / 64) else {
-            return false;
-        };
-        let mask = 1u64 << (fi % 64);
-        if (*w & mask) != 0 {
-            false
-        } else {
-            *w |= mask;
-            true
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.iter().all(|&w| w == 0)
-    }
-
-    #[inline]
-    pub(crate) fn intersects(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .any(|(&a, &b)| (a & b) != 0)
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
     }
 }
+
+impl Hasher for DetIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(c);
+            self.mix(u64::from_le_bytes(buf));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+pub(crate) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DetIntHasher>>;
+pub(crate) type DetHashSet<K> = HashSet<K, BuildHasherDefault<DetIntHasher>>;
 
 /// The taint problem over a module + call graph + the rung-selected
 /// alias oracle ([`Oracle`]: rung-0 baseline, rung-1 demand-driven
@@ -213,15 +218,27 @@ pub struct TaintProblem<'m> {
     func_handler_exc: HashMap<(FuncId, BlockId), ValueId>,
     /// Protected-block -> handler-block pairs `(prot_block, handler_block)` (`T1`).
     protected_handler_edges: HashSet<(BlockId, BlockId)>,
+    /// Packed `InstId::index() -> bool` bitset of `catch.handler` first instructions (`#99`).
+    catch_entry_insts: FuncBitSet,
+    /// Packed `BlockId::index() -> bool` bitset of blocks covered by at least one catch handler (`#99`).
+    protected_blocks: FuncBitSet,
+    /// Packed `BlockId::index() -> bool` bitset of blocks covered by an untyped catch-all handler (`#99`).
+    catch_all_blocks: FuncBitSet,
     /// Concrete runtime singleton allocation-site classifier (`D5`); `None` when
     /// delegating directly to `Oracle::Rung2::singletons()`.
     singletons: Option<SingletonSiteClassifier>,
     /// Static lexical-environment scope table for Rung 0/1 `LexVar` `level` shift (`R10`).
-    static_lex_env: StaticLexEnvTable,
+    static_lex_env: StaticLexEnvIndex,
     /// Pre-indexed synthetic symbols for `#private` class fields (`LoadPrivate`/`StorePrivate`/`DefinePrivate`).
     private_fields: PrivateFieldIndex,
+    /// Pre-indexed ArkUI reactive property bridges and `@Provide` / `@Consume` taint tables (`#97`).
+    arkui: ArkUiTaintIndex,
     /// Packed `FuncId::index() -> bool` bitset of functions containing at least one `Op::Return`.
     func_has_return: FuncBitSet,
+    /// Packed `FuncId::index() -> bool` bitset of functions named `"func_main_0"`.
+    func_is_main_0: FuncBitSet,
+    /// Packed `FuncId::index() -> bool` bitset of functions containing `CallKind::SuperForwardAllArgs` (`#99`).
+    func_has_super_forward_args: FuncBitSet,
     /// Per-function backward SSA local liveness for pruning dead `TaintBase::Local` facts.
     liveness: LocalLiveness,
     /// Lazy memo per `ValueId::index()`: `0 = unknown`, `1 = dead-prunable`,
@@ -238,6 +255,8 @@ pub struct TaintProblem<'m> {
     config: &'m TaintConfig,
     /// Final `.`-segment leaves of configured [`SinkSpec::Call`] targets.
     sink_leaves: HashSet<String>,
+    /// Packed `InstId::index() -> bool` bitset of configured [`SinkSpec::Call`] sites (`#99`).
+    sink_call_sites: FuncBitSet,
     /// Per-function `(InstId, Option<start_index>)` of `GetUnmappedArgs` (`None`)
     /// and `CopyRestArgs` (`Some(start_index)`) instructions.
     variadic_ops: VariadicOpsMap,
@@ -255,11 +274,12 @@ pub struct TaintProblem<'m> {
     module_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
     /// `(ClassId, req_idx)` `GetModuleNamespace` external imports tainted via `SourceSpec::ModuleImport`.
     namespace_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
-    /// Async-machine `ResumeGenerator` instruction -> backward-paired awaited
-    /// `ValueId`s from preceding `AwaitUncaught` / `SuspendGenerator` instructions.
-    await_resume: HashMap<InstId, Vec<ValueId>>,
+    /// Pre-indexed coroutine `ResumeGenerator` await pairings and synthetic rethrow sites (`#100`).
+    coroutine_idx: CoroutineIndex,
     /// Per-site fallback-ladder classification (memo).
-    site_class: RefCell<HashMap<InstId, SiteClass>>,
+    site_class: RefCell<DetHashMap<InstId, SiteClass>>,
+    /// Counter-free peek fallback-ladder classification memo (`#99`).
+    pub(super) peek_site_class: std::cell::RefCell<DetHashMap<InstId, SiteClass>>,
     /// Sites already counted (counters are per-site, not per-fact).
     counted: RefCell<HashSet<InstId>>,
     /// The applied-summary log: `(call site, summary name)` in
@@ -275,8 +295,10 @@ pub struct TaintProblem<'m> {
     /// the solver's call graph (`GapCallGraph`); the flow functions
     /// consult them to recognize gap edges.
     gap_edges: BTreeMap<InstId, Vec<FuncId>>,
+    /// `O(1)` membership set of call sites present in `gap_edges` (`#99`).
+    gap_call_sites: DetHashSet<InstId>,
     /// Fresh-result memo ([`TaintProblem::fresh_result_site`]).
-    fresh_memo: RefCell<HashMap<ValueId, Option<InstId>>>,
+    fresh_memo: RefCell<DetHashMap<ValueId, Option<InstId>>>,
     /// Callback-gap counters: call
     /// sites whose callback summary applied AND the callback value
     /// resolved to at least one user body.
@@ -284,13 +306,24 @@ pub struct TaintProblem<'m> {
     /// Callback-gap sites whose callback value did NOT resolve —
     /// the honest fallback (mini-gap tag only; gap.rs module docs).
     gap_unresolved: usize,
+    /// Packed `FuncId::index() -> bool` set of non-empty functions that directly
+    /// contain a `0 -> d` source trigger (`#99`).
+    direct_zero_sources: FuncBitSet,
+    /// Packed `FuncId::index() -> bool` backward-then-forward reachable function set
+    /// from `initial_seeds` (`direct_zero_sources ∪ param_seeds ∪ harness.fid`; `#98`).
+    active_funcs: FuncBitSet,
     /// Packed `FuncId::index() -> bool` backward caller cone of functions that
     /// can generate `0 -> d` taint facts across `callgraph ∪ gap_edges`.
     zero_needed: FuncBitSet,
+    /// Call-site instructions across which `call_flow_out` has transferred at least
+    /// one `Fact::Taint` (activates `EntryRoot::UserCall` roots in `ChannelObserverIndex`).
+    pub(super) pending_user_call_insts: RefCell<DetHashSet<InstId>>,
     /// Precomputed synthetic `__abcd_ohos_harness__` call and allocation-site guard.
     harness: HarnessGuard,
     /// Reverse callback-gap caller index (`callee FuncId -> caller FuncIds`).
     rev_gap_callers: HashMap<FuncId, Vec<FuncId>>,
+    /// Reverse callback-gap call-site index (`callee FuncId -> call InstIds`).
+    rev_gap_call_insts: HashMap<FuncId, Vec<InstId>>,
     /// One-time lazy index `(src_cid, src_slot) -> Vec<FuncId>` of functions
     /// reading `TaintBase::ModuleVar(src_cid, src_slot)` directly or via ES links.
     module_slot_users: RefCell<Option<ModuleSlotUsers>>,
@@ -307,38 +340,84 @@ pub struct TaintProblem<'m> {
     heap_site_index: RefCell<Option<HeapSiteIndex>>,
     /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone of `HeapSiteIndex::by_site`.
     heap_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
+    /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone of `HeapSiteIndex::sink_or_sum_by_site`.
+    sink_or_sum_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
     /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone stopping at `inst_func(site)`.
     outside_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
+    /// One-time lazy `Op::GetLexVar` reader index over `active_funcs` (`#99`).
+    lex_env_reader_index: RefCell<Option<LexEnvReaderIndex>>,
+    /// Memoized transitive lexical-descendant bitsets per `owner: FuncId` (`#99`).
+    lex_descendants_memo: RefCell<HashMap<FuncId, FuncBitSet>>,
+    /// Memoized non-outliving local lexical-env downward call scope per `owner: FuncId` (`#99`).
+    owner_local_env_scope_memo: RefCell<HashMap<FuncId, Option<FuncBitSet>>>,
+    /// Lazily memoized `(site_iid, slot_opt) -> FuncBitSet` slot-aware lexical-env reader cone (`#99`).
+    outside_env_slot_cone: RefCell<HashMap<(InstId, Option<u16>), FuncBitSet>>,
     /// One-time lazy escape index for non-harness `Heap(sites)` facts crossing `__abcd_ohos_harness__`.
     harness_heap_escape: RefCell<Option<HarnessHeapEscape>>,
     /// Lazily memoized `FuncBitSet` backward caller cone of `Op::GetLexVar` readers.
     lex_var_readers: RefCell<Option<FuncBitSet>>,
-    /// Per-record `ClassId -> FuncBitSet` backward caller cone of `Op::GetLexVar` readers in that record.
-    env_class_cone: RefCell<HashMap<ClassId, FuncBitSet>>,
     /// One-time lazy index of functions touching named/dynamic properties.
     prop_touch_index: RefCell<Option<PropTouchIndex>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of `prop_touch_index`.
     prop_touch_cone: RefCell<HashMap<Sym, FuncBitSet>>,
+    /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of property readers.
+    prop_read_cone: RefCell<HashMap<Sym, FuncBitSet>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of unknown-receiver named readers.
     prop_unknown_cone: RefCell<HashMap<Sym, FuncBitSet>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of named property writers.
     prop_write_cone: RefCell<HashMap<Sym, FuncBitSet>>,
     /// One-time lazy `FuncId::index() -> bool` bitset of callees whose `this` may return or escape.
     this_ret_or_esc: RefCell<Option<FuncBitSet>>,
+    /// One-time lazy `(to_json_sites, object_proto_has_to_json)` cache for `JSON.stringify`.
+    to_json_hazard: RefCell<Option<(HashSet<InstId>, bool)>>,
     /// Lazily memoized `caller_fid -> (backward_caller_ancestors, reaches_harness)`.
     caller_ancestors: RefCell<HashMap<FuncId, (FuncBitSet, bool)>>,
     /// Memoized `(caller_fid, owner_callee_or_max, source_fact_id) -> observable` answers.
-    caller_obs_memo: RefCell<HashMap<(FuncId, u32, u32), bool>>,
-    /// Lazily memoized intraprocedural SSA escape classification per heap site.
-    site_local_escape_memo: RefCell<HashMap<InstId, LocalSiteEscape>>,
+    caller_obs_memo: RefCell<DetHashMap<(FuncId, u32, u32), bool>>,
+    /// Memoized `(callee_fid, source_fact_id) -> bool` callee-owned `Heap` exit blocks (`#99`).
+    state_leave_owner_memo: RefCell<DetHashMap<(FuncId, u32), bool>>,
+    /// Dense `InstId::index() -> u8` memo of intraprocedural SSA escape classification
+    /// (`0 = uncomputed`, `1 = DirectOnly`, `2 = ContainerOnly`, `3 = Escapes`; `#99`).
+    site_local_escape_memo: RefCell<Vec<u8>>,
+    /// Dense `InstId::index() -> u8` memo of `site_can_exit_to_harness`
+    /// (`0 = uncomputed`, `1 = false`, `2 = true`; `#99`).
+    pub(super) site_exit_harness_memo: RefCell<Vec<u8>>,
     /// Lazily memoized upward/global escape classification per heap site (`#78`, `#84`).
     site_upward_escape_memo: RefCell<HashMap<InstId, bool>>,
     /// One-time lazy map `param_vid -> (owning FuncId, param_index)`.
-    param_owner: RefCell<Option<HashMap<ValueId, (FuncId, usize)>>>,
+    param_owner: RefCell<Option<DetHashMap<ValueId, (FuncId, usize)>>>,
     /// Memoized closed caller-argument site set for formal parameters (`#78`, `#84`).
-    closed_param_memo: RefCell<HashMap<ValueId, Option<AllocSiteSet>>>,
-    /// Lazy whole-module closed class/method/singleton dispatch index (`#84`).
-    closed_dispatch: RefCell<Option<ClosedDispatchIndex>>,
+    closed_param_memo: RefCell<DetHashMap<ValueId, Option<AllocSiteSet>>>,
+    /// Lazily memoized sorted candidate heap sites written to each ArkUI channel `Sym` (`#97`, `#99`).
+    channel_write_sites_memo: RefCell<DetHashMap<Sym, Box<[InstId]>>>,
+    /// Memoized closed-caller-aware dynamic property-key classification (`#98`),
+    /// retained across [`Self::shrink_for_path_replay`] for witness-replay exactness.
+    dyn_key_memo: RefCell<DetHashMap<ValueId, FieldKey>>,
+    /// Lazy whole-module write/sealing pre-index backing `classify_dyn_prop_key_precise` (`#98`).
+    dyn_key_writes: RefCell<Option<DynKeyWriteIndex>>,
+    /// Lazy whole-module closed class/method/singleton dispatch index (`#84`, `#97`, `#98`).
+    closed_dispatch: RefCell<Option<Arc<ClosedDispatchIndex>>>,
+    /// Lazy `G_store_all` Tarjan SCC + per-`(c_all, prop_sym)` store-widening index (`#98`, `#99`).
+    store_widen_index: RefCell<Option<store_widen::StoreWidenIndex>>,
+    /// Sink-corridor (`S_corridor_safe`), Root-SCC `Zero` seeds, and continuation memos (`#99`).
+    corridor_state: CorridorState,
+    /// Precomputed uncaught-exception observer cone and coroutine pairing helpers (`#99`, `#100`).
+    uncaught_state: UncaughtState,
+    /// Pre-looked-up `Sym` for `"value"` (used by `Iterator.prototype.{next,return}`; `#99`).
+    iter_value_sym: Option<Sym>,
+    /// Packed `(checked_bits, result_bits)` memo for `cannot_be_user_heap_site(ValueId)` (`#99`).
+    non_heap_val_memo: RefCell<(Vec<u64>, Vec<u64>)>,
+    /// Packed `2`-bit-per-`InstId` memo (`0 = unchecked`, `1 = false`, `2 = true`,
+    /// `3 = per_callee`) for [`Self::suppress_body_for_exclusive_summary`] (`#99`).
+    excl_summary_memo: RefCell<Vec<u64>>,
+    /// Lazy per-function sparse relevance index (`#99`).
+    func_sparse_index: RefCell<Vec<Option<Box<sparse::FuncSparseIndex>>>>,
+    /// Lazy index of `(singleton_site, prop_sym)` pairs with potential `D5` overwrites (`#99`).
+    strong_kill_index: RefCell<Option<channel::StrongKillIndex>>,
+    /// Lazy whole-module monotone global state channel observer index (`#99`).
+    channel_observer_index: RefCell<Option<Box<channel::ChannelObserverIndex>>>,
+    /// Test-only toggle disabling sparse intraprocedural jumps for dense-vs-sparse L1 checks.
+    disable_sparse_for_test: bool,
     /// `true` after [`Self::shrink_for_path_replay`] drops heavy cone indexes.
     in_path_replay: bool,
 }
@@ -436,16 +515,26 @@ impl<'m> TaintProblem<'m> {
             }
         }
         let (global_stores, has_dyn_global_store) = build_global_stores_map(module);
-        let (func_handler_exc, protected_handler_edges) = build_exception_indexes(module);
+        let indexes::ExceptionIndexes {
+            func_handler_exc,
+            protected_handler_edges,
+            catch_entry_insts,
+            protected_blocks,
+            catch_all_blocks,
+        } = build_exception_indexes(module);
         let singletons = match &oracle {
             Oracle::Rung2(..) => None,
             Oracle::Rung0(_) | Oracle::Rung1(..) => Some(
                 SingletonSiteClassifier::build_with_links(module, &links, callgraph, harness_func),
             ),
         };
-        let static_lex_env = StaticLexEnvTable::build(module, &links);
+        let static_lex_env = StaticLexEnvIndex::build(module, &links);
         let private_fields = PrivateFieldIndex::build(module, &links, &static_lex_env);
+        let arkui =
+            ArkUiTaintIndex::build(module, &links, &static_lex_env, &oracle, &global_stores);
         let func_has_return = build_func_has_return(module);
+        let func_is_main_0 = build_func_is_main_0(module);
+        let func_has_super_forward_args = build_func_has_super_forward_args(module);
         let module_import_sources = resolve_module_import_sources(module, &links, config);
         let namespace_import_sources = resolve_namespace_import_sources(module, &links, config);
         let sink_leaves: HashSet<String> = config
@@ -551,13 +640,16 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        let await_resume = abcd_analysis::control::build_await_resume_map(module);
+        let coroutine_idx = CoroutineIndex::build(module);
         let liveness = LocalLiveness::new(module.functions.len());
         let value_keep_flag = RefCell::new(vec![0u8; module.values.len()]);
         let mut alias_loads_init = Vec::with_capacity(module.functions.len());
         alias_loads_init.resize_with(module.functions.len(), || None);
         let func_alias_loads = RefCell::new(alias_loads_init);
         let value_alias_loads = RefCell::new(HashMap::new());
+        let mut sparse_index_init = Vec::with_capacity(module.functions.len());
+        sparse_index_init.resize_with(module.functions.len(), || None);
+        let func_sparse_index = RefCell::new(sparse_index_init);
 
         let mut problem = TaintProblem {
             module,
@@ -568,10 +660,16 @@ impl<'m> TaintProblem<'m> {
             has_dyn_global_store,
             func_handler_exc,
             protected_handler_edges,
+            catch_entry_insts,
+            protected_blocks,
+            catch_all_blocks,
             singletons,
             static_lex_env,
             private_fields,
+            arkui,
             func_has_return,
+            func_is_main_0,
+            func_has_super_forward_args,
             liveness,
             value_keep_flag,
             func_alias_loads,
@@ -581,6 +679,7 @@ impl<'m> TaintProblem<'m> {
             registry,
             config,
             sink_leaves,
+            sink_call_sites: FuncBitSet::default(),
             variadic_ops,
             param_seeds,
             global_sources,
@@ -588,45 +687,76 @@ impl<'m> TaintProblem<'m> {
             source_cb_edges: source_cb_edges.clone(),
             module_import_sources,
             namespace_import_sources,
-            await_resume,
-            site_class: RefCell::new(HashMap::new()),
+            coroutine_idx,
+            site_class: RefCell::new(DetHashMap::default()),
+            peek_site_class: std::cell::RefCell::new(DetHashMap::default()),
             counted: RefCell::new(HashSet::new()),
             applied: RefCell::new(Vec::new()),
             applied_seen: RefCell::new(HashSet::new()),
             proto_memo: RefCell::new(HashMap::new()),
             gap_edges: BTreeMap::new(),
-            fresh_memo: RefCell::new(HashMap::new()),
+            gap_call_sites: DetHashSet::default(),
+            fresh_memo: RefCell::new(DetHashMap::default()),
             gap_resolved: 0,
             gap_unresolved: 0,
+            direct_zero_sources: FuncBitSet::default(),
+            active_funcs: FuncBitSet::default(),
             zero_needed: FuncBitSet::default(),
+            pending_user_call_insts: RefCell::new(DetHashSet::default()),
             harness: build_harness_guard(module, harness_func),
             rev_gap_callers: HashMap::new(),
+            rev_gap_call_insts: HashMap::new(),
             module_slot_users: RefCell::new(None),
             module_var_readers: RefCell::new(HashMap::new()),
             global_reader_index: RefCell::new(None),
             global_readers: RefCell::new(HashMap::new()),
             heap_site_index: RefCell::new(None),
             heap_site_cone: RefCell::new(HashMap::new()),
+            sink_or_sum_site_cone: RefCell::new(HashMap::new()),
             outside_site_cone: RefCell::new(HashMap::new()),
+            lex_env_reader_index: RefCell::new(None),
+            lex_descendants_memo: RefCell::new(HashMap::new()),
+            owner_local_env_scope_memo: RefCell::new(HashMap::new()),
+            outside_env_slot_cone: RefCell::new(HashMap::new()),
             harness_heap_escape: RefCell::new(None),
             lex_var_readers: RefCell::new(None),
-            env_class_cone: RefCell::new(HashMap::new()),
             prop_touch_index: RefCell::new(None),
             prop_touch_cone: RefCell::new(HashMap::new()),
+            prop_read_cone: RefCell::new(HashMap::new()),
             prop_unknown_cone: RefCell::new(HashMap::new()),
             prop_write_cone: RefCell::new(HashMap::new()),
             this_ret_or_esc: RefCell::new(None),
+            to_json_hazard: RefCell::new(None),
             caller_ancestors: RefCell::new(HashMap::new()),
-            caller_obs_memo: RefCell::new(HashMap::new()),
-            site_local_escape_memo: RefCell::new(HashMap::new()),
+            caller_obs_memo: RefCell::new(DetHashMap::default()),
+            state_leave_owner_memo: RefCell::new(DetHashMap::default()),
+            site_local_escape_memo: RefCell::new(vec![0u8; module.insts.len()]),
+            site_exit_harness_memo: RefCell::new(Vec::new()),
             site_upward_escape_memo: RefCell::new(HashMap::new()),
             param_owner: RefCell::new(None),
-            closed_param_memo: RefCell::new(HashMap::new()),
+            closed_param_memo: RefCell::new(DetHashMap::default()),
+            channel_write_sites_memo: RefCell::new(DetHashMap::default()),
+            dyn_key_memo: RefCell::new(DetHashMap::default()),
+            dyn_key_writes: RefCell::new(None),
             closed_dispatch: RefCell::new(None),
+            store_widen_index: RefCell::new(None),
+            corridor_state: CorridorState::default(),
+            uncaught_state: UncaughtState::default(),
+            iter_value_sym: module.sym.get("value"),
+            non_heap_val_memo: RefCell::new((
+                vec![0u64; module.values.len().div_ceil(64)],
+                vec![0u64; module.values.len().div_ceil(64)],
+            )),
+            excl_summary_memo: RefCell::new(vec![0u64; module.insts.len().div_ceil(32)]),
+            func_sparse_index,
+            strong_kill_index: RefCell::new(None),
+            channel_observer_index: RefCell::new(None),
+            disable_sparse_for_test: false,
             in_path_replay: false,
         };
         // Eager gap scan (gap.rs): static edges, counter-free.
         let (mut edges, resolved, unresolved) = problem.scan_gap_edges();
+        problem.populate_arkui_view_edges(&mut edges);
         for (call, cb_funcs) in source_cb_edges {
             let entry = edges.entry(call).or_default();
             for f in cb_funcs {
@@ -637,33 +767,58 @@ impl<'m> TaintProblem<'m> {
             entry.sort();
         }
         let mut rev_gap_callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
+        let mut rev_gap_call_insts: HashMap<FuncId, Vec<InstId>> = HashMap::new();
         for (&call_iid, callees) in &edges {
             if let Some(inst) = module.inst(call_iid)
                 && let Some(caller_fid) = problem.links.func_of_block(inst.block)
             {
                 for &cb in callees {
                     rev_gap_callers.entry(cb).or_default().push(caller_fid);
+                    rev_gap_call_insts.entry(cb).or_default().push(call_iid);
                 }
             }
         }
-        let mut harness_callee_set = FuncBitSet::new(module.functions.len());
-        for &call_iid in &problem.harness.calls {
-            for &c in callgraph.callees_of_call_at(call_iid) {
-                let _ = harness_callee_set.set(c.index());
-            }
-            if let Some(cbs) = edges.get(&call_iid) {
-                for &cb in cbs {
-                    let _ = harness_callee_set.set(cb.index());
-                }
-            }
-        }
-        problem.harness.callee_set = harness_callee_set;
+        problem
+            .harness
+            .finalize_call_routing(module, &problem.links, callgraph, &edges);
+        problem.gap_call_sites = edges.keys().copied().collect();
         problem.gap_edges = edges;
         problem.rev_gap_callers = rev_gap_callers;
+        problem.rev_gap_call_insts = rev_gap_call_insts;
         problem.gap_resolved = resolved;
         problem.gap_unresolved = unresolved;
+        problem.direct_zero_sources = problem.compute_direct_zero_sources();
+        problem.specialize_thin_arkui_storage_wrappers();
+        {
+            let mut nh_memo = problem.non_heap_val_memo.borrow_mut();
+            nh_memo.0.fill(0);
+            nh_memo.1.fill(0);
+            let mut excl_memo = problem.excl_summary_memo.borrow_mut();
+            excl_memo.fill(0);
+            for &cs in &problem.arkui.specialized_thin_storage_calls {
+                let idx = cs.index();
+                if let Some(w) = excl_memo.get_mut(idx >> 5) {
+                    let shift = (idx & 31) * 2;
+                    *w = (*w & !(3u64 << shift)) | (2u64 << shift);
+                }
+            }
+        }
+        problem.active_funcs = problem.compute_active_funcs();
         problem.zero_needed = problem.compute_zero_needed();
+        problem.sink_call_sites = problem.build_sink_call_sites();
+        problem.init_uncaught_state();
+        problem.init_corridor_and_root_seeds();
         problem
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disable_sparse_for_test(&mut self, disable: bool) {
+        self.disable_sparse_for_test = disable;
+    }
+
+    #[inline]
+    pub(crate) fn is_sink_call_site(&self, call: InstId) -> bool {
+        self.sink_call_sites.get(call.index())
     }
 
     /// Release heavy points-to tables, liveness arrays, and cone caches prior to
@@ -675,8 +830,16 @@ impl<'m> TaintProblem<'m> {
     ) {
         let mut reached = FuncBitSet::new(self.module.functions.len());
         let mut reached_list = Vec::new();
-        for &(_, target_node, _) in result.raw_path_edges() {
+        for &(target_node, _) in result.reached_node_facts() {
             if let Some(inst) = self.module.inst(target_node)
+                && let Some(fid) = self.links.func_of_block(inst.block)
+                && reached.set(fid.index())
+            {
+                reached_list.push(fid);
+            }
+        }
+        for &(_, origin) in result.global_origins() {
+            if let Some(inst) = self.module.inst(origin.publisher)
                 && let Some(fid) = self.links.func_of_block(inst.block)
                 && reached.set(fid.index())
             {
@@ -699,18 +862,22 @@ impl<'m> TaintProblem<'m> {
                     match &inst.op {
                         Op::Call { .. } => {
                             if !self.site_class.borrow().contains_key(&iid) {
-                                let (cls, _) = self.compute_class(iid, true);
+                                let cls = self
+                                    .peek_site_class
+                                    .borrow()
+                                    .get(&iid)
+                                    .cloned()
+                                    .unwrap_or_else(|| self.compute_class(iid, true).0);
                                 self.site_class.borrow_mut().insert(iid, cls);
                             }
                         }
+                        Op::LoadPropDyn { key, .. }
+                        | Op::StorePropDyn { key, .. }
+                        | Op::StoreOwnPropDyn { key, .. } => {
+                            let _ = self.classify_dyn_prop_key_precise(*key);
+                        }
                         Op::Throw { value } if result.has_non_zero_fact_at(iid, &zero) => {
-                            let mut union_sites = {
-                                let oracle = self.oracle.borrow();
-                                let mut s = oracle.known_sites_at(*value, iid);
-                                s.union_with(&oracle.may_sites_at(*value, iid));
-                                s.union_with(&oracle.site_info_at(*value, iid).sites);
-                                s
-                            };
+                            let mut union_sites = self.oracle.borrow().known_sites_at(*value, iid);
                             if let Some(fs) = self.fresh_result_site(*value) {
                                 union_sites.insert(fs);
                             }
@@ -718,6 +885,22 @@ impl<'m> TaintProblem<'m> {
                         }
                         _ => {}
                     }
+                }
+            }
+        }
+        for (iid, val) in self.arkui.replay_operand_pairs() {
+            if let Some(inst) = self.module.inst(iid)
+                && self
+                    .links
+                    .func_of_block(inst.block)
+                    .is_some_and(|f| reached.get(f.index()))
+            {
+                let mut union_sites = self.oracle.borrow().known_sites_at(val, iid);
+                if let Some(fs) = self.fresh_result_site(val) {
+                    union_sites.insert(fs);
+                }
+                if !union_sites.is_empty() {
+                    self.throw_replay_sites.insert((iid, val), union_sites);
                 }
             }
         }
@@ -731,11 +914,16 @@ impl<'m> TaintProblem<'m> {
         self.singletons = None;
         self.prop_stores = ClassPropStores::default();
         self.global_stores = HashMap::new();
-        self.static_lex_env = StaticLexEnvTable::empty();
+        self.static_lex_env = StaticLexEnvIndex::empty();
         self.private_fields = PrivateFieldIndex::empty();
-        self.variadic_ops = HashMap::new();
+        self.arkui.shrink_for_path_replay();
+        self.coroutine_idx = CoroutineIndex::default();
+        self.variadic_ops = DetHashMap::default();
+        self.func_has_super_forward_args = FuncBitSet::default();
         self.liveness.clear();
         *self.value_keep_flag.borrow_mut() = Vec::new();
+        *self.non_heap_val_memo.borrow_mut() = (Vec::new(), Vec::new());
+        *self.excl_summary_memo.borrow_mut() = Vec::new();
         *self.func_alias_loads.borrow_mut() = Vec::new();
         *self.value_alias_loads.borrow_mut() = HashMap::new();
         *self.module_slot_users.borrow_mut() = None;
@@ -744,58 +932,187 @@ impl<'m> TaintProblem<'m> {
         *self.global_readers.borrow_mut() = HashMap::new();
         *self.heap_site_index.borrow_mut() = None;
         *self.heap_site_cone.borrow_mut() = HashMap::new();
+        *self.sink_or_sum_site_cone.borrow_mut() = HashMap::new();
         *self.outside_site_cone.borrow_mut() = HashMap::new();
+        *self.lex_env_reader_index.borrow_mut() = None;
+        *self.lex_descendants_memo.borrow_mut() = HashMap::new();
+        *self.owner_local_env_scope_memo.borrow_mut() = HashMap::new();
+        *self.outside_env_slot_cone.borrow_mut() = HashMap::new();
         *self.harness_heap_escape.borrow_mut() = None;
         *self.lex_var_readers.borrow_mut() = None;
-        *self.env_class_cone.borrow_mut() = HashMap::new();
         *self.prop_touch_index.borrow_mut() = None;
         *self.prop_touch_cone.borrow_mut() = HashMap::new();
+        *self.prop_read_cone.borrow_mut() = HashMap::new();
         *self.prop_unknown_cone.borrow_mut() = HashMap::new();
         *self.prop_write_cone.borrow_mut() = HashMap::new();
         *self.this_ret_or_esc.borrow_mut() = None;
+        *self.to_json_hazard.borrow_mut() = None;
         *self.caller_ancestors.borrow_mut() = HashMap::new();
-        *self.caller_obs_memo.borrow_mut() = HashMap::new();
-        *self.site_local_escape_memo.borrow_mut() = HashMap::new();
+        *self.caller_obs_memo.borrow_mut() = DetHashMap::default();
+        *self.state_leave_owner_memo.borrow_mut() = DetHashMap::default();
+        *self.site_local_escape_memo.borrow_mut() = Vec::new();
+        *self.site_exit_harness_memo.borrow_mut() = Vec::new();
         *self.site_upward_escape_memo.borrow_mut() = HashMap::new();
         *self.param_owner.borrow_mut() = None;
-        *self.closed_param_memo.borrow_mut() = HashMap::new();
+        *self.closed_param_memo.borrow_mut() = DetHashMap::default();
+        *self.channel_write_sites_memo.borrow_mut() = DetHashMap::default();
+        *self.dyn_key_writes.borrow_mut() = None;
         *self.closed_dispatch.borrow_mut() = None;
+        *self.store_widen_index.borrow_mut() = None;
+        self.corridor_state.clear_for_replay();
+        self.uncaught_state.clear_for_replay();
+        self.sink_call_sites = FuncBitSet::default();
+        *self.func_sparse_index.borrow_mut() = Vec::new();
+        *self.strong_kill_index.borrow_mut() = None;
+        *self.channel_observer_index.borrow_mut() = None;
+        self.protected_blocks = FuncBitSet::default();
+        self.catch_all_blocks = FuncBitSet::default();
+        self.harness.clear_for_replay();
         self.in_path_replay = true;
+        *self.peek_site_class.borrow_mut() = DetHashMap::default();
         *self.proto_memo.borrow_mut() = HashMap::new();
-        *self.fresh_memo.borrow_mut() = HashMap::new();
+        *self.fresh_memo.borrow_mut() = DetHashMap::default();
         *self.counted.borrow_mut() = HashSet::new();
         *self.applied.borrow_mut() = Vec::new();
         *self.applied_seen.borrow_mut() = HashSet::new();
         self.rev_gap_callers = HashMap::new();
+        self.direct_zero_sources = FuncBitSet::default();
+        self.active_funcs = FuncBitSet::default();
         self.zero_needed = FuncBitSet::default();
+        *self.pending_user_call_insts.borrow_mut() = DetHashSet::default();
     }
 
-    /// Compute the packed backward caller cone (`callgraph ∪ gap_edges`) of
-    /// functions capable of generating `0 -> d` taint facts.
-    fn compute_zero_needed(&self) -> FuncBitSet {
+    /// Compute the sound `FuncBitSet` of functions reachable in `IfdsSolver` from
+    /// `initial_seeds` (`direct_zero_sources ∪ param_seeds ∪ harness.fid`), walking
+    /// backward callers first (when `follow_returns_past_seeds || seed_all_functions`)
+    /// and then forward callees across `callgraph ∪ gap_edges ∪ source_cb_edges` (`#98`).
+    fn compute_active_funcs(&self) -> FuncBitSet {
         let n_funcs = self.module.functions.len();
-        if !self.config.seed_all_functions {
+        if self.direct_zero_sources.is_empty() && self.param_seeds.is_empty() {
             return FuncBitSet::new_all_set(n_funcs);
         }
-        let mut zero_needed = FuncBitSet::new(n_funcs);
-        let mut queue: VecDeque<FuncId> = VecDeque::new();
-        let mark = |fid: FuncId, zn: &mut FuncBitSet, q: &mut VecDeque<FuncId>| {
+        let mut active = FuncBitSet::new(n_funcs);
+        if self.config.seed_all_functions {
+            active.or_with(&self.direct_zero_sources);
+        }
+        for &(fid, _) in &self.param_seeds {
             if let Some(f) = self.module.func(fid)
                 && !f.blocks.is_empty()
-                && zn.set(fid.index())
+            {
+                let _ = active.set(fid.index());
+            }
+        }
+        if active.is_empty() {
+            return FuncBitSet::new_all_set(n_funcs);
+        }
+        if let Some(hfid) = self.harness.fid
+            && let Some(hf) = self.module.func(hfid)
+            && !hf.blocks.is_empty()
+        {
+            let _ = active.set(hfid.index());
+        }
+
+        if self.config.follow_returns_past_seeds || self.config.seed_all_functions {
+            let mut back_q: VecDeque<FuncId> = VecDeque::new();
+            for fi in 0..n_funcs {
+                if active.get(fi) {
+                    back_q.push_back(FuncId::new(fi as u32));
+                }
+            }
+            let mark_back = |fid: FuncId, act: &mut FuncBitSet, q: &mut VecDeque<FuncId>| {
+                if let Some(f) = self.module.func(fid)
+                    && !f.blocks.is_empty()
+                    && act.set(fid.index())
+                {
+                    q.push_back(fid);
+                }
+            };
+            while let Some(curr) = back_q.pop_front() {
+                for &call_iid in self.callgraph.callers_of(curr) {
+                    if let Some(inst) = self.module.inst(call_iid)
+                        && let Some(cf) = self.links.func_of_block(inst.block)
+                    {
+                        mark_back(cf, &mut active, &mut back_q);
+                    }
+                }
+                if let Some(gap_callers) = self.rev_gap_callers.get(&curr) {
+                    for &cf in gap_callers {
+                        mark_back(cf, &mut active, &mut back_q);
+                    }
+                }
+            }
+        }
+
+        let mut fwd_q: VecDeque<FuncId> = VecDeque::new();
+        for fi in 0..n_funcs {
+            if active.get(fi) {
+                fwd_q.push_back(FuncId::new(fi as u32));
+            }
+        }
+        let mark_fwd = |fid: FuncId, act: &mut FuncBitSet, q: &mut VecDeque<FuncId>| {
+            if fid.index() < n_funcs
+                && self.module.func(fid).is_some_and(|f| !f.blocks.is_empty())
+                && act.set(fid.index())
             {
                 q.push_back(fid);
             }
         };
-
-        for &(fid, _) in &self.param_seeds {
-            mark(fid, &mut zero_needed, &mut queue);
+        while let Some(u) = fwd_q.pop_front() {
+            let Some(fd) = self.module.func(u) else {
+                continue;
+            };
+            for &b in &fd.blocks {
+                let Some(bb) = self.module.block(b) else {
+                    continue;
+                };
+                for &iid in &bb.insts {
+                    if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                        continue;
+                    }
+                    for &v in self.callgraph.callees_of_call_at(iid) {
+                        mark_fwd(v, &mut active, &mut fwd_q);
+                    }
+                    if let Some(g_cals) = self.gap_edges.get(&iid) {
+                        for &v in g_cals {
+                            mark_fwd(v, &mut active, &mut fwd_q);
+                        }
+                    }
+                    if let Some(s_cals) = self.source_cb_edges.get(&iid) {
+                        for &v in s_cals {
+                            mark_fwd(v, &mut active, &mut fwd_q);
+                        }
+                    }
+                }
+            }
         }
+        active
+    }
+
+    /// Compute the packed set of non-empty functions that directly contain an
+    /// intraprocedural or call-site `0 -> d` (`d != Zero`) source trigger (`#99`).
+    fn compute_direct_zero_sources(&self) -> FuncBitSet {
+        let n_funcs = self.module.functions.len();
+        let mut direct = FuncBitSet::new(n_funcs);
+        let mut mark_func = |fid: FuncId| {
+            if let Some(f) = self.module.func(fid)
+                && !f.blocks.is_empty()
+            {
+                let _ = direct.set(fid.index());
+            }
+        };
+
         for &call_iid in &self.call_return_sources {
             if let Some(inst) = self.module.inst(call_iid)
                 && let Some(fid) = self.links.func_of_block(inst.block)
             {
-                mark(fid, &mut zero_needed, &mut queue);
+                mark_func(fid);
+            }
+        }
+        for &call_iid in self.source_cb_edges.keys() {
+            if let Some(inst) = self.module.inst(call_iid)
+                && let Some(fid) = self.links.func_of_block(inst.block)
+            {
+                mark_func(fid);
             }
         }
         if !self.global_sources.is_empty()
@@ -803,7 +1120,7 @@ impl<'m> TaintProblem<'m> {
             || !self.namespace_import_sources.is_empty()
         {
             for (fi, f) in self.module.functions.iter().enumerate() {
-                if f.blocks.is_empty() || zero_needed.get(fi) {
+                if f.blocks.is_empty() || direct.get(fi) {
                     continue;
                 }
                 let fid = FuncId::new(fi as u32);
@@ -852,13 +1169,50 @@ impl<'m> TaintProblem<'m> {
                             _ => false,
                         };
                         if matched {
-                            mark(fid, &mut zero_needed, &mut queue);
+                            let _ = direct.set(fid.index());
                             break 'blocks;
                         }
                     }
                 }
             }
         }
+
+        direct
+    }
+
+    /// Compute the packed backward caller cone (`callgraph ∪ gap_edges`) of
+    /// functions capable of generating `0 -> d` taint facts.
+    fn compute_zero_needed(&self) -> FuncBitSet {
+        let n_funcs = self.module.functions.len();
+        if !self.config.seed_all_functions {
+            return FuncBitSet::new_all_set(n_funcs);
+        }
+        let mut zero_needed = self.direct_zero_sources.clone();
+        for &(fid, _) in &self.param_seeds {
+            if let Some(f) = self.module.func(fid)
+                && !f.blocks.is_empty()
+            {
+                let _ = zero_needed.set(fid.index());
+            }
+        }
+        if self.config.follow_returns_past_seeds {
+            return zero_needed;
+        }
+
+        let mut queue: VecDeque<FuncId> = VecDeque::new();
+        for fi in 0..n_funcs {
+            if zero_needed.get(fi) {
+                queue.push_back(FuncId::new(fi as u32));
+            }
+        }
+        let mark = |fid: FuncId, zn: &mut FuncBitSet, q: &mut VecDeque<FuncId>| {
+            if let Some(f) = self.module.func(fid)
+                && !f.blocks.is_empty()
+                && zn.set(fid.index())
+            {
+                q.push_back(fid);
+            }
+        };
 
         while let Some(curr) = queue.pop_front() {
             for &call_iid in self.callgraph.callers_of(curr) {

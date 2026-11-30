@@ -23,7 +23,7 @@
 //!    `None`, leaving existing single-module call-graph and taint runs
 //!    untouched.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use abcd_ir::ValueDef;
 use abcd_ir::consts::Const;
@@ -237,7 +237,29 @@ impl EntryPlan {
         let mut teardown_calls: Vec<(FuncId, ValueId, Vec<ValueId>)> = Vec::new();
 
         for comp in &self.components {
-            let inst_obj = emit_inst_val(m, b_entry, Op::AllocObject { shape: empty_shape });
+            let inst_obj = if is_invocable_internal(m, comp.ctor) {
+                let ctor_args = match comp.kind {
+                    OhosComponentKind::ArkUiView => {
+                        let empty_params_obj =
+                            emit_inst_val(m, b_entry, Op::AllocObject { shape: empty_shape });
+                        vec![undef_val, empty_params_obj]
+                    }
+                    OhosComponentKind::Ability | OhosComponentKind::ExtensionAbility => Vec::new(),
+                };
+                let callee = const_method_ref_val(m, comp.ctor);
+                emit_inst_val(
+                    m,
+                    b_entry,
+                    Op::Call {
+                        callee,
+                        this: None,
+                        args: ctor_args,
+                        kind: CallKind::New,
+                    },
+                )
+            } else {
+                emit_inst_val(m, b_entry, Op::AllocObject { shape: empty_shape })
+            };
 
             if matches!(
                 comp.kind,
@@ -263,9 +285,6 @@ impl EntryPlan {
                     },
                 );
             }
-
-            // Constructor invocation on `inst_obj`.
-            invoke_method(m, b_entry, comp.ctor, inst_obj, &[]);
 
             match comp.kind {
                 OhosComponentKind::Ability => {
@@ -419,12 +438,16 @@ impl EntryPlan {
                 emit_inst_void(m, b_call, Op::Branch { dest: b_loop_head });
                 link_normal_edge(m, b_call, b_loop_head);
             } else {
-                let mut choice_blocks = Vec::with_capacity(steady_calls.len());
+                let b_tree_root = alloc_harness_block(m, harness_fid);
                 let mut call_blocks = Vec::with_capacity(steady_calls.len());
-                for _ in 0..steady_calls.len() {
-                    choice_blocks.push(alloc_harness_block(m, harness_fid));
-                    call_blocks.push(alloc_harness_block(m, harness_fid));
+                for (mfid, recv, args) in &steady_calls {
+                    let b_call = alloc_harness_block(m, harness_fid);
+                    invoke_method(m, b_call, *mfid, *recv, args);
+                    emit_inst_void(m, b_call, Op::Branch { dest: b_loop_head });
+                    link_normal_edge(m, b_call, b_loop_head);
+                    call_blocks.push(b_call);
                 }
+
                 let cond = emit_inst_val(
                     m,
                     b_loop_head,
@@ -438,21 +461,31 @@ impl EntryPlan {
                     b_loop_head,
                     Op::CondBranch {
                         cond,
-                        true_dest: choice_blocks[0],
+                        true_dest: b_tree_root,
                         false_dest: b_teardown,
                     },
                 );
-                link_normal_edge(m, b_loop_head, choice_blocks[0]);
+                link_normal_edge(m, b_loop_head, b_tree_root);
                 link_normal_edge(m, b_loop_head, b_teardown);
 
-                for (idx, (mfid, recv, args)) in steady_calls.iter().enumerate() {
-                    let b_choice = choice_blocks[idx];
-                    let b_call = call_blocks[idx];
-                    let b_next = choice_blocks.get(idx + 1).copied().unwrap_or(b_loop_head);
+                let mut tree_q: VecDeque<(BlockId, usize, usize)> = VecDeque::new();
+                tree_q.push_back((b_tree_root, 0, steady_calls.len()));
+                while let Some((b_node, lo, hi)) = tree_q.pop_front() {
+                    let mid = lo + (hi - lo) / 2;
+                    let left_dest = if mid - lo == 1 {
+                        call_blocks[lo]
+                    } else {
+                        alloc_harness_block(m, harness_fid)
+                    };
+                    let right_dest = if hi - mid == 1 {
+                        call_blocks[mid]
+                    } else {
+                        alloc_harness_block(m, harness_fid)
+                    };
 
                     let c_val = emit_inst_val(
                         m,
-                        b_choice,
+                        b_node,
                         Op::TryGetGlobal {
                             name: cond_sym,
                             default: Some(undef_val),
@@ -460,19 +493,22 @@ impl EntryPlan {
                     );
                     emit_inst_void(
                         m,
-                        b_choice,
+                        b_node,
                         Op::CondBranch {
                             cond: c_val,
-                            true_dest: b_call,
-                            false_dest: b_next,
+                            true_dest: left_dest,
+                            false_dest: right_dest,
                         },
                     );
-                    link_normal_edge(m, b_choice, b_call);
-                    link_normal_edge(m, b_choice, b_next);
+                    link_normal_edge(m, b_node, left_dest);
+                    link_normal_edge(m, b_node, right_dest);
 
-                    invoke_method(m, b_call, *mfid, *recv, args);
-                    emit_inst_void(m, b_call, Op::Branch { dest: b_next });
-                    link_normal_edge(m, b_call, b_next);
+                    if mid - lo >= 2 {
+                        tree_q.push_back((left_dest, lo, mid));
+                    }
+                    if hi - mid >= 2 {
+                        tree_q.push_back((right_dest, mid, hi));
+                    }
                 }
             }
 
@@ -1028,7 +1064,7 @@ fn classify_heritage(
 
 fn classify_base_class_name(name: &str) -> Option<OhosComponentKind> {
     let leaf = name.rsplit('.').next().unwrap_or(name);
-    if matches!(leaf, "ViewPU" | "View" | "BaseCustomDialog") {
+    if matches!(leaf, "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog") {
         return Some(OhosComponentKind::ArkUiView);
     }
     if matches!(leaf, "UIAbility" | "Ability" | "AbilityStage") {

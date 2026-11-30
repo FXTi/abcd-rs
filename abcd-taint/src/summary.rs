@@ -618,9 +618,16 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
                 .flow(Param(0), Return)
                 .exclusive(),
         ),
-        // JSON.stringify: value taint → the JSON string.
+        // JSON.stringify: value taint → the JSON string (both global & @ohos.util.json).
         (
             "JSON.stringify",
+            None,
+            Summary::new("canonical; value taint → JSON string")
+                .flow(Param(0), Return)
+                .exclusive(),
+        ),
+        (
+            "@ohos.util.json.stringify",
             None,
             Summary::new("canonical; value taint → JSON string")
                 .flow(Param(0), Return)
@@ -672,6 +679,12 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             Some(1),
             Summary::new("canonical; prototype taint → new object").flow(Param(0), Return),
         ),
+        // Object.hasOwn: pure own-property verdict; fresh boolean.
+        (
+            "Object.hasOwn",
+            Some(2),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
         // Array.isArray: pure test; fresh boolean.
         (
             "Array.isArray",
@@ -683,6 +696,14 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             "Array.from",
             None,
             Summary::new("canonical; iterable taint → new array")
+                .flow(Param(0), Return)
+                .exclusive(),
+        ),
+        // Boolean coercion: operand taint → boolean (`Boolean(x)` never escapes `x`).
+        (
+            "Boolean",
+            None,
+            Summary::new("canonical; coercion; operand taint → boolean")
                 .flow(Param(0), Return)
                 .exclusive(),
         ),
@@ -701,6 +722,45 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             Summary::new("canonical; coercion; operand taint → string")
                 .flow(Param(0), Return)
                 .exclusive(),
+        ),
+        // BigInt coercion: operand taint → bigint.
+        (
+            "BigInt",
+            None,
+            Summary::new("canonical; coercion; operand taint → bigint")
+                .flow(Param(0), Return)
+                .exclusive(),
+        ),
+        // Pure numeric predicates (`isNaN`, `isFinite`, `Number.is*`): fresh boolean.
+        (
+            "isNaN",
+            Some(1),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
+        (
+            "isFinite",
+            Some(1),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
+        (
+            "Number.isFinite",
+            Some(1),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
+        (
+            "Number.isInteger",
+            Some(1),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
+        (
+            "Number.isSafeInteger",
+            Some(1),
+            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+        ),
+        (
+            "Date.now",
+            Some(0),
+            Summary::new("epoch timestamp -> fresh number"),
         ),
         // ── Prototype-family builtins (matched through the ───────────
         // receiver-type path, prototype.rs — NEVER through direct name
@@ -969,6 +1029,16 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             Summary::new("canonical; content-derived digit parse → number; radix is control")
                 .flow(Param(0), Return),
         ),
+        (
+            "parseFloat",
+            None,
+            Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
+        ),
+        (
+            "Number.parseFloat",
+            None,
+            Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
+        ),
         // ── Promise async propagation ────────────────────────────────
         (
             "Promise.resolve",
@@ -997,6 +1067,42 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             Summary::new("fulfilled Promise taint passes through finally")
                 .flow(Base, Return)
                 .callback(0),
+        ),
+        // ── ArkUI declarative component & animation primitives ───────
+        (
+            "ViewPU.create",
+            Some(1),
+            Summary::new("ArkUI ViewPU component creation; void"),
+        ),
+        (
+            "ViewV2.create",
+            Some(1),
+            Summary::new("ArkUI ViewV2 component creation; void"),
+        ),
+        (
+            "View.create",
+            Some(1),
+            Summary::new("ArkUI View component creation; void"),
+        ),
+        (
+            "BaseCustomDialog.create",
+            Some(1),
+            Summary::new("ArkUI BaseCustomDialog creation; void"),
+        ),
+        (
+            "SubscriberManager.Get",
+            Some(0),
+            Summary::new("ArkUI SubscriberManager singleton; pure bookkeeping"),
+        ),
+        (
+            "Context.animateTo",
+            None,
+            Summary::new("ArkUI Context.animateTo closure").spawn_callback(1),
+        ),
+        (
+            "Context.animateToImmediately",
+            None,
+            Summary::new("ArkUI Context.animateToImmediately closure").spawn_callback(1),
         ),
     ]
 }

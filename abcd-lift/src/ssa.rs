@@ -18,7 +18,8 @@
 use std::collections::{HashMap, HashSet};
 
 use abcd_ir::{
-    BlockId, ConstId, Edge, FunctionData, InstId, LocalScope, Op, Ty, Value, ValueDef, ValueId,
+    BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, LocalScope, Op, Ty, Value, ValueDef,
+    ValueId,
 };
 
 use crate::{IrArenas, emit_inst};
@@ -48,6 +49,7 @@ enum SsaFrame {
     /// Iteratively populate `Op::Phi` operands across `preds` for `phi_val`.
     FillPhi {
         loc: RegOrAcc,
+        block: BlockId,
         phi_val: ValueId,
         preds: Vec<Edge>,
         next_idx: usize,
@@ -89,6 +91,10 @@ pub struct SsaBuilder {
     phi_users: HashMap<ValueId, Vec<ValueId>>,
     /// Set of `InstId`s belonging to collapsed trivial `Op::Phi` instructions.
     removed_phis: HashSet<InstId>,
+    /// Catch handlers that have BOTH `EdgeKind::Normal` and `EdgeKind::Exceptional`
+    /// incoming predecessors: `Exceptional` edges deliver `ExceptionParam(handler)`
+    /// in `Acc`, while `Normal` edges read `Acc` from their predecessor block.
+    mixed_handler_exc_acc: HashMap<BlockId, ValueId>,
 }
 
 impl SsaBuilder {
@@ -113,6 +119,7 @@ impl SsaBuilder {
             phi_insts: HashMap::new(),
             phi_users: HashMap::new(),
             removed_phis: HashSet::new(),
+            mixed_handler_exc_acc: HashMap::new(),
         }
     }
 
@@ -152,6 +159,16 @@ impl SsaBuilder {
     pub fn write_variable(&mut self, loc: RegOrAcc, block: BlockId, val: ValueId) {
         let canonical = self.resolve_alias(val);
         self.defs.entry(block).or_default().insert(loc, canonical);
+    }
+
+    /// Register `exc_val` (`ValueDef::ExceptionParam(handler)`) for a catch
+    /// handler that has BOTH `EdgeKind::Normal` and `EdgeKind::Exceptional`
+    /// predecessors so `Op::Phi` construction on `RegOrAcc::Acc` at `handler`
+    /// supplies `exc_val` on `Exceptional` edges and predecessor `Acc` on
+    /// `Normal` edges.
+    pub(crate) fn set_mixed_handler_exc_acc(&mut self, handler: BlockId, exc_val: ValueId) {
+        let canonical = self.resolve_alias(exc_val);
+        self.mixed_handler_exc_acc.insert(handler, canonical);
     }
 
     /// Read a variable in `block`. If not locally defined, iteratively
@@ -260,6 +277,7 @@ impl SsaBuilder {
                             });
                             stack.push(SsaFrame::FillPhi {
                                 loc,
+                                block: cur,
                                 phi_val,
                                 preds,
                                 next_idx: 0,
@@ -286,6 +304,7 @@ impl SsaBuilder {
                 }
                 SsaFrame::FillPhi {
                     loc,
+                    block,
                     phi_val,
                     preds,
                     mut next_idx,
@@ -298,6 +317,14 @@ impl SsaBuilder {
                     while next_idx < preds.len() {
                         let edge = preds[next_idx];
                         next_idx += 1;
+                        if loc == RegOrAcc::Acc
+                            && edge.kind == EdgeKind::Exceptional
+                            && let Some(&exc_val) = self.mixed_handler_exc_acc.get(&block)
+                        {
+                            let canonical = self.resolve_alias(exc_val);
+                            entries.push((edge, canonical));
+                            continue;
+                        }
                         if let Some(val) =
                             self.defs.get(&edge.from).and_then(|m| m.get(&loc)).copied()
                         {
@@ -307,6 +334,7 @@ impl SsaBuilder {
                             let child_block = edge.from;
                             stack.push(SsaFrame::FillPhi {
                                 loc,
+                                block,
                                 phi_val,
                                 preds,
                                 next_idx,
@@ -438,6 +466,7 @@ impl SsaBuilder {
         self.run_ssa_stack(
             vec![SsaFrame::FillPhi {
                 loc,
+                block,
                 phi_val,
                 preds,
                 next_idx: 0,

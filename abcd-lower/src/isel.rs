@@ -462,30 +462,6 @@ pub fn select_with_options(
     };
     let entry_block = func.entry().ok_or(LowerError::EmptyFunction(func_id))?;
 
-    // Values with at least one use: an acc-writing instruction's result is
-    // homed (`Sta`) only when it has a use — a dead result never leaves the
-    // accumulator, so its acc content is `Unknown` to the tracker.
-    // Suppressed values are never home-read (fusion).
-    let mut used: HashSet<ValueId> = HashSet::new();
-    for &bb in rpo {
-        let Some(block) = module.block(bb) else {
-            continue;
-        };
-        for &inst_id in &block.insts {
-            if let Some(inst) = module.inst(inst_id) {
-                inst.op.for_each_operand(|v| {
-                    if !suppression.values.contains(&v) {
-                        used.insert(v);
-                    }
-                });
-            }
-        }
-    }
-
-    // Per-block EXIT acc content, filled as blocks are emitted (RPO: every
-    // non-back-edge predecessor is emitted before its successors).
-    let mut exit_states: HashMap<BlockId, AccContent> = HashMap::new();
-
     // R3-X4: handler block → all of its distinct `ExceptionParam` values across
     // `TryRegion`s targeting the handler. Each used value receives `acc` at entry.
     let mut handler_exc: HashMap<BlockId, Vec<ValueId>> = HashMap::new();
@@ -502,6 +478,55 @@ pub fn select_with_options(
         .iter()
         .flat_map(|region| region.catches.iter().map(|c| c.handler))
         .collect();
+
+    let is_own_exc_on_exc_edge = |bb: BlockId, edge: abcd_ir::Edge, v: ValueId| -> bool {
+        let is_own_exc = handler_exc.get(&bb).is_some_and(|excs| excs.contains(&v))
+            || module
+                .value(v)
+                .is_some_and(|val| val.def == ValueDef::ExceptionParam(bb));
+        if !is_own_exc {
+            return false;
+        }
+        edge.kind == abcd_ir::EdgeKind::Exceptional
+            || (handler_blocks.contains(&bb)
+                && !abcd_ir::cfg::block_succs(module, edge.from).contains(&bb))
+    };
+
+    // Values with at least one use: an acc-writing instruction's result is
+    // homed (`Sta`) only when it has a use — a dead result never leaves the
+    // accumulator, so its acc content is `Unknown` to the tracker.
+    // Suppressed values are never home-read (fusion), and an `ExceptionParam(bb)`
+    // appearing solely on an `Exceptional` arm of `bb`'s own `Op::Phi` is homed
+    // directly from `acc` into `phi_home` in `bb`'s prologue (`#100`).
+    let mut used: HashSet<ValueId> = HashSet::new();
+    for &bb in rpo {
+        let Some(block) = module.block(bb) else {
+            continue;
+        };
+        for &inst_id in &block.insts {
+            let Some(inst) = module.inst(inst_id) else {
+                continue;
+            };
+            if let Op::Phi { entries } = &inst.op {
+                for &(edge, v) in entries {
+                    if suppression.values.contains(&v) || is_own_exc_on_exc_edge(bb, edge, v) {
+                        continue;
+                    }
+                    used.insert(v);
+                }
+                continue;
+            }
+            inst.op.for_each_operand(|v| {
+                if !suppression.values.contains(&v) {
+                    used.insert(v);
+                }
+            });
+        }
+    }
+
+    // Per-block EXIT acc content, filled as blocks are emitted (RPO: every
+    // non-back-edge predecessor is emitted before its successors).
+    let mut exit_states: HashMap<BlockId, AccContent> = HashMap::new();
 
     let mut entry_consts = regalloc::frame_init_consts(module, func_id);
     entry_consts.sort_unstable_by(|a, b| b.cmp(a));
@@ -551,9 +576,14 @@ pub fn select_with_options(
             continue;
         };
 
+        let has_exc_pred = block
+            .preds
+            .iter()
+            .any(|e| e.kind == abcd_ir::EdgeKind::Exceptional);
+
         let mut tracker = if bb == entry_block {
             AccContent::Hole
-        } else if handler_blocks.contains(&bb) {
+        } else if handler_blocks.contains(&bb) || has_exc_pred {
             AccContent::Unknown
         } else {
             meet_acc_content(&block.preds, &exit_states)
@@ -563,32 +593,69 @@ pub fn select_with_options(
             emit_param_copy_in(func_id, module, alloc, &mut codes)?;
         }
 
-        // N13 + R3-X4 + R3-M2: Home `acc` into every used `ExceptionParam` of `bb`
-        // and record the prologue length so normal CFG jumps skip over it.
-        // When `bb` also has any normal incoming edge, jumps/fallthroughs enter at
+        // N13 + R3-X4 + R3-M2 + #100: Home `acc` into every used `ExceptionParam`
+        // of `bb` AND into every used `Op::Phi` in `bb` that carries `bb`'s own
+        // `ExceptionParam(bb)` on an `Exceptional` edge, recording `prol_len` so
+        // normal CFG jumps/fallthroughs land at `start + prol_len` (skipping it).
+        // When `bb` also has any normal incoming edge, jumps enter at
         // `start + prol_len` with arbitrary `acc`, so `acc` only provably holds
-        // `exc` past the prologue when `bb` has no normal predecessors.
-        if let Some(excs) = handler_exc.get(&bb) {
+        // the homed value past the prologue when `bb` has no normal predecessors.
+        if handler_exc.contains_key(&bb) || has_exc_pred {
             let has_normal_pred = block
                 .preds
                 .iter()
                 .any(|e| e.kind == abcd_ir::EdgeKind::Normal);
             let prol_start = codes.len();
-            for &exc in excs {
-                if let Some(&RegSlot::Reg(home)) = alloc.allocation.get(&exc) {
-                    emit_sta_home(func_id, home, alloc, &mut codes)?;
-                    if !has_normal_pred {
-                        tracker = AccContent::Holds(exc);
+            let mut homed_in_prol: Vec<u16> = Vec::new();
+            let mut last_homed_val: Option<ValueId> = None;
+
+            if let Some(excs) = handler_exc.get(&bb) {
+                for &exc in excs {
+                    if let Some(&RegSlot::Reg(home)) = alloc.allocation.get(&exc) {
+                        if !homed_in_prol.contains(&home) {
+                            homed_in_prol.push(home);
+                            emit_sta_home(func_id, home, alloc, &mut codes)?;
+                        }
+                        last_homed_val = Some(exc);
                     }
                 }
             }
+
+            for &iid in &block.insts {
+                let Some(phi_inst) = module.inst(iid) else {
+                    break;
+                };
+                let Op::Phi { entries } = &phi_inst.op else {
+                    break;
+                };
+                let Some(res) = phi_inst.result else {
+                    continue;
+                };
+                if !used.contains(&res) {
+                    continue;
+                }
+                if entries
+                    .iter()
+                    .any(|&(edge, src)| is_own_exc_on_exc_edge(bb, edge, src))
+                {
+                    let phi_home = home_of(func_id, res, alloc)?;
+                    if !homed_in_prol.contains(&phi_home) {
+                        homed_in_prol.push(phi_home);
+                        emit_sta_home(func_id, phi_home, alloc, &mut codes)?;
+                    }
+                    last_homed_val = Some(res);
+                }
+            }
+
             let prol_len = codes.len() - prol_start;
             if prol_len > 0 {
                 handler_prologue_len.insert(bb, prol_len);
             }
-            if has_normal_pred {
-                tracker = AccContent::Unknown;
-            }
+            tracker = if !has_normal_pred {
+                last_homed_val.map_or(AccContent::Unknown, AccContent::Holds)
+            } else {
+                AccContent::Unknown
+            };
         }
 
         // R3-X3: Sequentialize parallel handler-phi stores in slot space so

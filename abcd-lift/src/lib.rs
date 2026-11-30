@@ -41,11 +41,13 @@
 //!   [`ExceptionParam`](abcd_ir::ValueDef) values, and predecessor-complete
 //!   Braun SSA construction with iterative union-find + user-cascade
 //!   trivial-phi elimination.
-//! - **Try regions** — structured [`TryRegion`]s with materialized
-//!   [`EdgeKind::Exceptional`](abcd_ir::EdgeKind) edges in `Block.preds` for
-//!   every `(protected block → handler)` pair, followed by unreachable-block
-//!   pruning over [`abcd_ir::cfg::ExceptionHandlerMap`] exception-augmented
-//!   reachability.
+//! - **Try regions** — structured [`TryRegion`]s preserving full lexical
+//!   [`TryRegion::protected`] and [`Catch`] handler coverage
+//!   whenever any protected block is reachable (`ADR-24` `X5`) while
+//!   materializing [`EdgeKind::Exceptional`](abcd_ir::EdgeKind) edges in
+//!   `Block.preds` strictly for throwing `(protected block → handler)` pairs
+//!   (`#100`), followed by dead-island pruning of unreachable blocks and
+//!   completely unreachable try regions (`N18`).
 //! - **Opcode coverage** — every modern (`9.0.0.0`..`24.0.0.0`) and legacy
 //!   (`0.0.0.2`) bytecode opcode maps into the 94-op IR taxonomy (see
 //!   `translate.rs` for the full opcode mapping).
@@ -872,8 +874,9 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     // Predecessor edges (both kinds, materialized before SSA — the
     // empty-phi-free construction). Normal edges from terminator
     // successors (plus `pre_entry -> header0` when synthesized);
-    // Exceptional edges for every (protected block → handler) pair (the
-    // verifier's MissingExceptionalPred rule).
+    // Exceptional edges only for throwing `(protected block → handler)` pairs
+    // (`#100`: non-throwing protected blocks remain in `TryRegion.protected`
+    // per `X5` without polluting catch-header `Op::Phi`s).
     {
         let blocks = lf.arenas_mut().blocks_mut();
         if needs_pre_entry {
@@ -895,14 +898,21 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
                     blocks[succ_bb.index()].preds.push(edge);
                 }
             }
-            for &catch_bi in &raw_block.catch_succs {
-                let catch_bb = block_map[catch_bi];
-                let edge = Edge {
-                    from: ir_block,
-                    kind: EdgeKind::Exceptional,
-                };
-                if !blocks[catch_bb.index()].preds.contains(&edge) {
-                    blocks[catch_bb.index()].preds.push(edge);
+            if !raw_block.catch_succs.is_empty() {
+                let raw_may_throw = bytecodes[raw_block.start..raw_block.end]
+                    .iter()
+                    .any(|bc| !cfg::cannot_throw_ir(bc));
+                if raw_may_throw {
+                    for &catch_bi in &raw_block.catch_succs {
+                        let catch_bb = block_map[catch_bi];
+                        let edge = Edge {
+                            from: ir_block,
+                            kind: EdgeKind::Exceptional,
+                        };
+                        if !blocks[catch_bb.index()].preds.contains(&edge) {
+                            blocks[catch_bb.index()].preds.push(edge);
+                        }
+                    }
                 }
             }
         }
@@ -928,11 +938,14 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
 
     // N13 handler seeding: exception dispatch physically delivers the
     // thrown object in the ACCUMULATOR at handler entry (vendor
-    // `SET_ACC(exception)`, interpreter_assembly.cpp:7860-7863). Seed
-    // every catch handler's acc location with a fresh ExceptionParam
-    // value BEFORE any block is translated; the value is recorded on
-    // the region's Catch (v0.2's first-class form of v0.1's
-    // exception_values).
+    // `SET_ACC(exception)`, interpreter_assembly.cpp:7860-7863).
+    // - Pure catch handlers (zero `EdgeKind::Normal` predecessors) seed `Acc`
+    //   directly with `ExceptionParam(handler)` (`0` phis, fast path).
+    // - Mixed handlers (`Normal` + `Exceptional` predecessors) merge `Acc`
+    //   edge-specifically via Braun SSA (`ExceptionParam(handler)` on
+    //   `Exceptional` edges, predecessor `Acc` on `Normal` edges).
+    // - Normal-only handlers (`>= 1` `Normal` and `0` `Exceptional` preds)
+    //   read `Acc` directly from their `Normal` predecessor(s).
     {
         let mut handlers: Vec<BlockId> = fd
             .try_regions
@@ -943,13 +956,23 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         handlers.dedup();
         for handler in handlers {
             let val = fx.new_value(ValueDef::ExceptionParam(handler), Ty::Any);
-            fx.ssa.write_variable(RegOrAcc::Acc, handler, val);
             for region in &mut fd.try_regions {
                 for catch in &mut region.catches {
                     if catch.handler == handler {
                         catch.exception = val;
                     }
                 }
+            }
+            let (has_normal_pred, has_exc_pred) = {
+                let preds = &fx.lf.arenas().blocks()[handler.index()].preds;
+                let norm = preds.iter().any(|e| e.kind == EdgeKind::Normal);
+                let exc = preds.iter().any(|e| e.kind == EdgeKind::Exceptional);
+                (norm, exc)
+            };
+            if !has_normal_pred {
+                fx.ssa.write_variable(RegOrAcc::Acc, handler, val);
+            } else if has_exc_pred {
+                fx.ssa.set_mixed_handler_exc_acc(handler, val);
             }
         }
     }
@@ -1057,15 +1080,21 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         }
     }
 
+    // Post-translation IR consistency pass (`#100`): if a raw block containing
+    // `!cannot_throw_ir(bc)` (e.g. `deprecated.ldmodulevar` in local mode)
+    // emitted zero `Op::effects().may_throw` instructions, strip its outgoing
+    // `EdgeKind::Exceptional` edges and matching handler `Op::Phi` entries.
+    prune_non_throwing_exceptional_edges(&fd, fx.lf.arenas_mut(), block_base);
+
     // Record the function's frame-initial constant ValueIds (#30).
     fd.frame_init_consts = fx.ssa.frame_init_consts.clone();
 
-    // N18 dead-island sweep (exception-augmented reachability).
+    // N18 dead-island sweep over Normal successors + lexical TryRegion coverage.
     sweep_dead_blocks(&mut fd, fx.lf.arenas_mut(), block_base);
 
     // Finalize iterative trivial-phi cascade (including any phis reduced to a
-    // single live predecessor by `sweep_dead_blocks`) and rewrite all surviving
-    // instruction operands (`Op::for_each_operand_mut`) and debug references.
+    // single live predecessor by edge pruning or `sweep_dead_blocks`) and
+    // rewrite all surviving instruction operands and debug references.
     fx.ssa.finalize_function_data(fx.lf.arenas_mut(), &mut fd);
 
     // Debug data (line/column tables keyed by the lifted InstIds,
@@ -1161,9 +1190,69 @@ fn build_try_regions<'f, B: LiftBackend<'f>>(
     Ok(regions)
 }
 
-/// N18 dead-island sweep: remove blocks unreachable over the exception-augmented
-/// successor relation (`abcd_ir::normal_succs_inline` + `TryRegion` handlers)
-/// and repair preds, phi entries, and try regions of the survivors.
+/// Strip `EdgeKind::Exceptional` edges (and matching handler `Op::Phi` arms)
+/// originating from any block in `fd` whose translated IR instructions all have
+/// `Op::effects().may_throw == false` (`#100`).
+fn prune_non_throwing_exceptional_edges<A: IrArenas>(
+    fd: &FunctionData,
+    arenas: &mut A,
+    block_base: usize,
+) {
+    if fd.try_regions.is_empty() {
+        return;
+    }
+    let num_blocks = fd.blocks.len();
+    let rel_of = |bb: BlockId| -> Option<usize> {
+        bb.index()
+            .checked_sub(block_base)
+            .filter(|&rel| rel < num_blocks)
+    };
+
+    let mut may_throw = vec![false; num_blocks];
+    {
+        let blocks = arenas.blocks();
+        let insts = arenas.insts();
+        for &bb in &fd.blocks {
+            let Some(bi) = rel_of(bb) else {
+                continue;
+            };
+            may_throw[bi] = blocks[bb.index()].insts.iter().any(|&iid| {
+                insts
+                    .get(iid.index())
+                    .is_some_and(|inst| !inst.op.is_phi() && inst.op.effects().may_throw)
+            });
+        }
+    }
+
+    let keep_edge = |e: &Edge| -> bool {
+        e.kind != EdgeKind::Exceptional || rel_of(e.from).is_some_and(|pi| may_throw[pi])
+    };
+
+    let (blocks, insts) = arenas.blocks_and_insts_mut();
+    for &bb in &fd.blocks {
+        if blocks[bb.index()].preds.iter().all(&keep_edge) {
+            continue;
+        }
+        blocks[bb.index()].preds.retain(&keep_edge);
+        for &iid in &blocks[bb.index()].insts {
+            let Some(inst) = insts.get_mut(iid.index()) else {
+                continue;
+            };
+            if let abcd_ir::Op::Phi { entries } = &mut inst.op {
+                entries.retain(|(e, _)| keep_edge(e));
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// N18 dead-island sweep: remove blocks unreachable over the fixed point of
+/// `Normal` terminator edges (`abcd_ir::normal_succs_inline`) and lexical
+/// [`TryRegion`] coverage — whenever any block in `region.protected` is
+/// reachable, all `region.catches` handlers stay reachable (`ADR-24` `X5`)
+/// without adding non-throwing [`EdgeKind::Exceptional`] edges to `Block.preds`.
+/// Only `TryRegion`s whose `protected` blocks are 100% unreachable are swept.
 fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, block_base: usize) {
     use std::collections::VecDeque;
 
@@ -1177,19 +1266,15 @@ fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, block_b
             .filter(|&rel| rel < num_blocks)
     };
 
-    let mut exc_succs: Vec<Vec<BlockId>> = vec![Vec::new(); num_blocks];
-    for region in &fd.try_regions {
+    let mut prot_regions: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    for (r_idx, region) in fd.try_regions.iter().enumerate() {
         for &prot in &region.protected {
-            let Some(pi) = rel_of(prot) else {
-                continue;
-            };
-            for catch in &region.catches {
-                if rel_of(catch.handler).is_some() && !exc_succs[pi].contains(&catch.handler) {
-                    exc_succs[pi].push(catch.handler);
-                }
+            if let Some(pi) = rel_of(prot) {
+                prot_regions[pi].push(r_idx);
             }
         }
     }
+    let mut region_activated = vec![false; fd.try_regions.len()];
 
     let mut reachable = vec![false; num_blocks];
     let mut reachable_count = 0usize;
@@ -1217,13 +1302,18 @@ fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, block_b
             }
         }
         if let Some(bi) = rel_of(bb) {
-            for &handler in &exc_succs[bi] {
-                if let Some(hi) = rel_of(handler)
-                    && !reachable[hi]
-                {
-                    reachable[hi] = true;
-                    reachable_count += 1;
-                    queue.push_back(handler);
+            for &r_idx in &prot_regions[bi] {
+                if !region_activated[r_idx] {
+                    region_activated[r_idx] = true;
+                    for catch in &fd.try_regions[r_idx].catches {
+                        if let Some(hi) = rel_of(catch.handler)
+                            && !reachable[hi]
+                        {
+                            reachable[hi] = true;
+                            reachable_count += 1;
+                            queue.push_back(catch.handler);
+                        }
+                    }
                 }
             }
         }

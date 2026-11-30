@@ -1491,4 +1491,364 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     assert_eq!(links.func_of_block(b_extra), Some(f_extra));
     assert_eq!(links.inst_func(&m, ret_iid), Some(f_extra));
     assert_eq!(links.block_func_slice(), &[Some(f0), Some(f_extra)]);
+
+    // Append a new block onto EXISTING function `f0` with `StoreModuleVar` and an
+    // unresolved `@bundle:` `DynamicImport`, then call `extend_appended`.
+    let b_on_existing = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f0.index()].blocks.push(b_on_existing);
+    let c_stored = m.consts.push(Const::Int32(99));
+    let (_, v_stored) = emit_val(&mut m, b_on_existing, Op::LoadConst(c_stored));
+    emit_void(
+        &mut m,
+        b_on_existing,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_stored,
+        },
+    );
+    let s_unres_bundle = m.sym.intern("@bundle:ext_hsp/shared/LazyEntry");
+    let c_unres = m.consts.push(Const::String(s_unres_bundle));
+    let (_, v_unres) = emit_val(&mut m, b_on_existing, Op::LoadConst(c_unres));
+    let (_, _) = emit_val(
+        &mut m,
+        b_on_existing,
+        Op::DynamicImport { specifier: v_unres },
+    );
+    emit_void(&mut m, b_on_existing, Op::Return { value: None });
+
+    assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(0),
+        slot: 0,
+    }));
+    links.extend_appended(&m);
+    assert_eq!(links.func_of_block(b_on_existing), Some(f0));
+    assert_eq!(
+        links.stored_values(ModuleSlotRef {
+            class_id: ClassId::new(0),
+            slot: 0,
+        }),
+        &[(f0, v_stored)]
+    );
+    // Unbundled external `@bundle:ext_hsp/...` does NOT globally unseal internal ESM slots.
+    assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(0),
+        slot: 0,
+    }));
+
+    // Appending a constant `DynamicImport` targeting bundled `./exp` (`ClassId(0)`)
+    // marks `ClassId(0)`'s slot dynamically imported via `extend_appended`.
+    let b_dyn_int = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f_extra.index()].blocks.push(b_dyn_int);
+    let c_int_spec = m.consts.push(Const::String(s_rel));
+    let (_, v_int_spec) = emit_val(&mut m, b_dyn_int, Op::LoadConst(c_int_spec));
+    let (_, _) = emit_val(
+        &mut m,
+        b_dyn_int,
+        Op::DynamicImport {
+            specifier: v_int_spec,
+        },
+    );
+    emit_void(&mut m, b_dyn_int, Op::Return { value: None });
+    links.extend_appended(&m);
+    assert!(links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(0),
+        slot: 0,
+    }));
+}
+
+#[test]
+fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
+    let mut m = Module::new();
+    let s_grs_init = m.sym.intern("grsInit");
+    let s_grs_req = m.sym.intern("@network/grs");
+    let s_keep_sealed = m.sym.intern("keepSealed");
+    let s_barrel_local = m.sym.intern("barrelLocal");
+    let s_hilog = m.sym.intern("@ohos.hilog");
+    let add_cls = |m: &mut Module, desc: &str, name: &str, esm: EsModule| {
+        let d = m.sym.intern(desc);
+        let n = m.sym.intern(name);
+        let mut cd = ClassData::new(d, n);
+        cd.es_module = Some(esm);
+        m.classes.push(cd);
+    };
+    add_cls(
+        &mut m,
+        "Lentry/src/main/ets/pages/Index;",
+        "entry/src/main/ets/pages/Index",
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_grs_init,
+                import_name: s_grs_init,
+                module_request: s_grs_req,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: s_keep_sealed,
+                export_name: s_keep_sealed,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_grs_req,
+                lazy: false,
+            }],
+        },
+    );
+    add_cls(
+        &mut m,
+        "Lpkg_modules/.ohpm/@network+grs@1.0.2/pkg_modules/@network/grs/src/main/ets/Index;",
+        "pkg_modules/.ohpm/@network+grs@1.0.2/pkg_modules/@network/grs/src/main/ets/Index",
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_grs_init,
+                export_name: s_grs_init,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+    add_cls(
+        &mut m,
+        "Lentry/src/main/ets/Barrel;",
+        "entry/src/main/ets/Barrel",
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_barrel_local,
+                    export_name: s_barrel_local,
+                },
+                ExportDecl::Star {
+                    module_request: s_hilog,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: s_hilog,
+                lazy: false,
+            }],
+        },
+    );
+
+    let (_f_idx, b_idx, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+    );
+    let c0 = m.consts.push(Const::Int32(1));
+    let (_, v0) = emit_val(&mut m, b_idx, Op::LoadConst(c0));
+    emit_void(
+        &mut m,
+        b_idx,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v0,
+        },
+    );
+    for spec in [
+        "@ohos:web.webview",
+        "@ohos.multimedia.camera",
+        "@network/grs/index",
+        "../Barrel",
+        "unbundled-third-party-pkg/sub",
+    ] {
+        let s = m.sym.intern(spec);
+        let c = m.consts.push(Const::String(s));
+        let (_, v) = emit_val(&mut m, b_idx, Op::LoadConst(c));
+        let _ = emit_val(&mut m, b_idx, Op::DynamicImport { specifier: v });
+    }
+    emit_void(&mut m, b_idx, Op::Return { value: None });
+
+    let (f_grs, b_grs, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(1),
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+    );
+    let (_, v_grs) = emit_val(&mut m, b_grs, Op::LoadConst(c0));
+    emit_void(
+        &mut m,
+        b_grs,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_grs,
+        },
+    );
+    emit_void(&mut m, b_grs, Op::Return { value: None });
+
+    let (_f_bar, b_bar, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(2),
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+    );
+    let (_, v_bar) = emit_val(&mut m, b_bar, Op::LoadConst(c0));
+    emit_void(
+        &mut m,
+        b_bar,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_bar,
+        },
+    );
+    emit_void(&mut m, b_bar, Op::Return { value: None });
+
+    let mut links = ModuleLinkTable::build(&m);
+    // Static import from OHPM `@network/grs` resolved cleanly to `ClassId(1)`.
+    let ext = links.external_load(ClassId::new(0), 0).expect("resolved");
+    assert!(!ext.unresolved_external);
+    assert_eq!(
+        ext.slots,
+        vec![ModuleSlotRef {
+            class_id: ClassId::new(1),
+            slot: 0,
+        }]
+    );
+    assert_eq!(links.stored_values(ext.slots[0]), &[(f_grs, v_grs)]);
+    assert!(links.has_unresolved_star(ClassId::new(2)));
+
+    // OHPM `@network/grs/index` and `../Barrel` mark ONLY `ClassId(1)` and `ClassId(2)`,
+    // leaving `ClassId(0)` sealed despite `@ohos:*`, unbundled pkg, and `Barrel`'s `export *`!
+    assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(0),
+        slot: 0,
+    }));
+    assert!(links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(1),
+        slot: 0,
+    }));
+    assert!(links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(2),
+        slot: 0,
+    }));
+
+    // Non-constant `DynamicImport(param)` must still conservatively unseal all slots.
+    let (_f_dyn, b_dyn, dyn_params) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "dynLoader",
+        FunctionKind::Function,
+        4,
+    );
+    let _ = emit_val(
+        &mut m,
+        b_dyn,
+        Op::DynamicImport {
+            specifier: dyn_params[3],
+        },
+    );
+    emit_void(&mut m, b_dyn, Op::Return { value: None });
+    links.extend_appended(&m);
+    assert!(links.has_unknown_dynamic_import());
+    assert!(links.is_module_slot_dynamically_imported(ModuleSlotRef {
+        class_id: ClassId::new(0),
+        slot: 0,
+    }));
+}
+
+#[test]
+fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended() {
+    let mut m = Module::new();
+    let s_exp = m.sym.intern("Widget");
+    let add_cls = |m: &mut Module, desc: &str, name: &str, esm: EsModule| {
+        let d = m.sym.intern(desc);
+        let n = m.sym.intern(name);
+        let mut cd = ClassData::new(d, n);
+        cd.es_module = Some(esm);
+        m.classes.push(cd);
+    };
+    add_cls(
+        &mut m,
+        "Lentry/src/main/ets/Main;",
+        "entry/src/main/ets/Main",
+        EsModule::default(),
+    );
+    add_cls(
+        &mut m,
+        "Lpkg_modules/.ohpm/@hms-paf+ui-widget-base@1.0.0/pkg_modules/@hms-paf/ui-widget-base/src/main/ets/PafUiWidget;",
+        "pkg_modules/.ohpm/@hms-paf+ui-widget-base@1.0.0/pkg_modules/@hms-paf/ui-widget-base/src/main/ets/PafUiWidget",
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_exp,
+                export_name: s_exp,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+    add_cls(
+        &mut m,
+        "Lentry/src/main/ets/Helper;",
+        "entry/src/main/ets/Helper",
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_exp,
+                export_name: s_exp,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+
+    let (_f0, b0, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+    );
+    let s_paf = m
+        .sym
+        .intern("@hms-paf/ui-widget-base/src/main/ets/PafUiWidget");
+    let c_paf = m.consts.push(Const::String(s_paf));
+    let (_, v_paf) = emit_val(&mut m, b0, Op::LoadConst(c_paf));
+    let (di_paf, _) = emit_val(&mut m, b0, Op::DynamicImport { specifier: v_paf });
+
+    let s_sdk = m.sym.intern("@ohos.hilog");
+    let c_sdk = m.consts.push(Const::String(s_sdk));
+    let (_, v_sdk) = emit_val(&mut m, b0, Op::LoadConst(c_sdk));
+    let (di_sdk, _) = emit_val(&mut m, b0, Op::DynamicImport { specifier: v_sdk });
+    emit_void(&mut m, b0, Op::Return { value: None });
+
+    let mut links = ModuleLinkTable::build(&m);
+    assert!(!links.has_unknown_dynamic_import());
+    assert_eq!(
+        links.dynamic_import_targets(di_paf),
+        Some(&[ClassId::new(1)][..])
+    );
+    assert_eq!(links.dynamic_import_targets(di_sdk), None);
+
+    let (_f_ext, b_ext, ext_params) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "lazyHelper",
+        FunctionKind::Function,
+        4,
+    );
+    let s_rel = m.sym.intern("./Helper");
+    let c_rel = m.consts.push(Const::String(s_rel));
+    let (_, v_rel) = emit_val(&mut m, b_ext, Op::LoadConst(c_rel));
+    let (di_rel, _) = emit_val(&mut m, b_ext, Op::DynamicImport { specifier: v_rel });
+    let (di_unk, _) = emit_val(
+        &mut m,
+        b_ext,
+        Op::DynamicImport {
+            specifier: ext_params[3],
+        },
+    );
+    emit_void(&mut m, b_ext, Op::Return { value: None });
+
+    links.extend_appended(&m);
+    assert!(links.has_unknown_dynamic_import());
+    assert_eq!(
+        links.dynamic_import_targets(di_paf),
+        Some(&[ClassId::new(1)][..])
+    );
+    assert_eq!(
+        links.dynamic_import_targets(di_rel),
+        Some(&[ClassId::new(2)][..])
+    );
+    assert_eq!(links.dynamic_import_targets(di_unk), None);
 }

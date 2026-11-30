@@ -10,7 +10,8 @@
 //! native_identity = true
 //! max_field_chain = 5   # access-path k-limit (DEFAULT_MAX_FIELD_CHAIN)
 //! alias_rung = 2        # 0 | 1 | 2 (see design/analysis.md §2.3)
-//! # pta_step_budget = 250000 # optional Rung-2 PTA worklist step cap
+//! # pta_step_budget = 250000  # optional Rung-2 PTA worklist step cap
+//! # ifds_step_budget = 500000 # optional IFDS tabulation step cap
 //!
 //! # Sources: name-keyed (SourceSpec).
 //! [[sources]]
@@ -107,6 +108,8 @@ struct TaintToml {
     alias_rung: u8,
     /// Optional Rung-2 pointer-analysis step budget override.
     pta_step_budget: Option<usize>,
+    /// Optional IFDS tabulation step budget override.
+    ifds_step_budget: Option<usize>,
     /// Extra `(name, arity, summary)` registrations.
     #[serde(default)]
     extra_summaries: Vec<SummaryToml>,
@@ -323,6 +326,7 @@ impl TaintToml {
             pta_step_budget: self.pta_step_budget,
             ohos_lifecycle: self.ohos_lifecycle,
             manifest_json: None,
+            ifds_step_budget: self.ifds_step_budget,
         };
         if let Some(preset) = &self.preset {
             apply_preset_by_name(&mut cfg, preset)?;
@@ -349,6 +353,7 @@ mod tests {
         );
         assert_eq!(cfg.alias_rung, 2);
         assert_eq!(cfg.pta_step_budget, None);
+        assert_eq!(cfg.ifds_step_budget, None);
     }
 
     #[test]
@@ -358,6 +363,7 @@ mod tests {
             builtin_summaries = false
             alias_rung = 1
             pta_step_budget = 12345
+            ifds_step_budget = 67890
             max_field_chain = 3
 
             [[sources]]
@@ -407,6 +413,7 @@ mod tests {
         assert!(!cfg.builtin_summaries);
         assert_eq!(cfg.alias_rung, 1);
         assert_eq!(cfg.pta_step_budget, Some(12345));
+        assert_eq!(cfg.ifds_step_budget, Some(67890));
         assert_eq!(cfg.max_field_chain, 3);
         let (name, arity, summary) = &cfg.extra_summaries[0];
         assert_eq!(name, "sanitize");
@@ -460,6 +467,14 @@ mod tests {
         let err = parse("pta_step_budget = -1").unwrap_err();
         assert_eq!(err.exit_code(), 1);
         let err = parse("pta_step_budget = \"lots\"").unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn ifds_step_budget_rejects_bad_types() {
+        let err = parse("ifds_step_budget = -1").unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let err = parse("ifds_step_budget = \"lots\"").unwrap_err();
         assert_eq!(err.exit_code(), 1);
     }
 

@@ -1,29 +1,49 @@
 //! Andersen `k=1` delta-worklist pointer-analysis solver state, statement-handler
-//! firing cascade, N66 call/prototype/super wiring, and fixed-point `pump` loop.
+//! firing cascade, N66 call/prototype/super wiring, adaptive `1-CFA -> 0-CFA`
+//! context collapsing, and fixed-point `pump` loop (`#98`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use abcd_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use abcd_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
-use crate::callgraph::CallGraph;
+use crate::callgraph::arkui_state::StorageChannel;
+use crate::callgraph::{ArkUiPropertyIndex, CallGraph};
+use crate::control::CoroutineIndex;
 use crate::dataflow::ifds::CallGraphOracle;
-use crate::frame::frame_slots_of;
-use crate::module_link::ModuleLinkTable;
+use crate::dataflow::lex_env::StaticLexEnvIndex;
+use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 use super::env::EnvState;
+use super::escape::{PureBuiltinGuard, compute_seal_internal_esm_exports};
+use super::graph::{DetHashMap, DetHashSet, HybridBitSet, ObjId, PtaGraph};
 use super::scan::{
-    ConstMethodRefMemo, SliceInit, class_named_methods, is_numeric_prop_sym, is_super_call_kind,
+    ConstMethodRefMemo, SliceInit, class_named_methods, collect_active_harness_receivers_in,
+    is_clean_external_heritage, is_load_const, is_numeric_prop_sym, is_super_call_kind,
+    may_be_global_object_ctor,
 };
+use super::this_filter::ThisFilterIndex;
 use super::{
-    Handler, MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PackedFunc, PtaConfig, PtaStats, Ptr,
-    Read, Slot,
+    Handler, MAX_EXACT_STORAGE_ALL_WRITES, MAX_EXACT_STORAGE_DYN_WRITES, MAX_SLICED_DYN_HOP, Obj,
+    ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr, Read, Slot, WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
 };
 
 /// Deferred step on the iterative handler-firing stack.
 pub(super) enum FireStep {
     Fire(u32, Obj),
+    FireId(u32, ObjId),
     AddEdge(Ptr, Ptr),
+}
+
+fn is_global_this_val(module: &Module, val: ValueId) -> bool {
+    let root = crate::dataflow::heap::peel_movs(module, val);
+    matches!(
+        module.value(root).and_then(|v| match v.def {
+            ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+            _ => None,
+        }),
+        Some(Op::LoadGlobalObject)
+    )
 }
 
 /// The engine state.
@@ -31,8 +51,22 @@ pub(super) struct Pta<'m> {
     pub(super) module: &'m Module,
     pub(super) links: &'m ModuleLinkTable,
     pub(super) base: &'m CallGraph,
-    pub(super) config: &'m PtaConfig,
-    pub(super) env_stack_at: &'m [Arc<EnvState>],
+    pub(super) config: PtaConfig,
+    pub(super) env_stack_at: Vec<Arc<EnvState>>,
+    pub(super) coroutines: CoroutineIndex,
+    pub(super) static_lex_env: StaticLexEnvIndex,
+    pub(super) arkui: ArkUiPropertyIndex,
+    pub(super) global_dyn_written: bool,
+    /// Demand-driven `(func, PackedCtx::NONE)` activation mode in whole-app `OhosHarness` runs.
+    pub(super) demand_base_ctx: bool,
+    /// Whether internal multi-record ESM exports are sealed against external callers.
+    pub(super) seal_internal_esm_exports: bool,
+    /// Object locations whose callables/fields must activate at `PackedCtx::NONE`.
+    pub(super) activation_escaped_locs: DetHashSet<ObjLoc>,
+    /// `(class_site, class_ctx)` pairs already activated via `activate_escaped_obj_deferred`.
+    pub(super) escaped_class_sites: DetHashSet<(InstId, PackedCtx)>,
+    /// Getter/setter `FuncId`s attached to `ObjLoc` for demand escape activation.
+    pub(super) loc_accessor_funcs: DetHashMap<ObjLoc, Vec<FuncId>>,
     /// Root set when running in demand-driven / root-sliced mode (`None` =
     /// whole-module mode).
     pub(super) root_keep: Option<BTreeSet<FuncId>>,
@@ -42,12 +76,8 @@ pub(super) struct Pta<'m> {
     pub(super) func_hop: Vec<u8>,
     /// Maximum dynamic closure / module-init / lex-owner hop distance in sliced mode.
     pub(super) max_dyn_hop: u8,
-    /// Points-to sets.
-    pub(super) pts: BTreeMap<Ptr, BTreeSet<Obj>>,
-    /// Subset edges `s → t`.
-    pub(super) edges: BTreeMap<Ptr, BTreeSet<Ptr>>,
-    /// Pending `(pointer, object)` facts (the delta worklist — pop min).
-    pub(super) worklist: BTreeSet<(Ptr, Obj)>,
+    /// Dense interned pointer-flow graph, per-node delta worklist, and handler bitsets (`#98`).
+    pub(super) graph: PtaGraph,
     /// Activations requested so far.
     pub(super) activated: BTreeSet<(FuncId, PackedCtx)>,
     /// Activations requested but not yet scanned (pop min).
@@ -56,60 +86,175 @@ pub(super) struct Pta<'m> {
     pub(super) scanned: BTreeSet<(FuncId, PackedCtx)>,
     /// Handlers in registration (scan) order — the id is the index.
     pub(super) handlers: Vec<(Ptr, Handler)>,
-    /// Handler ids registered per base pointer (lookup-only map).
-    pub(super) handlers_by_base: HashMap<Ptr, Vec<u32>>,
-    /// `(handler, object)` pairs already fired.
-    pub(super) fired: BTreeSet<(u32, Obj)>,
     /// Explicit LIFO workstack for iterative handler firing and re-arm cascades.
     pub(super) fire_stack: Vec<FireStep>,
     /// Dynamic-read / copy-src `(handler id, object)` pairs indexed by `ObjLoc`
     /// (lookup-only map; `BTreeSet` values preserve deterministic `(id, o)` order).
-    pub(super) dyn_loads_by_obj: HashMap<ObjLoc, BTreeSet<(u32, Obj)>>,
+    pub(super) dyn_loads_by_obj: DetHashMap<ObjLoc, BTreeSet<(u32, Obj)>>,
     /// Buckets known per `ObjLoc` — a NEW bucket re-arms the dynamic reads /
     /// property copies / prototype delegations that already fired on the object.
     pub(super) buckets: BTreeMap<ObjLoc, BTreeSet<Slot>>,
+    /// Object locations tainted via `TaintEscape` (`#98`).
+    pub(super) tainted_locs: DetHashSet<ObjLoc>,
+    /// Object locations receiving bulk property copies (`CopyDataProps` / `Object.assign`).
+    pub(super) copied_locs: DetHashSet<ObjLoc>,
     /// Excluded constant string keys per `CopyProps` / `CopyFromSrc` handler.
     pub(super) copy_excluded: Vec<BTreeSet<Sym>>,
     /// Own named methods declared directly on `(ObjLoc, Slot)` so inherited
     /// superclass prototype/static methods do not overwrite subclass overrides.
-    pub(super) own_class_members: HashSet<(ObjLoc, Slot)>,
+    pub(super) own_class_members: DetHashSet<(ObjLoc, Slot)>,
+    /// Own property slots written directly onto an `ObjLoc` via `Handler::Store`
+    /// (excluding prototype delegation via `CopyFromSrc { respect_own_methods: true }`).
+    pub(super) own_written_slots: DetHashMap<ObjLoc, BTreeSet<Slot>>,
+    /// One-shot `FilterThis` waiters woken only on `Slot::Dynamic` / `copied_locs` / `tainted_locs`.
+    pub(super) filter_this_wild_waiters: DetHashMap<ObjLoc, Vec<(u32, Obj)>>,
+    /// One-shot `FilterThis` waiters woken only on own `Slot::Named(prop)` / `loc_accessors`.
+    pub(super) filter_this_named_waiters: DetHashMap<(ObjLoc, Sym), Vec<(u32, Obj)>>,
+    /// One-shot `FilterThis` waiters for numeric `prop` woken on own `Slot::Index`.
+    pub(super) filter_this_index_waiters: DetHashMap<ObjLoc, Vec<(u32, Obj)>>,
     /// `DefineClass` / `DefineSendableClass` instruction sites.
-    pub(super) class_sites: HashSet<InstId>,
+    pub(super) class_sites: DetHashSet<InstId>,
+    /// Whether `globalThis.Object` or `Object.assign` may be rebound/shadowed (`#98`).
+    pub(super) object_assign_shadowed: bool,
+    /// Precomputed shadowing guard for pure primitive ECMAScript builtins (`#98`).
+    pub(super) pure_builtins: PureBuiltinGuard,
+    /// `DefineClass` sites whose `heritage` is a clean external base class (`#98`).
+    pub(super) external_super_class_sites: DetHashSet<InstId>,
+    /// Constructors whose sole `DefineClass` site(s) extend a clean external base class (`#98`).
+    pub(super) external_super_ctors: DetHashSet<FuncId>,
+    /// Constructors whose `DefineClass` site(s) directly extend an ArkUI SDK view base class.
+    pub(super) sdk_view_super_ctors: DetHashSet<FuncId>,
+    /// Constructors whose `DefineClass` site(s) directly extend an OHOS lifecycle SDK base class.
+    pub(super) sdk_lifecycle_super_ctors: DetHashSet<FuncId>,
+    /// Whether `module` contains `func_main_0`, `<cctor>`, or an explicit `harness_func`.
+    pub(super) has_named_main_or_harness: bool,
+    /// Precomputed receiver-class `this` filter index for polymorphic instance method calls.
+    pub(super) this_filter: ThisFilterIndex,
+    /// Confirmed `LocalStorage` instance `ObjLoc`s (`GetShared`, `new LocalStorage`, `this.storage`).
+    pub(super) local_storage_locs: DetHashSet<ObjLoc>,
+    /// Two-way `AppStorage` / `LocalStorage` wrapper locations → `(channel, key, is_recorded)`.
+    pub(super) storage_link_wrappers:
+        DetHashMap<ObjLoc, BTreeSet<(StorageChannel, Option<Sym>, bool)>>,
+    /// Per-channel flag indicating whether `ObjLoc::ArkUiStorageDyn(ch, _)` uses the thresholded canary model.
+    pub(super) mega_dyn_storage_channel: [bool; 2],
+    /// Per-channel `[false, true]` flags indicating whether `ObjLoc::ArkUiStorageDyn(ch, _)` canary has been seeded.
+    pub(super) mega_dyn_canary_seeded: [[bool; 2]; 2],
+    /// Per-channel flag indicating whether `ObjLoc::ArkUiStorageAll(ch, _)` is active.
+    pub(super) dyn_storage_read_active: [bool; 2],
+    /// Buffered non-mega `(val_ptr, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
+    pub(super) pending_storage_all_edges: [Vec<(Ptr, bool)>; 2],
+    pub(super) pending_storage_all_edges_seen: [DetHashSet<(Ptr, bool)>; 2],
+    /// Buffered non-mega direct `(obj, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
+    pub(super) pending_storage_all_objs: [Vec<(Obj, bool)>; 2],
+    pub(super) pending_storage_all_objs_seen: [DetHashSet<(Obj, bool)>; 2],
+    /// Mega-canary (`All(App)`, `All(Local)`, `Dyn(App)`, `Dyn(Local)`) write pointers (`0..4`).
+    pub(super) mega_storage_write_ptrs: [Vec<Ptr>; 4],
+    pub(super) mega_storage_write_ptrs_seen: [DetHashSet<Ptr>; 4],
+    pub(super) mega_storage_write_handlers_seen: [DetHashSet<(Ptr, bool)>; 4],
+    /// Mega-canary direct `Obj` writes per canary group (`0..4`).
+    pub(super) mega_storage_direct_objs: [Vec<Obj>; 4],
+    pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; 4],
+    /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..8`).
+    pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; 8],
+    /// Reverse 8-bit membership mask (`1 << view_idx`) for `O(1)` bucket/accessor re-arming.
+    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u8>,
+    pub(super) mega_storage_has_global_this: [bool; 8],
+    pub(super) mega_storage_downstream_views: [u8; 8],
+    pub(super) mega_storage_upstream_groups: [u8; 4],
+    pub(super) mega_storage_wrappers: [BTreeSet<ObjLoc>; 8],
+    pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; 8],
+    pub(super) mega_storage_named_loads: [BTreeMap<Sym, BTreeSet<(u32, Ptr)>>; 8],
+    pub(super) mega_storage_index_loads: [BTreeSet<Ptr>; 8],
+    pub(super) mega_storage_tainted: [bool; 4],
+    pub(super) mega_storage_activated: [bool; 4],
+    /// Incremental `JSON.stringify` hook summary over scanned functions (for `O(1)` mega-canary handling).
+    pub(super) stringify_scanned_funcs: DetHashSet<FuncId>,
+    pub(super) stringify_hook_funcs: BTreeSet<FuncId>,
+    pub(super) stringify_to_json_getter_funcs: DetHashSet<FuncId>,
+    pub(super) stringify_has_static_open_hazard: bool,
+    pub(super) stringify_sliced_all_checked: bool,
+    pub(super) dyn_slot_callables: BTreeSet<FuncId>,
+    pub(super) mega_stringify_active: [Option<(InstId, u32)>; 4],
+    pub(super) stringify_to_json_wired: DetHashSet<(u32, ObjLoc)>,
+    pub(super) stringify_dyn_to_json_wired: DetHashSet<(u32, ObjLoc)>,
     /// Active `(class_site, class_ctx)` pairs per constructor `FuncId`.
-    pub(super) ctor_class_activations: HashMap<FuncId, BTreeSet<(InstId, PackedCtx)>>,
+    pub(super) ctor_class_activations: DetHashMap<FuncId, BTreeSet<(InstId, PackedCtx)>>,
+    /// Static `DefineClass` sites per constructor `FuncId`.
+    pub(super) ctor_class_sites: DetHashMap<FuncId, Vec<InstId>>,
+    /// Internal superclass `DefineClass` link (`sub_site -> super_site`).
+    pub(super) class_super_sites: DetHashMap<InstId, InstId>,
+    /// Constructed instance `ObjLoc` → `DefineClass` sites (`#97`).
+    pub(super) inst_classes: DetHashMap<ObjLoc, BTreeSet<InstId>>,
+    /// Attached non-bridge `(getter, setter)` pairs on `(ObjLoc, prop)` (`#97`).
+    pub(super) loc_accessors: DetHashMap<(ObjLoc, Sym), (Option<FuncId>, Option<FuncId>)>,
+    /// Property names referenced by any class accessor or constant `DefineGetterSetterByValue`.
+    pub(super) accessor_props: DetHashSet<Sym>,
+    /// Sorted subset of `accessor_props` satisfying `is_numeric_prop_sym` (`N20`).
+    pub(super) numeric_accessor_props: Box<[Sym]>,
+    /// Already-fired `Read::Named(prop)` loads per `(ObjLoc, prop)` for dynamic accessor re-arming.
+    pub(super) named_loads_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
+    /// Already-fired non-own `Slot::Named(prop)` stores per `(ObjLoc, prop)` for dynamic setter re-arming.
+    pub(super) named_stores_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
+    /// ArkUI reactive wrapper cell locations (`ObservedProperty*PU`, `SynchedProperty*PU`, …).
+    pub(super) wrapper_locs: DetHashSet<ObjLoc>,
+    /// `@Consume(alias)` wrapper locations → `(alias, is_recorded)` for bidirectional provider sync.
+    pub(super) consume_wrapper_aliases: DetHashMap<ObjLoc, (Sym, bool)>,
+    /// Already-materialized canonical `ObjLoc::ModuleNs(ClassId)` records.
+    pub(super) populated_module_ns: DetHashSet<ClassId>,
+    /// Minimum dynamic hop distance already scanned for `ObjLoc::ModuleNs(ClassId)` in sliced mode.
+    pub(super) module_ns_min_hop: DetHashMap<ClassId, u8>,
     /// Interned `Sym`s equal to `"prototype"` in `module.sym`.
     pub(super) proto_syms: Vec<Sym>,
     /// Interned `Sym`s equal to `"value"` in `module.sym` (for `CreateIterResultObj`).
     pub(super) value_syms: Vec<Sym>,
+    /// Interned `Sym`s equal to `"toJSON"` in `module.sym` (for `JSON.stringify`).
+    pub(super) to_json_syms: Vec<Sym>,
+    /// Interned `Sym`s equal to `"length"` in `module.sym` (for exotic `Array.length`).
+    pub(super) length_syms: Box<[Sym]>,
     /// Variadic argument sinks `(var_iid, skip_formals)` (`GetUnmappedArgs` /
     /// `CopyRestArgs`) per function `FuncId`.
-    pub(super) variadic_sinks: HashMap<FuncId, Vec<(InstId, usize)>>,
+    pub(super) variadic_sinks: DetHashMap<FuncId, Vec<(InstId, usize)>>,
     /// Writer functions per `(NewLexEnv InstId, slot)` pair, plus non-owner writers.
     pub(super) lex_writers: BTreeMap<(InstId, u16), BTreeSet<FuncId>>,
     /// `(NewLexEnv InstId, slot)` pairs written by at least one child closure (`func != owner_fn`).
-    pub(super) lex_captured_mutated: HashSet<(InstId, u16)>,
+    pub(super) lex_captured_mutated: DetHashSet<(InstId, u16)>,
     /// Instance methods `(method_sym, mfid)` per constructor `FuncId`.
-    pub(super) ctor_inst_methods: HashMap<FuncId, Vec<(Sym, FuncId)>>,
+    pub(super) ctor_inst_methods: DetHashMap<FuncId, Vec<(Sym, FuncId)>>,
     /// Pass-wide `ConstPool` `MethodRef` reachability memo (`#104`).
     pub(super) const_method_refs: ConstMethodRefMemo,
-    /// Wired internal call edges `(call, caller ctx, callee)`.
-    pub(super) wired: BTreeSet<(InstId, PackedCtx, FuncId)>,
+    /// Callees currently collapsed into `PackedCtx::COLLAPSED` (`0-CFA`; `#98`).
+    pub(super) collapsed_0cfa: Vec<bool>,
+    /// Callees already counted in `stats.collapsed_0cfa_funcs` (`#98`).
+    pub(super) counted_collapsed: Vec<bool>,
+    /// Distinct call-site `InstId`s wired per non-collapsed callee (`#98`).
+    pub(super) distinct_call_sites_by_callee: DetHashMap<FuncId, DetHashSet<InstId>>,
+    /// Recorded `(call, caller_ctx)` pairs wired per non-collapsed callee for
+    /// lossless retroactive replay upon `COLLAPSED` promotion (`#98`).
+    pub(super) recorded_calls_by_callee: DetHashMap<FuncId, Vec<(InstId, PackedCtx)>>,
+    /// Wired internal call edges `(call, caller ctx, callee)` (lookup-only set).
+    pub(super) wired: DetHashSet<(InstId, PackedCtx, FuncId)>,
     /// Already-wired `New` / `NewSpread` `(call, caller ctx)` pairs per constructor `FuncId` (`#104`).
-    pub(super) wired_news_by_ctor: HashMap<FuncId, Vec<(InstId, PackedCtx)>>,
+    pub(super) wired_news_by_ctor: DetHashMap<FuncId, Vec<(InstId, PackedCtx)>>,
     /// PTA-resolved call targets `(call, caller ctx)` → bodies.
     pub(super) call_targets: BTreeMap<(InstId, PackedCtx), BTreeSet<FuncId>>,
     /// Call-site activations whose callee set contained `Unknown`.
     pub(super) call_unknown: BTreeSet<(InstId, PackedCtx)>,
     /// Call sites where root-slicing / dynamic-hop caps skipped wiring a target.
     pub(super) hop_cut_calls: BTreeSet<InstId>,
-    /// Scanned call activations `(call, caller ctx)` for completeness checking.
+    /// Non-call function activations `(caller_func, target_func, target_ctx)` skipped by sliced hop cap.
+    pub(super) hop_cut_activations: BTreeSet<(FuncId, FuncId, PackedCtx)>,
+    /// Implicit getter/setter `(handler_id, recv_obj)` firings skipped by sliced hop cap.
+    pub(super) hop_cut_fires: BTreeSet<(u32, Obj)>,
+    /// Scanned call activations `(call, caller ctx)` for multi-wave hop-cut replay.
     pub(super) scanned_calls: Vec<(InstId, PackedCtx)>,
+    /// Scanned call activations not yet marked incomplete/escaped in `pump`.
+    pub(super) untainted_calls: Vec<(InstId, PackedCtx)>,
     /// Scanned call activations already tainted for incomplete/external escape.
     pub(super) tainted_calls: BTreeSet<(InstId, PackedCtx)>,
     /// Load-result pointers (the empty-bucket post-pass).
     pub(super) load_results: Vec<Ptr>,
     /// Lazily populated `FuncId` → returned values (block/inst order).
-    pub(super) returns_of: HashMap<FuncId, Vec<ValueId>>,
+    pub(super) returns_of: DetHashMap<FuncId, Vec<ValueId>>,
     pub(super) stats: PtaStats,
 }
 
@@ -118,8 +263,8 @@ impl<'m> Pta<'m> {
         module: &'m Module,
         links: &'m ModuleLinkTable,
         base: &'m CallGraph,
-        config: &'m PtaConfig,
-        env_stack_at: &'m [Arc<EnvState>],
+        config: PtaConfig,
+        env_stack_at: Vec<Arc<EnvState>>,
         slice_init: Option<SliceInit>,
         const_method_refs: ConstMethodRefMemo,
     ) -> Self {
@@ -130,23 +275,39 @@ impl<'m> Pta<'m> {
                 s.func_hop,
                 s.max_dyn_hop,
             ),
-            None => (None, None, Vec::new(), MAX_SLICED_DYN_HOP),
+            None => (
+                None,
+                None,
+                vec![u8::MAX; module.functions.len()],
+                MAX_SLICED_DYN_HOP,
+            ),
         };
         let mut proto_syms = Vec::new();
         let mut value_syms = Vec::new();
+        let mut to_json_syms = Vec::new();
+        let mut length_syms = Vec::new();
         for si in 0..module.sym.len() {
             let sym = Sym::new(si as u32);
             match module.sym.resolve(sym) {
                 Some("prototype") => proto_syms.push(sym),
                 Some("value") => value_syms.push(sym),
+                Some("toJSON") => to_json_syms.push(sym),
+                Some("length") => length_syms.push(sym),
                 _ => {}
             }
         }
-        let mut ctor_inst_methods: HashMap<FuncId, Vec<(Sym, FuncId)>> = HashMap::new();
-        let mut class_sites: HashSet<InstId> = HashSet::new();
-        let mut variadic_sinks: HashMap<FuncId, Vec<(InstId, usize)>> = HashMap::new();
+        let length_syms = length_syms.into_boxed_slice();
+        let mut ctor_inst_methods: DetHashMap<FuncId, Vec<(Sym, FuncId)>> = DetHashMap::default();
+        let mut class_sites: DetHashSet<InstId> = DetHashSet::default();
+        let mut variadic_sinks: DetHashMap<FuncId, Vec<(InstId, usize)>> = DetHashMap::default();
         let mut lex_writers: BTreeMap<(InstId, u16), BTreeSet<FuncId>> = BTreeMap::new();
-        let mut lex_captured_mutated: HashSet<(InstId, u16)> = HashSet::new();
+        let mut lex_captured_mutated: DetHashSet<(InstId, u16)> = DetHashSet::default();
+
+        let mut written_globals: BTreeSet<Sym> = BTreeSet::new();
+        let mut accessor_props: DetHashSet<Sym> = DetHashSet::default();
+        let mut global_dyn_written = false;
+        let mut object_assign_shadowed = false;
+        let mut raw_class_defs: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
             if fd.is_external {
@@ -162,11 +323,63 @@ impl<'m> Pta<'m> {
                     match &inst.op {
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             class_sites.insert(iid);
+                            raw_class_defs.push((iid, fid, cls.ctor, cls.heritage));
                             let entry = ctor_inst_methods.entry(cls.ctor).or_default();
-                            for (sym, mfid, is_static) in class_named_methods(module, cls) {
-                                if !is_static && !entry.contains(&(sym, mfid)) {
+                            for (sym, mfid, is_static, is_accessor) in
+                                class_named_methods(module, cls)
+                            {
+                                if !is_static && !is_accessor && !entry.contains(&(sym, mfid)) {
                                     entry.push((sym, mfid));
                                 }
+                            }
+                        }
+                        Op::StoreGlobal { name, .. }
+                        | Op::StoreGlobalRecord { name, .. }
+                        | Op::TryStoreGlobal { name, .. } => {
+                            written_globals.insert(*name);
+                            if module.sym.resolve(*name) == Some("Object") {
+                                object_assign_shadowed = true;
+                            }
+                        }
+                        Op::StoreProp { object, name, .. }
+                        | Op::StoreOwnPropName { object, name, .. }
+                        | Op::DefineMethod { object, name, .. } => {
+                            if is_global_this_val(module, *object) {
+                                written_globals.insert(*name);
+                                if module.sym.resolve(*name) == Some("Object") {
+                                    object_assign_shadowed = true;
+                                }
+                            } else if module.sym.resolve(*name) == Some("assign")
+                                && may_be_global_object_ctor(module, *object)
+                            {
+                                object_assign_shadowed = true;
+                            }
+                        }
+                        Op::StorePropDyn { object, .. }
+                        | Op::StoreOwnPropDyn { object, .. }
+                        | Op::StorePropIdx { object, .. }
+                        | Op::StoreOwnPropIdx { object, .. }
+                        | Op::CopyDataProps { dst: object, .. } => {
+                            if is_global_this_val(module, *object) {
+                                global_dyn_written = true;
+                                object_assign_shadowed = true;
+                            } else if may_be_global_object_ctor(module, *object) {
+                                object_assign_shadowed = true;
+                            }
+                        }
+                        Op::DefineGetterSetterByValue {
+                            obj: object, key, ..
+                        } => {
+                            if let Some(prop_sym) =
+                                crate::dataflow::callable::const_string_sym(module, *key)
+                            {
+                                accessor_props.insert(prop_sym);
+                            }
+                            if is_global_this_val(module, *object) {
+                                global_dyn_written = true;
+                                object_assign_shadowed = true;
+                            } else if may_be_global_object_ctor(module, *object) {
+                                object_assign_shadowed = true;
                             }
                         }
                         Op::GetUnmappedArgs => {
@@ -203,48 +416,232 @@ impl<'m> Pta<'m> {
             }
         }
 
+        let pure_builtins = PureBuiltinGuard::build(module, &written_globals, global_dyn_written);
+        let coroutines = CoroutineIndex::build(module);
+        let static_lex_env = StaticLexEnvIndex::build(module, links);
+        let arkui = ArkUiPropertyIndex::build_with_lex_env(module, links, &static_lex_env);
+        for acc in arkui.class_accessors() {
+            accessor_props.insert(acc.prop);
+        }
+        let mut numeric_accessor_syms: Vec<Sym> = accessor_props
+            .iter()
+            .copied()
+            .filter(|&p| is_numeric_prop_sym(module, p))
+            .collect();
+        numeric_accessor_syms.sort_unstable();
+        let numeric_accessor_props = numeric_accessor_syms.into_boxed_slice();
+
+        let mut external_super_class_sites: DetHashSet<InstId> = DetHashSet::default();
+        let mut external_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut non_external_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut sdk_view_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut non_sdk_view_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut sdk_lifecycle_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut non_sdk_lifecycle_ctors: DetHashSet<FuncId> = DetHashSet::default();
+        let mut ctor_class_sites: DetHashMap<FuncId, Vec<InstId>> = DetHashMap::default();
+        for &(cls_iid, in_func, ctor, heritage) in &raw_class_defs {
+            let sites_entry = ctor_class_sites.entry(ctor).or_default();
+            if !sites_entry.contains(&cls_iid) {
+                sites_entry.push(cls_iid);
+            }
+            if arkui.is_direct_sdk_view_class(cls_iid) {
+                external_super_class_sites.insert(cls_iid);
+                non_external_ctors.insert(ctor);
+                external_super_ctors.remove(&ctor);
+                non_sdk_lifecycle_ctors.insert(ctor);
+                sdk_lifecycle_super_ctors.remove(&ctor);
+                if !non_sdk_view_ctors.contains(&ctor) {
+                    sdk_view_super_ctors.insert(ctor);
+                }
+            } else if arkui.is_direct_sdk_lifecycle_class(cls_iid) {
+                external_super_class_sites.insert(cls_iid);
+                non_external_ctors.insert(ctor);
+                external_super_ctors.remove(&ctor);
+                non_sdk_view_ctors.insert(ctor);
+                sdk_view_super_ctors.remove(&ctor);
+                if !non_sdk_lifecycle_ctors.contains(&ctor) {
+                    sdk_lifecycle_super_ctors.insert(ctor);
+                }
+            } else {
+                non_sdk_view_ctors.insert(ctor);
+                sdk_view_super_ctors.remove(&ctor);
+                non_sdk_lifecycle_ctors.insert(ctor);
+                sdk_lifecycle_super_ctors.remove(&ctor);
+                let clean_ext = heritage.is_some_and(|h| {
+                    is_clean_external_heritage(
+                        module,
+                        links,
+                        in_func,
+                        h,
+                        &written_globals,
+                        global_dyn_written,
+                    )
+                });
+                if clean_ext {
+                    external_super_class_sites.insert(cls_iid);
+                    if !non_external_ctors.contains(&ctor) {
+                        external_super_ctors.insert(ctor);
+                    }
+                } else {
+                    non_external_ctors.insert(ctor);
+                    external_super_ctors.remove(&ctor);
+                }
+            }
+        }
+
+        let has_named_main_or_harness = config.harness_func.is_some()
+            || module
+                .functions
+                .iter()
+                .any(|fd| matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>")));
+        let this_filter = ThisFilterIndex::build(
+            module,
+            links,
+            base,
+            &arkui,
+            &env_stack_at,
+            &lex_captured_mutated,
+            &ctor_class_sites,
+            &raw_class_defs,
+        );
+
+        let n_funcs = module.functions.len();
+        let mut collapsed_0cfa = vec![false; n_funcs];
+        if let Some(k) = config.context_collapse_threshold {
+            for (fi, slot) in collapsed_0cfa.iter_mut().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                if k == 0 || base.callers_of(fid).len() > k {
+                    *slot = true;
+                }
+            }
+        }
+
+        let mega_dyn_storage_channel = StorageChannel::ALL.map(|ch| {
+            arkui.storage_write_site_count(ch) > MAX_EXACT_STORAGE_ALL_WRITES
+                || arkui.dyn_storage_write_pressure(ch, base) > MAX_EXACT_STORAGE_DYN_WRITES
+        });
+        let dyn_storage_read_active = [
+            arkui.has_any_dyn_storage_read(StorageChannel::App),
+            arkui.has_any_dyn_storage_read(StorageChannel::Local),
+        ];
+        let stringify_has_static_open_hazard = pure_builtins.has_proxy_mention;
+
         Pta {
             module,
             links,
             base,
             config,
             env_stack_at,
+            coroutines,
+            static_lex_env,
+            arkui,
+            global_dyn_written,
+            demand_base_ctx: false,
+            seal_internal_esm_exports: false,
+            activation_escaped_locs: DetHashSet::default(),
+            escaped_class_sites: DetHashSet::default(),
+            loc_accessor_funcs: DetHashMap::default(),
             root_keep,
             slice_allow,
             func_hop,
             max_dyn_hop,
-            pts: BTreeMap::new(),
-            edges: BTreeMap::new(),
-            worklist: BTreeSet::new(),
+            graph: PtaGraph::new(),
             activated: BTreeSet::new(),
             pending_activations: BTreeSet::new(),
             scanned: BTreeSet::new(),
             handlers: Vec::new(),
-            handlers_by_base: HashMap::new(),
-            fired: BTreeSet::new(),
             fire_stack: Vec::new(),
-            dyn_loads_by_obj: HashMap::new(),
+            dyn_loads_by_obj: DetHashMap::default(),
             buckets: BTreeMap::new(),
+            tainted_locs: DetHashSet::default(),
+            copied_locs: DetHashSet::default(),
             copy_excluded: vec![BTreeSet::new()],
-            own_class_members: HashSet::new(),
+            own_class_members: DetHashSet::default(),
+            own_written_slots: DetHashMap::default(),
+            filter_this_wild_waiters: DetHashMap::default(),
+            filter_this_named_waiters: DetHashMap::default(),
+            filter_this_index_waiters: DetHashMap::default(),
             class_sites,
-            ctor_class_activations: HashMap::new(),
+            object_assign_shadowed,
+            pure_builtins,
+            external_super_class_sites,
+            external_super_ctors,
+            sdk_view_super_ctors,
+            sdk_lifecycle_super_ctors,
+            has_named_main_or_harness,
+            this_filter,
+            local_storage_locs: DetHashSet::default(),
+            storage_link_wrappers: DetHashMap::default(),
+            mega_dyn_storage_channel,
+            mega_dyn_canary_seeded: [[false; 2]; 2],
+            dyn_storage_read_active,
+            pending_storage_all_edges: std::array::from_fn(|_| Vec::new()),
+            pending_storage_all_edges_seen: std::array::from_fn(|_| DetHashSet::default()),
+            pending_storage_all_objs: std::array::from_fn(|_| Vec::new()),
+            pending_storage_all_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
+            mega_storage_write_ptrs: std::array::from_fn(|_| Vec::new()),
+            mega_storage_write_ptrs_seen: std::array::from_fn(|_| DetHashSet::default()),
+            mega_storage_write_handlers_seen: std::array::from_fn(|_| DetHashSet::default()),
+            mega_storage_direct_objs: std::array::from_fn(|_| Vec::new()),
+            mega_storage_direct_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
+            mega_storage_locs: std::array::from_fn(|_| BTreeMap::new()),
+            mega_loc_membership: DetHashMap::default(),
+            mega_storage_has_global_this: [false; 8],
+            mega_storage_downstream_views: [0; 8],
+            mega_storage_upstream_groups: [0; 4],
+            mega_storage_wrappers: std::array::from_fn(|_| BTreeSet::new()),
+            mega_storage_wrapper_gets: std::array::from_fn(|_| BTreeSet::new()),
+            mega_storage_named_loads: std::array::from_fn(|_| BTreeMap::new()),
+            mega_storage_index_loads: std::array::from_fn(|_| BTreeSet::new()),
+            mega_storage_tainted: [false; 4],
+            mega_storage_activated: [false; 4],
+            stringify_scanned_funcs: DetHashSet::default(),
+            stringify_hook_funcs: BTreeSet::new(),
+            stringify_to_json_getter_funcs: DetHashSet::default(),
+            stringify_has_static_open_hazard,
+            stringify_sliced_all_checked: false,
+            dyn_slot_callables: BTreeSet::new(),
+            mega_stringify_active: [None; 4],
+            stringify_to_json_wired: DetHashSet::default(),
+            stringify_dyn_to_json_wired: DetHashSet::default(),
+            ctor_class_activations: DetHashMap::default(),
+            ctor_class_sites,
+            class_super_sites: DetHashMap::default(),
+            inst_classes: DetHashMap::default(),
+            loc_accessors: DetHashMap::default(),
+            accessor_props,
+            numeric_accessor_props,
+            named_loads_by_loc: DetHashMap::default(),
+            named_stores_by_loc: DetHashMap::default(),
+            wrapper_locs: DetHashSet::default(),
+            consume_wrapper_aliases: DetHashMap::default(),
+            populated_module_ns: DetHashSet::default(),
+            module_ns_min_hop: DetHashMap::default(),
             proto_syms,
             value_syms,
+            to_json_syms,
+            length_syms,
             variadic_sinks,
             lex_writers,
             lex_captured_mutated,
             ctor_inst_methods,
             const_method_refs,
-            wired: BTreeSet::new(),
-            wired_news_by_ctor: HashMap::new(),
+            collapsed_0cfa,
+            counted_collapsed: vec![false; n_funcs],
+            distinct_call_sites_by_callee: DetHashMap::default(),
+            recorded_calls_by_callee: DetHashMap::default(),
+            wired: DetHashSet::default(),
+            wired_news_by_ctor: DetHashMap::default(),
             call_targets: BTreeMap::new(),
             call_unknown: BTreeSet::new(),
             hop_cut_calls: BTreeSet::new(),
+            hop_cut_activations: BTreeSet::new(),
+            hop_cut_fires: BTreeSet::new(),
             scanned_calls: Vec::new(),
+            untainted_calls: Vec::new(),
             tainted_calls: BTreeSet::new(),
             load_results: Vec::new(),
-            returns_of: HashMap::new(),
+            returns_of: DetHashMap::default(),
             stats: PtaStats::default(),
         }
     }
@@ -270,89 +667,367 @@ impl<'m> Pta<'m> {
         true
     }
 
-    /// Returned SSA values of `callee` in deterministic block/inst order,
-    /// populated lazily on first `wire_call` into `callee`.
-    fn returns_of_func(&mut self, callee: FuncId) -> Vec<ValueId> {
-        if let Some(cached) = self.returns_of.get(&callee) {
-            return cached.clone();
+    pub(super) fn activate_sliced(
+        &mut self,
+        caller_func: FuncId,
+        target_fn: FuncId,
+        target_ctx: PackedCtx,
+        next_dyn_hop: u8,
+    ) {
+        if self.slice_allow.is_none() {
+            return;
         }
-        let mut returns = Vec::new();
-        if let Some(f) = self.module.func(callee) {
-            for &b in &f.blocks {
-                let Some(bb) = self.module.block(b) else {
+        if self.try_record_dyn_hop(target_fn, next_dyn_hop) {
+            self.activate(target_fn, target_ctx);
+        } else {
+            self.hop_cut_activations
+                .insert((caller_func, target_fn, target_ctx));
+        }
+    }
+
+    /// Promote an unseeded or previously sliced solver to whole-module mode (`#98`).
+    pub(super) fn promote_to_whole_module(&mut self, steps: &mut usize) {
+        self.graph
+            .enable_whole_module_local_cache(self.module.values.len());
+        let had_sliced_scans = self.root_keep.is_some() && !self.scanned.is_empty();
+        self.root_keep = None;
+        self.slice_allow = None;
+
+        if self.config.context_collapse_threshold.is_some()
+            && self.module.functions.len() >= WHOLE_MODULE_0CFA_FUNC_THRESHOLD
+        {
+            self.config.context_collapse_threshold = Some(0);
+            self.collapsed_0cfa.fill(true);
+            self.distinct_call_sites_by_callee.clear();
+            if !self.recorded_calls_by_callee.is_empty() {
+                let mut prev_entries: Vec<(FuncId, Vec<(InstId, PackedCtx)>)> =
+                    self.recorded_calls_by_callee.drain().collect();
+                prev_entries.sort_unstable_by_key(|&(callee, _)| callee);
+                for (callee, prev_pairs) in prev_entries {
+                    let ci = callee.index();
+                    if let Some(cnt) = self.counted_collapsed.get_mut(ci)
+                        && !*cnt
+                    {
+                        *cnt = true;
+                        self.stats.collapsed_0cfa_funcs += 1;
+                    }
+                    for (prev_call, prev_caller_ctx) in prev_pairs {
+                        self.wire_call_into_ctx(
+                            prev_call,
+                            prev_caller_ctx,
+                            callee,
+                            PackedCtx::COLLAPSED,
+                        );
+                    }
+                }
+                self.drain_fires();
+            }
+        }
+
+        if had_sliced_scans {
+            let cut_calls = std::mem::take(&mut self.hop_cut_calls);
+            if !cut_calls.is_empty() {
+                let existing_calls = self.scanned_calls.clone();
+                for (call, caller_ctx) in existing_calls {
+                    if cut_calls.contains(&call) {
+                        for &callee in self.base.callees_of_call_at(call) {
+                            self.wire_call(call, caller_ctx, callee);
+                        }
+                        if let Some(pta_callees) =
+                            self.call_targets.get(&(call, caller_ctx)).cloned()
+                        {
+                            for callee in pta_callees {
+                                self.wire_call(call, caller_ctx, callee);
+                            }
+                        }
+                    }
+                }
+            }
+            for (_caller_fn, target_fn, target_ctx) in std::mem::take(&mut self.hop_cut_activations)
+            {
+                self.activate(target_fn, target_ctx);
+            }
+            let cut_fires: Vec<(u32, Obj)> = std::mem::take(&mut self.hop_cut_fires)
+                .into_iter()
+                .collect();
+            for &(hid, obj) in &cut_fires {
+                self.graph.clear_fired(hid, obj);
+            }
+            for (hid, obj) in cut_fires.into_iter().rev() {
+                self.enqueue_fire(hid, obj);
+            }
+            if let Some(hfunc) = self.config.harness_func
+                && self.scanned.contains(&(hfunc, PackedCtx::NONE))
+            {
+                self.rescan_harness_calls(hfunc, None);
+            }
+            self.drain_fires();
+        }
+
+        let harness_opt = self.config.harness_func.filter(|&hf| {
+            self.module
+                .func(hf)
+                .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+        });
+        if let Some(hfunc) = harness_opt {
+            self.demand_base_ctx = true;
+            self.seal_internal_esm_exports =
+                compute_seal_internal_esm_exports(self.module, self.links, Some(hfunc), true);
+            self.seed_demand_whole_module_roots(hfunc, had_sliced_scans);
+        } else {
+            self.demand_base_ctx = false;
+            self.seal_internal_esm_exports = false;
+            for fi in 0..self.module.functions.len() {
+                self.activate(FuncId::new(fi as u32), PackedCtx::NONE);
+            }
+        }
+        self.pump(steps);
+    }
+
+    /// Expand a demand-driven session with newly accumulated roots (`#98`).
+    pub(super) fn expand_sliced(
+        &mut self,
+        accumulated_roots: &BTreeSet<FuncId>,
+        new_allow: &[bool],
+        new_hop: &[u8],
+        new_roots: &[FuncId],
+        steps: &mut usize,
+    ) {
+        let had_previous_scans = !self.scanned.is_empty();
+        self.root_keep = Some(accumulated_roots.clone());
+        match &mut self.slice_allow {
+            None => {
+                self.slice_allow = Some(new_allow.to_vec());
+            }
+            Some(cur) => {
+                for (slot, &na) in cur.iter_mut().zip(new_allow.iter()) {
+                    *slot |= na;
+                }
+            }
+        }
+        for (slot, &nh) in self.func_hop.iter_mut().zip(new_hop.iter()) {
+            *slot = (*slot).min(nh);
+        }
+
+        if had_previous_scans {
+            // Re-wire any previously hop-cut call edges that are now within range.
+            let prev_cuts: Vec<InstId> = self.hop_cut_calls.iter().copied().collect();
+            for call in prev_cuts {
+                let caller_fn = self
+                    .base
+                    .edge_at(call)
+                    .map(|e| e.caller)
+                    .or_else(|| self.links.inst_func(self.module, call));
+                let next_hop = caller_fn
+                    .and_then(|f| self.func_hop.get(f.index()).copied())
+                    .unwrap_or(u8::MAX)
+                    .saturating_add(1);
+                let mut still_cut = false;
+                let matching_ctxs: Vec<PackedCtx> = self
+                    .scanned_calls
+                    .iter()
+                    .filter_map(|&(c, ctx)| (c == call).then_some(ctx))
+                    .collect();
+                for caller_ctx in matching_ctxs {
+                    for &bc in self.base.callees_of_call_at(call) {
+                        if self.is_base_slice_allowed(bc) {
+                            self.wire_call(call, caller_ctx, bc);
+                        } else {
+                            still_cut = true;
+                        }
+                    }
+                    if let Some(pta_callees) = self.call_targets.get(&(call, caller_ctx)).cloned() {
+                        for pc in pta_callees {
+                            if self.try_record_dyn_hop(pc, next_hop) {
+                                self.wire_call(call, caller_ctx, pc);
+                            } else {
+                                still_cut = true;
+                            }
+                        }
+                    }
+                }
+                if !still_cut {
+                    self.hop_cut_calls.remove(&call);
+                }
+            }
+            let prev_acts: Vec<(FuncId, FuncId, PackedCtx)> =
+                self.hop_cut_activations.iter().copied().collect();
+            for item @ (caller_fn, target_fn, target_ctx) in prev_acts {
+                let next_hop = self
+                    .func_hop
+                    .get(caller_fn.index())
+                    .copied()
+                    .unwrap_or(u8::MAX)
+                    .saturating_add(1);
+                if self.is_base_slice_allowed(target_fn)
+                    || self.try_record_dyn_hop(target_fn, next_hop)
+                {
+                    self.hop_cut_activations.remove(&item);
+                    self.activate(target_fn, target_ctx);
+                }
+            }
+            let prev_fires: Vec<(u32, Obj)> = std::mem::take(&mut self.hop_cut_fires)
+                .into_iter()
+                .collect();
+            for &(hid, obj) in &prev_fires {
+                self.graph.clear_fired(hid, obj);
+            }
+            for (hid, obj) in prev_fires.into_iter().rev() {
+                self.enqueue_fire(hid, obj);
+            }
+
+            if let Some(hfunc) = self.config.harness_func
+                && self.scanned.contains(&(hfunc, PackedCtx::NONE))
+            {
+                self.rescan_harness_calls(hfunc, Some(accumulated_roots));
+            }
+            self.drain_fires();
+        }
+
+        for &rf in new_roots {
+            self.activate(rf, PackedCtx::NONE);
+        }
+        self.pump(steps);
+    }
+
+    fn rescan_harness_calls(&mut self, hfunc: FuncId, root_keep: Option<&BTreeSet<FuncId>>) {
+        let Some(fd) = self.module.func(hfunc) else {
+            return;
+        };
+        let blocks = fd.blocks.clone();
+        let active_receivers = root_keep
+            .map(|rk| collect_active_harness_receivers_in(self.module, self.base, &blocks, rk))
+            .unwrap_or_default();
+        let ctx = PackedCtx::NONE;
+        let local = |v: ValueId| Ptr::Local(v, ctx);
+        let already_scanned_calls: DetHashSet<InstId> = self
+            .scanned_calls
+            .iter()
+            .filter_map(|&(c, c_ctx)| (c_ctx == ctx).then_some(c))
+            .collect();
+
+        for b in blocks {
+            let Some(bb) = self.module.block(b) else {
+                continue;
+            };
+            for &iid in &bb.insts {
+                let Some(inst) = self.module.inst(iid) else {
                     continue;
                 };
-                for &iid in &bb.insts {
-                    let Some(inst) = self.module.inst(iid) else {
-                        continue;
-                    };
-                    if let Op::Return { value: Some(v) } = &inst.op {
-                        returns.push(*v);
+                let Op::Call {
+                    callee,
+                    this,
+                    args,
+                    kind,
+                } = &inst.op
+                else {
+                    continue;
+                };
+                let (callee_val, this, args, kind) = (*callee, *this, args.clone(), *kind);
+                let has_non_const_arg =
+                    kind != CallKind::New && args.iter().any(|&a| !is_load_const(self.module, a));
+                let has_active_this = this.is_some_and(|t| active_receivers.contains(&t))
+                    || inst.result.is_some_and(|r| active_receivers.contains(&r));
+                let base_callees = self.base.callees_of_call_at(iid);
+                let any_kept = root_keep.is_none()
+                    || base_callees.is_empty()
+                    || has_non_const_arg
+                    || has_active_this
+                    || root_keep.is_some_and(|rk| base_callees.iter().any(|c| rk.contains(c)));
+                if !any_kept {
+                    continue;
+                }
+                if !already_scanned_calls.contains(&iid) {
+                    self.scanned_calls.push((iid, ctx));
+                    self.untainted_calls.push((iid, ctx));
+                    if matches!(
+                        kind,
+                        CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
+                    ) && let Some(&arr_val) = args.first()
+                    {
+                        let spread_ptr = Ptr::SpreadElem(iid, ctx);
+                        self.load_results.push(spread_ptr);
+                        self.register(
+                            local(arr_val),
+                            Handler::Load {
+                                result: spread_ptr,
+                                read: Read::Index,
+                            },
+                        );
+                    }
+                    self.register(
+                        local(callee_val),
+                        Handler::Call {
+                            call: iid,
+                            caller_ctx: ctx,
+                        },
+                    );
+                }
+                for &target_callee in base_callees {
+                    let keep_target = root_keep.is_none()
+                        || has_non_const_arg
+                        || has_active_this
+                        || root_keep.is_some_and(|rk| rk.contains(&target_callee));
+                    if keep_target {
+                        let _ = self.try_record_dyn_hop(target_callee, 1);
+                        self.wire_call(iid, ctx, target_callee);
                     }
                 }
             }
         }
-        self.returns_of.insert(callee, returns.clone());
-        returns
     }
 
     /// Queue fact `o ∈ pts(p)`.
+    #[inline]
     pub(super) fn add_fact(&mut self, p: Ptr, o: Obj) {
-        if self.pts.get(&p).is_some_and(|s| s.contains(&o)) {
-            return;
-        }
-        self.worklist.insert((p, o));
+        self.graph.add_fact(p, o);
     }
 
     /// Add subset edge `s → t` (delta half two: a new edge catches up
-    /// with everything already in `s`).
+    /// with everything in `s \ t` via bulk bitwise difference-union; `#98`).
     pub(super) fn add_edge(&mut self, s: Ptr, t: Ptr) {
-        if s == t {
-            return;
-        }
-        if !self.edges.entry(s).or_default().insert(t) {
-            return;
-        }
-        self.stats.flow_edges += 1;
-        let Pta { pts, worklist, .. } = self;
-        if let Some(objs) = pts.get(&s) {
-            for &o in objs {
-                worklist.insert((t, o));
-            }
+        if self.graph.add_edge(s, t) {
+            self.stats.flow_edges += 1;
         }
     }
 
     /// Push one `(handler_id, obj)` firing onto the deferred workstack.
-    fn enqueue_fire(&mut self, id: u32, o: Obj) {
+    #[inline]
+    pub(super) fn enqueue_fire(&mut self, id: u32, o: Obj) {
         self.fire_stack.push(FireStep::Fire(id, o));
+    }
+
+    /// ECMA-262 §10.4.2.4: whether `(o, loc)` is a concrete exotic `Array`
+    /// allocation (`AllocArray`, `CopyRestArgs`, or `GetUnmappedArgs`) whose
+    /// own `"length"` property is an unconfigurable `ToUint32` primitive `Number`.
+    #[inline]
+    pub(super) fn is_exotic_array_site(&self, o: Obj, loc: ObjLoc) -> bool {
+        matches!(o, Obj::Site { .. })
+            && matches!(loc, ObjLoc::Site(site, _) if matches!(
+                self.module.inst(site).map(|i| &i.op),
+                Some(Op::AllocArray { .. } | Op::CopyRestArgs { .. } | Op::GetUnmappedArgs)
+            ))
+    }
+
+    /// Attach an already-allocated `handler_id` onto an additional `base` pointer
+    /// and enqueue immediate catch-up firings onto `self.fire_stack`.
+    pub(super) fn attach_existing_handler_deferred(&mut self, id: u32, base: Ptr) {
+        self.graph
+            .attach_handler_and_catch_up(id, base, &mut self.fire_stack);
     }
 
     /// Register a handler and enqueue immediate catch-up firings onto
     /// `self.fire_stack` without re-entering `drain_fires`.
-    fn register_deferred(&mut self, base: Ptr, handler: Handler) {
+    pub(super) fn register_deferred(&mut self, base: Ptr, handler: Handler) {
         let id = self.handlers.len() as u32;
         self.handlers.push((base, handler));
-        self.handlers_by_base.entry(base).or_default().push(id);
-        if let Some(objs) = self.pts.get(&base).cloned() {
-            for o in objs.into_iter().rev() {
-                self.enqueue_fire(id, o);
-            }
-        }
+        self.graph
+            .register_handler_and_catch_up(id, base, &mut self.fire_stack);
     }
 
-    /// Register a statement handler on a base pointer. Handlers
-    /// register during activation scans, but an aliased base pointer
-    /// may already carry facts — fire on those immediately (the
-    /// statement-level delta discipline).
+    /// Register a statement handler on a base pointer.
     pub(super) fn register(&mut self, base: Ptr, handler: Handler) {
         self.register_deferred(base, handler);
-        self.drain_fires();
-    }
-
-    /// Fire one handler on one object (once per pair), driving any bucket
-    /// re-arm or call-wiring cascade over `self.fire_stack`.
-    fn fire(&mut self, first_id: u32, first_o: Obj) {
-        self.enqueue_fire(first_id, first_o);
         self.drain_fires();
     }
 
@@ -360,149 +1035,253 @@ impl<'m> Pta<'m> {
     /// direct or mutual call-stack recursion.
     pub(super) fn drain_fires(&mut self) {
         while let Some(step) = self.fire_stack.pop() {
-            match step {
-                FireStep::AddEdge(s, t) => self.add_edge(s, t),
+            let (id, oid, o) = match step {
+                FireStep::AddEdge(s, t) => {
+                    self.add_edge(s, t);
+                    continue;
+                }
                 FireStep::Fire(id, o) => {
-                    if !self.fired.insert((id, o)) {
+                    let oid = self.graph.intern_obj(o);
+                    (id, oid, o)
+                }
+                FireStep::FireId(id, oid) => (id, oid, self.graph.obj(oid)),
+            };
+            if !self.graph.mark_fired(id, oid) {
+                continue;
+            }
+            let (_, handler) = self.handlers[id as usize];
+            match handler {
+                Handler::Store {
+                    value,
+                    slot,
+                    is_own_define,
+                } => match o.loc() {
+                    Some(loc) => {
+                        if let Some(grp) = self.mega_canary_group(loc) {
+                            self.taint_mega_canary_deferred(grp);
+                            if !matches!(slot, Slot::Private(_)) {
+                                self.register_deferred(value, Handler::TaintEscape);
+                            }
+                            continue;
+                        }
+                        if !is_own_define
+                            && let Slot::Named(n) = slot
+                            && self.fire_store_named_accessor(id, o, loc, n, value)
+                        {
+                            continue;
+                        }
+                        if !is_own_define
+                            && matches!(slot, Slot::Index)
+                            && !self.numeric_accessor_props.is_empty()
+                        {
+                            for i in 0..self.numeric_accessor_props.len() {
+                                let p = self.numeric_accessor_props[i];
+                                let _ = self.fire_store_named_accessor(id, o, loc, p, value);
+                            }
+                        }
+                        if self.tainted_locs.contains(&loc) && !matches!(slot, Slot::Private(_)) {
+                            self.register_deferred(value, Handler::TaintEscape);
+                        }
+                        if let Slot::Named(n) = slot
+                            && self.length_syms.contains(&n)
+                            && self.is_exotic_array_site(o, loc)
+                        {
+                            continue;
+                        }
+                        self.fire_stack
+                            .push(FireStep::AddEdge(value, Ptr::Field(loc, slot)));
+                        if !matches!(slot, Slot::Private(_) | Slot::ArkUiWrapperVal)
+                            && self.own_written_slots.entry(loc).or_default().insert(slot)
+                        {
+                            match slot {
+                                Slot::Named(n) => {
+                                    self.drain_filter_this_named_waiters(loc, n);
+                                }
+                                Slot::Index => {
+                                    self.drain_filter_this_index_waiters(loc);
+                                }
+                                Slot::Dynamic => {
+                                    self.drain_filter_this_wild_waiters(loc);
+                                }
+                                Slot::Private(_) | Slot::ArkUiWrapperVal => {}
+                            }
+                        }
+                        let rearm = self.note_bucket_rearms(loc, slot);
+                        for (rid, ro) in rearm.into_iter().rev() {
+                            self.fire_stack.push(FireStep::Fire(rid, ro));
+                        }
+                        if let Slot::Named(n) = slot
+                            && is_numeric_prop_sym(self.module, n)
+                        {
+                            if self
+                                .own_written_slots
+                                .entry(loc)
+                                .or_default()
+                                .insert(Slot::Index)
+                            {
+                                self.drain_filter_this_index_waiters(loc);
+                            }
+                            self.fire_stack
+                                .push(FireStep::AddEdge(value, Ptr::Field(loc, Slot::Index)));
+                            let idx_rearm = self.note_bucket_rearms(loc, Slot::Index);
+                            for (rid, ro) in idx_rearm.into_iter().rev() {
+                                self.fire_stack.push(FireStep::Fire(rid, ro));
+                            }
+                        }
+                    }
+                    None => match o {
+                        Obj::GlobalThis => match slot {
+                            Slot::Named(name) => {
+                                self.register_deferred(value, Handler::TaintEscape);
+                                self.fire_stack
+                                    .push(FireStep::AddEdge(value, Ptr::Global(name)));
+                                if is_numeric_prop_sym(self.module, name) {
+                                    self.fire_stack
+                                        .push(FireStep::AddEdge(value, Ptr::GlobalDynamic));
+                                }
+                            }
+                            Slot::Index | Slot::Dynamic => {
+                                self.register_deferred(value, Handler::TaintEscape);
+                                self.fire_stack
+                                    .push(FireStep::AddEdge(value, Ptr::GlobalDynamic));
+                            }
+                            Slot::Private(_) => {
+                                if self.demand_base_ctx {
+                                    self.register_deferred(value, Handler::ActivateEscaped);
+                                }
+                            }
+                            Slot::ArkUiWrapperVal => {}
+                        },
+                        Obj::Unknown => {
+                            self.register_deferred(value, Handler::TaintEscape);
+                        }
+                        Obj::Site { .. } | Obj::Proto(_) => {}
+                    },
+                },
+                Handler::Load { result, read } => match o.loc() {
+                    Some(loc) => {
+                        if self.is_mega_storage_canary_loc(loc) {
+                            self.fire_mega_storage_load_deferred(id, loc, result, read);
+                            continue;
+                        }
+                        if let Read::Named(n) = read {
+                            if self.length_syms.contains(&n) && self.is_exotic_array_site(o, loc) {
+                                continue;
+                            }
+                            self.fire_load_named_accessor(id, o, loc, n, result);
+                        } else if matches!(read, Read::Index)
+                            && !self.numeric_accessor_props.is_empty()
+                        {
+                            for i in 0..self.numeric_accessor_props.len() {
+                                let p = self.numeric_accessor_props[i];
+                                self.fire_load_named_accessor(id, o, loc, p, result);
+                            }
+                        }
+                        let slots: Vec<Slot> = match read {
+                            Read::Named(n) => {
+                                if is_numeric_prop_sym(self.module, n) {
+                                    vec![Slot::Named(n), Slot::Index, Slot::Dynamic]
+                                } else {
+                                    vec![Slot::Named(n), Slot::Dynamic]
+                                }
+                            }
+                            Read::Index => vec![Slot::Index, Slot::Dynamic],
+                            Read::Private(pslot) => vec![Slot::Private(pslot)],
+                            Read::All => {
+                                self.dyn_loads_by_obj
+                                    .entry(loc)
+                                    .or_default()
+                                    .insert((id, o));
+                                self.buckets
+                                    .get(&loc)
+                                    .map(|b| {
+                                        b.iter()
+                                            .copied()
+                                            .filter(|s| {
+                                                !matches!(
+                                                    s,
+                                                    Slot::Private(_) | Slot::ArkUiWrapperVal
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            }
+                        };
+                        for slot in slots {
+                            self.add_edge(Ptr::Field(loc, slot), result);
+                        }
+                    }
+                    None => match o {
+                        Obj::GlobalThis => match read {
+                            Read::Named(name) => {
+                                self.add_edge(Ptr::Global(name), result);
+                                self.add_edge(Ptr::GlobalDynamic, result);
+                            }
+                            Read::Index | Read::All => {
+                                self.add_edge(Ptr::GlobalDynamic, result);
+                                self.add_fact(result, Obj::Unknown);
+                            }
+                            Read::Private(_) => {
+                                self.add_fact(result, Obj::Unknown);
+                            }
+                        },
+                        Obj::Unknown | Obj::Site { .. } | Obj::Proto(_) => {
+                            self.add_fact(result, Obj::Unknown);
+                        }
+                    },
+                },
+                Handler::Call { call, caller_ctx } => {
+                    self.resolve_call(call, caller_ctx, o);
+                }
+                Handler::CopyProps {
+                    dst_base,
+                    excl_idx,
+                    invoke_accessors,
+                } => match o.loc() {
+                    Some(src_loc) => {
+                        if let Some(grp) = self.mega_canary_group(src_loc) {
+                            self.taint_mega_canary_deferred(grp);
+                            self.register_deferred(dst_base, Handler::TaintEscape);
+                            continue;
+                        }
+                        self.register_deferred(
+                            dst_base,
+                            Handler::CopyFromSrc {
+                                src_loc,
+                                excl_idx,
+                                respect_own_methods: false,
+                                invoke_accessors,
+                            },
+                        );
+                    }
+                    None => {
+                        let from_global = matches!(o, Obj::GlobalThis);
+                        self.register_deferred(dst_base, Handler::TaintDynamic { from_global });
+                    }
+                },
+                Handler::CopyFromSrc {
+                    src_loc,
+                    excl_idx,
+                    respect_own_methods,
+                    invoke_accessors,
+                } => {
+                    if let Some(src_grp) = self.mega_canary_group(src_loc) {
+                        self.taint_mega_canary_deferred(src_grp);
+                        if o.loc().is_some() {
+                            self.taint_escaped_obj_deferred(o);
+                        } else if matches!(o, Obj::GlobalThis) {
+                            self.add_fact(Ptr::GlobalDynamic, Obj::Unknown);
+                        }
                         continue;
                     }
-                    let (_, handler) = self.handlers[id as usize];
-                    match handler {
-                        Handler::Store { value, slot } => match o.loc() {
-                            Some(loc) => {
-                                self.fire_stack
-                                    .push(FireStep::AddEdge(value, Ptr::Field(loc, slot)));
-                                let rearm = self.note_bucket_rearms(loc, slot);
-                                for (rid, ro) in rearm.into_iter().rev() {
-                                    self.fire_stack.push(FireStep::Fire(rid, ro));
-                                }
-                                if let Slot::Named(n) = slot
-                                    && is_numeric_prop_sym(self.module, n)
-                                {
-                                    self.fire_stack.push(FireStep::AddEdge(
-                                        value,
-                                        Ptr::Field(loc, Slot::Index),
-                                    ));
-                                    let idx_rearm = self.note_bucket_rearms(loc, Slot::Index);
-                                    for (rid, ro) in idx_rearm.into_iter().rev() {
-                                        self.fire_stack.push(FireStep::Fire(rid, ro));
-                                    }
-                                }
-                            }
-                            None => match o {
-                                Obj::GlobalThis => match slot {
-                                    Slot::Named(name) => {
-                                        self.fire_stack
-                                            .push(FireStep::AddEdge(value, Ptr::Global(name)));
-                                        if is_numeric_prop_sym(self.module, name) {
-                                            self.fire_stack
-                                                .push(FireStep::AddEdge(value, Ptr::GlobalDynamic));
-                                        }
-                                    }
-                                    Slot::Index | Slot::Dynamic => {
-                                        self.fire_stack
-                                            .push(FireStep::AddEdge(value, Ptr::GlobalDynamic));
-                                    }
-                                    Slot::Private(_) => {}
-                                },
-                                Obj::Unknown | Obj::Site { .. } | Obj::Proto(_) => {}
-                            },
-                        },
-                        Handler::Load { result, read } => match o.loc() {
-                            Some(loc) => {
-                                let slots: Vec<Slot> = match read {
-                                    Read::Named(n) => {
-                                        if is_numeric_prop_sym(self.module, n) {
-                                            vec![Slot::Named(n), Slot::Index, Slot::Dynamic]
-                                        } else {
-                                            vec![Slot::Named(n), Slot::Dynamic]
-                                        }
-                                    }
-                                    Read::Index => vec![Slot::Index, Slot::Dynamic],
-                                    Read::Private(pslot) => vec![Slot::Private(pslot)],
-                                    Read::All => {
-                                        self.dyn_loads_by_obj
-                                            .entry(loc)
-                                            .or_default()
-                                            .insert((id, o));
-                                        self.buckets
-                                            .get(&loc)
-                                            .map(|b| {
-                                                b.iter()
-                                                    .copied()
-                                                    .filter(|s| !matches!(s, Slot::Private(_)))
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default()
-                                    }
-                                };
-                                for slot in slots {
-                                    self.add_edge(Ptr::Field(loc, slot), result);
-                                }
-                            }
-                            None => match o {
-                                Obj::GlobalThis => match read {
-                                    Read::Named(name) => {
-                                        self.add_edge(Ptr::Global(name), result);
-                                        self.add_edge(Ptr::GlobalDynamic, result);
-                                    }
-                                    Read::Index | Read::All => {
-                                        self.add_edge(Ptr::GlobalDynamic, result);
-                                        self.add_fact(result, Obj::Unknown);
-                                    }
-                                    Read::Private(_) => {
-                                        self.add_fact(result, Obj::Unknown);
-                                    }
-                                },
-                                Obj::Unknown | Obj::Site { .. } | Obj::Proto(_) => {
-                                    self.add_fact(result, Obj::Unknown);
-                                }
-                            },
-                        },
-                        Handler::Call { call, caller_ctx } => {
-                            self.resolve_call(call, caller_ctx, o);
-                        }
-                        Handler::CopyProps { dst_base, excl_idx } => match o.loc() {
-                            Some(src_loc) => {
-                                let sub_id = self.handlers.len() as u32;
-                                let sub_h = Handler::CopyFromSrc {
-                                    src_loc,
-                                    excl_idx,
-                                    respect_own_methods: false,
-                                };
-                                self.handlers.push((dst_base, sub_h));
-                                self.handlers_by_base
-                                    .entry(dst_base)
-                                    .or_default()
-                                    .push(sub_id);
-                                if let Some(dst_objs) = self.pts.get(&dst_base).cloned() {
-                                    for dst_o in dst_objs.into_iter().rev() {
-                                        self.fire_stack.push(FireStep::Fire(sub_id, dst_o));
-                                    }
-                                }
-                            }
-                            None => {
-                                let sub_id = self.handlers.len() as u32;
-                                self.handlers.push((dst_base, Handler::TaintEscape));
-                                self.handlers_by_base
-                                    .entry(dst_base)
-                                    .or_default()
-                                    .push(sub_id);
-                                if let Some(dst_objs) = self.pts.get(&dst_base).cloned() {
-                                    for dst_o in dst_objs.into_iter().rev() {
-                                        self.fire_stack.push(FireStep::Fire(sub_id, dst_o));
-                                    }
-                                }
-                            }
-                        },
-                        Handler::CopyFromSrc {
-                            src_loc,
-                            excl_idx,
-                            respect_own_methods,
-                        } => {
-                            let Some(dst_loc) = o.loc() else {
+                    match o.loc() {
+                        Some(dst_loc) => {
+                            if let Some(dst_grp) = self.mega_canary_group(dst_loc) {
+                                self.taint_mega_canary_deferred(dst_grp);
+                                self.taint_escaped_obj_deferred(Obj::Proto(src_loc));
                                 continue;
-                            };
+                            }
                             if src_loc == dst_loc {
                                 continue;
                             }
@@ -510,13 +1289,28 @@ impl<'m> Pta<'m> {
                                 .entry(src_loc)
                                 .or_default()
                                 .insert((id, o));
+                            if !respect_own_methods {
+                                if self.copied_locs.insert(dst_loc) {
+                                    self.drain_filter_this_wild_waiters(dst_loc);
+                                }
+                                self.fire_copy_source_getters(
+                                    id,
+                                    src_loc,
+                                    o,
+                                    dst_loc,
+                                    excl_idx,
+                                    invoke_accessors,
+                                );
+                            }
                             let src_slots: Vec<Slot> = self
                                 .buckets
                                 .get(&src_loc)
                                 .map(|b| {
                                     b.iter()
                                         .copied()
-                                        .filter(|s| !matches!(s, Slot::Private(_)))
+                                        .filter(|s| {
+                                            !matches!(s, Slot::Private(_) | Slot::ArkUiWrapperVal)
+                                        })
                                         .collect()
                                 })
                                 .unwrap_or_default();
@@ -534,6 +1328,18 @@ impl<'m> Pta<'m> {
                                 {
                                     continue;
                                 }
+                                if invoke_accessors
+                                    && let Slot::Named(sym) = slot
+                                    && self.fire_store_named_accessor(
+                                        id,
+                                        o,
+                                        dst_loc,
+                                        sym,
+                                        Ptr::Field(src_loc, slot),
+                                    )
+                                {
+                                    continue;
+                                }
                                 self.fire_stack.push(FireStep::AddEdge(
                                     Ptr::Field(src_loc, slot),
                                     Ptr::Field(dst_loc, slot),
@@ -543,196 +1349,203 @@ impl<'m> Pta<'m> {
                                     self.fire_stack.push(FireStep::Fire(rid, ro));
                                 }
                             }
+                            if self.tainted_locs.contains(&src_loc) {
+                                self.add_fact(Ptr::Field(dst_loc, Slot::Dynamic), Obj::Unknown);
+                                let rearm = self.note_bucket_rearms(dst_loc, Slot::Dynamic);
+                                for (rid, ro) in rearm.into_iter().rev() {
+                                    self.fire_stack.push(FireStep::Fire(rid, ro));
+                                }
+                            }
                         }
-                        Handler::InheritClass { sub_site, sub_ctx } => {
-                            let sub_cls_loc = ObjLoc::Site(sub_site, sub_ctx);
-                            let sub_proto_loc = ObjLoc::ClassProto(sub_site, sub_ctx);
-                            let sub_super_proto = ObjLoc::SuperProto(sub_site, sub_ctx);
-                            let sub_super_static = ObjLoc::SuperStatic(sub_site, sub_ctx);
-                            match o {
-                                Obj::Site {
-                                    site: base_site,
-                                    ctx: base_ctx,
-                                    callable,
-                                    ..
-                                } => {
-                                    let base_cls_loc = ObjLoc::Site(base_site, base_ctx);
-                                    // 1. Dynamic super constructor target (`super(...)`).
-                                    if callable.is_some() {
-                                        self.add_fact(Ptr::SuperCtor(sub_site, sub_ctx), o);
-                                    }
-                                    // 2. Static constructor chain (`Sub.__proto__ = Base`) and
-                                    //    static `super.prop` view.
-                                    let st_id = self.handlers.len() as u32;
-                                    self.handlers.push((
-                                        Ptr::SuperCtor(sub_site, sub_ctx),
-                                        Handler::CopyFromSrc {
-                                            src_loc: base_cls_loc,
-                                            excl_idx: 0,
-                                            respect_own_methods: true,
-                                        },
-                                    ));
-                                    self.fire_stack
-                                        .push(FireStep::Fire(st_id, Obj::Proto(sub_cls_loc)));
-
-                                    let sst_id = self.handlers.len() as u32;
-                                    self.handlers.push((
-                                        Ptr::SuperCtor(sub_site, sub_ctx),
-                                        Handler::CopyFromSrc {
-                                            src_loc: base_cls_loc,
-                                            excl_idx: 0,
-                                            respect_own_methods: false,
-                                        },
-                                    ));
-                                    self.fire_stack
-                                        .push(FireStep::Fire(sst_id, Obj::Proto(sub_super_static)));
-
-                                    // 3. Instance prototype chain (`Sub.prototype.__proto__ = Base.prototype`)
-                                    //    and instance `super.prop` view.
-                                    if self.class_sites.contains(&base_site) {
-                                        let base_proto_loc =
-                                            ObjLoc::ClassProto(base_site, base_ctx);
-                                        let pr_id = self.handlers.len() as u32;
-                                        self.handlers.push((
-                                            Ptr::SuperCtor(sub_site, sub_ctx),
-                                            Handler::CopyFromSrc {
-                                                src_loc: base_proto_loc,
-                                                excl_idx: 0,
-                                                respect_own_methods: true,
-                                            },
-                                        ));
-                                        self.fire_stack
-                                            .push(FireStep::Fire(pr_id, Obj::Proto(sub_proto_loc)));
-
-                                        let spr_id = self.handlers.len() as u32;
-                                        self.handlers.push((
-                                            Ptr::SuperCtor(sub_site, sub_ctx),
-                                            Handler::CopyFromSrc {
-                                                src_loc: base_proto_loc,
-                                                excl_idx: 0,
-                                                respect_own_methods: false,
-                                            },
-                                        ));
-                                        self.fire_stack.push(FireStep::Fire(
-                                            spr_id,
-                                            Obj::Proto(sub_super_proto),
-                                        ));
-                                    } else {
-                                        let ps_list = self.proto_syms.clone();
-                                        for psym in ps_list {
-                                            let base_proto_ptr =
-                                                Ptr::Field(base_cls_loc, Slot::Named(psym));
-                                            for target_loc in [sub_proto_loc, sub_super_proto] {
-                                                let lp_id = self.handlers.len() as u32;
-                                                self.handlers.push((
-                                                    base_proto_ptr,
-                                                    Handler::LinkProtoFromBase {
-                                                        child_loc: target_loc,
-                                                    },
+                        None => {
+                            if matches!(o, Obj::GlobalThis) {
+                                self.dyn_loads_by_obj
+                                    .entry(src_loc)
+                                    .or_default()
+                                    .insert((id, o));
+                                let src_slots: Vec<Slot> = self
+                                    .buckets
+                                    .get(&src_loc)
+                                    .map(|b| {
+                                        b.iter()
+                                            .copied()
+                                            .filter(|s| !matches!(s, Slot::Private(_)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                for slot in src_slots {
+                                    match slot {
+                                        Slot::Named(sym) => {
+                                            if self
+                                                .copy_excluded
+                                                .get(excl_idx as usize)
+                                                .is_some_and(|ex| ex.contains(&sym))
+                                            {
+                                                continue;
+                                            }
+                                            self.fire_stack.push(FireStep::AddEdge(
+                                                Ptr::Field(src_loc, slot),
+                                                Ptr::Global(sym),
+                                            ));
+                                            if is_numeric_prop_sym(self.module, sym) {
+                                                self.fire_stack.push(FireStep::AddEdge(
+                                                    Ptr::Field(src_loc, slot),
+                                                    Ptr::GlobalDynamic,
                                                 ));
-                                                self.handlers_by_base
-                                                    .entry(base_proto_ptr)
-                                                    .or_default()
-                                                    .push(lp_id);
-                                                if let Some(pobjs) =
-                                                    self.pts.get(&base_proto_ptr).cloned()
-                                                {
-                                                    for po in pobjs.into_iter().rev() {
-                                                        self.fire_stack
-                                                            .push(FireStep::Fire(lp_id, po));
-                                                    }
-                                                }
                                             }
                                         }
+                                        Slot::Index | Slot::Dynamic => {
+                                            self.fire_stack.push(FireStep::AddEdge(
+                                                Ptr::Field(src_loc, slot),
+                                                Ptr::GlobalDynamic,
+                                            ));
+                                        }
+                                        Slot::Private(_) | Slot::ArkUiWrapperVal => {}
                                     }
                                 }
-                                Obj::Proto(parent_loc) => {
-                                    let pr_id = self.handlers.len() as u32;
-                                    self.handlers.push((
-                                        Ptr::SuperCtor(sub_site, sub_ctx),
-                                        Handler::CopyFromSrc {
-                                            src_loc: parent_loc,
-                                            excl_idx: 0,
-                                            respect_own_methods: true,
-                                        },
-                                    ));
-                                    self.fire_stack
-                                        .push(FireStep::Fire(pr_id, Obj::Proto(sub_proto_loc)));
+                                if self.tainted_locs.contains(&src_loc) {
+                                    self.add_fact(Ptr::GlobalDynamic, Obj::Unknown);
                                 }
-                                Obj::Unknown | Obj::GlobalThis => {
-                                    self.add_fact(Ptr::SuperCtor(sub_site, sub_ctx), Obj::Unknown);
-                                    for loc in [
-                                        sub_cls_loc,
-                                        sub_proto_loc,
-                                        sub_super_proto,
-                                        sub_super_static,
-                                    ] {
-                                        self.add_fact(Ptr::Field(loc, Slot::Dynamic), Obj::Unknown);
-                                        let rearm = self.note_bucket_rearms(loc, Slot::Dynamic);
-                                        for (rid, ro) in rearm.into_iter().rev() {
-                                            self.fire_stack.push(FireStep::Fire(rid, ro));
-                                        }
+                            } else if matches!(o, Obj::Unknown) {
+                                self.taint_escaped_obj_deferred(Obj::Proto(src_loc));
+                            }
+                        }
+                    }
+                }
+                Handler::InheritClass { sub_site, sub_ctx } => {
+                    let sub_cls_loc = ObjLoc::Site(sub_site, sub_ctx);
+                    let sub_proto_loc = ObjLoc::ClassProto(sub_site, sub_ctx);
+                    let sub_super_proto = ObjLoc::SuperProto(sub_site, sub_ctx);
+                    let sub_super_static = ObjLoc::SuperStatic(sub_site, sub_ctx);
+                    match o {
+                        Obj::Site {
+                            site: base_site,
+                            ctx: base_ctx,
+                            callable,
+                            ..
+                        } => {
+                            let base_cls_loc = ObjLoc::Site(base_site, base_ctx);
+                            if callable.is_some() {
+                                self.add_fact(Ptr::SuperCtor(sub_site, sub_ctx), o);
+                            }
+                            let st_id = self.handlers.len() as u32;
+                            self.handlers.push((
+                                Ptr::SuperCtor(sub_site, sub_ctx),
+                                Handler::CopyFromSrc {
+                                    src_loc: base_cls_loc,
+                                    excl_idx: 0,
+                                    respect_own_methods: true,
+                                    invoke_accessors: false,
+                                },
+                            ));
+                            self.fire_stack
+                                .push(FireStep::Fire(st_id, Obj::Proto(sub_cls_loc)));
+
+                            let sst_id = self.handlers.len() as u32;
+                            self.handlers.push((
+                                Ptr::SuperCtor(sub_site, sub_ctx),
+                                Handler::CopyFromSrc {
+                                    src_loc: base_cls_loc,
+                                    excl_idx: 0,
+                                    respect_own_methods: false,
+                                    invoke_accessors: false,
+                                },
+                            ));
+                            self.fire_stack
+                                .push(FireStep::Fire(sst_id, Obj::Proto(sub_super_static)));
+
+                            if self.class_sites.contains(&base_site) {
+                                self.class_super_sites.insert(sub_site, base_site);
+                                let base_proto_loc = ObjLoc::ClassProto(base_site, base_ctx);
+                                let pr_id = self.handlers.len() as u32;
+                                self.handlers.push((
+                                    Ptr::SuperCtor(sub_site, sub_ctx),
+                                    Handler::CopyFromSrc {
+                                        src_loc: base_proto_loc,
+                                        excl_idx: 0,
+                                        respect_own_methods: true,
+                                        invoke_accessors: false,
+                                    },
+                                ));
+                                self.fire_stack
+                                    .push(FireStep::Fire(pr_id, Obj::Proto(sub_proto_loc)));
+
+                                let spr_id = self.handlers.len() as u32;
+                                self.handlers.push((
+                                    Ptr::SuperCtor(sub_site, sub_ctx),
+                                    Handler::CopyFromSrc {
+                                        src_loc: base_proto_loc,
+                                        excl_idx: 0,
+                                        respect_own_methods: false,
+                                        invoke_accessors: false,
+                                    },
+                                ));
+                                self.fire_stack
+                                    .push(FireStep::Fire(spr_id, Obj::Proto(sub_super_proto)));
+                            } else {
+                                let ps_list = self.proto_syms.clone();
+                                for psym in ps_list {
+                                    let base_proto_ptr =
+                                        Ptr::Field(base_cls_loc, Slot::Named(psym));
+                                    for target_loc in [sub_proto_loc, sub_super_proto] {
+                                        self.register_deferred(
+                                            base_proto_ptr,
+                                            Handler::LinkProtoFromBase {
+                                                child_loc: target_loc,
+                                            },
+                                        );
                                     }
                                 }
                             }
                         }
-                        Handler::LinkProtoFromBase { child_loc } => match o.loc() {
-                            Some(parent_loc) => {
-                                if parent_loc != child_loc {
-                                    let cp_id = self.handlers.len() as u32;
-                                    self.handlers.push((
-                                        Ptr::Field(child_loc, Slot::Dynamic),
-                                        Handler::CopyFromSrc {
-                                            src_loc: parent_loc,
-                                            excl_idx: 0,
-                                            respect_own_methods: true,
-                                        },
-                                    ));
-                                    self.fire_stack
-                                        .push(FireStep::Fire(cp_id, Obj::Proto(child_loc)));
-                                }
-                            }
-                            None => {
-                                if matches!(o, Obj::Unknown | Obj::GlobalThis) {
-                                    self.add_fact(
-                                        Ptr::Field(child_loc, Slot::Dynamic),
-                                        Obj::Unknown,
-                                    );
-                                    let rearm = self.note_bucket_rearms(child_loc, Slot::Dynamic);
+                        Obj::Proto(parent_loc) => {
+                            if let Some(grp) = self.mega_canary_group(parent_loc) {
+                                self.taint_mega_canary_deferred(grp);
+                                self.add_fact(Ptr::SuperCtor(sub_site, sub_ctx), Obj::Unknown);
+                                for loc in [
+                                    sub_cls_loc,
+                                    sub_proto_loc,
+                                    sub_super_proto,
+                                    sub_super_static,
+                                ] {
+                                    self.add_fact(Ptr::Field(loc, Slot::Dynamic), Obj::Unknown);
+                                    let rearm = self.note_bucket_rearms(loc, Slot::Dynamic);
                                     for (rid, ro) in rearm.into_iter().rev() {
                                         self.fire_stack.push(FireStep::Fire(rid, ro));
                                     }
                                 }
-                            }
-                        },
-                        Handler::SetObjProto { proto_ptr } => {
-                            if let Some(child_loc) = o.loc() {
-                                let lp_id = self.handlers.len() as u32;
-                                self.handlers
-                                    .push((proto_ptr, Handler::LinkProtoFromBase { child_loc }));
-                                self.handlers_by_base
-                                    .entry(proto_ptr)
-                                    .or_default()
-                                    .push(lp_id);
-                                if let Some(pobjs) = self.pts.get(&proto_ptr).cloned() {
-                                    for po in pobjs.into_iter().rev() {
-                                        self.fire_stack.push(FireStep::Fire(lp_id, po));
-                                    }
-                                }
-                            }
-                        }
-                        Handler::TaintEscape | Handler::TaintEscapeIndex => {
-                            let Some(loc) = o.loc() else {
                                 continue;
-                            };
-                            let slots: &[Slot] = if matches!(handler, Handler::TaintEscapeIndex) {
-                                &[Slot::Index]
+                            }
+                            let pr_id = self.handlers.len() as u32;
+                            self.handlers.push((
+                                Ptr::SuperCtor(sub_site, sub_ctx),
+                                Handler::CopyFromSrc {
+                                    src_loc: parent_loc,
+                                    excl_idx: 0,
+                                    respect_own_methods: true,
+                                    invoke_accessors: false,
+                                },
+                            ));
+                            self.fire_stack
+                                .push(FireStep::Fire(pr_id, Obj::Proto(sub_proto_loc)));
+                        }
+                        Obj::Unknown | Obj::GlobalThis => {
+                            self.add_fact(Ptr::SuperCtor(sub_site, sub_ctx), Obj::Unknown);
+                            let clean_ext = matches!(o, Obj::Unknown)
+                                && self.external_super_class_sites.contains(&sub_site);
+                            let taint_locs: &[ObjLoc] = if clean_ext {
+                                &[sub_super_proto, sub_super_static]
                             } else {
-                                &[Slot::Index, Slot::Dynamic]
+                                &[
+                                    sub_cls_loc,
+                                    sub_proto_loc,
+                                    sub_super_proto,
+                                    sub_super_static,
+                                ]
                             };
-                            for &slot in slots {
-                                self.add_fact(Ptr::Field(loc, slot), Obj::Unknown);
-                                let rearm = self.note_bucket_rearms(loc, slot);
+                            for &loc in taint_locs {
+                                self.add_fact(Ptr::Field(loc, Slot::Dynamic), Obj::Unknown);
+                                let rearm = self.note_bucket_rearms(loc, Slot::Dynamic);
                                 for (rid, ro) in rearm.into_iter().rev() {
                                     self.fire_stack.push(FireStep::Fire(rid, ro));
                                 }
@@ -740,29 +1553,204 @@ impl<'m> Pta<'m> {
                         }
                     }
                 }
+                Handler::LinkProtoFromBase { child_loc } => {
+                    if let Some(child_grp) = self.mega_canary_group(child_loc) {
+                        self.taint_mega_canary_deferred(child_grp);
+                        if o.loc().is_some() {
+                            self.taint_escaped_obj_deferred(o);
+                        }
+                        continue;
+                    }
+                    match o.loc() {
+                        Some(parent_loc) => {
+                            if let Some(parent_grp) = self.mega_canary_group(parent_loc) {
+                                self.taint_mega_canary_deferred(parent_grp);
+                                self.add_fact(Ptr::Field(child_loc, Slot::Dynamic), Obj::Unknown);
+                                let rearm = self.note_bucket_rearms(child_loc, Slot::Dynamic);
+                                for (rid, ro) in rearm.into_iter().rev() {
+                                    self.fire_stack.push(FireStep::Fire(rid, ro));
+                                }
+                                continue;
+                            }
+                            if parent_loc != child_loc {
+                                let cp_id = self.handlers.len() as u32;
+                                self.handlers.push((
+                                    Ptr::Field(child_loc, Slot::Dynamic),
+                                    Handler::CopyFromSrc {
+                                        src_loc: parent_loc,
+                                        excl_idx: 0,
+                                        respect_own_methods: true,
+                                        invoke_accessors: false,
+                                    },
+                                ));
+                                self.fire_stack
+                                    .push(FireStep::Fire(cp_id, Obj::Proto(child_loc)));
+                            }
+                        }
+                        None => {
+                            if matches!(o, Obj::Unknown | Obj::GlobalThis) {
+                                self.add_fact(Ptr::Field(child_loc, Slot::Dynamic), Obj::Unknown);
+                                let rearm = self.note_bucket_rearms(child_loc, Slot::Dynamic);
+                                for (rid, ro) in rearm.into_iter().rev() {
+                                    self.fire_stack.push(FireStep::Fire(rid, ro));
+                                }
+                            }
+                        }
+                    }
+                }
+                Handler::SetObjProto { proto_ptr } => {
+                    if let Some(child_loc) = o.loc() {
+                        if let Some(grp) = self.mega_canary_group(child_loc) {
+                            self.taint_mega_canary_deferred(grp);
+                            self.register_deferred(proto_ptr, Handler::TaintEscape);
+                            continue;
+                        }
+                        if self.copied_locs.insert(child_loc) {
+                            self.drain_filter_this_wild_waiters(child_loc);
+                        }
+                        self.register_deferred(proto_ptr, Handler::LinkProtoFromBase { child_loc });
+                    }
+                }
+                Handler::TaintDynamic { from_global } => match o.loc() {
+                    Some(loc) => {
+                        if let Some(grp) = self.mega_canary_group(loc) {
+                            self.taint_mega_canary_deferred(grp);
+                            continue;
+                        }
+                        if from_global {
+                            self.fire_stack.push(FireStep::AddEdge(
+                                Ptr::GlobalDynamic,
+                                Ptr::Field(loc, Slot::Dynamic),
+                            ));
+                        }
+                        self.add_fact(Ptr::Field(loc, Slot::Dynamic), Obj::Unknown);
+                        let rearm = self.note_bucket_rearms(loc, Slot::Dynamic);
+                        for (rid, ro) in rearm.into_iter().rev() {
+                            self.fire_stack.push(FireStep::Fire(rid, ro));
+                        }
+                    }
+                    None => {
+                        if matches!(o, Obj::GlobalThis) {
+                            self.add_fact(Ptr::GlobalDynamic, Obj::Unknown);
+                        }
+                    }
+                },
+                Handler::TaintEscape => {
+                    self.taint_escaped_obj_deferred(o);
+                }
+                Handler::TaintEscapeIndex => {
+                    if let Some(loc) = o.loc() {
+                        if let Some(grp) = self.mega_canary_group(loc) {
+                            self.taint_mega_canary_deferred(grp);
+                            continue;
+                        }
+                        self.add_fact(Ptr::Field(loc, Slot::Index), Obj::Unknown);
+                        let rearm = self.note_bucket_rearms(loc, Slot::Index);
+                        for (rid, ro) in rearm.into_iter().rev() {
+                            self.fire_stack.push(FireStep::Fire(rid, ro));
+                        }
+                    }
+                }
+                Handler::ArkUiInitWrapper { .. }
+                | Handler::ArkUiProvide { .. }
+                | Handler::ArkUiUnwrapVal { .. }
+                | Handler::ArkUiWriteThroughWrapper { .. }
+                | Handler::ArkUiWrapperGet { .. }
+                | Handler::ArkUiWrapperSet { .. }
+                | Handler::AttachAccessor { .. }
+                | Handler::ArkUiCall(_) => {
+                    self.fire_arkui_handler(id, handler, o);
+                }
+                Handler::ActivateEscaped => {
+                    self.activate_escaped_obj_deferred(o);
+                }
+                Handler::EscapeSrcIfOpenDst { src_ptr } => match o {
+                    Obj::Unknown => {
+                        self.register_deferred(src_ptr, Handler::TaintEscape);
+                    }
+                    Obj::GlobalThis => {
+                        if self.demand_base_ctx {
+                            self.register_deferred(src_ptr, Handler::ActivateEscaped);
+                        }
+                    }
+                    _ => {}
+                },
+                Handler::ActivateSealedAccessorIfOpen {
+                    getter_ptr,
+                    setter_ptr,
+                    getter_fn,
+                    setter_fn,
+                } => {
+                    if self.demand_base_ctx && matches!(o, Obj::Unknown | Obj::GlobalThis) {
+                        self.register_deferred(getter_ptr, Handler::ActivateEscaped);
+                        self.register_deferred(setter_ptr, Handler::ActivateEscaped);
+                        if let Some(g) = getter_fn.to_opt() {
+                            self.activate(g, PackedCtx::NONE);
+                        }
+                        if let Some(s) = setter_fn.to_opt() {
+                            self.activate(s, PackedCtx::NONE);
+                        }
+                    }
+                }
+                Handler::FilterThis { dst, prop, callee } => {
+                    self.fire_filter_this_handler(id, dst, prop, callee, o);
+                }
+                Handler::ArkUiStorageInitObj { .. } | Handler::ArkUiDynamicStorageCall { .. } => {
+                    self.fire_storage_handler(id, handler, o);
+                }
+                Handler::JsonStringifyVal {
+                    call_site,
+                    caller_ctx,
+                } => {
+                    self.fire_json_stringify_val(id, call_site, caller_ctx, o);
+                }
+                Handler::JsonStringifyToJson {
+                    call_site,
+                    caller_ctx,
+                    recv_obj,
+                    stringify_hid,
+                } => {
+                    self.fire_json_stringify_to_json(
+                        id,
+                        call_site,
+                        caller_ctx,
+                        recv_obj,
+                        stringify_hid,
+                        o,
+                    );
+                }
+                Handler::RecordMegaStorageObj { group, is_recorded } => {
+                    self.fire_record_mega_canary_obj(group, is_recorded, o);
+                }
             }
         }
     }
 
     /// Record a bucket on `loc` and return any `(handler_id, obj)` dynamic
-    /// reads / copies that need to re-fire (already cleared from `self.fired`).
-    fn note_bucket_rearms(&mut self, loc: ObjLoc, slot: Slot) -> Vec<(u32, Obj)> {
+    /// reads / copies that need to re-fire (already cleared from `self.graph`).
+    pub(super) fn note_bucket_rearms(&mut self, loc: ObjLoc, slot: Slot) -> Vec<(u32, Obj)> {
         if !self.buckets.entry(loc).or_default().insert(slot) {
             return Vec::new();
+        }
+        if slot == Slot::Dynamic {
+            self.drain_filter_this_wild_waiters(loc);
+        }
+        if !self.mega_loc_membership.is_empty() {
+            self.rearm_mega_storage_bucket_deferred(loc, slot);
         }
         let Some(loads) = self.dyn_loads_by_obj.get(&loc) else {
             return Vec::new();
         };
         let rearm: Vec<(u32, Obj)> = loads.iter().copied().collect();
         for &(id, o) in &rearm {
-            self.fired.remove(&(id, o));
+            self.graph.clear_fired(id, o);
         }
         rearm
     }
 
     /// Note a bucket on `loc` and enqueue re-arms onto `self.fire_stack`
     /// without re-entering `drain_fires`.
-    fn note_bucket_deferred(&mut self, loc: ObjLoc, slot: Slot) {
+    pub(super) fn note_bucket_deferred(&mut self, loc: ObjLoc, slot: Slot) {
         let rearm = self.note_bucket_rearms(loc, slot);
         for (id, o) in rearm.into_iter().rev() {
             self.enqueue_fire(id, o);
@@ -778,7 +1766,7 @@ impl<'m> Pta<'m> {
 
     /// Link `child_loc` to `parent_loc` and enqueue the initial firing onto
     /// `self.fire_stack` without re-entering `drain_fires`.
-    fn link_proto_locs_deferred(&mut self, child_loc: ObjLoc, parent_loc: ObjLoc) {
+    pub(super) fn link_proto_locs_deferred(&mut self, child_loc: ObjLoc, parent_loc: ObjLoc) {
         if child_loc == parent_loc {
             return;
         }
@@ -789,6 +1777,7 @@ impl<'m> Pta<'m> {
                 src_loc: parent_loc,
                 excl_idx: 0,
                 respect_own_methods: true,
+                invoke_accessors: false,
             },
         ));
         self.enqueue_fire(id, Obj::Proto(child_loc));
@@ -799,422 +1788,6 @@ impl<'m> Pta<'m> {
     pub(super) fn link_proto_locs(&mut self, child_loc: ObjLoc, parent_loc: ObjLoc) {
         self.link_proto_locs_deferred(child_loc, parent_loc);
         self.drain_fires();
-    }
-
-    /// An object reached a callee pointer: `Unknown` marks the site
-    /// partial and poisons the result; a callable object wires the
-    /// edge; a non-callable object is a TypeError path (no edge, no
-    /// unknown — the base trace's discipline).
-    fn resolve_call(&mut self, call: InstId, caller_ctx: PackedCtx, o: Obj) {
-        match o {
-            Obj::Unknown => {
-                if self.call_unknown.insert((call, caller_ctx)) {
-                    self.stats.call_sites_partial += 1;
-                }
-                if let Some(result) = self.module.inst(call).and_then(|i| i.result) {
-                    self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
-                }
-            }
-            Obj::Site { site, callable, .. } if callable.is_some() => {
-                let Some(body) = callable.to_opt() else {
-                    return;
-                };
-                let is_super = matches!(
-                    self.module.inst(call).map(|i| &i.op),
-                    Some(Op::Call { kind, .. }) if is_super_call_kind(*kind)
-                );
-                let caller_fn = self
-                    .base
-                    .edge_at(call)
-                    .map(|e| e.caller)
-                    .or_else(|| self.links.inst_func(self.module, call));
-                let is_derived_self = is_super
-                    && (caller_fn == Some(body)
-                        || matches!(
-                            self.module.inst(site).map(|i| &i.op),
-                            Some(Op::LoadFunction)
-                        ));
-                if is_derived_self {
-                    let super_targets: Vec<FuncId> = self
-                        .base
-                        .callees_of_call_at(call)
-                        .iter()
-                        .copied()
-                        .filter(|&t| t != body && Some(t) != caller_fn)
-                        .collect();
-                    if super_targets.is_empty() {
-                        // Also consult dynamic `Ptr::SuperCtor(cls_site, cls_ctx)`
-                        // when the derived class has a dynamic `heritage` expression!
-                        if let Some(cls_acts) = self
-                            .ctor_class_activations
-                            .get(&body)
-                            .cloned()
-                            .filter(|s| !s.is_empty())
-                        {
-                            for (cls_site, cls_ctx) in cls_acts {
-                                let sup_ptr = Ptr::SuperCtor(cls_site, cls_ctx);
-                                let sub_id = self.handlers.len() as u32;
-                                self.handlers
-                                    .push((sup_ptr, Handler::Call { call, caller_ctx }));
-                                self.handlers_by_base
-                                    .entry(sup_ptr)
-                                    .or_default()
-                                    .push(sub_id);
-                                if let Some(sobjs) = self.pts.get(&sup_ptr).cloned() {
-                                    for so in sobjs {
-                                        if !matches!(
-                                            so,
-                                            Obj::Site { callable, .. }
-                                                if callable.to_opt().is_some_and(|f| f == body || Some(f) == caller_fn)
-                                        ) {
-                                            self.resolve_call_direct(call, caller_ctx, so);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            if self.call_unknown.insert((call, caller_ctx)) {
-                                self.stats.call_sites_partial += 1;
-                            }
-                            if let Some(result) = self.module.inst(call).and_then(|i| i.result) {
-                                self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
-                            }
-                        }
-                    } else {
-                        let next_hop = caller_fn
-                            .and_then(|f| self.func_hop.get(f.index()).copied())
-                            .unwrap_or(u8::MAX)
-                            .saturating_add(1);
-                        for super_ctor in super_targets {
-                            if self
-                                .call_targets
-                                .entry((call, caller_ctx))
-                                .or_default()
-                                .insert(super_ctor)
-                            {
-                                self.stats.call_edges_resolved += 1;
-                            }
-                            if self.try_record_dyn_hop(super_ctor, next_hop) {
-                                self.wire_call(call, caller_ctx, super_ctor);
-                            } else {
-                                self.hop_cut_calls.insert(call);
-                            }
-                        }
-                    }
-                    return;
-                }
-                if self
-                    .call_targets
-                    .entry((call, caller_ctx))
-                    .or_default()
-                    .insert(body)
-                {
-                    self.stats.call_edges_resolved += 1;
-                }
-                let next_hop = caller_fn
-                    .and_then(|f| self.func_hop.get(f.index()).copied())
-                    .unwrap_or(u8::MAX)
-                    .saturating_add(1);
-                if self.try_record_dyn_hop(body, next_hop) {
-                    self.wire_call(call, caller_ctx, body);
-                } else {
-                    self.hop_cut_calls.insert(call);
-                }
-            }
-            Obj::Site { .. } | Obj::Proto(_) | Obj::GlobalThis => {}
-        }
-    }
-
-    fn resolve_call_direct(&mut self, call: InstId, caller_ctx: PackedCtx, o: Obj) {
-        match o {
-            Obj::Unknown => {
-                if self.call_unknown.insert((call, caller_ctx)) {
-                    self.stats.call_sites_partial += 1;
-                }
-                if let Some(result) = self.module.inst(call).and_then(|i| i.result) {
-                    self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
-                }
-            }
-            Obj::Site { callable, .. } if callable.is_some() => {
-                let Some(body) = callable.to_opt() else {
-                    return;
-                };
-                if self
-                    .call_targets
-                    .entry((call, caller_ctx))
-                    .or_default()
-                    .insert(body)
-                {
-                    self.stats.call_edges_resolved += 1;
-                }
-                let caller_fn = self
-                    .base
-                    .edge_at(call)
-                    .map(|e| e.caller)
-                    .or_else(|| self.links.inst_func(self.module, call));
-                let next_hop = caller_fn
-                    .and_then(|f| self.func_hop.get(f.index()).copied())
-                    .unwrap_or(u8::MAX)
-                    .saturating_add(1);
-                if self.try_record_dyn_hop(body, next_hop) {
-                    self.wire_call(call, caller_ctx, body);
-                } else {
-                    self.hop_cut_calls.insert(call);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Wire call `call` (in `caller_ctx`) into `callee`: activation +
-    /// argument/return edges. Idempotent per internal callee triple.
-    pub(super) fn wire_call(&mut self, call: InstId, caller_ctx: PackedCtx, callee: FuncId) {
-        let Some(fd) = self.module.func(callee) else {
-            return;
-        };
-        if fd.is_external || fd.blocks.is_empty() {
-            return;
-        }
-        if !self.wired.insert((call, caller_ctx, callee)) {
-            return;
-        }
-        let callee_ctx = PackedCtx::some(call);
-        self.activate(callee, callee_ctx);
-        let Some(Op::Call {
-            callee: callee_val,
-            this,
-            args,
-            kind,
-        }) = self.module.inst(call).map(|i| &i.op)
-        else {
-            return;
-        };
-        let (callee_val, this, args, kind) = (*callee_val, *this, args.clone(), *kind);
-        let local = |v: ValueId| Ptr::Local(v, caller_ctx);
-        let constructed_instance =
-            matches!(kind, CallKind::New | CallKind::NewSpread).then_some(Obj::Site {
-                site: call,
-                ctx: caller_ctx,
-                callable: PackedFunc::NONE,
-                keyed: true,
-            });
-        if constructed_instance.is_some() {
-            self.wired_news_by_ctor
-                .entry(callee)
-                .or_default()
-                .push((call, caller_ctx));
-            let inst_loc = ObjLoc::Site(call, caller_ctx);
-            if let Some(methods) = self.ctor_inst_methods.get(&callee).cloned() {
-                for (msym, mfid) in methods {
-                    let slot = Slot::Named(msym);
-                    let method_obj = Obj::Site {
-                        site: call,
-                        ctx: PackedCtx::NONE,
-                        callable: PackedFunc::some(mfid),
-                        keyed: false,
-                    };
-                    self.own_class_members.insert((inst_loc, slot));
-                    self.add_fact(Ptr::Field(inst_loc, slot), method_obj);
-                    self.note_bucket_deferred(inst_loc, slot);
-                    if is_numeric_prop_sym(self.module, msym) {
-                        self.add_fact(Ptr::Field(inst_loc, Slot::Index), method_obj);
-                        self.note_bucket_deferred(inst_loc, Slot::Index);
-                    }
-                }
-            }
-            // Link constructed instance to `Cls.prototype` (`DefineClass` prototype
-            // chain AND legacy constructor function `Fn.prototype` stores!).
-            if let Some(cls_acts) = self.ctor_class_activations.get(&callee).cloned() {
-                for (cls_site, cls_ctx) in cls_acts {
-                    self.link_proto_locs_deferred(inst_loc, ObjLoc::ClassProto(cls_site, cls_ctx));
-                }
-            }
-            let ps_list = self.proto_syms.clone();
-            if !ps_list.is_empty()
-                && let Some(callee_objs) = self.pts.get(&local(callee_val)).cloned()
-            {
-                for co in callee_objs {
-                    if let Obj::Site {
-                        site: fn_site,
-                        ctx: fn_ctx,
-                        ..
-                    } = co
-                        && !self.class_sites.contains(&fn_site)
-                    {
-                        for &psym in &ps_list {
-                            self.register_deferred(
-                                Ptr::Field(ObjLoc::Site(fn_site, fn_ctx), Slot::Named(psym)),
-                                Handler::LinkProtoFromBase {
-                                    child_loc: inst_loc,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let caller_fn = self
-            .base
-            .edge_at(call)
-            .map(|e| e.caller)
-            .or_else(|| self.links.inst_func(self.module, call));
-        let inherited_this = (this.is_none()
-            && matches!(
-                kind,
-                CallKind::Super
-                    | CallKind::SuperArrow
-                    | CallKind::SuperSpread
-                    | CallKind::SuperForwardAllArgs
-            ))
-        .then(|| {
-            if kind == CallKind::SuperForwardAllArgs
-                && let Some(&explicit_this) = args.first()
-            {
-                return Some(explicit_this);
-            }
-            let caller = caller_fn?;
-            let c_slots = frame_slots_of(self.module, caller)?;
-            let c_this_idx = c_slots.this_index()?;
-            self.module.func(caller)?.params.get(c_this_idx).copied()
-        })
-        .flatten();
-        let callee_variadics = self
-            .variadic_sinks
-            .get(&callee)
-            .cloned()
-            .unwrap_or_default();
-        let callee_params = fd.params.clone();
-        match frame_slots_of(self.module, callee) {
-            Some(slots) if callee_params.len() >= slots.implicit_count() => {
-                if slots.func && !is_super_call_kind(kind) {
-                    self.add_edge(local(callee_val), Ptr::Local(callee_params[0], callee_ctx));
-                }
-                if let Some(this_idx) = slots.this_index() {
-                    if let Some(t) = this.or(inherited_this) {
-                        self.add_edge(local(t), Ptr::Local(callee_params[this_idx], callee_ctx));
-                    } else if let Some(inst_obj) = constructed_instance {
-                        self.add_fact(Ptr::Local(callee_params[this_idx], callee_ctx), inst_obj);
-                    }
-                }
-                let formal_base = slots.implicit_count();
-                match kind {
-                    CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread => {
-                        if !args.is_empty() {
-                            let spread_ptr = Ptr::SpreadElem(call, caller_ctx);
-                            for &p in callee_params.iter().skip(formal_base) {
-                                self.add_edge(spread_ptr, Ptr::Local(p, callee_ctx));
-                            }
-                            for &(var_iid, _) in &callee_variadics {
-                                let var_loc = ObjLoc::Site(var_iid, callee_ctx);
-                                self.note_bucket_deferred(var_loc, Slot::Index);
-                                self.add_edge(spread_ptr, Ptr::Field(var_loc, Slot::Index));
-                            }
-                        }
-                    }
-                    CallKind::SuperForwardAllArgs => {
-                        let caller_formals: Vec<ValueId> = caller_fn
-                            .and_then(|cf| {
-                                let cfd = self.module.func(cf)?;
-                                let c_base = frame_slots_of(self.module, cf)
-                                    .map_or(0, |cs| cs.implicit_count());
-                                Some(cfd.params.iter().skip(c_base).copied().collect())
-                            })
-                            .unwrap_or_default();
-                        for (i, &callee_p) in callee_params.iter().skip(formal_base).enumerate() {
-                            if let Some(&caller_p) = caller_formals.get(i) {
-                                self.add_edge(local(caller_p), Ptr::Local(callee_p, callee_ctx));
-                            } else if caller_ctx.is_none() {
-                                self.add_fact(Ptr::Local(callee_p, callee_ctx), Obj::Unknown);
-                            }
-                        }
-                        for &(var_iid, skip) in &callee_variadics {
-                            let var_loc = ObjLoc::Site(var_iid, callee_ctx);
-                            let elem_ptr = Ptr::Field(var_loc, Slot::Index);
-                            self.note_bucket_deferred(var_loc, Slot::Index);
-                            for &caller_p in caller_formals.iter().skip(skip) {
-                                self.add_edge(local(caller_p), elem_ptr);
-                            }
-                            if caller_ctx.is_none() {
-                                self.add_fact(elem_ptr, Obj::Unknown);
-                            } else if let Some(cf) = caller_fn
-                                && let Some(c_vars) = self.variadic_sinks.get(&cf).cloned()
-                            {
-                                for (c_var_iid, _) in c_vars {
-                                    self.add_edge(
-                                        Ptr::Field(
-                                            ObjLoc::Site(c_var_iid, caller_ctx),
-                                            Slot::Index,
-                                        ),
-                                        elem_ptr,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        for (i, a) in args.iter().enumerate() {
-                            if let Some(&p) = callee_params.get(formal_base + i) {
-                                self.add_edge(local(*a), Ptr::Local(p, callee_ctx));
-                            }
-                            // Propagate ALL actual arguments (including excess args
-                            // beyond `callee_params.len()`) into `GetUnmappedArgs`
-                            // and `CopyRestArgs` (`#94`)!
-                            for &(var_iid, skip) in &callee_variadics {
-                                if i >= skip {
-                                    let var_loc = ObjLoc::Site(var_iid, callee_ctx);
-                                    self.note_bucket_deferred(var_loc, Slot::Index);
-                                    self.add_edge(local(*a), Ptr::Field(var_loc, Slot::Index));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                if matches!(
-                    kind,
-                    CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
-                ) && !args.is_empty()
-                {
-                    let spread_ptr = Ptr::SpreadElem(call, caller_ctx);
-                    for &p in &callee_params {
-                        self.add_edge(spread_ptr, Ptr::Local(p, callee_ctx));
-                    }
-                    for &(var_iid, _) in &callee_variadics {
-                        let var_loc = ObjLoc::Site(var_iid, callee_ctx);
-                        self.note_bucket_deferred(var_loc, Slot::Index);
-                        self.add_edge(spread_ptr, Ptr::Field(var_loc, Slot::Index));
-                    }
-                }
-                let mut operands = args.clone();
-                if let Some(t) = this.or(inherited_this) {
-                    operands.push(t);
-                }
-                for a in operands {
-                    for &p in &callee_params {
-                        self.add_edge(local(a), Ptr::Local(p, callee_ctx));
-                    }
-                    for &(var_iid, _) in &callee_variadics {
-                        let var_loc = ObjLoc::Site(var_iid, callee_ctx);
-                        self.note_bucket_deferred(var_loc, Slot::Index);
-                        self.add_edge(local(a), Ptr::Field(var_loc, Slot::Index));
-                    }
-                }
-            }
-        }
-        // Returns → the call result, in the caller's context.
-        if let Some(result) = self.module.inst(call).and_then(|i| i.result) {
-            if let Some(inst_obj) = constructed_instance {
-                self.add_fact(Ptr::Local(result, caller_ctx), inst_obj);
-            }
-            if let Some(inh_t) = inherited_this {
-                self.add_edge(local(inh_t), Ptr::Local(result, caller_ctx));
-            }
-            let returns = self.returns_of_func(callee);
-            for v in returns {
-                self.add_edge(Ptr::Local(v, callee_ctx), Ptr::Local(result, caller_ctx));
-            }
-        }
     }
 
     /// Queue an activation for scanning (idempotent; external/bodyless
@@ -1231,49 +1804,10 @@ impl<'m> Pta<'m> {
         }
     }
 
-    /// Whether a scanned call activation `(call, caller_ctx)` is unresolved,
-    /// partial (`resolution_complete == false`), external, or excluded by
-    /// root-slicing.
-    fn is_call_incomplete(&self, call: InstId, caller_ctx: PackedCtx) -> bool {
-        if self.call_unknown.contains(&(call, caller_ctx)) {
-            return true;
-        }
-        let is_super = matches!(
-            self.module.inst(call).map(|i| &i.op),
-            Some(Op::Call { kind, .. }) if is_super_call_kind(*kind)
-        );
-        let caller_fn = self
-            .base
-            .edge_at(call)
-            .map(|e| e.caller)
-            .or_else(|| self.links.inst_func(self.module, call));
-        let pta_set = self.call_targets.get(&(call, caller_ctx));
-        let mut all_targets: BTreeSet<FuncId> = pta_set.cloned().unwrap_or_default();
-        for &bc in self.base.callees_of_call_at(call) {
-            if !(is_super && Some(bc) == caller_fn) {
-                all_targets.insert(bc);
-            }
-        }
-        if all_targets.is_empty() {
-            return true;
-        }
-        if pta_set.is_none_or(BTreeSet::is_empty)
-            && self
-                .base
-                .edge_at(call)
-                .is_none_or(|e| !e.resolution_complete)
-        {
-            return true;
-        }
-        all_targets
-            .iter()
-            .any(|&callee| !self.wired.contains(&(call, caller_ctx, callee)))
-    }
-
     /// The main loop: activations (in `(FuncId, ctx)` order) and facts
-    /// (pop-min) through one deterministic worklist, followed by empty-bucket
+    /// (FIFO) through one deterministic worklist, followed by empty-bucket
     /// and incomplete-call escape post-passes until quiescence or `step_budget`.
-    fn pump(&mut self, steps: &mut usize) {
+    pub(super) fn pump(&mut self, steps: &mut usize) {
         loop {
             loop {
                 if let Some((func, ctx)) = self.pending_activations.pop_first() {
@@ -1281,179 +1815,192 @@ impl<'m> Pta<'m> {
                     self.scan(func, ctx);
                     continue;
                 }
-                let Some((p, o)) = self.worklist.pop_first() else {
+                let Some((pid, mut delta)) = self.graph.pop_worklist() else {
                     break;
                 };
-                *steps += 1;
-                if *steps > self.config.step_budget {
-                    self.stats.capped = true;
-                    return;
+                let batch_len = delta.len();
+                if *steps + batch_len > self.config.step_budget {
+                    if *steps >= self.config.step_budget {
+                        *steps += 1;
+                        self.stats.capped = true;
+                        return;
+                    }
+                    let Some(first_raw) = delta.pop_first() else {
+                        continue;
+                    };
+                    self.graph.requeue_front(pid, delta);
+                    let mut single = HybridBitSet::new();
+                    single.insert(first_raw);
+                    delta = single;
+                    *steps += 1;
+                } else {
+                    *steps += batch_len;
                 }
-                if !self.pts.entry(p).or_default().insert(o) {
+                self.stats.facts += delta.len();
+                self.graph.propagate_delta_to_edges(pid, &delta);
+
+                let p = self.graph.ptr(pid);
+                let is_dyn_field = matches!(p, Ptr::Field(_, Slot::Dynamic));
+                let escapes_storage = match p {
+                    Ptr::Global(_) | Ptr::GlobalDynamic | Ptr::UnknownLexVar(_, _, _) => true,
+                    Ptr::Field(parent_loc, slot) => {
+                        !matches!(slot, Slot::Private(_)) && self.tainted_locs.contains(&parent_loc)
+                    }
+                    _ => false,
+                };
+                let escapes_activation = !escapes_storage
+                    && self.demand_base_ctx
+                    && match p {
+                        Ptr::ModuleVar(cid, slot) => {
+                            !self.seal_internal_esm_exports
+                                || self
+                                    .links
+                                    .is_module_slot_dynamically_imported(ModuleSlotRef {
+                                        class_id: cid,
+                                        slot,
+                                    })
+                        }
+                        Ptr::Field(parent_loc, slot) => {
+                            !matches!(slot, Slot::Private(_))
+                                && self.activation_escaped_locs.contains(&parent_loc)
+                        }
+                        _ => false,
+                    };
+                let handler_len = self.graph.handlers_on(pid).len();
+                if !is_dyn_field && !escapes_storage && !escapes_activation && handler_len == 0 {
+                    self.graph.merge_into_settled_owned(pid, delta);
                     continue;
                 }
-                self.stats.facts += 1;
-                let Pta {
-                    edges, worklist, ..
-                } = self;
-                if let Some(targets) = edges.get(&p) {
-                    for &t in targets {
-                        worklist.insert((t, o));
+
+                self.graph.merge_into_settled_ref(pid, &delta);
+                for raw_oid in delta.iter() {
+                    let oid = ObjId(raw_oid);
+                    let o = self.graph.obj(oid);
+                    if is_dyn_field
+                        && let Obj::Site { callable, .. } = o
+                        && let Some(cfid) = callable.to_opt()
+                    {
+                        self.note_dyn_slot_callable_deferred(cfid);
+                        self.drain_fires();
+                    }
+                    if escapes_storage {
+                        self.taint_escaped_obj_deferred(o);
+                        self.drain_fires();
+                    } else if escapes_activation {
+                        self.activate_escaped_obj_deferred(o);
+                        self.drain_fires();
+                    }
+                    let cur_hlen = self.graph.handlers_on(pid).len();
+                    for hi in 0..cur_hlen {
+                        let Some(&hid) = self.graph.handlers_on(pid).get(hi) else {
+                            break;
+                        };
+                        self.fire_stack.push(FireStep::FireId(hid, oid));
+                        self.drain_fires();
                     }
                 }
-                let handler_len = self.handlers_by_base.get(&p).map_or(0, Vec::len);
-                for hi in 0..handler_len {
-                    let Some(&id) = self.handlers_by_base.get(&p).and_then(|ids| ids.get(hi))
-                    else {
-                        break;
-                    };
-                    self.fire(id, o);
+            }
+            let mut empty_to_taint: Vec<Ptr> = Vec::new();
+            let mut keep_loads: Vec<Ptr> = Vec::with_capacity(self.load_results.len());
+            for &result in &self.load_results {
+                if self.graph.pts_is_empty(result) {
+                    keep_loads.push(result);
+                    if !self.should_skip_empty_load_unknown(result) {
+                        empty_to_taint.push(result);
+                    }
                 }
             }
-            let mut added = false;
-            let results = self.load_results.clone();
-            for result in results {
-                if self.pts.get(&result).is_none_or(|s| s.is_empty()) {
+            self.load_results = keep_loads;
+            if !empty_to_taint.is_empty() {
+                for result in empty_to_taint {
                     self.add_fact(result, Obj::Unknown);
-                    added = true;
                 }
-            }
-            if added {
                 continue;
             }
-            let calls = self.scanned_calls.clone();
-            for (call, caller_ctx) in calls {
-                if !self.tainted_calls.contains(&(call, caller_ctx))
-                    && self.is_call_incomplete(call, caller_ctx)
-                {
-                    self.tainted_calls.insert((call, caller_ctx));
-                    added = true;
-                    if let Some(inst) = self.module.inst(call) {
-                        if let Some(r) = inst.result {
-                            self.add_fact(Ptr::Local(r, caller_ctx), Obj::Unknown);
+            let mut newly_incomplete: Vec<(InstId, PackedCtx)> = Vec::new();
+            let mut keep_untainted: Vec<(InstId, PackedCtx)> =
+                Vec::with_capacity(self.untainted_calls.len());
+            for &(call, caller_ctx) in &self.untainted_calls {
+                if self.tainted_calls.contains(&(call, caller_ctx)) {
+                    continue;
+                }
+                if self.is_call_incomplete(call, caller_ctx) {
+                    newly_incomplete.push((call, caller_ctx));
+                } else {
+                    keep_untainted.push((call, caller_ctx));
+                }
+            }
+            self.untainted_calls = keep_untainted;
+            if newly_incomplete.is_empty() {
+                break;
+            }
+            for (call, caller_ctx) in newly_incomplete {
+                self.tainted_calls.insert((call, caller_ctx));
+                self.activate_incomplete_call_targets(call, caller_ctx);
+                if let Some(inst) = self.module.inst(call) {
+                    if let Some(r) = inst.result {
+                        self.add_fact(Ptr::Local(r, caller_ctx), Obj::Unknown);
+                    }
+                    if let Op::Call {
+                        callee,
+                        this,
+                        args,
+                        kind,
+                    } = &inst.op
+                    {
+                        let (callee, this, kind, args) = (*callee, *this, *kind, args.clone());
+                        if is_super_call_kind(kind) {
+                            self.add_fact(Ptr::SuperCustomRet(call, caller_ctx), Obj::Unknown);
                         }
-                        if let Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } = &inst.op
+                        if let Some((recv, stores_args)) =
+                            self.inherited_array_proto_call(callee, this, kind, caller_ctx)
                         {
-                            let (callee, this, kind, args) = (*callee, *this, *kind, args.clone());
-                            if let Some((recv, stores_args)) =
-                                self.inherited_array_proto_call(callee, this, kind, caller_ctx)
-                            {
-                                let recv_ptr = Ptr::Local(recv, caller_ctx);
-                                self.register(recv_ptr, Handler::TaintEscapeIndex);
-                                if stores_args {
-                                    if kind == CallKind::Apply {
+                            let recv_ptr = Ptr::Local(recv, caller_ctx);
+                            self.register(recv_ptr, Handler::TaintEscapeIndex);
+                            if self.demand_base_ctx {
+                                self.register(recv_ptr, Handler::ActivateEscaped);
+                                for &a in &args {
+                                    self.register(
+                                        Ptr::Local(a, caller_ctx),
+                                        Handler::ActivateEscaped,
+                                    );
+                                }
+                            }
+                            if stores_args {
+                                if kind == CallKind::Apply {
+                                    self.register(
+                                        recv_ptr,
+                                        Handler::Store {
+                                            value: Ptr::SpreadElem(call, caller_ctx),
+                                            slot: Slot::Index,
+                                            is_own_define: false,
+                                        },
+                                    );
+                                } else {
+                                    for a in args {
                                         self.register(
                                             recv_ptr,
                                             Handler::Store {
-                                                value: Ptr::SpreadElem(call, caller_ctx),
+                                                value: Ptr::Local(a, caller_ctx),
                                                 slot: Slot::Index,
+                                                is_own_define: false,
                                             },
                                         );
-                                    } else {
-                                        for a in args {
-                                            self.register(
-                                                recv_ptr,
-                                                Handler::Store {
-                                                    value: Ptr::Local(a, caller_ctx),
-                                                    slot: Slot::Index,
-                                                },
-                                            );
-                                        }
                                     }
                                 }
-                            } else {
-                                let mut escape_vals = args;
-                                if let Some(t) = this {
-                                    escape_vals.push(t);
-                                }
-                                for ev in escape_vals {
-                                    self.register(Ptr::Local(ev, caller_ctx), Handler::TaintEscape);
-                                }
+                            }
+                        } else {
+                            let mut escape_vals = args;
+                            if let Some(t) = this {
+                                escape_vals.push(t);
+                            }
+                            for ev in escape_vals {
+                                self.register(Ptr::Local(ev, caller_ctx), Handler::TaintEscape);
                             }
                         }
                     }
                 }
             }
-            if !added {
-                break;
-            }
         }
-    }
-
-    /// Detect an inherited non-callback `Array.prototype` method call on a
-    /// proven `AllocArray` receiver with no own/dynamic shadow on that method,
-    /// returning `(recv, stores_args)`.
-    fn inherited_array_proto_call(
-        &self,
-        callee: ValueId,
-        this: Option<ValueId>,
-        kind: CallKind,
-        caller_ctx: PackedCtx,
-    ) -> Option<(ValueId, bool)> {
-        if !matches!(kind, CallKind::Direct | CallKind::Dynamic | CallKind::Apply) {
-            return None;
-        }
-        let callee_root = crate::dataflow::heap::peel_movs(self.module, callee);
-        let ValueDef::Inst(load_iid) = self.module.value(callee_root)?.def else {
-            return None;
-        };
-        let Op::LoadProp {
-            object: recv,
-            name: method_sym,
-        } = &self.module.inst(load_iid)?.op
-        else {
-            return None;
-        };
-        if !this.is_some_and(|t| {
-            crate::dataflow::heap::peel_movs(self.module, t)
-                == crate::dataflow::heap::peel_movs(self.module, *recv)
-        }) {
-            return None;
-        }
-        let stores_args = match self.module.sym.resolve(*method_sym)? {
-            "push" | "unshift" | "splice" | "fill" => true,
-            "pop" | "shift" | "slice" | "concat" | "copyWithin" | "reverse" | "join"
-            | "indexOf" | "lastIndexOf" | "includes" | "at" => false,
-            _ => return None,
-        };
-        let objs = self.pts.get(&Ptr::Local(*recv, caller_ctx))?;
-        (!objs.is_empty()
-            && objs.iter().all(|o| {
-                matches!(
-                    o,
-                    Obj::Site { site, ctx, .. }
-                        if matches!(
-                            self.module.inst(*site).map(|i| &i.op),
-                            Some(Op::AllocArray { .. })
-                        ) && !self
-                            .buckets
-                            .get(&ObjLoc::Site(*site, *ctx))
-                            .is_some_and(|b| {
-                                b.contains(&Slot::Named(*method_sym)) || b.contains(&Slot::Dynamic)
-                            })
-                )
-            }))
-        .then_some((*recv, stores_args))
-    }
-
-    pub(super) fn run(&mut self, roots: Option<&[FuncId]>, steps: &mut usize) {
-        match roots {
-            None => {
-                for fi in 0..self.module.functions.len() {
-                    self.activate(FuncId::new(fi as u32), PackedCtx::NONE);
-                }
-            }
-            Some(root_funcs) => {
-                for &func in root_funcs {
-                    self.activate(func, PackedCtx::NONE);
-                }
-            }
-        }
-        self.pump(steps);
     }
 }

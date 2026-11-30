@@ -71,7 +71,7 @@ fn params_seeded_from_code_header_num_args() {
 
 #[test]
 fn handler_gets_exception_param_and_exceptional_edges() {
-    // [0] ldundefined   ┐ try
+    // [0] callarg0 0    ┐ try (may_throw)
     // [1] return        ┘
     // [2] sta v0        ┐ handler: acc (the exception) → v0
     // [3] lda v0        │
@@ -81,7 +81,7 @@ fn handler_gets_exception_param_and_exceptional_edges() {
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
         let (insns, offsets) = encode_bytecodes(&[
-            Bytecode::Ldundefined,
+            Bytecode::Callarg0(Imm(0)),
             Bytecode::Return,
             Bytecode::Sta(Reg(0)),
             Bytecode::Lda(Reg(0)),
@@ -1056,4 +1056,849 @@ fn r2_d1_pre_try_fallthrough_instruction_not_in_protected_region() {
         entry_has_call,
         "pre-try call stays in the unprotected entry block"
     );
+}
+
+// ─── #100(a): Prune non-throwing Exceptional edges & inert handlers ──
+
+#[test]
+fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi() {
+    use abcd_isa::Label;
+    use abcd_lift::{LiftOptions, lift_file_with_options};
+
+    // Build >= 32 methods (>= 1,024 bytecodes total) so `parallel: true` also
+    // runs the full Rayon worker pipeline and verifies bit-exact equivalence!
+    //
+    // Method 0 (`mixed_multi_throw`):
+    //   [0]  ldai 10
+    //   [1]  sta v0              // v0 = 10
+    //   [2]  callarg0 0          // throwing block A ([0..4))
+    //   [3]  ldai 20
+    //   [4]  sta v0              // split leader (R2-D1): throwing block B ([4..7)), v0 = 20
+    //   [5]  callarg0 1
+    //   [6]  jeqz 10             // branch to non-throwing protected blocks
+    //   [7]  ldai 30             // non-throwing protected block C ([7..10)): sets v0 = 30
+    //   [8]  sta v0
+    //   [9]  jmp 13              // jumps to unprotected post-try exit [13]
+    //   [10] ldai 40             // non-throwing protected block D ([10..13)): sets v0 = 40
+    //   [11] sta v0
+    //   [12] return
+    //   [13] lda v0              // post-try exit (try_end = offsets[13])
+    //   [14] return
+    //   [15] lda v0              // catch handler: must ONLY join {10, 20}, NEVER 30 or 40!
+    //   [16] return
+    //
+    // Method 1 (`mixed_single_throw`):
+    //   [0]  ldai 7              // throwing block ([0..4)): v0 = 7
+    //   [1]  sta v0
+    //   [2]  callarg0 0
+    //   [3]  jeqz 7
+    //   [4]  ldai 99             // non-throwing protected block ([4..7)): sets v0 = 99
+    //   [5]  sta v0
+    //   [6]  return
+    //   [7]  ldai 88             // non-throwing protected block ([7..10)): sets v0 = 88
+    //   [8]  sta v0
+    //   [9]  return
+    //   [10] lda v0              // catch handler: single throwing pred -> ZERO catch phis, returns 7!
+    //   [11] return
+    let file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+
+        let (insns_m0, off_m0) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(10)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Ldai(Imm(20)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Callarg0(Imm(1)),
+            Bytecode::Jeqz(Label(10)),
+            Bytecode::Ldai(Imm(30)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Jmp(Label(13)),
+            Bytecode::Ldai(Imm(40)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Return,
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code_m0 = b.create_code(&insns_m0, 1, 0);
+        b.code_add_try_block(
+            code_m0,
+            off_m0[0],
+            off_m0[13] - off_m0[0],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off_m0[15],
+                code_size: insns_m0.len() as u32 - off_m0[15],
+            }],
+        );
+        let m0 = b.class_add_method(
+            cls,
+            "mixed_multi_throw",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m0, code_m0);
+
+        let (insns_m1, off_m1) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(7)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Jeqz(Label(7)),
+            Bytecode::Ldai(Imm(99)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Return,
+            Bytecode::Ldai(Imm(88)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Return,
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code_m1 = b.create_code(&insns_m1, 1, 0);
+        b.code_add_try_block(
+            code_m1,
+            off_m1[0],
+            off_m1[10] - off_m1[0],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off_m1[10],
+                code_size: insns_m1.len() as u32 - off_m1[10],
+            }],
+        );
+        let m1 = b.class_add_method(
+            cls,
+            "mixed_single_throw",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m1, code_m1);
+
+        // Pad 32 replicas of `mixed_multi_throw` so total methods >= 34 and
+        // total bytecodes >= 1,024 (exercising production Rayon parallel lifting).
+        for idx in 0..32u32 {
+            let code_p = b.create_code(&insns_m0, 1, 0);
+            b.code_add_try_block(
+                code_p,
+                off_m0[0],
+                off_m0[13] - off_m0[0],
+                &[CatchBlockDef {
+                    type_class: None,
+                    handler_pc: off_m0[15],
+                    code_size: insns_m0.len() as u32 - off_m0[15],
+                }],
+            );
+            let mp = b.class_add_method(
+                cls,
+                &format!("pad_{idx}"),
+                proto,
+                AccessFlags::STATIC,
+                &[],
+                0,
+                0,
+            );
+            b.method_set_code(mp, code_p);
+        }
+    });
+
+    let seq = lift_file_with_options(
+        &file,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .expect("sequential lift");
+    verify_clean(&seq);
+
+    let par = lift_file_with_options(
+        &file,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: true,
+        },
+    )
+    .expect("parallel lift");
+    verify_clean(&par);
+    assert_eq!(abcd_ir::modules_structurally_eq(&seq, &par), Ok(()));
+
+    // Inspect `mixed_multi_throw`:
+    let f0 = seq
+        .functions
+        .iter()
+        .find(|f| resolve(&seq, f.name) == "mixed_multi_throw")
+        .expect("mixed_multi_throw");
+    assert_eq!(f0.try_regions.len(), 1);
+    let reg0 = &f0.try_regions[0];
+    assert_eq!(
+        reg0.protected.len(),
+        4,
+        "X5: TryRegion.protected retains BOTH 2 throwing blocks AND 2 non-throwing blocks"
+    );
+    let (throwing_prot, non_throwing_prot): (Vec<_>, Vec<_>) = reg0
+        .protected
+        .iter()
+        .copied()
+        .partition(|&bb| abcd_ir::block_may_throw(&seq, bb));
+    assert_eq!(throwing_prot.len(), 2);
+    assert_eq!(non_throwing_prot.len(), 2);
+
+    let h0 = reg0.catches[0].handler;
+    let h0_block = &seq.blocks[h0.index()];
+    assert_eq!(
+        h0_block.preds.len(),
+        2,
+        "handler.preds has Exceptional edges ONLY from the 2 throwing blocks"
+    );
+    for &tb in &throwing_prot {
+        assert!(h0_block.preds.contains(&abcd_ir::Edge {
+            from: tb,
+            kind: EdgeKind::Exceptional,
+        }));
+    }
+    for &ntb in &non_throwing_prot {
+        assert!(!h0_block.preds.iter().any(|e| e.from == ntb));
+    }
+
+    let mut phi_nums = Vec::new();
+    for &iid in &h0_block.insts {
+        if let Op::Phi { entries } = &seq.insts[iid.index()].op {
+            assert_eq!(entries.len(), 2);
+            for (edge, val) in entries {
+                assert_eq!(edge.kind, EdgeKind::Exceptional);
+                assert!(throwing_prot.contains(&edge.from));
+                let ValueDef::Inst(def_iid) = seq.values[val.index()].def else {
+                    panic!(
+                        "expected LoadConst inst def, got {:?}",
+                        seq.values[val.index()]
+                    );
+                };
+                let Op::LoadConst(cid) = seq.insts[def_iid.index()].op else {
+                    panic!(
+                        "expected LoadConst, got {:?}",
+                        seq.insts[def_iid.index()].op
+                    );
+                };
+                let Some(&Const::Number(bits)) = seq.consts.get(cid) else {
+                    panic!("expected Number const");
+                };
+                phi_nums.push(f64::from_bits(bits));
+            }
+        }
+    }
+    phi_nums.sort_by(f64::total_cmp);
+    assert_eq!(
+        phi_nums,
+        vec![10.0, 20.0],
+        "non-throwing blocks (30.0, 40.0) must NEVER pollute catch handler Op::Phi"
+    );
+
+    // Inspect `mixed_single_throw`: single throwing pred means catch handler needs ZERO Op::Phi!
+    let f1 = seq
+        .functions
+        .iter()
+        .find(|f| resolve(&seq, f.name) == "mixed_single_throw")
+        .expect("mixed_single_throw");
+    let reg1 = &f1.try_regions[0];
+    assert_eq!(
+        reg1.protected.len(),
+        3,
+        "X5: 1 throwing + 2 non-throwing blocks all stay in TryRegion.protected"
+    );
+    let h1 = reg1.catches[0].handler;
+    let h1_block = &seq.blocks[h1.index()];
+    assert_eq!(h1_block.preds.len(), 1);
+    assert_eq!(h1_block.preds[0].kind, EdgeKind::Exceptional);
+    assert!(
+        !h1_block
+            .insts
+            .iter()
+            .any(|&iid| seq.insts[iid.index()].op.is_phi()),
+        "single-throwing-pred catch handler must have zero Op::Phi after pruning non-throwing arms"
+    );
+    let Op::Return {
+        value: Some(ret_v1),
+    } = seq.insts[h1_block.insts.last().unwrap().index()].op
+    else {
+        panic!("expected Return(v0)");
+    };
+    let ValueDef::Inst(ret_def1) = seq.values[ret_v1.index()].def else {
+        panic!("expected LoadConst(7)");
+    };
+    let Op::LoadConst(cid7) = seq.insts[ret_def1.index()].op else {
+        panic!("expected LoadConst(7)");
+    };
+    assert_eq!(seq.consts.get(cid7), Some(&Const::number(7.0)));
+}
+
+#[test]
+fn issue_100a_live_non_throwing_try_retains_lexical_region_without_exc_edges_and_dead_try_sweeps() {
+    use abcd_isa::Label;
+
+    // Case A (live non-throwing `protected` with typed catch `LMyError;` — `ADR-24` `X5`):
+    //   `try { ldai 42; jmp 5; } catch (e: LMyError;) { sta v0; lda v0; return; }`
+    //   `fd.try_regions` and `c.handler` MUST survive (preserving `LMyError;` for
+    //   lowering/decompilation), while `blocks[handler].preds` has ZERO
+    //   `EdgeKind::Exceptional` edges and ZERO `Op::Phi`s!
+    let file_a = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let my_err = b.add_foreign_class("LMyError;");
+        let proto = b.create_proto(Type::Void, &[]);
+        let (insns, offsets) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(42)),
+            Bytecode::Jmp(Label(5)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code = b.create_code(&insns, 1, 0);
+        b.code_add_try_block(
+            code,
+            offsets[0],
+            offsets[2] - offsets[0],
+            &[CatchBlockDef {
+                type_class: Some(my_err),
+                handler_pc: offsets[2],
+                code_size: offsets[5] - offsets[2],
+            }],
+        );
+        let m = b.class_add_method(
+            cls,
+            "live_inert_typed",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m, code);
+
+        // Dead-island `TryRegion` where 100% of `protected` is unreachable:
+        //   [0] returnundefined
+        //   [1] callarg0 0       ┐ unreachable try [1..3)
+        //   [2] return           ┘
+        //   [3] sta v0           ┐ unreferenced catch [3..6)
+        //   [4] lda v0           │
+        //   [5] return           ┘
+        let (insns_dead, off_dead) = encode_bytecodes(&[
+            Bytecode::Returnundefined,
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Return,
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code_dead = b.create_code(&insns_dead, 1, 0);
+        b.code_add_try_block(
+            code_dead,
+            off_dead[1],
+            off_dead[3] - off_dead[1],
+            &[CatchBlockDef {
+                type_class: Some(my_err),
+                handler_pc: off_dead[3],
+                code_size: insns_dead.len() as u32 - off_dead[3],
+            }],
+        );
+        let m_dead = b.class_add_method(
+            cls,
+            "dead_island_try",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m_dead, code_dead);
+    });
+
+    let ir_a = lift_file(&file_a).expect("lift live inert + dead island try");
+    verify_clean(&ir_a);
+
+    let fa = ir_a
+        .functions
+        .iter()
+        .find(|f| resolve(&ir_a, f.name) == "live_inert_typed")
+        .expect("live_inert_typed");
+    assert_eq!(
+        fa.try_regions.len(),
+        1,
+        "X5: lexical TryRegion must survive when protected block is reachable"
+    );
+    let catch_a = &fa.try_regions[0].catches[0];
+    let tc_a = catch_a.type_class.expect("typed catch class preserved");
+    assert_eq!(
+        resolve(&ir_a, ir_a.classes[tc_a.index()].descriptor),
+        "LMyError;"
+    );
+    let ha_block = &ir_a.blocks[catch_a.handler.index()];
+    assert!(
+        ha_block.preds.is_empty(),
+        "non-throwing TryRegion handler must have zero Exceptional preds"
+    );
+    assert!(
+        !ha_block
+            .insts
+            .iter()
+            .any(|&iid| ir_a.insts[iid.index()].op.is_phi()),
+        "handler must have zero Op::Phi instructions"
+    );
+    assert_eq!(
+        ir_a.insts[ha_block.insts.last().unwrap().index()].op,
+        Op::Return {
+            value: Some(catch_a.exception)
+        }
+    );
+
+    let f_dead = ir_a
+        .functions
+        .iter()
+        .find(|f| resolve(&ir_a, f.name) == "dead_island_try")
+        .expect("dead_island_try");
+    assert_eq!(f_dead.blocks.len(), 1, "dead try and handler blocks swept");
+    assert!(
+        f_dead.try_regions.is_empty(),
+        "dead-island TryRegion with 0 reachable protected blocks must be swept"
+    );
+
+    // Case B (post-translation IR consistency pass):
+    //   `DeprecatedLdmodulevar(eid, Imm(1))` has `!cannot_throw_ir(bc)` pre-SSA,
+    //   but translates to `Op::LoadModuleVar { kind: Local }` (`may_throw == false`).
+    //   Post-translation consistency pass strips the `Exceptional` edge, while
+    //   `sweep_dead_blocks` keeps the lexical `TryRegion` & `handler` with 0 preds!
+    let mut strings = abcd_file::StringPool::default();
+    let desc = strings.get_or_intern("LLegacyInert;");
+    let mname = strings.get_or_intern("f");
+    let mod_sym = strings.get_or_intern("local_slot");
+    let method = abcd_file::Method {
+        name: mname,
+        offset: 0x100,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+        function_kind: abcd_file::FunctionKind::Function,
+        source_lang: SourceLang::EcmaScript,
+        is_external: false,
+        return_type: None,
+        arg_types: Vec::new(),
+        body: Some(abcd_file::MethodBody {
+            num_vregs: 1,
+            num_args: 0,
+            code: abcd_file::MethodCode::Decoded(vec![
+                Bytecode::DeprecatedLdmodulevar(EntityId(0), Imm(1)), // 0: Local -> may_throw == false
+                Bytecode::Return,                                     // 1
+                Bytecode::Sta(Reg(0)),                                // 2: handler
+                Bytecode::Lda(Reg(0)),                                // 3
+                Bytecode::Return,                                     // 4
+            ]),
+            entities: std::collections::HashMap::from([(
+                (abcd_isa::EntityKind::StringId, 0),
+                abcd_file::EntityRef::string(mod_sym),
+            )])
+            .into(),
+            try_blocks: vec![abcd_file::TryBlock {
+                start: 0,
+                len: 2,
+                catches: vec![abcd_file::CatchBlock {
+                    type_class: None,
+                    handler: 2,
+                    len: 3,
+                }],
+            }],
+            ic_size: None,
+        }),
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    };
+    let cls = abcd_file::Class {
+        descriptor: desc,
+        name: desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: SourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![method],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let file_b = abcd_file::File {
+        version: abcd_file::Version::new(0, 0, 0, 2),
+        checksum: 0,
+        size: 0,
+        file_type: abcd_file::FileType::Dynamic,
+        strings,
+        classes: [(desc, cls)].into_iter().collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let ir_b = lift_file(&file_b).expect("lift post-translation inert try");
+    verify_clean(&ir_b);
+    let fb = &ir_b.functions[0];
+    assert_eq!(fb.blocks.len(), 2);
+    assert_eq!(fb.try_regions.len(), 1);
+    let hb = fb.try_regions[0].catches[0].handler;
+    assert!(ir_b.blocks[hb.index()].preds.is_empty());
+    assert!(
+        !ir_b.blocks[hb.index()]
+            .insts
+            .iter()
+            .any(|&iid| ir_b.insts[iid.index()].op.is_phi())
+    );
+}
+
+#[test]
+fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
+    use abcd_isa::Label;
+
+    // Method 0 (`dead_try_normal_jmp_42`):
+    //   [0] ldai 42
+    //   [1] jmp 3            // Normal jump into handler [3] carrying Acc = 42!
+    //   [2] throw            // 100% unreachable try [2..3) -> swept!
+    //   [3] sta v0           // handler [3..6): must return 42 (NEVER Const::Hole)!
+    //   [4] lda v0
+    //   [5] return
+    //
+    // Method 1 (`non_throwing_try_fallthrough_42`):
+    //   [0] ldai 42          // non-throwing try [0..1), falls through via Normal edge into [1]
+    //   [1] sta v0           // handler [1..4): Normal-only preds -> returns 42, TryRegion kept!
+    //   [2] lda v0
+    //   [3] return
+    let file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+
+        // Method 0: dead try body + live `ldai 42; jmp handler`
+        let (insns0, off0) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(42)),
+            Bytecode::Jmp(Label(3)),
+            Bytecode::Throw,
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code0 = b.create_code(&insns0, 1, 0);
+        b.code_add_try_block(
+            code0,
+            off0[2],
+            off0[3] - off0[2],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off0[3],
+                code_size: insns0.len() as u32 - off0[3],
+            }],
+        );
+        let m0 = b.class_add_method(
+            cls,
+            "dead_try_normal_jmp_42",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m0, code0);
+
+        // Method 1: live non-throwing try + fallthrough into handler carrying `42`
+        let (insns1, off1) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(42)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code1 = b.create_code(&insns1, 1, 0);
+        b.code_add_try_block(
+            code1,
+            off1[0],
+            off1[1] - off1[0],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off1[1],
+                code_size: insns1.len() as u32 - off1[1],
+            }],
+        );
+        let m1 = b.class_add_method(
+            cls,
+            "non_throwing_try_fallthrough_42",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m1, code1);
+    });
+
+    let ir = lift_file(&file).expect("lift normal-edge handler acc fixtures");
+    verify_clean(&ir);
+
+    // Check (a): `dead_try_normal_jmp_42` -> dead TryRegion swept, handler returns 42 (not Hole!)
+    let f0 = ir
+        .functions
+        .iter()
+        .find(|f| resolve(&ir, f.name) == "dead_try_normal_jmp_42")
+        .expect("dead_try_normal_jmp_42");
+    assert!(f0.try_regions.is_empty());
+    assert_eq!(f0.blocks.len(), 2);
+    let h0 = f0.blocks[1];
+    assert!(
+        !ir.blocks[h0.index()]
+            .insts
+            .iter()
+            .any(|&iid| ir.insts[iid.index()].op.is_phi()),
+        "1-entry Acc Phi after sweeping dead try must collapse to 42"
+    );
+    let Op::Return {
+        value: Some(ret_v0),
+    } = ir.insts[ir.blocks[h0.index()].insts.last().unwrap().index()].op
+    else {
+        panic!("expected Return(42)");
+    };
+    let ValueDef::Inst(def0) = ir.values[ret_v0.index()].def else {
+        panic!(
+            "expected LoadConst(42), got {:?}",
+            ir.values[ret_v0.index()]
+        );
+    };
+    let Op::LoadConst(cid0) = ir.insts[def0.index()].op else {
+        panic!("expected LoadConst(42)");
+    };
+    assert_eq!(ir.consts.get(cid0), Some(&Const::number(42.0)));
+
+    // Check `non_throwing_try_fallthrough_42`: TryRegion survives, 1 Normal pred, returns 42!
+    let f1 = ir
+        .functions
+        .iter()
+        .find(|f| resolve(&ir, f.name) == "non_throwing_try_fallthrough_42")
+        .expect("non_throwing_try_fallthrough_42");
+    assert_eq!(f1.try_regions.len(), 1);
+    let h1 = f1.try_regions[0].catches[0].handler;
+    assert_eq!(ir.blocks[h1.index()].preds.len(), 1);
+    assert_eq!(ir.blocks[h1.index()].preds[0].kind, EdgeKind::Normal);
+    let Op::Return {
+        value: Some(ret_v1),
+    } = ir.insts[ir.blocks[h1.index()].insts.last().unwrap().index()].op
+    else {
+        panic!("expected Return(42)");
+    };
+    let ValueDef::Inst(def1) = ir.values[ret_v1.index()].def else {
+        panic!(
+            "expected LoadConst(42), got {:?}",
+            ir.values[ret_v1.index()]
+        );
+    };
+    let Op::LoadConst(cid1) = ir.insts[def1.index()].op else {
+        panic!("expected LoadConst(42)");
+    };
+    assert_eq!(ir.consts.get(cid1), Some(&Const::number(42.0)));
+
+    // Also verify post-translation `prune_non_throwing_exceptional_edges` stripping
+    // an `Exceptional` arm from a mixed handler (`DeprecatedLdmodulevar` local mode
+    // + `ldai 42` normal fallthrough) collapses the `Acc` `Phi` to `42`:
+    let mut strings = abcd_file::StringPool::default();
+    let desc = strings.get_or_intern("LLegacyMixedPruned;");
+    let mname = strings.get_or_intern("f");
+    let mod_sym = strings.get_or_intern("local_slot");
+    let method = abcd_file::Method {
+        name: mname,
+        offset: 0x100,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+        function_kind: abcd_file::FunctionKind::Function,
+        source_lang: SourceLang::EcmaScript,
+        is_external: false,
+        return_type: None,
+        arg_types: Vec::new(),
+        body: Some(abcd_file::MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: abcd_file::MethodCode::Decoded(vec![
+                Bytecode::Lda(Reg(1)),                                // 0
+                Bytecode::Jeqz(Label(4)),                             // 1
+                Bytecode::DeprecatedLdmodulevar(EntityId(0), Imm(1)), // 2: try [2..4) -> Local (non-throwing IR)
+                Bytecode::Return,                                     // 3
+                Bytecode::Ldai(Imm(42)), // 4: normal fallthrough into handler [5]
+                Bytecode::Sta(Reg(0)),   // 5: handler
+                Bytecode::Lda(Reg(0)),   // 6
+                Bytecode::Return,        // 7
+            ]),
+            entities: std::collections::HashMap::from([(
+                (abcd_isa::EntityKind::StringId, 0),
+                abcd_file::EntityRef::string(mod_sym),
+            )])
+            .into(),
+            try_blocks: vec![abcd_file::TryBlock {
+                start: 2,
+                len: 2,
+                catches: vec![abcd_file::CatchBlock {
+                    type_class: None,
+                    handler: 5,
+                    len: 3,
+                }],
+            }],
+            ic_size: None,
+        }),
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    };
+    let cls = abcd_file::Class {
+        descriptor: desc,
+        name: desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: SourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![method],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let file_pruned = abcd_file::File {
+        version: abcd_file::Version::new(0, 0, 0, 2),
+        checksum: 0,
+        size: 0,
+        file_type: abcd_file::FileType::Dynamic,
+        strings,
+        classes: [(desc, cls)].into_iter().collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let ir_pruned = lift_file(&file_pruned).expect("lift post-pruned mixed handler");
+    verify_clean(&ir_pruned);
+    let fp = &ir_pruned.functions[0];
+    assert_eq!(fp.try_regions.len(), 1);
+    let hp = fp.try_regions[0].catches[0].handler;
+    assert_eq!(ir_pruned.blocks[hp.index()].preds.len(), 1);
+    assert_eq!(ir_pruned.blocks[hp.index()].preds[0].kind, EdgeKind::Normal);
+    assert!(
+        !ir_pruned.blocks[hp.index()]
+            .insts
+            .iter()
+            .any(|&iid| ir_pruned.insts[iid.index()].op.is_phi()),
+        "post-pruned 1-arm Acc Phi must collapse to 42"
+    );
+    let Op::Return {
+        value: Some(ret_vp),
+    } = ir_pruned.insts[ir_pruned.blocks[hp.index()].insts.last().unwrap().index()].op
+    else {
+        panic!("expected Return(42)");
+    };
+    let ValueDef::Inst(defp) = ir_pruned.values[ret_vp.index()].def else {
+        panic!("expected LoadConst(42)");
+    };
+    let Op::LoadConst(cidp) = ir_pruned.insts[defp.index()].op else {
+        panic!("expected LoadConst(42)");
+    };
+    assert_eq!(ir_pruned.consts.get(cidp), Some(&Const::number(42.0)));
+}
+
+#[test]
+fn issue_100a_mixed_throwing_try_and_normal_jmp_merges_acc_and_exception_param() {
+    use abcd_isa::Label;
+
+    // Mixed throwing try body + normal branch `ldai 42` into handler:
+    //   [0] lda v1           // cond (arg0)
+    //   [1] jeqz 4           // false -> throwing try [2..4), true -> normal branch [4..5)
+    //   [2] callarg0 0       // throwing try [2..4) -> Exceptional edge to handler [5]
+    //   [3] return
+    //   [4] ldai 42          // normal branch -> Normal edge to handler [5] carrying Acc = 42!
+    //   [5] sta v0           // handler [5..8): Acc Phi merges {Normal: 42, Exceptional: ExceptionParam}
+    //   [6] lda v0
+    //   [7] return
+    let file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+
+        let (insns2, off2) = encode_bytecodes(&[
+            Bytecode::Lda(Reg(1)),
+            Bytecode::Jeqz(Label(4)),
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Return,
+            Bytecode::Ldai(Imm(42)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code2 = b.create_code(&insns2, 1, 1);
+        b.code_add_try_block(
+            code2,
+            off2[2],
+            off2[4] - off2[2],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off2[5],
+                code_size: insns2.len() as u32 - off2[5],
+            }],
+        );
+        let m2 = b.class_add_method(
+            cls,
+            "mixed_throwing_try_and_normal_jmp_42",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m2, code2);
+    });
+
+    let ir = lift_file(&file).expect("lift mixed throwing + normal handler acc");
+    let f2 = &ir.functions[0];
+    assert_eq!(f2.try_regions.len(), 1);
+    let catch2 = &f2.try_regions[0].catches[0];
+    let h2 = catch2.handler;
+    let h2_insts = &ir.blocks[h2.index()].insts;
+    let Op::Phi { entries } = &ir.insts[h2_insts[0].index()].op else {
+        panic!("expected Acc Op::Phi at mixed handler head");
+    };
+    assert_eq!(entries.len(), 2);
+    let mut saw_normal_42 = false;
+    let mut saw_exc_param = false;
+    for &(edge, val) in entries {
+        match edge.kind {
+            EdgeKind::Normal => {
+                if let ValueDef::Inst(di) = ir.values[val.index()].def
+                    && let Op::LoadConst(cid) = ir.insts[di.index()].op
+                    && ir.consts.get(cid) == Some(&Const::number(42.0))
+                {
+                    saw_normal_42 = true;
+                }
+            }
+            EdgeKind::Exceptional => {
+                if val == catch2.exception
+                    && ir.values[val.index()].def == ValueDef::ExceptionParam(h2)
+                {
+                    saw_exc_param = true;
+                }
+            }
+        }
+    }
+    assert!(saw_normal_42, "Normal arm must carry 42: {entries:?}");
+    assert!(
+        saw_exc_param,
+        "Exceptional arm must carry ExceptionParam(handler): {entries:?}"
+    );
+
+    verify_clean(&ir);
 }

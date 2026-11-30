@@ -367,6 +367,77 @@ pub enum Arity {
     Variadic,
 }
 
+/// Generator / async-generator resumption mode returned by [`Op::GetResumeMode`]
+/// (`GeneratorResumeMode` in `arkcompiler_ets_runtime`; `#100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResumeMode {
+    /// `.return(value)` resumption (`0`).
+    Return = 0,
+    /// `.throw(error)` resumption (`1`).
+    Throw = 1,
+    /// `.next(value)` resumption (`2`).
+    Next = 2,
+}
+
+impl ResumeMode {
+    /// Decode an ArkCompiler integer resume-mode tag (`0..=2`).
+    #[must_use]
+    #[inline]
+    pub const fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Return),
+            1 => Some(Self::Throw),
+            2 => Some(Self::Next),
+            _ => None,
+        }
+    }
+
+    /// Numeric resume-mode code (`0`, `1`, or `2`).
+    #[must_use]
+    #[inline]
+    pub const fn code(self) -> i64 {
+        self as i64
+    }
+}
+
+/// Semantic kind of a coroutine/generator value transfer (`#100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoroutinePayloadKind {
+    /// [`Op::AsyncResolve`]: resolve an async function's promise.
+    AsyncResolve,
+    /// [`Op::AsyncReject`]: reject an async function's promise.
+    AsyncReject,
+    /// [`Op::AsyncGeneratorResolve`]: resolve an async generator step.
+    AsyncGeneratorResolve,
+    /// [`Op::AsyncGeneratorReject`]: reject an async generator step.
+    AsyncGeneratorReject,
+    /// [`Op::SuspendGenerator`]: `yield` suspension payload.
+    Suspend,
+    /// [`Op::Await`] or [`Op::AwaitUncaught`]: awaited operand payload.
+    Await,
+}
+
+/// Structured role-separated view of an async function or async generator
+/// settlement op ([`Op::async_settlement`]; `#100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AsyncSettlement {
+    /// Settlement flavor (`AsyncResolve`, `AsyncReject`, `AsyncGeneratorResolve`,
+    /// or `AsyncGeneratorReject`).
+    pub kind: CoroutinePayloadKind,
+    /// Coroutine handle (`funcobj` or `genobj`), never the settled payload.
+    pub handle: ValueId,
+    /// Settled resolution value or rejection reason (`value`).
+    pub payload: ValueId,
+    /// Explicit `done` flag operand (`Some(done)` on [`Op::AsyncGeneratorResolve`],
+    /// `None` otherwise).
+    pub done: Option<ValueId>,
+    /// `true` for rejection (`AsyncReject`, `AsyncGeneratorReject`).
+    pub is_reject: bool,
+    /// `true` for async-generator step settlement (`AsyncGeneratorResolve`,
+    /// `AsyncGeneratorReject`).
+    pub is_generator: bool,
+}
+
 /// The closed op enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -2934,6 +3005,151 @@ impl Op {
             }
             _ => false,
         }
+    }
+
+    /// Coroutine or generator state handle (`funcobj` or `genobj`) consumed by
+    /// this op, if any (`#100`).
+    ///
+    /// Returns `None` for closure-accepting factory ops ([`Op::CreateGenerator`],
+    /// [`Op::CreateAsyncGenerator`]), handle-less [`Op::Await`], and
+    /// [`Op::AsyncFunctionEnter`].
+    #[must_use]
+    #[inline]
+    pub const fn coroutine_object(&self) -> Option<ValueId> {
+        match self {
+            Self::AsyncResolve { funcobj, .. }
+            | Self::AsyncReject { funcobj, .. }
+            | Self::AwaitUncaught { funcobj, .. } => Some(*funcobj),
+            Self::SuspendGenerator { genobj, .. }
+            | Self::ResumeGenerator { genobj }
+            | Self::GetResumeMode { genobj }
+            | Self::SetGeneratorState { genobj, .. }
+            | Self::AsyncGeneratorResolve { genobj, .. }
+            | Self::AsyncGeneratorReject { genobj, .. } => Some(*genobj),
+            _ => None,
+        }
+    }
+
+    /// Semantic data payload (`value`: resolved/rejected/yielded/awaited value)
+    /// transferred across a coroutine boundary, never `funcobj`, `genobj`, or
+    /// `done` (`#100`).
+    #[must_use]
+    #[inline]
+    pub const fn coroutine_payload(&self) -> Option<ValueId> {
+        match self {
+            Self::AsyncResolve { value, .. }
+            | Self::AsyncReject { value, .. }
+            | Self::AsyncGeneratorResolve { value, .. }
+            | Self::AsyncGeneratorReject { value, .. }
+            | Self::SuspendGenerator { value, .. }
+            | Self::Await { value }
+            | Self::AwaitUncaught { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Structured `(kind, handle, payload)` descriptor for coroutine/generator
+    /// value transfers (`#100`).
+    ///
+    /// [`Op::Await`] carries `None` for `handle`, whereas [`Op::AwaitUncaught`]
+    /// carries `Some(funcobj)`.
+    #[must_use]
+    #[inline]
+    pub const fn coroutine_transfer(
+        &self,
+    ) -> Option<(CoroutinePayloadKind, Option<ValueId>, ValueId)> {
+        match self {
+            Self::AsyncResolve { funcobj, value } => {
+                Some((CoroutinePayloadKind::AsyncResolve, Some(*funcobj), *value))
+            }
+            Self::AsyncReject { funcobj, value } => {
+                Some((CoroutinePayloadKind::AsyncReject, Some(*funcobj), *value))
+            }
+            Self::AsyncGeneratorResolve { genobj, value, .. } => Some((
+                CoroutinePayloadKind::AsyncGeneratorResolve,
+                Some(*genobj),
+                *value,
+            )),
+            Self::AsyncGeneratorReject { genobj, value } => Some((
+                CoroutinePayloadKind::AsyncGeneratorReject,
+                Some(*genobj),
+                *value,
+            )),
+            Self::SuspendGenerator { genobj, value } => {
+                Some((CoroutinePayloadKind::Suspend, Some(*genobj), *value))
+            }
+            Self::Await { value } => Some((CoroutinePayloadKind::Await, None, *value)),
+            Self::AwaitUncaught { funcobj, value } => {
+                Some((CoroutinePayloadKind::Await, Some(*funcobj), *value))
+            }
+            _ => None,
+        }
+    }
+
+    /// Structured settlement descriptor for async function and async generator
+    /// promise settlement ops (`#100`).
+    #[must_use]
+    #[inline]
+    pub const fn async_settlement(&self) -> Option<AsyncSettlement> {
+        match self {
+            Self::AsyncResolve { funcobj, value } => Some(AsyncSettlement {
+                kind: CoroutinePayloadKind::AsyncResolve,
+                handle: *funcobj,
+                payload: *value,
+                done: None,
+                is_reject: false,
+                is_generator: false,
+            }),
+            Self::AsyncReject { funcobj, value } => Some(AsyncSettlement {
+                kind: CoroutinePayloadKind::AsyncReject,
+                handle: *funcobj,
+                payload: *value,
+                done: None,
+                is_reject: true,
+                is_generator: false,
+            }),
+            Self::AsyncGeneratorResolve {
+                genobj,
+                value,
+                done,
+            } => Some(AsyncSettlement {
+                kind: CoroutinePayloadKind::AsyncGeneratorResolve,
+                handle: *genobj,
+                payload: *value,
+                done: Some(*done),
+                is_reject: false,
+                is_generator: true,
+            }),
+            Self::AsyncGeneratorReject { genobj, value } => Some(AsyncSettlement {
+                kind: CoroutinePayloadKind::AsyncGeneratorReject,
+                handle: *genobj,
+                payload: *value,
+                done: None,
+                is_reject: true,
+                is_generator: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// `true` for [`Op::AsyncResolve`] and [`Op::AsyncGeneratorResolve`] (`#100`).
+    #[must_use]
+    #[inline]
+    pub const fn is_coroutine_resolve(&self) -> bool {
+        matches!(
+            self,
+            Self::AsyncResolve { .. } | Self::AsyncGeneratorResolve { .. }
+        )
+    }
+
+    /// `true` for [`Op::AsyncReject`] and [`Op::AsyncGeneratorReject`] (`#100`).
+    #[must_use]
+    #[inline]
+    pub const fn is_coroutine_reject(&self) -> bool {
+        matches!(
+            self,
+            Self::AsyncReject { .. } | Self::AsyncGeneratorReject { .. }
+        )
     }
 }
 

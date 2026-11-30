@@ -29,6 +29,7 @@
 //! Unreachable blocks satisfy `dominates(dead, dead) == false`, agreeing
 //! workspace-wide with [`DomTree::dominates`].
 
+mod coroutine;
 mod dom;
 mod loops;
 mod reach;
@@ -36,11 +37,12 @@ mod rpo;
 mod succs;
 
 pub use abcd_ir::cfg::{DomTree, ExceptionHandlerMap, IndexedDom};
+pub use coroutine::{CoroutineIndex, ResumeSiteInfo};
 pub use dom::{Dominators, PostDominators};
 pub use loops::{back_edges, back_edges_in_blocks, natural_loop};
 pub use reach::{reachable_blocks, reachable_from};
 pub use rpo::{compute_rpo, compute_rpo_with};
 pub use succs::{
-    augmented_succs, augmented_succs_with_map, awaited_values_for_resume, block_succs,
-    build_await_resume_map, inst_succs,
+    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, awaited_values_for_resume,
+    block_may_throw, block_succs, build_await_resume_map, inst_succs,
 };

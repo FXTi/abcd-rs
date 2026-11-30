@@ -659,14 +659,34 @@ fn multi_block_callee_phi_and_multi_return() {
 #[test]
 fn inline_inside_try_region_extends_region_and_handler_phis() {
     let mut module = Module::new();
-    let g = build_identity_callee(&mut module, "g");
+    let g = create_static(&mut module, "g");
+    set_call_type(&mut module, g, 0);
+    {
+        let mut b = V2Builder::new(&mut module, g);
+        let p = b.create_param();
+        let sym = b.sym("mayThrow");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: sym,
+            default: None,
+        });
+        b.emit_void(Op::Return { value: Some(p) });
+    }
     let f = create_static(&mut module, "f");
     let handler;
     let callee_blocks = module.functions[g.index()].blocks.len();
     {
         let mut b = V2Builder::new(&mut module, f);
         let call_block = b.entry();
+        let sym = b.sym("mayThrow");
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: sym,
+            default: None,
+        });
         let _r = emit_identity_call(&mut b, g);
+        let _ = b.emit_val(Op::TryGetGlobal {
+            name: sym,
+            default: None,
+        });
         b.emit_void(Op::Return { value: None });
         handler = b.create_block();
         let exc = b.add_try(vec![call_block], handler);

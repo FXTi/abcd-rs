@@ -714,3 +714,214 @@ fn module_var_kind_local_and_lazy_predicates() {
     assert!(ModuleVarKind::LazySendable.is_lazy());
     assert!(!ModuleVarKind::SendableClass.is_lazy());
 }
+
+// ── Coroutine / generator role-aware helpers (`#100`) ────────────────────
+
+#[test]
+fn resume_mode_from_code_and_code_roundtrip() {
+    assert_eq!(ResumeMode::from_code(0), Some(ResumeMode::Return));
+    assert_eq!(ResumeMode::from_code(1), Some(ResumeMode::Throw));
+    assert_eq!(ResumeMode::from_code(2), Some(ResumeMode::Next));
+    assert_eq!(ResumeMode::from_code(-1), None);
+    assert_eq!(ResumeMode::from_code(3), None);
+    assert_eq!(ResumeMode::from_code(i64::MIN), None);
+    assert_eq!(ResumeMode::from_code(i64::MAX), None);
+
+    for mode in [ResumeMode::Return, ResumeMode::Throw, ResumeMode::Next] {
+        assert_eq!(ResumeMode::from_code(mode.code()), Some(mode));
+    }
+}
+
+#[test]
+fn coroutine_helpers_separate_handles_payloads_and_settlements() {
+    let handle = ValueId::new(10);
+    let payload = ValueId::new(20);
+    let done = ValueId::new(30);
+    let closure = ValueId::new(40);
+
+    let async_res = Op::AsyncResolve {
+        funcobj: handle,
+        value: payload,
+    };
+    assert_eq!(async_res.coroutine_object(), Some(handle));
+    assert_eq!(async_res.coroutine_payload(), Some(payload));
+    assert_eq!(
+        async_res.coroutine_transfer(),
+        Some((CoroutinePayloadKind::AsyncResolve, Some(handle), payload))
+    );
+    assert_eq!(
+        async_res.async_settlement(),
+        Some(AsyncSettlement {
+            kind: CoroutinePayloadKind::AsyncResolve,
+            handle,
+            payload,
+            done: None,
+            is_reject: false,
+            is_generator: false,
+        })
+    );
+    assert!(async_res.is_coroutine_resolve());
+    assert!(!async_res.is_coroutine_reject());
+
+    let async_rej = Op::AsyncReject {
+        funcobj: handle,
+        value: payload,
+    };
+    assert_eq!(async_rej.coroutine_object(), Some(handle));
+    assert_eq!(async_rej.coroutine_payload(), Some(payload));
+    assert_eq!(
+        async_rej.coroutine_transfer(),
+        Some((CoroutinePayloadKind::AsyncReject, Some(handle), payload))
+    );
+    assert_eq!(
+        async_rej.async_settlement(),
+        Some(AsyncSettlement {
+            kind: CoroutinePayloadKind::AsyncReject,
+            handle,
+            payload,
+            done: None,
+            is_reject: true,
+            is_generator: false,
+        })
+    );
+    assert!(!async_rej.is_coroutine_resolve());
+    assert!(async_rej.is_coroutine_reject());
+
+    let agen_res = Op::AsyncGeneratorResolve {
+        genobj: handle,
+        value: payload,
+        done,
+    };
+    assert_eq!(agen_res.coroutine_object(), Some(handle));
+    assert_eq!(agen_res.coroutine_payload(), Some(payload));
+    assert_ne!(agen_res.coroutine_payload(), Some(handle));
+    assert_ne!(agen_res.coroutine_payload(), Some(done));
+    assert_eq!(
+        agen_res.coroutine_transfer(),
+        Some((
+            CoroutinePayloadKind::AsyncGeneratorResolve,
+            Some(handle),
+            payload
+        ))
+    );
+    assert_eq!(
+        agen_res.async_settlement(),
+        Some(AsyncSettlement {
+            kind: CoroutinePayloadKind::AsyncGeneratorResolve,
+            handle,
+            payload,
+            done: Some(done),
+            is_reject: false,
+            is_generator: true,
+        })
+    );
+    assert!(agen_res.is_coroutine_resolve());
+    assert!(!agen_res.is_coroutine_reject());
+
+    let agen_rej = Op::AsyncGeneratorReject {
+        genobj: handle,
+        value: payload,
+    };
+    assert_eq!(agen_rej.coroutine_object(), Some(handle));
+    assert_eq!(agen_rej.coroutine_payload(), Some(payload));
+    assert_eq!(
+        agen_rej.coroutine_transfer(),
+        Some((
+            CoroutinePayloadKind::AsyncGeneratorReject,
+            Some(handle),
+            payload
+        ))
+    );
+    assert_eq!(
+        agen_rej.async_settlement(),
+        Some(AsyncSettlement {
+            kind: CoroutinePayloadKind::AsyncGeneratorReject,
+            handle,
+            payload,
+            done: None,
+            is_reject: true,
+            is_generator: true,
+        })
+    );
+    assert!(!agen_rej.is_coroutine_resolve());
+    assert!(agen_rej.is_coroutine_reject());
+
+    let suspend = Op::SuspendGenerator {
+        genobj: handle,
+        value: payload,
+    };
+    assert_eq!(suspend.coroutine_object(), Some(handle));
+    assert_eq!(suspend.coroutine_payload(), Some(payload));
+    assert_eq!(
+        suspend.coroutine_transfer(),
+        Some((CoroutinePayloadKind::Suspend, Some(handle), payload))
+    );
+    assert_eq!(suspend.async_settlement(), None);
+    assert!(!suspend.is_coroutine_resolve());
+    assert!(!suspend.is_coroutine_reject());
+
+    let await_op = Op::Await { value: payload };
+    assert_eq!(await_op.coroutine_object(), None);
+    assert_eq!(await_op.coroutine_payload(), Some(payload));
+    assert_eq!(
+        await_op.coroutine_transfer(),
+        Some((CoroutinePayloadKind::Await, None, payload))
+    );
+    assert_eq!(await_op.async_settlement(), None);
+
+    let await_uncaught = Op::AwaitUncaught {
+        funcobj: handle,
+        value: payload,
+    };
+    assert_eq!(await_uncaught.coroutine_object(), Some(handle));
+    assert_eq!(await_uncaught.coroutine_payload(), Some(payload));
+    assert_eq!(
+        await_uncaught.coroutine_transfer(),
+        Some((CoroutinePayloadKind::Await, Some(handle), payload))
+    );
+    assert_eq!(await_uncaught.async_settlement(), None);
+
+    // Handle-only generator state ops expose `coroutine_object`, never payload/settlement.
+    for handle_only in [
+        Op::ResumeGenerator { genobj: handle },
+        Op::GetResumeMode { genobj: handle },
+        Op::SetGeneratorState {
+            genobj: handle,
+            state: 1,
+        },
+    ] {
+        assert_eq!(
+            handle_only.coroutine_object(),
+            Some(handle),
+            "{handle_only:?}"
+        );
+        assert_eq!(handle_only.coroutine_payload(), None, "{handle_only:?}");
+        assert_eq!(handle_only.coroutine_transfer(), None, "{handle_only:?}");
+        assert_eq!(handle_only.async_settlement(), None, "{handle_only:?}");
+        assert!(!handle_only.is_coroutine_resolve());
+        assert!(!handle_only.is_coroutine_reject());
+    }
+
+    // Factory/non-coroutine ops return `None` across all coroutine accessors.
+    for non_transfer in [
+        Op::CreateGenerator { func: closure },
+        Op::CreateAsyncGenerator { func: closure },
+        Op::AsyncFunctionEnter,
+        Op::NotifyConcurrentResult { value: payload },
+        Op::CreateIterResultObj {
+            value: payload,
+            done,
+        },
+        Op::Throw { value: payload },
+        Op::Return {
+            value: Some(payload),
+        },
+    ] {
+        assert_eq!(non_transfer.coroutine_object(), None, "{non_transfer:?}");
+        assert_eq!(non_transfer.coroutine_payload(), None, "{non_transfer:?}");
+        assert_eq!(non_transfer.coroutine_transfer(), None, "{non_transfer:?}");
+        assert_eq!(non_transfer.async_settlement(), None, "{non_transfer:?}");
+        assert!(!non_transfer.is_coroutine_resolve());
+        assert!(!non_transfer.is_coroutine_reject());
+    }
+}

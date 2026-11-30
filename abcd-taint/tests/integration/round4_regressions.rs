@@ -205,7 +205,7 @@ fn r4_c1_multi_phi_header_and_phi_headed_catch() {
 }
 
 /// `R4-C2` & `R4-P2a`: zero `> 512`-function cliffs (exact hit parity between
-/// `4`-function and `513`-function modules with `pta_root_sliced == true`),
+/// `4`-function and `513`-function modules under adaptive whole-module PTA),
 /// `pta_step_budget: Some(1)` fallback cone, and `cond ? {} : ext` on Rung 0/1.
 #[test]
 fn r4_c2_and_p2a_zero_512_cliffs_budget_fallback_and_has_unknown_floor() {
@@ -359,7 +359,7 @@ fn r4_c2_and_p2a_zero_512_cliffs_budget_fallback_and_has_unknown_floor() {
     let rep_small = run_taint(&m_small, &cfg);
     let rep_large = run_taint(&m_large, &cfg);
     assert!(!rep_small.pta_root_sliced);
-    assert!(rep_large.pta_root_sliced);
+    assert!(!rep_large.pta_root_sliced);
     assert_eq!(
         rep_small.hits.len(),
         rep_large.hits.len(),

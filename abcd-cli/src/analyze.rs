@@ -89,6 +89,8 @@ pub struct PtaReport {
     pub call_sites_partial: usize,
     /// Lexical/module environment rounds executed.
     pub env_rounds: usize,
+    /// Functions collapsed from 1-CFA to 0-CFA due to high context fan-in.
+    pub collapsed_0cfa_funcs: usize,
     /// Whether the step budget was exhausted before fixed point.
     pub capped: bool,
     /// Whether PTA ran in demand-driven root-sliced mode (`roots` excluded at
@@ -275,9 +277,21 @@ fn report_arc(
                 step_budget: opts.pta_budget.unwrap_or(DEFAULT_STEP_BUDGET),
                 ..PtaConfig::default()
             };
-            let outcome = pta::analyze(&ir, &base, &cfg);
+            let mut outcome = pta::analyze(&ir, &base, &cfg);
+            if outcome.stats().capped && opts.pta_budget.is_none() {
+                drop(outcome);
+                outcome = pta::analyze(
+                    &ir,
+                    &base,
+                    &PtaConfig {
+                        context_collapse_threshold: Some(0),
+                        ..cfg
+                    },
+                );
+            }
             let stats = *outcome.stats();
             let (cg, alias_rung_used) = if stats.capped {
+                drop(outcome);
                 let oracle = Rung1AliasOracle::new(&ir, &base);
                 (CallGraph::refine_with_points_to(&ir, &base, &oracle), 1)
             } else {
@@ -291,6 +305,7 @@ fn report_arc(
                 call_edges_resolved: stats.call_edges_resolved,
                 call_sites_partial: stats.call_sites_partial,
                 env_rounds: stats.env_rounds,
+                collapsed_0cfa_funcs: stats.collapsed_0cfa_funcs,
                 capped: stats.capped,
                 root_sliced: stats.root_sliced,
             };

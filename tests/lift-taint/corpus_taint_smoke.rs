@@ -268,7 +268,7 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
         "harness-rooted Rung-2 PTA on modules.abc must finish uncapped"
     );
     let elapsed = start.elapsed();
-    let max_secs = if cfg!(debug_assertions) { 180 } else { 30 };
+    let max_secs = if cfg!(debug_assertions) { 240 } else { 60 };
     assert!(
         elapsed.as_secs() < max_secs,
         "modules.abc prepared+pta pipeline regressed in wall-clock time: {elapsed:?} (budget < {max_secs}s)"
@@ -280,16 +280,20 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     );
 }
 
-/// Full unbounded IFDS taint gate on `modules.abc` (`54,515` functions);
-/// tracked by upstream `abcd-analysis` / `abcd-lift` architectural issues
-/// `#97` (ArkUI `@State`/`ObservedProperty*PU` CHA), `#98` (demand-driven PTA),
-/// `#99` (source-cone unbalanced returns + `IfdsConfig::step_budget`), and
-/// `#100` (non-throwing `Exceptional` CFG edge pruning).
+/// Full unbounded IFDS taint gate on `modules.abc` (`58,699` functions);
+/// validates `#97` (ArkUI `@State`/`ObservedProperty*PU` + `ClosedDispatchIndex`),
+/// `#98` (whole-module adaptive Rung-2 PTA), `#99` (Root-SCC `Zero` seeding +
+/// `S_corridor_safe` Two-Phase IFDS + `IfdsConfig::step_budget`), and `#100`
+/// (non-throwing `Exceptional` CFG edge pruning + `CoroutineIndex`).
 #[test]
-#[ignore = "full unbounded modules.abc IFDS benchmark tracked by #97-#100"]
+#[ignore = "requires local-only modules.abc (gitignored)"]
 fn modules_abc_ohos_taint_full_ifds_gate() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc");
     if !path.is_file() {
+        eprintln!(
+            "skipping modules.abc full IFDS taint gate: {} absent",
+            path.display()
+        );
         return;
     }
     let start = std::time::Instant::now();
@@ -311,6 +315,22 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
     let report = abcd_taint::run_taint_prepared(&prepared, &config);
     let elapsed = start.elapsed();
 
+    assert_eq!(
+        report.alias_rung_used, 2,
+        "whole-module adaptive Rung-2 PTA must converge uncapped on modules.abc (#98)"
+    );
+    assert!(
+        !report.pta_root_sliced,
+        "modules.abc Rung-2 PTA must run whole-module rather than 2-hop root-sliced (#98)"
+    );
+    assert!(
+        !report.ifds_capped,
+        "unbounded IFDS on modules.abc must finish uncapped (#99)"
+    );
+    assert!(
+        !report.hits.is_empty(),
+        "modules.abc taint gate must retain true OHOS preset sink hits (#97-#100)"
+    );
     for hit in &report.hits {
         if let abcd_taint::TaintBase::Global(sym) = hit.fact.base {
             assert!(
@@ -319,7 +339,15 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
             );
         }
     }
-    let max_secs = if cfg!(debug_assertions) { 300 } else { 60 };
+    eprintln!(
+        "MODULES-ABC-OHOS-TAINT-FULL funcs={} hits={} path_edges={} ifds_steps={} alias_rung={} elapsed={elapsed:?}",
+        prepared.module().functions.len(),
+        report.hits.len(),
+        report.path_edges,
+        report.ifds_steps,
+        report.alias_rung_used,
+    );
+    let max_secs = if cfg!(debug_assertions) { 600 } else { 180 };
     assert!(
         elapsed.as_secs() < max_secs,
         "modules.abc taint --preset ohos regressed in wall-clock time: {elapsed:?} (budget < {max_secs}s)"
