@@ -1902,3 +1902,395 @@ fn issue_100a_mixed_throwing_try_and_normal_jmp_merges_acc_and_exception_param()
 
     verify_clean(&ir);
 }
+
+#[test]
+fn issue_100b_inert_inner_catch_preserves_dominating_locals_and_async_funcobj() {
+    use abcd_isa::Label;
+
+    // Real-world HarmonyOS `.hap` `async` shape (`Settings` / `Photos` / `Launcher`):
+    //   `let x = 99` (`v0 = 99`), `v1 = AsyncFunctionEnter`, followed by an outer
+    //   `try` containing a throwing block (`callarg0`) and a nested non-throwing
+    //   `try { ldai 1; } catch (e) { /* H_inner: reads v0 & v1, throws to H_outer */ }`.
+    //   Tests BOTH in-order (`dom_bb` before `H_inner`) and out-of-order cold
+    //   handler (`H_inner` physically before `dom_bb`) layouts.
+    let file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+
+        // Method 0 (in-order layout):
+        //   [0]  ldai 99
+        //   [1]  sta v0                        // v0 = 99
+        //   [2]  asyncfunctionenter
+        //   [3]  sta v1                        // v1 = funcObj
+        //   [4]  callarg0 0                    // outer try [4..11) -> H_outer [13..18)
+        //   [5]  ldai 1                        // inner try [5..7) -> H_inner [7..11) (non-throwing!)
+        //   [6]  jmp 11
+        //   [7]  sta v2                        // H_inner: `preds` is empty, reads v0 & v1, throws to H_outer
+        //   [8]  callargs2 1, v0, v1
+        //   [9]  lda v2
+        //   [10] throw
+        //   [11] asyncfunctionresolve v1
+        //   [12] return
+        //   [13] sta v2                        // H_outer: reads v0 & v1 (`0` Op::Phi!)
+        //   [14] callarg1 2, v0
+        //   [15] lda v2
+        //   [16] asyncfunctionreject v1
+        //   [17] return
+        let (insns0, off0) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(99)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Asyncfunctionenter,
+            Bytecode::Sta(Reg(1)),
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Ldai(Imm(1)),
+            Bytecode::Jmp(Label(11)),
+            Bytecode::Sta(Reg(2)),
+            Bytecode::Callargs2(Imm(1), Reg(0), Reg(1)),
+            Bytecode::Lda(Reg(2)),
+            Bytecode::Throw,
+            Bytecode::Asyncfunctionresolve(Reg(1)),
+            Bytecode::Return,
+            Bytecode::Sta(Reg(2)),
+            Bytecode::Callarg1(Imm(2), Reg(0)),
+            Bytecode::Lda(Reg(2)),
+            Bytecode::Asyncfunctionreject(Reg(1)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code0 = b.create_code(&insns0, 3, 0);
+        b.code_add_try_block(
+            code0,
+            off0[5],
+            off0[7] - off0[5],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off0[7],
+                code_size: off0[11] - off0[7],
+            }],
+        );
+        b.code_add_try_block(
+            code0,
+            off0[4],
+            off0[11] - off0[4],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off0[13],
+                code_size: insns0.len() as u32 - off0[13],
+            }],
+        );
+        let m0 = b.class_add_method(
+            cls,
+            "async_nested_inert_try_inorder",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m0, code0);
+
+        // Method 1 (out-of-line cold inner handler placed BEFORE its `dom_bb`):
+        //   [0]  ldai 99
+        //   [1]  sta v0
+        //   [2]  asyncfunctionenter
+        //   [3]  sta v1
+        //   [4]  callarg0 0                    // outer try [4..12) -> H_outer [13..18)
+        //   [5]  jmp 10                        // jump over cold H_inner [6..10) into inner try [10..12)
+        //   [6]  sta v2                        // H_inner [6..10): translated BEFORE `dom_bb` [10]!
+        //   [7]  callargs2 1, v0, v1
+        //   [8]  lda v2
+        //   [9]  throw
+        //   [10] ldai 1                        // inner try [10..11) -> H_inner [6..10)
+        //   [11] asyncfunctionresolve v1
+        //   [12] return
+        //   [13] sta v2                        // H_outer [13..18)
+        //   [14] callarg1 2, v0
+        //   [15] lda v2
+        //   [16] asyncfunctionreject v1
+        //   [17] return
+        let (insns1, off1) = encode_bytecodes(&[
+            Bytecode::Ldai(Imm(99)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Asyncfunctionenter,
+            Bytecode::Sta(Reg(1)),
+            Bytecode::Callarg0(Imm(0)),
+            Bytecode::Jmp(Label(10)),
+            Bytecode::Sta(Reg(2)),
+            Bytecode::Callargs2(Imm(1), Reg(0), Reg(1)),
+            Bytecode::Lda(Reg(2)),
+            Bytecode::Throw,
+            Bytecode::Ldai(Imm(1)),
+            Bytecode::Asyncfunctionresolve(Reg(1)),
+            Bytecode::Return,
+            Bytecode::Sta(Reg(2)),
+            Bytecode::Callarg1(Imm(2), Reg(0)),
+            Bytecode::Lda(Reg(2)),
+            Bytecode::Asyncfunctionreject(Reg(1)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let code1 = b.create_code(&insns1, 3, 0);
+        b.code_add_try_block(
+            code1,
+            off1[10],
+            off1[11] - off1[10],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off1[6],
+                code_size: off1[10] - off1[6],
+            }],
+        );
+        b.code_add_try_block(
+            code1,
+            off1[4],
+            off1[12] - off1[4],
+            &[CatchBlockDef {
+                type_class: None,
+                handler_pc: off1[13],
+                code_size: insns1.len() as u32 - off1[13],
+            }],
+        );
+        let m1 = b.class_add_method(
+            cls,
+            "async_nested_inert_try_out_of_order",
+            proto,
+            AccessFlags::STATIC,
+            &[],
+            0,
+            0,
+        );
+        b.method_set_code(m1, code1);
+    });
+
+    let ir = lift_file(&file).expect("lift nested inert catch inside async try");
+    verify_clean(&ir);
+
+    for fn_name in [
+        "async_nested_inert_try_inorder",
+        "async_nested_inert_try_out_of_order",
+    ] {
+        let f = ir
+            .functions
+            .iter()
+            .find(|f| resolve(&ir, f.name) == fn_name)
+            .expect(fn_name);
+        assert_eq!(f.try_regions.len(), 2, "{fn_name}: both try regions kept");
+
+        // Locate the single `AsyncFunctionEnter` result `ValueId` and `LoadConst(99)` `ValueId`.
+        let mut func_obj_val = None;
+        for &bb in &f.blocks {
+            for &iid in &ir.blocks[bb.index()].insts {
+                let inst = &ir.insts[iid.index()];
+                if matches!(inst.op, Op::AsyncFunctionEnter) {
+                    func_obj_val = inst.result;
+                }
+            }
+        }
+        let func_obj_val = func_obj_val.expect("AsyncFunctionEnter result");
+
+        let h_inner = f.try_regions[0].catches[0].handler;
+        let h_outer = f.try_regions[1].catches[0].handler;
+        let outer_exc = f.try_regions[1].catches[0].exception;
+
+        // Inner handler has empty `preds` and zero `Op::Phi`s, yet resolves `v0 == 99`
+        // and `v1 == funcObj` (NEVER `Const::Undefined`!).
+        let inner_blk = &ir.blocks[h_inner.index()];
+        assert!(
+            inner_blk.preds.is_empty(),
+            "{fn_name}: inner non-throwing try handler must have empty preds"
+        );
+        assert!(
+            !inner_blk
+                .insts
+                .iter()
+                .any(|&iid| ir.insts[iid.index()].op.is_phi()),
+            "{fn_name}: inner handler must have zero Op::Phi instructions"
+        );
+        let inner_call_args = inner_blk
+            .insts
+            .iter()
+            .find_map(|&iid| match &ir.insts[iid.index()].op {
+                Op::Call { args, .. } => Some(args.as_slice()),
+                _ => None,
+            })
+            .expect("Callargs2 in H_inner");
+        assert_eq!(inner_call_args.len(), 2);
+        let ValueDef::Inst(v0_def) = ir.values[inner_call_args[0].index()].def else {
+            panic!(
+                "{fn_name}: expected LoadConst(99) for v0 in H_inner, got {:?}",
+                ir.values[inner_call_args[0].index()]
+            );
+        };
+        let Op::LoadConst(v0_cid) = ir.insts[v0_def.index()].op else {
+            panic!("{fn_name}: expected LoadConst(99)");
+        };
+        assert_eq!(ir.consts.get(v0_cid), Some(&Const::number(99.0)));
+        assert_eq!(
+            inner_call_args[1], func_obj_val,
+            "{fn_name}: H_inner must read the dominating AsyncFunctionEnter ValueId"
+        );
+
+        // Outer handler has 2 Exceptional preds (outer `callarg0` + `H_inner`),
+        // yet ZERO `Op::Phi`s: both `v0` (`99`) and `v1` (`funcObj`) collapse!
+        let outer_blk = &ir.blocks[h_outer.index()];
+        assert_eq!(
+            outer_blk.preds.len(),
+            2,
+            "{fn_name}: outer handler receives Exceptional edges from outer try and H_inner"
+        );
+        assert!(
+            !outer_blk
+                .insts
+                .iter()
+                .any(|&iid| ir.insts[iid.index()].op.is_phi()),
+            "{fn_name}: outer handler must have zero Op::Phi on v0 or v1 (funcObj)"
+        );
+        let outer_call_args = outer_blk
+            .insts
+            .iter()
+            .find_map(|&iid| match &ir.insts[iid.index()].op {
+                Op::Call { args, .. } => Some(args.as_slice()),
+                _ => None,
+            })
+            .expect("Callarg1 in H_outer");
+        assert_eq!(outer_call_args, &[inner_call_args[0]]);
+        let (rej_funcobj, rej_val) = outer_blk
+            .insts
+            .iter()
+            .find_map(|&iid| match ir.insts[iid.index()].op {
+                Op::AsyncReject { funcobj, value } => Some((funcobj, value)),
+                _ => None,
+            })
+            .expect("AsyncReject in H_outer");
+        assert_eq!(
+            rej_funcobj, func_obj_val,
+            "{fn_name}: H_outer AsyncReject funcobj must collapse directly to AsyncFunctionEnter"
+        );
+        assert_eq!(rej_val, outer_exc);
+    }
+}
+
+#[test]
+fn issue_100b_pruning_all_non_throwing_exceptional_edges_eliminates_empty_phi() {
+    use abcd_isa::Label;
+
+    // Legacy `0.0.0.2` fixture where TWO protected blocks inside `TryRegion`
+    // write differing values (`v0 = 10` vs `v0 = 20`) and each execute
+    // `DeprecatedLdmodulevar(eid, Imm(1))` (`!cannot_throw_ir` pre-SSA, so
+    // `SsaBuilder` emits a 2-entry `Op::Phi(10, 20)` at handler `H`, but
+    // `Op::LoadModuleVar { kind: Local }` has `may_throw == false` post-SSA):
+    // `prune_non_throwing_exceptional_edges` strips BOTH `Exceptional` edges,
+    // replaces the emptied `Op::Phi` with the lexical-dominator value (`v0 = 7`
+    // before `try`), and removes the empty `Op::Phi` cleanly (`verify_module` OK!).
+    let mut strings = abcd_file::StringPool::default();
+    let desc = strings.get_or_intern("LLegacyTwoBranchPruned;");
+    let mname = strings.get_or_intern("f");
+    let mod_sym = strings.get_or_intern("local_slot");
+    let method = abcd_file::Method {
+        name: mname,
+        offset: 0x100,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+        function_kind: abcd_file::FunctionKind::Function,
+        source_lang: SourceLang::EcmaScript,
+        is_external: false,
+        return_type: None,
+        arg_types: Vec::new(),
+        body: Some(abcd_file::MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: abcd_file::MethodCode::Decoded(vec![
+                Bytecode::Ldai(Imm(7)),                               // 0: v0 = 7 before try
+                Bytecode::Sta(Reg(0)),                                // 1
+                Bytecode::Lda(Reg(1)),                                // 2: cond = arg0
+                Bytecode::Jeqz(Label(8)),                             // 3
+                Bytecode::Ldai(Imm(10)), // 4: try arm A [4..8) -> v0 = 10
+                Bytecode::Sta(Reg(0)),   // 5
+                Bytecode::DeprecatedLdmodulevar(EntityId(0), Imm(1)), // 6: Local (may_throw == false)
+                Bytecode::Return,                                     // 7
+                Bytecode::Ldai(Imm(20)), // 8: try arm B [8..12) -> v0 = 20
+                Bytecode::Sta(Reg(0)),   // 9
+                Bytecode::DeprecatedLdmodulevar(EntityId(0), Imm(1)), // 10: Local (may_throw == false)
+                Bytecode::Return,                                     // 11
+                Bytecode::Lda(Reg(0)),                                // 12: handler H [12..14)
+                Bytecode::Return,                                     // 13
+            ]),
+            entities: std::collections::HashMap::from([(
+                (abcd_isa::EntityKind::StringId, 0),
+                abcd_file::EntityRef::string(mod_sym),
+            )])
+            .into(),
+            try_blocks: vec![abcd_file::TryBlock {
+                start: 4,
+                len: 8,
+                catches: vec![abcd_file::CatchBlock {
+                    type_class: None,
+                    handler: 12,
+                    len: 2,
+                }],
+            }],
+            ic_size: None,
+        }),
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    };
+    let cls = abcd_file::Class {
+        descriptor: desc,
+        name: desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: SourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![method],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let file = abcd_file::File {
+        version: abcd_file::Version::new(0, 0, 0, 2),
+        checksum: 0,
+        size: 0,
+        file_type: abcd_file::FileType::Dynamic,
+        strings,
+        classes: [(desc, cls)].into_iter().collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let ir = lift_file(&file).expect("lift two-branch non-throwing DeprecatedLdmodulevar try");
+    verify_clean(&ir);
+
+    let f = &ir.functions[0];
+    assert_eq!(f.try_regions.len(), 1);
+    let h = f.try_regions[0].catches[0].handler;
+    let h_blk = &ir.blocks[h.index()];
+    assert!(
+        h_blk.preds.is_empty(),
+        "both non-throwing Exceptional edges must be pruned"
+    );
+    assert!(
+        !h_blk
+            .insts
+            .iter()
+            .any(|&iid| ir.insts[iid.index()].op.is_phi()),
+        "emptied 2-arm Op::Phi must be eliminated from handler block"
+    );
+    let Op::Return {
+        value: Some(ret_val),
+    } = ir.insts[h_blk.insts.last().unwrap().index()].op
+    else {
+        panic!("expected Return(v0) in handler");
+    };
+    let ValueDef::Inst(def_iid) = ir.values[ret_val.index()].def else {
+        panic!(
+            "expected LoadConst(7) in handler return, got {:?}",
+            ir.values[ret_val.index()]
+        );
+    };
+    let Op::LoadConst(cid) = ir.insts[def_iid.index()].op else {
+        panic!("expected LoadConst(7)");
+    };
+    assert_eq!(ir.consts.get(cid), Some(&Const::number(7.0)));
+}

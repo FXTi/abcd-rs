@@ -954,6 +954,11 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
             .collect();
         handlers.sort_unstable();
         handlers.dedup();
+        let has_zero_pred_handler = handlers
+            .iter()
+            .any(|&h| h != entry_block && fx.lf.arenas().blocks()[h.index()].preds.is_empty());
+        let idom_aug = has_zero_pred_handler
+            .then(|| compute_lexical_augmented_idom(&fd, fx.lf.arenas().blocks(), block_base));
         for handler in handlers {
             let val = fx.new_value(ValueDef::ExceptionParam(handler), Ty::Any);
             for region in &mut fd.try_regions {
@@ -963,16 +968,25 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
                     }
                 }
             }
-            let (has_normal_pred, has_exc_pred) = {
+            let (has_normal_pred, has_exc_pred, preds_empty) = {
                 let preds = &fx.lf.arenas().blocks()[handler.index()].preds;
                 let norm = preds.iter().any(|e| e.kind == EdgeKind::Normal);
                 let exc = preds.iter().any(|e| e.kind == EdgeKind::Exceptional);
-                (norm, exc)
+                (norm, exc, preds.is_empty())
             };
             if !has_normal_pred {
                 fx.ssa.write_variable(RegOrAcc::Acc, handler, val);
             } else if has_exc_pred {
                 fx.ssa.set_mixed_handler_exc_acc(handler, val);
+            }
+            if preds_empty
+                && handler != entry_block
+                && let Some(dom) = &idom_aug
+                && let Some(h_rel) = handler.index().checked_sub(block_base)
+                && let Some(dom_rel) = dom.idom(h_rel)
+                && let Some(&dom_bb) = fd.blocks.get(dom_rel as usize)
+            {
+                fx.ssa.set_lexical_dom_pred(handler, dom_bb);
             }
         }
     }
@@ -1013,6 +1027,22 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     if needs_pre_entry {
         let header0 = fx.block_map[0];
         fx.emit_void(entry_block, abcd_ir::Op::Branch { dest: header0 }, None);
+        if let Some(lex_children) = fx
+            .ssa
+            .lexical_dom_children_of(entry_block)
+            .map(<[BlockId]>::to_vec)
+        {
+            for child_bb in lex_children {
+                if !fx.ssa.is_sealed(child_bb)
+                    && fx.lf.arenas().blocks()[child_bb.index()]
+                        .preds
+                        .iter()
+                        .all(|edge| edge.from.index() <= entry_block.index())
+                {
+                    fx.ssa.seal_block(child_bb, fx.lf.arenas_mut());
+                }
+            }
+        }
     }
 
     // Translate bytecodes block by block.
@@ -1051,7 +1081,8 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
             }
         }
 
-        // Seal successors whose predecessors have all been processed
+        // Seal successors whose predecessors (and any lexical-augmented
+        // dominator parent on zero-pred catch handlers) have all been processed
         // (`entry_block` and `block_map[0..=bi]` have monotonically increasing
         // `BlockId`s <= `ir_block`, giving an O(1) predecessor check).
         let (succs, catch_succs) = {
@@ -1061,12 +1092,33 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         for &succ_bi in succs.iter().chain(catch_succs.iter()) {
             let succ_bb = fx.block_map[succ_bi];
             if !fx.ssa.is_sealed(succ_bb) {
-                let all_preds_done = fx.lf.arenas().blocks()[succ_bb.index()]
-                    .preds
-                    .iter()
-                    .all(|edge| edge.from.index() <= ir_block.index());
+                let lex_dom_done = fx
+                    .ssa
+                    .lexical_dom_pred(succ_bb)
+                    .is_none_or(|dom_bb| dom_bb.index() <= ir_block.index());
+                let all_preds_done = lex_dom_done
+                    && fx.lf.arenas().blocks()[succ_bb.index()]
+                        .preds
+                        .iter()
+                        .all(|edge| edge.from.index() <= ir_block.index());
                 if all_preds_done {
                     fx.ssa.seal_block(succ_bb, fx.lf.arenas_mut());
+                }
+            }
+        }
+        if let Some(lex_children) = fx
+            .ssa
+            .lexical_dom_children_of(ir_block)
+            .map(<[BlockId]>::to_vec)
+        {
+            for child_bb in lex_children {
+                if !fx.ssa.is_sealed(child_bb)
+                    && fx.lf.arenas().blocks()[child_bb.index()]
+                        .preds
+                        .iter()
+                        .all(|edge| edge.from.index() <= ir_block.index())
+                {
+                    fx.ssa.seal_block(child_bb, fx.lf.arenas_mut());
                 }
             }
         }
@@ -1084,7 +1136,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     // `!cannot_throw_ir(bc)` (e.g. `deprecated.ldmodulevar` in local mode)
     // emitted zero `Op::effects().may_throw` instructions, strip its outgoing
     // `EdgeKind::Exceptional` edges and matching handler `Op::Phi` entries.
-    prune_non_throwing_exceptional_edges(&fd, fx.lf.arenas_mut(), block_base);
+    prune_non_throwing_exceptional_edges(&fd, fx.lf.arenas_mut(), &mut fx.ssa, block_base);
 
     // Record the function's frame-initial constant ValueIds (#30).
     fd.frame_init_consts = fx.ssa.frame_init_consts.clone();
@@ -1190,17 +1242,65 @@ fn build_try_regions<'f, B: LiftBackend<'f>>(
     Ok(regions)
 }
 
+/// Compute immediate dominators over `fd.blocks` (`0..fd.blocks.len()`, rooted
+/// at `fd.blocks[0] == entry_block`) in the lexical-augmented CFG: all existing
+/// `(edge.from -> bb)` edges in `blocks[bb].preds` plus all lexical
+/// `(prot -> catch.handler)` edges from `fd.try_regions` (`#100`).
+fn compute_lexical_augmented_idom(
+    fd: &FunctionData,
+    blocks: &[Block],
+    block_base: usize,
+) -> abcd_ir::IndexedDom {
+    let num_blocks = fd.blocks.len();
+    let rel_of = |bb: BlockId| -> Option<usize> {
+        bb.index()
+            .checked_sub(block_base)
+            .filter(|&rel| rel < num_blocks)
+    };
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); num_blocks];
+    for (dst_rel, &bb) in fd.blocks.iter().enumerate() {
+        let dst_u32 = dst_rel as u32;
+        for edge in &blocks[bb.index()].preds {
+            if let Some(src_rel) = rel_of(edge.from)
+                && !succs[src_rel].contains(&dst_u32)
+            {
+                succs[src_rel].push(dst_u32);
+            }
+        }
+    }
+    for region in &fd.try_regions {
+        for &prot in &region.protected {
+            let Some(src_rel) = rel_of(prot) else {
+                continue;
+            };
+            for catch in &region.catches {
+                if let Some(dst_rel) = rel_of(catch.handler) {
+                    let dst_u32 = dst_rel as u32;
+                    if !succs[src_rel].contains(&dst_u32) {
+                        succs[src_rel].push(dst_u32);
+                    }
+                }
+            }
+        }
+    }
+    abcd_ir::IndexedDom::compute(num_blocks, &succs)
+}
+
 /// Strip `EdgeKind::Exceptional` edges (and matching handler `Op::Phi` arms)
 /// originating from any block in `fd` whose translated IR instructions all have
 /// `Op::effects().may_throw == false` (`#100`).
 fn prune_non_throwing_exceptional_edges<A: IrArenas>(
     fd: &FunctionData,
     arenas: &mut A,
+    ssa: &mut ssa::SsaBuilder,
     block_base: usize,
 ) {
     if fd.try_regions.is_empty() {
         return;
     }
+    let Some(&entry_block) = fd.blocks.first() else {
+        return;
+    };
     let num_blocks = fd.blocks.len();
     let rel_of = |bb: BlockId| -> Option<usize> {
         bb.index()
@@ -1228,22 +1328,60 @@ fn prune_non_throwing_exceptional_edges<A: IrArenas>(
         e.kind != EdgeKind::Exceptional || rel_of(e.from).is_some_and(|pi| may_throw[pi])
     };
 
-    let (blocks, insts) = arenas.blocks_and_insts_mut();
-    for &bb in &fd.blocks {
-        if blocks[bb.index()].preds.iter().all(&keep_edge) {
-            continue;
-        }
-        blocks[bb.index()].preds.retain(&keep_edge);
-        for &iid in &blocks[bb.index()].insts {
-            let Some(inst) = insts.get_mut(iid.index()) else {
+    let mut newly_zero_pred: Vec<BlockId> = Vec::new();
+    let mut emptied_phis: Vec<(BlockId, InstId, ValueId)> = Vec::new();
+    {
+        let (blocks, insts) = arenas.blocks_and_insts_mut();
+        for &bb in &fd.blocks {
+            if blocks[bb.index()].preds.iter().all(&keep_edge) {
                 continue;
-            };
-            if let abcd_ir::Op::Phi { entries } = &mut inst.op {
-                entries.retain(|(e, _)| keep_edge(e));
-            } else {
-                break;
+            }
+            blocks[bb.index()].preds.retain(&keep_edge);
+            if bb != entry_block && blocks[bb.index()].preds.is_empty() {
+                newly_zero_pred.push(bb);
+            }
+            for &iid in &blocks[bb.index()].insts {
+                let Some(inst) = insts.get_mut(iid.index()) else {
+                    continue;
+                };
+                let result = inst.result;
+                if let abcd_ir::Op::Phi { entries } = &mut inst.op {
+                    entries.retain(|(e, _)| keep_edge(e));
+                    if entries.is_empty()
+                        && let Some(phi_val) = result
+                    {
+                        emptied_phis.push((bb, iid, phi_val));
+                    }
+                } else {
+                    break;
+                }
             }
         }
+    }
+
+    if newly_zero_pred.is_empty() && emptied_phis.is_empty() {
+        return;
+    }
+
+    let idom_aug = compute_lexical_augmented_idom(fd, arenas.blocks(), block_base);
+    for &bb in &newly_zero_pred {
+        if let Some(rel) = rel_of(bb)
+            && let Some(dom_rel) = idom_aug.idom(rel)
+            && let Some(&dom_bb) = fd.blocks.get(dom_rel as usize)
+        {
+            ssa.set_lexical_dom_pred(bb, dom_bb);
+        }
+    }
+    for (bb, iid, phi_val) in emptied_phis {
+        let loc = ssa.phi_loc(phi_val).unwrap_or(RegOrAcc::Reg(0));
+        let dom_bb = rel_of(bb)
+            .and_then(|rel| idom_aug.idom(rel))
+            .and_then(|dom_rel| fd.blocks.get(dom_rel as usize).copied());
+        let replacement = match dom_bb {
+            Some(dom_bb) => ssa.read_variable(loc, dom_bb, arenas),
+            None => ssa.frame_initial(loc, arenas),
+        };
+        ssa.replace_empty_phi(bb, iid, phi_val, loc, replacement, arenas);
     }
 }
 

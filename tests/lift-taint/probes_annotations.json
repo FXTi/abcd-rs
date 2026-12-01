@@ -278,7 +278,7 @@
       "id": "e-builtin-summary/e4-native-identity",
       "family": "e-builtin-summary",
       "file": "e-builtin-summary/e4-native-identity.js",
-      "rationale": "No summary, external-but-named callee — conservative keep + identity heuristic (fallback ladder rung 3). The named-miss assertion proves NO summary fired for parseFloat. Sentinel history: parseInt until t-P5 registered it (the miss log drove its summary); parseFloat is its deliberately-unregistered sibling.",
+      "rationale": "Content-derived numeric parse (`parseFloat(TAINT)`): registered as a canonical `Param(0) -> Return` builtin summary (matching `parseInt` / `Number.parseInt` / `Number.parseFloat`), so taint propagates to the parsed number via summary application rather than falling back to the unmodeled named-miss ladder.",
       "sinks": [
         {
           "line": 12,
@@ -286,7 +286,7 @@
         }
       ],
       "expect_counters": {
-        "named_misses": [
+        "summaries_applied": [
           "parseFloat"
         ]
       }

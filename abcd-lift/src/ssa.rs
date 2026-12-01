@@ -86,6 +86,9 @@ pub struct SsaBuilder {
     /// Result `ValueId` -> defining `InstId` for every `Op::Phi` created in
     /// this function.
     phi_insts: HashMap<ValueId, InstId>,
+    /// Virtual location (`RegOrAcc`) for every `Op::Phi` result `ValueId`
+    /// created by this builder.
+    phi_locs: HashMap<ValueId, RegOrAcc>,
     /// Reverse phi-use adjacency (`operand_phi -> consumer_phis` in deterministic
     /// registration order) driving iterative user-cascade collapse.
     phi_users: HashMap<ValueId, Vec<ValueId>>,
@@ -95,6 +98,12 @@ pub struct SsaBuilder {
     /// incoming predecessors: `Exceptional` edges deliver `ExceptionParam(handler)`
     /// in `Acc`, while `Normal` edges read `Acc` from their predecessor block.
     mixed_handler_exc_acc: HashMap<BlockId, ValueId>,
+    /// Zero-predecessor catch handlers mapped to their immediate dominator in
+    /// the lexical-augmented CFG (`handler -> dom_bb`, `#100`).
+    lexical_dom_preds: HashMap<BlockId, BlockId>,
+    /// Reverse index `dom_bb -> [handler, ...]` in deterministic registration
+    /// order so `lib.rs` seals lexical-handler children when `dom_bb` finishes.
+    lexical_dom_children: HashMap<BlockId, Vec<BlockId>>,
 }
 
 impl SsaBuilder {
@@ -117,9 +126,12 @@ impl SsaBuilder {
             hole_const,
             alias: HashMap::new(),
             phi_insts: HashMap::new(),
+            phi_locs: HashMap::new(),
             phi_users: HashMap::new(),
             removed_phis: HashSet::new(),
             mixed_handler_exc_acc: HashMap::new(),
+            lexical_dom_preds: HashMap::new(),
+            lexical_dom_children: HashMap::new(),
         }
     }
 
@@ -171,6 +183,66 @@ impl SsaBuilder {
         self.mixed_handler_exc_acc.insert(handler, canonical);
     }
 
+    /// Register `dom_bb` as the lexical-augmented immediate dominator of a
+    /// zero-predecessor catch `handler` (`#100`).
+    pub(crate) fn set_lexical_dom_pred(&mut self, handler: BlockId, dom_bb: BlockId) {
+        if let Some(prev_dom) = self.lexical_dom_preds.insert(handler, dom_bb)
+            && prev_dom != dom_bb
+            && let Some(prev_children) = self.lexical_dom_children.get_mut(&prev_dom)
+        {
+            prev_children.retain(|&h| h != handler);
+        }
+        let children = self.lexical_dom_children.entry(dom_bb).or_default();
+        if !children.contains(&handler) {
+            children.push(handler);
+        }
+    }
+
+    /// Return the lexical-augmented immediate dominator registered for a
+    /// zero-predecessor catch `block`, if any.
+    #[inline]
+    pub(crate) fn lexical_dom_pred(&self, block: BlockId) -> Option<BlockId> {
+        self.lexical_dom_preds.get(&block).copied()
+    }
+
+    /// Return zero-predecessor catch handlers whose lexical-augmented immediate
+    /// dominator is `dom_bb`, in deterministic registration order.
+    #[inline]
+    pub(crate) fn lexical_dom_children_of(&self, dom_bb: BlockId) -> Option<&[BlockId]> {
+        self.lexical_dom_children.get(&dom_bb).map(Vec::as_slice)
+    }
+
+    /// Return the virtual location (`RegOrAcc`) for which `phi_val` was emitted.
+    #[inline]
+    pub(crate) fn phi_loc(&self, phi_val: ValueId) -> Option<RegOrAcc> {
+        self.phi_locs.get(&phi_val).copied()
+    }
+
+    /// Replace a post-SSA `Op::Phi` (`phi_inst` -> `phi_val` in `block`) whose
+    /// incoming `Exceptional` edges were all pruned (`#100`), recording its
+    /// alias and removing `phi_inst` from `block.insts`.
+    pub(crate) fn replace_empty_phi<A: IrArenas>(
+        &mut self,
+        block: BlockId,
+        phi_inst: InstId,
+        phi_val: ValueId,
+        loc: RegOrAcc,
+        replacement: ValueId,
+        arenas: &mut A,
+    ) {
+        let resolved = self.resolve_alias(replacement);
+        let target = if resolved == phi_val {
+            self.frame_initial(loc, arenas)
+        } else {
+            resolved
+        };
+        self.alias.insert(phi_val, target);
+        self.removed_phis.insert(phi_inst);
+        arenas.blocks_mut()[block.index()]
+            .insts
+            .retain(|&iid| iid != phi_inst);
+    }
+
     /// Read a variable in `block`. If not locally defined, iteratively
     /// searches predecessors on an explicit heap stack and inserts phi
     /// nodes as needed.
@@ -219,33 +291,58 @@ impl SsaBuilder {
                             chain.contains(&cur)
                         };
                         if in_chain {
-                            // Unreachable sealed single-predecessor cycle: break
-                            // the cycle with a self-referential 1-entry phi on `cur`.
-                            let phi_val = self.emit_empty_phi(cur, arenas);
-                            let pred_edge = arenas.blocks()[cur.index()].preds[0];
-                            let phi_inst = match arenas.values()[phi_val.index()].def {
-                                ValueDef::Inst(inst) => inst,
-                                _ => unreachable!("phi_val must be an instruction result"),
-                            };
-                            arenas.insts_mut()[phi_inst.index()].op = Op::Phi {
-                                entries: vec![(pred_edge, phi_val)],
-                            };
-                            self.write_variable(loc, cur, phi_val);
-                            break Some(phi_val);
+                            if let Some(&pred_edge) = arenas.blocks()[cur.index()].preds.first() {
+                                // Unreachable sealed single-predecessor cycle: break
+                                // the cycle with a self-referential 1-entry phi on `cur`.
+                                let phi_val = self.emit_empty_phi(loc, cur, arenas);
+                                let phi_inst = match arenas.values()[phi_val.index()].def {
+                                    ValueDef::Inst(inst) => inst,
+                                    _ => unreachable!("phi_val must be an instruction result"),
+                                };
+                                arenas.insts_mut()[phi_inst.index()].op = Op::Phi {
+                                    entries: vec![(pred_edge, phi_val)],
+                                };
+                                self.write_variable(loc, cur, phi_val);
+                                break Some(phi_val);
+                            }
+                            let val = self.frame_initial(loc, arenas);
+                            self.write_variable(loc, cur, val);
+                            break Some(val);
                         }
 
                         let preds_len = arenas.blocks()[cur.index()].preds.len();
                         if preds_len == 0 {
-                            // Predecessor edges are fully built before SSA
-                            // construction starts, so a zero-predecessor block
-                            // (entry, or unreachable island head) resolves to
-                            // the Ark frame-initial constant instead of an
-                            // invalid zero-entry phi.
-                            let val = self.frame_initial(loc, arenas);
-                            self.write_variable(loc, cur, val);
-                            break Some(val);
+                            if let Some(&dom_bb) = self.lexical_dom_preds.get(&cur) {
+                                if !self.is_sealed(cur) {
+                                    let phi_val = self.emit_empty_phi(loc, cur, arenas);
+                                    self.incomplete_phis
+                                        .entry(cur)
+                                        .or_default()
+                                        .push((loc, phi_val));
+                                    self.write_variable(loc, cur, phi_val);
+                                    break Some(phi_val);
+                                }
+                                if let Some(set) = &mut seen_large {
+                                    set.insert(cur);
+                                } else if chain.len() == 64 {
+                                    let mut set: HashSet<BlockId> = chain.iter().copied().collect();
+                                    set.insert(cur);
+                                    seen_large = Some(set);
+                                }
+                                chain.push(cur);
+                                cur = dom_bb;
+                            } else {
+                                // Predecessor edges are fully built before SSA
+                                // construction starts, so a zero-predecessor block
+                                // (entry, or unreachable island head) resolves to
+                                // the Ark frame-initial constant instead of an
+                                // invalid zero-entry phi.
+                                let val = self.frame_initial(loc, arenas);
+                                self.write_variable(loc, cur, val);
+                                break Some(val);
+                            }
                         } else if !self.is_sealed(cur) {
-                            let phi_val = self.emit_empty_phi(cur, arenas);
+                            let phi_val = self.emit_empty_phi(loc, cur, arenas);
                             self.incomplete_phis
                                 .entry(cur)
                                 .or_default()
@@ -266,7 +363,7 @@ impl SsaBuilder {
                         } else {
                             // Multiple predecessors on a sealed block: insert an
                             // empty phi and write before recursing to break cycles.
-                            let phi_val = self.emit_empty_phi(cur, arenas);
+                            let phi_val = self.emit_empty_phi(loc, cur, arenas);
                             self.write_variable(loc, cur, phi_val);
                             chain.push(cur);
                             let preds = arenas.blocks()[cur.index()].preds.clone();
@@ -379,7 +476,7 @@ impl SsaBuilder {
     /// `Const::Hole` for the accumulator. v0.2 represents these as
     /// `ValueDef::Const` — constants dominate everything and need no
     /// materializing instruction.
-    fn frame_initial<A: IrArenas>(&mut self, loc: RegOrAcc, arenas: &mut A) -> ValueId {
+    pub(crate) fn frame_initial<A: IrArenas>(&mut self, loc: RegOrAcc, arenas: &mut A) -> ValueId {
         let cached = match loc {
             RegOrAcc::Acc => self.frame_initial_hole,
             RegOrAcc::Reg(_) => self.frame_initial_undefined,
@@ -436,9 +533,14 @@ impl SsaBuilder {
             .unwrap_or(false)
     }
 
-    /// Emit an empty phi node in `block`, register it in `phi_insts`, and
-    /// return its result value.
-    fn emit_empty_phi<A: IrArenas>(&mut self, block: BlockId, arenas: &mut A) -> ValueId {
+    /// Emit an empty phi node in `block`, register it in `phi_insts` and
+    /// `phi_locs`, and return its result value.
+    fn emit_empty_phi<A: IrArenas>(
+        &mut self,
+        loc: RegOrAcc,
+        block: BlockId,
+        arenas: &mut A,
+    ) -> ValueId {
         let (inst_id, result) = emit_inst(
             arenas,
             block,
@@ -449,6 +551,7 @@ impl SsaBuilder {
         );
         let phi_val = result.expect("phi has a result");
         self.phi_insts.insert(phi_val, inst_id);
+        self.phi_locs.insert(phi_val, loc);
         phi_val
     }
 
@@ -461,7 +564,15 @@ impl SsaBuilder {
         phi_val: ValueId,
         arenas: &mut A,
     ) -> ValueId {
-        let preds = arenas.blocks()[block.index()].preds.clone();
+        let mut preds = arenas.blocks()[block.index()].preds.clone();
+        if preds.is_empty()
+            && let Some(&dom_bb) = self.lexical_dom_preds.get(&block)
+        {
+            preds.push(Edge {
+                from: dom_bb,
+                kind: EdgeKind::Exceptional,
+            });
+        }
         let cap = preds.len();
         self.run_ssa_stack(
             vec![SsaFrame::FillPhi {
@@ -548,10 +659,23 @@ impl SsaBuilder {
             }
 
             // If `same` is `None`, all incoming operands self-reference `p_val`
-            // (an unreachable sealed cycle prior to `sweep_dead_blocks`).
-            let Some(replacement) = same else {
-                arenas.insts_mut()[p_inst.index()].op = Op::Phi { entries };
-                continue;
+            // (an unreachable sealed cycle prior to `sweep_dead_blocks`, or an
+            // unsealed zero-predecessor lexical-dom handler in a disconnected cycle).
+            let owner_bb = arenas.insts()[p_inst.index()].block;
+            let replacement = match same {
+                Some(r) => r,
+                None if arenas.blocks()[owner_bb.index()].preds.is_empty() => {
+                    let loc = self
+                        .phi_locs
+                        .get(&p_val)
+                        .copied()
+                        .unwrap_or(RegOrAcc::Reg(0));
+                    self.frame_initial(loc, arenas)
+                }
+                None => {
+                    arenas.insts_mut()[p_inst.index()].op = Op::Phi { entries };
+                    continue;
+                }
             };
             let replacement = self.resolve_alias(replacement);
             if replacement == p_val {
@@ -560,7 +684,6 @@ impl SsaBuilder {
 
             self.alias.insert(p_val, replacement);
             self.removed_phis.insert(p_inst);
-            let owner_bb = arenas.insts()[p_inst.index()].block;
             arenas.blocks_mut()[owner_bb.index()]
                 .insts
                 .retain(|&iid| iid != p_inst);
@@ -1070,5 +1193,86 @@ mod tests {
             "verifier errors after cascading trivial-phi cleanup: {:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn lexical_dom_pred_resolves_sealed_and_unsealed_zero_pred_handlers_without_phis() {
+        let (mut module, mut ssa) = fresh_builder();
+        let entry = push_block(&mut module);
+        let cold_handler = push_block(&mut module);
+        let dom_block = push_block(&mut module);
+        let warm_handler = push_block(&mut module);
+
+        add_normal_edge(&mut module, entry, dom_block);
+        assert!(module.blocks[cold_handler.index()].preds.is_empty());
+        assert!(module.blocks[warm_handler.index()].preds.is_empty());
+
+        ssa.set_lexical_dom_pred(cold_handler, dom_block);
+        ssa.set_lexical_dom_pred(warm_handler, dom_block);
+        ssa.seal_block(entry, &mut module);
+
+        // `cold_handler` is read BEFORE `dom_block` is translated/sealed:
+        // emits a temporary incomplete phi that must collapse and vanish upon sealing.
+        let cold_v0 = ssa.read_variable(RegOrAcc::Reg(0), cold_handler, &mut module);
+        let (mov_iid, _) = emit_inst(&mut module, cold_handler, Op::Mov { src: cold_v0 }, None);
+        emit_inst(&mut module, cold_handler, Op::Unreachable, None);
+
+        // Translate `dom_block`: defines `Reg(0) = c99`, then seal `dom_block` + children.
+        ssa.seal_block(dom_block, &mut module);
+        let c99_cid = module.consts.push(Const::number(99.0));
+        let (_, c99_opt) = emit_inst(&mut module, dom_block, Op::LoadConst(c99_cid), None);
+        let c99 = c99_opt.unwrap();
+        ssa.write_variable(RegOrAcc::Reg(0), dom_block, c99);
+        emit_inst(
+            &mut module,
+            dom_block,
+            Op::Return { value: Some(c99) },
+            None,
+        );
+
+        ssa.seal_block(cold_handler, &mut module);
+        ssa.seal_block(warm_handler, &mut module);
+
+        // `warm_handler` is already sealed when read: walks `cur = dom_block` directly.
+        let warm_v0 = ssa.read_variable(RegOrAcc::Reg(0), warm_handler, &mut module);
+        assert_eq!(warm_v0, c99);
+        assert_eq!(ssa.resolve_alias(cold_v0), c99);
+        emit_inst(
+            &mut module,
+            warm_handler,
+            Op::Return {
+                value: Some(warm_v0),
+            },
+            None,
+        );
+
+        let cls = module.classes.len() as u32;
+        let sym = module.sym.intern("lex_dom_test");
+        let mut cls_data = abcd_ir::ClassData::new(sym, sym);
+        cls_data.methods.push(FuncId::new(0));
+        module.classes.push(cls_data);
+        let mut fd = FunctionData::new(
+            abcd_ir::ClassId::new(cls),
+            sym,
+            abcd_ir::FunctionKind::Function,
+        );
+        fd.blocks = vec![entry, cold_handler, dom_block, warm_handler];
+        emit_inst(&mut module, entry, Op::Branch { dest: dom_block }, None);
+        module.functions.push(fd);
+
+        ssa.finalize_function(&mut module, FuncId::new(0));
+        module.functions[0].frame_init_consts = ssa.frame_init_consts.clone();
+
+        for &bb in &[entry, cold_handler, dom_block, warm_handler] {
+            assert!(
+                module.blocks[bb.index()]
+                    .insts
+                    .iter()
+                    .all(|&iid| !module.insts[iid.index()].op.is_phi()),
+                "zero Op::Phi instructions may remain in {bb:?}"
+            );
+        }
+        assert_eq!(module.insts[mov_iid.index()].op, Op::Mov { src: c99 });
+        assert!(abcd_ir::verify_module(&module).is_ok());
     }
 }
