@@ -1,16 +1,18 @@
-# `.abc` File Format Layer (`erek-abc-file-sys`, `erek-abc-file`)
+# `.abc` File Format Layer (`erek-abc-file`, `oracles/abc-cpp`)
 
-The file-format layer decodes `.abc` binary containers into a self-contained Rust model (`erek_abc_file::File`), re-encodes `File` back into relocated `.abc` bytes (`erek_abc_file::encode` / `encode_with_options`), and provides a lossless `pandasm` (`.pa`) text disassembler and assembler.
+The file-format layer decodes `.abc` binary containers into a self-contained Rust model (`erek_abc_file::File`), serializes `Builder` / `File` into deterministic relocated `.abc` bytes (`erek_abc_file::encode` / `encode_with_options`) in 100% pure Safe Rust, and provides a lossless `pandasm` (`.pa`) text disassembler and assembler.
 
 ---
 
-## 1. Pure-Rust Container Reader (`erek-abc-file`) & Vendored C++ Writer/Oracle (`erek-abc-file-sys`)
+## 1. Pure-Rust Container Reader & Writer (`erek-abc-file`) and Isolated C++ Oracle (`oracles/abc-cpp`)
 
 1. **100% Safe Rust Zero-Copy `.abc` Reader (`erek-abc-file`, `ADR-23`, `#49`)**:
-   - All production `.abc` reading, header/checksum validation (`adler32_abc`), index-region resolution, `Class`/`Method`/`Field`/`Proto`/`Code` item decoding, `Annotation`/`LiteralArray`/`ModuleData` parsing, bounded DWARF/LNP debug extraction, and `inspect_summary` run in **100% Safe Rust (`#![forbid(unsafe_code)]`)** with zero C++ FFI calls on the read/inspect/analyze/decompile hot path.
+   - All production `.abc` reading, header/checksum validation (`adler32_abc`), index-region resolution, `Class`/`Method`/`Field`/`Proto`/`Code` item decoding, `Annotation`/`LiteralArray`/`ModuleData` parsing, bounded DWARF/LNP debug extraction, and `inspect_summary` run in **100% Safe Rust (`#![forbid(unsafe_code)]`)** with zero C++ FFI calls.
    - Supports Dynamic `60`-byte headers (`0.0.0.2`, `0.0.0.3`, `9.0.0.0`–`24.0.0.0`) and Static `64`-byte (`0.0.0.5`) / `72`-byte (`0.0.0.6`, `0.1.0.7`) headers, `DecodeMode::{Strict, Forensic}` with structured `DecodeDiagnostics`, `Arc<[u8]>`-backed lazy `MethodCode::Span(MethodSpan)` alongside `MethodCode::Decoded(Vec<Bytecode>)`, and binary-searched `MethodEntities`.
-2. **Vendored C++ Writer & Differential Oracle (`erek-abc-file-sys`)**:
-   - `erek-abc-file-sys` compiles `ItemContainer` (`AbcBuilder` write path in `encode.rs`) and differential-oracle reader/LNP accessors from `vendor/arkcompiler_runtime_core/libpandafile/` behind a narrow C99 API (`bridge/file_bridge.h`) with `SUPPORT_KNOWN_EXCEPTION`, silent non-fatal logging, exception-firewall `LOG(FATAL)` conversion, `validate_abc_header` bounds checks (`R1-C1`, `N81`, `N83`), and `109` compile-time C++17 `static_assert` enum locks.
+2. **100% Safe Rust Deterministic `.abc` Writer (`erek-abc-file::encode`, `ADR-25`, `#108`)**:
+   - `src/encode/container.rs` and `src/encode/builder.rs` implement upstream `libpandafile::ItemContainer` layout, MUTF-8 class/method sorting (`MethodCompByName` `(utf16_len, mutf8_bytes)` multiset order), three-band item sectioning, `<= 12.0.6.0` header `literalarray_idx` gating, `MAX_INDEX_16 = 65,534` multi-`IndexHeader` region splitting (`SetHeaderIndex`), code/debug/annotation deduplication, entity relocation, and Adler-32 checksum backfill in **100% Safe Rust (`Send + Sync`, zero global locks, zero recursion)**—verified **byte-for-byte identical** (`rust_bytes == cpp_bytes`) against C++ `AbcBuilder` across all 7 synthetic `ItemContainer` suites and validated across all `5,517` corpus `.abc` fixtures via C++ `libpandafile`.
+3. **Excluded C++17 Differential Oracle (`oracles/abc-cpp/erek-abc-file-sys` & `abc-cpp-oracle`)**:
+   - Compiles `ItemContainer` and `libpandafile` reader/LNP accessors from `vendor/arkcompiler_runtime_core/libpandafile/` inside the excluded `oracles/abc-cpp/` nested workspace (`./scripts/test-local.sh oracle`) behind a narrow C99 API (`bridge/file_bridge.h`) with `SUPPORT_KNOWN_EXCEPTION`, silent logging, `validate_abc_header` bounds checks (`R1-C1`, `N81`, `N83`), and `109` compile-time C++17 `static_assert` enum locks.
 
 ---
 

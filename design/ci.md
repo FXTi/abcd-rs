@@ -11,9 +11,11 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 | Mode | Command | What Runs |
 | :--- | :--- | :--- |
 | **Hydrate** | `./scripts/fetch-corpus.sh {corpus\|wild\|both\|private}` | Downloads SHA-256-locked Release tarballs defined in [`oracles.lock.toml`](../oracles.lock.toml) directly over HTTPS with zero Docker |
+| **Capped Exec** | `./scripts/run-capped.sh <cmd...>` | Enforces shared `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`) on shared Linux/PVE dev hosts |
 | **Quick** | `./scripts/test-local.sh quick` | `cargo fmt --check`, `cargo clippy --workspace --all-targets`, and hermetic L1 workspace tests (`< 5s` incremental) |
-| **Full (L1)** | `./scripts/test-local.sh full` | `fmt`, `clippy --all-targets`, `cargo doc -D warnings`, `vendor-gen.py verify`, and all synthetic workspace tests (`< 15s`) |
-| **Corpus (L2)** | `./scripts/test-local.sh corpus` | Host-native `#[ignore]` corpus suites (`file-isa`, `hap-file`, `file-lift`, `lift-analysis`, `lift-taint`, `lift-decompile` offline gates) |
+| **Full (L1)** | `./scripts/test-local.sh full` | `fmt`, `clippy --all-targets`, `cargo doc -D warnings`, `vendor-gen.py verify` (pure Python, zero Ruby), and all synthetic workspace tests (`< 15s`) |
+| **Oracle** | `./scripts/test-local.sh oracle` | Optional C++17 differential reader/writer/ISA oracle workspace (`oracles/abc-cpp`) + corpus-wide C++ validation |
+| **Corpus (L2)** | `./scripts/test-local.sh corpus` | Host-native `#[ignore]` corpus suites (`file-isa`, `hap-file`, `file-lift`, `lift-analysis`, `lift-taint`, `merge-abc`, `lift-lower`, `lift-decompile` offline gates) |
 | **All** | `./scripts/test-local.sh all` | `full` + `corpus` |
 
 ---

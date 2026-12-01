@@ -1,13 +1,26 @@
-//! Handle-based programmatic `.abc` builder wrapping the `erek-abc-file-sys`
-//! C99 writer bridge.
+//! Handle-based programmatic `.abc` builder backed by the pure Safe Rust
+//! [`ItemContainer`].
 
-use std::ffi::CString;
+use std::borrow::Cow;
 
-use erek_abc_file_sys as sys;
+use erek_abc_isa::Version;
 
 use crate::error::Error;
 use crate::literal::LiteralTag;
+use crate::string_pool::{mutf8_decode_utf8, mutf8_encode_cow};
 use crate::types::{AccessFlags, FunctionKind, SourceLang, Type};
+use crate::vendor_enums as sys;
+
+use super::container::{
+    AnnotationElemEntry, AnnotationItemId, BaseClassId, CatchBlockData, ClassItemId, CodeItemId,
+    DebugInfoItemId, EntityItemRef, FieldItemId, ForeignClassItemId, ForeignFieldItemId,
+    ForeignMethodItemId, IndexedRef, ItemContainer, LiteralArrayItemId, LiteralItemData, LnpItemId,
+    MethodHandleItemId, MethodItemId, ProtoItemId, ScalarValueKind, StringItemId, TryBlockData,
+    TypeItemId, ValueRef,
+};
+
+const FOREIGN_HANDLE_BIT: u32 = 0x8000_0000;
+const FOREIGN_HANDLE_MASK: u32 = 0x7fff_ffff;
 
 macro_rules! handle_type {
     ($name:ident) => {
@@ -21,16 +34,6 @@ macro_rules! handle_type {
             }
         }
     };
-}
-
-/// Convert a Rust UTF-8 string to canonical MUTF-8 (`C0 80` for U+0000,
-/// 6-byte CESU-8 surrogate pairs for U+10000+) wrapped in a [`CString`].
-fn c_mutf8(s: &str) -> CString {
-    let mut bytes = crate::string_pool::mutf8_encode_cow(s).into_owned();
-    bytes.push(0);
-    // SAFETY: `mutf8_encode_cow` encodes every `\0` as `0xC0 0x80` and never
-    // emits a `0x00` byte, so the trailing byte pushed above is the sole NUL.
-    unsafe { CString::from_vec_with_nul_unchecked(bytes) }
 }
 
 handle_type!(StringHandle);
@@ -53,27 +56,6 @@ pub enum CodeEntity {
     LiteralArray(LiteralArrayHandle),
     Class(ClassHandle),
     Field(FieldHandle),
-}
-
-unsafe extern "C" fn update_code_id(
-    code: *mut u8,
-    size: usize,
-    byte_offset: u32,
-    operand: u32,
-    new_id: u32,
-) -> std::ffi::c_int {
-    if code.is_null() || byte_offset as usize >= size {
-        return 0;
-    }
-    // SAFETY: the builder owns this buffer and grants exclusive access for
-    // this synchronous callback. No Rust reference into it survives the call.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(code, size) };
-    erek_abc_isa::relocate_entity_id(
-        &mut bytes[byte_offset as usize..],
-        operand,
-        erek_abc_isa::EntityId(new_id),
-    )
-    .is_ok() as std::ffi::c_int
 }
 
 /// Safe catch block definition for the builder.
@@ -103,18 +85,17 @@ pub enum AnnotationElemValue {
     Scalar(u32),
     Scalar64(u64),
     Array(Vec<u32>),
-    /// Array of 64-bit scalar values — I64/U64 raw bits or F64::to_bits() (is_array=1).
+    /// Array of 64-bit scalar values — I64/U64 raw bits or F64::to_bits().
     Array64(Vec<u64>),
-    /// Entity reference: handle index resolved by tag on C++ side (is_array=3).
+    /// Entity reference: handle index resolved by tag.
     EntityRef(u32),
-    /// Array of entity references: handle indices resolved by tag (is_array=4).
+    /// Array of entity references: handle indices resolved by tag.
     EntityArray(Vec<u32>),
 }
 
 /// Handle-based module record for [`Builder::literal_array_add_module_data`].
 ///
-/// Variants correspond to the vendored `panda_file::ModuleTag` kinds; the
-/// wire tag values come from bindgen (`ModuleTag_*`), not hand mirrors.
+/// Variants correspond to the vendored `panda_file::ModuleTag` kinds.
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleRecordDef {
     RegularImport {
@@ -140,111 +121,235 @@ pub enum ModuleRecordDef {
     },
 }
 
-impl ModuleRecordDef {
-    /// Convert to the FFI record; `u32::MAX` marks an absent name handle
-    /// (bridge sentinel convention).
-    fn as_raw(&self) -> sys::AbcModuleRecordDef {
-        use ModuleRecordDef::*;
-        match *self {
-            RegularImport {
-                local_name,
-                import_name,
-                module_request_idx,
-            } => sys::AbcModuleRecordDef {
-                tag: sys::ModuleTag_REGULAR_IMPORT,
-                export_name_handle: u32::MAX,
-                module_request_idx: module_request_idx as u32,
-                import_name_handle: import_name.as_raw(),
-                local_name_handle: local_name.as_raw(),
-            },
-            NamespaceImport {
-                local_name,
-                module_request_idx,
-            } => sys::AbcModuleRecordDef {
-                tag: sys::ModuleTag_NAMESPACE_IMPORT,
-                export_name_handle: u32::MAX,
-                module_request_idx: module_request_idx as u32,
-                import_name_handle: u32::MAX,
-                local_name_handle: local_name.as_raw(),
-            },
-            LocalExport {
-                local_name,
-                export_name,
-            } => sys::AbcModuleRecordDef {
-                tag: sys::ModuleTag_LOCAL_EXPORT,
-                export_name_handle: export_name.as_raw(),
-                module_request_idx: 0,
-                import_name_handle: u32::MAX,
-                local_name_handle: local_name.as_raw(),
-            },
-            IndirectExport {
-                export_name,
-                import_name,
-                module_request_idx,
-            } => sys::AbcModuleRecordDef {
-                tag: sys::ModuleTag_INDIRECT_EXPORT,
-                export_name_handle: export_name.as_raw(),
-                module_request_idx: module_request_idx as u32,
-                import_name_handle: import_name.as_raw(),
-                local_name_handle: u32::MAX,
-            },
-            StarExport { module_request_idx } => sys::AbcModuleRecordDef {
-                tag: sys::ModuleTag_STAR_EXPORT,
-                export_name_handle: u32::MAX,
-                module_request_idx: module_request_idx as u32,
-                import_name_handle: u32::MAX,
-                local_name_handle: u32::MAX,
-            },
-        }
+#[derive(Clone, Copy)]
+struct PendingCatch {
+    type_class: Option<ClassHandle>,
+    handler_pc: u32,
+    code_size: u32,
+}
+
+struct PendingTryBlock {
+    start_pc: u32,
+    length: u32,
+    catches: Vec<PendingCatch>,
+}
+
+#[derive(Clone, Copy)]
+struct CodeIdRelocation {
+    owner: MethodItemId,
+    byte_offset: u32,
+    operand: u32,
+    target: IndexedRef,
+}
+
+#[derive(Clone, Copy)]
+enum StagedLnpOp {
+    End {
+        lnp: LnpItemId,
+    },
+    AdvancePc {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        value: u32,
+    },
+    AdvanceLine {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        value: i32,
+    },
+    Special {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        pc_inc: u32,
+        line_inc: i32,
+    },
+    Column {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        pc_inc: u32,
+        column: u32,
+    },
+    StartLocal {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        reg: i32,
+        name: StringItemId,
+        ty: StringItemId,
+        sig: Option<StringItemId>,
+    },
+    EndLocal {
+        lnp: LnpItemId,
+        reg: i32,
+    },
+    SetFile {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        file: StringItemId,
+    },
+    SetSourceCode {
+        lnp: LnpItemId,
+        debug: DebugInfoItemId,
+        code: StringItemId,
+    },
+}
+
+#[inline]
+fn component_type_from_tag(tag: u8) -> u8 {
+    match tag {
+        b'K' => sys::Type_TypeId_U1,
+        b'L' => sys::Type_TypeId_I8,
+        b'M' => sys::Type_TypeId_U8,
+        b'N' => sys::Type_TypeId_I16,
+        b'O' => sys::Type_TypeId_U16,
+        b'P' => sys::Type_TypeId_I32,
+        b'Q' => sys::Type_TypeId_U32,
+        b'R' => sys::Type_TypeId_I64,
+        b'S' => sys::Type_TypeId_U64,
+        b'T' => sys::Type_TypeId_F32,
+        b'U' => sys::Type_TypeId_F64,
+        _ => sys::Type_TypeId_U32,
     }
 }
 
-/// ABC file builder.
+#[inline]
+fn scalar_kind_from_array_elem(tag: u8, raw: u64) -> ScalarValueKind {
+    match tag {
+        b'R' | b'S' => ScalarValueKind::Long(raw),
+        b'U' => ScalarValueKind::Double(raw),
+        b'T' => ScalarValueKind::Float(raw as u32),
+        _ => ScalarValueKind::Integer(raw as u32),
+    }
+}
+
+/// Pure Safe Rust `.abc` file builder.
 pub struct Builder {
-    raw: *mut sys::AbcBuilder,
+    api: u8,
+    sub_api: String,
+    container: ItemContainer,
+    classes: Vec<ClassItemId>,
+    foreign_classes: Vec<ForeignClassItemId>,
+    strings: Vec<StringItemId>,
+    literal_arrays: Vec<LiteralArrayItemId>,
+    methods: Vec<MethodItemId>,
+    method_compile_param_anns: Vec<Vec<Vec<AnnotationItemId>>>,
+    method_runtime_param_anns: Vec<Vec<Vec<AnnotationItemId>>>,
+    code_id_relocations: Vec<CodeIdRelocation>,
+    fields: Vec<FieldItemId>,
+    code_items: Vec<CodeItemId>,
+    code_owners: Vec<Option<MethodItemId>>,
+    pending_try_blocks_by_code: Vec<Vec<PendingTryBlock>>,
+    debug_infos: Vec<DebugInfoItemId>,
+    lnps: Vec<LnpItemId>,
+    annotations: Vec<AnnotationItemId>,
+    protos: Vec<ProtoItemId>,
+    foreign_fields: Vec<ForeignFieldItemId>,
+    foreign_methods: Vec<ForeignMethodItemId>,
+    method_handle_items: Vec<MethodHandleItemId>,
+    literal_items_staging: Vec<Vec<LiteralItemData>>,
+    lnp_staging: Vec<StagedLnpOp>,
+    deferred_error: Option<Error>,
 }
 
 impl Builder {
-    /// Create a new builder.
+    /// Create a new builder with upstream default API policy (`api = 0`, `sub_api = "beta1"`).
     pub fn new() -> Self {
-        // SAFETY: `abc_builder_new` has no pointer preconditions.
-        let raw = unsafe { sys::abc_builder_new() };
-        assert!(!raw.is_null(), "abc_builder_new returned null");
-        Self { raw }
-    }
-
-    fn mutf8_of(&self, s: &str) -> CString {
-        c_mutf8(s)
-    }
-
-    pub(super) fn mutf8_cstr(raw: &[u8]) -> Result<CString, Error> {
-        if raw.iter().any(|&b| b >= 0xF0)
-            && let Some(decoded) = crate::string_pool::mutf8_decode_utf8(raw)
-        {
-            return Ok(c_mutf8(&decoded));
+        Self {
+            api: 0,
+            sub_api: Version::default_sub_api().to_owned(),
+            container: ItemContainer::new(),
+            classes: Vec::new(),
+            foreign_classes: Vec::new(),
+            strings: Vec::new(),
+            literal_arrays: Vec::new(),
+            methods: Vec::new(),
+            method_compile_param_anns: Vec::new(),
+            method_runtime_param_anns: Vec::new(),
+            code_id_relocations: Vec::new(),
+            fields: Vec::new(),
+            code_items: Vec::new(),
+            code_owners: Vec::new(),
+            pending_try_blocks_by_code: Vec::new(),
+            debug_infos: Vec::new(),
+            lnps: Vec::new(),
+            annotations: Vec::new(),
+            protos: Vec::new(),
+            foreign_fields: Vec::new(),
+            foreign_methods: Vec::new(),
+            method_handle_items: Vec::new(),
+            literal_items_staging: Vec::new(),
+            lnp_staging: Vec::new(),
+            deferred_error: None,
         }
-        CString::new(raw.to_vec()).map_err(|_| Error::Malformed {
-            field: "string",
-            context: "raw MUTF-8 bytes contain an embedded NUL".to_owned(),
-        })
+    }
+
+    #[inline]
+    fn bc_version(&self) -> Version {
+        Version::for_api_sub(self.api, &self.sub_api)
+            .unwrap_or_else(|| Version::for_api(self.api).unwrap_or_else(Version::current))
+    }
+
+    pub(super) fn normalize_mutf8_raw(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+        if raw.iter().any(|&b| b >= 0xf0)
+            && let Some(decoded) = mutf8_decode_utf8(raw)
+        {
+            return Ok(Cow::Owned(mutf8_encode_cow(&decoded).into_owned()));
+        }
+        if raw.contains(&0) {
+            return Err(Error::Malformed {
+                field: "string",
+                context: "raw MUTF-8 bytes contain an embedded NUL".to_owned(),
+            });
+        }
+        Ok(Cow::Borrowed(raw))
+    }
+
+    #[inline]
+    fn resolve_class_handle(&self, handle: u32) -> Option<BaseClassId> {
+        if (handle & FOREIGN_HANDLE_BIT) != 0 {
+            let idx = (handle & FOREIGN_HANDLE_MASK) as usize;
+            self.foreign_classes
+                .get(idx)
+                .copied()
+                .map(BaseClassId::Foreign)
+        } else {
+            self.classes
+                .get(handle as usize)
+                .copied()
+                .map(BaseClassId::Regular)
+        }
+    }
+
+    #[inline]
+    fn resolve_type(
+        &mut self,
+        type_id: u8,
+        class_handle: Option<ClassHandle>,
+    ) -> Option<TypeItemId> {
+        if type_id == sys::Type_TypeId_REFERENCE {
+            let cls_h = class_handle.map_or(0, |h| h.0);
+            self.resolve_class_handle(cls_h).map(TypeItemId::Class)
+        } else {
+            Some(TypeItemId::Primitive(
+                self.container.get_or_create_primitive_type(type_id),
+            ))
+        }
     }
 
     /// Set the API policy before adding items.
     pub fn set_api(&mut self, version: u8, sub_api: &str) {
-        let c_sub = self.mutf8_of(sub_api);
-        // SAFETY: `self.raw` is a live `AbcBuilder` and `c_sub` is NUL-terminated.
-        unsafe { sys::abc_builder_set_api(self.raw, version, c_sub.as_ptr()) };
+        self.api = version;
+        self.sub_api = sub_api.to_owned();
+        self.container.invalidate_layout();
     }
 
     /// Select an exact output version using the vendored writer's version
     /// policy. Call before adding items. An unsupported version leaves the
     /// existing selection unchanged.
-    pub fn set_file_version(&mut self, version: crate::Version) -> Result<(), Error> {
-        // SAFETY: `self.raw` is live and `as_bytes` provides all four version bytes.
-        if unsafe { sys::abc_builder_set_file_version(self.raw, version.as_bytes().as_ptr()) } == 0
-        {
-            return Err(Error::UnsupportedOutputVersion(version));
-        }
+    pub fn set_file_version(&mut self, version: Version) -> Result<(), Error> {
+        let (api, sub_api) = version
+            .api_for_version()
+            .ok_or(Error::UnsupportedOutputVersion(version))?;
+        self.set_api(api, sub_api);
         Ok(())
     }
 
@@ -252,101 +357,127 @@ impl Builder {
 
     /// Add a string, returning its handle.
     pub fn add_string(&mut self, s: &str) -> StringHandle {
-        let c_str = self.mutf8_of(s);
-        // SAFETY: `self.raw` is live and `c_str` is a valid NUL-terminated MUTF-8 string.
-        StringHandle(unsafe { sys::abc_builder_add_string(self.raw, c_str.as_ptr()) })
+        let bytes = mutf8_encode_cow(s);
+        self.add_string_bytes(&bytes)
     }
 
     /// Add a raw MUTF-8 string (e.g. lone-surrogate wire bytes, #30).
     pub fn add_string_mutf8(&mut self, raw: &[u8]) -> Result<StringHandle, Error> {
-        let c_str = Self::mutf8_cstr(raw)?;
-        // SAFETY: `self.raw` is live and `c_str` is NUL-terminated.
-        Ok(StringHandle(unsafe {
-            sys::abc_builder_add_string(self.raw, c_str.as_ptr())
-        }))
+        let norm = Self::normalize_mutf8_raw(raw)?;
+        Ok(self.add_string_bytes(&norm))
+    }
+
+    pub(super) fn add_string_bytes(&mut self, mutf8_bytes: &[u8]) -> StringHandle {
+        let item = self.container.get_or_create_string(mutf8_bytes);
+        let idx = self.strings.len() as u32;
+        self.strings.push(item);
+        StringHandle(idx)
     }
 
     // --- Classes ---
 
     /// Add a class with the given descriptor (e.g. `"LMyClass;"`).
     pub fn add_class(&mut self, descriptor: &str) -> ClassHandle {
-        let c_desc = self.mutf8_of(descriptor);
-        // SAFETY: `self.raw` is live and `c_desc` is NUL-terminated.
-        ClassHandle(unsafe { sys::abc_builder_add_class(self.raw, c_desc.as_ptr()) })
+        let bytes = mutf8_encode_cow(descriptor);
+        self.add_class_bytes(&bytes)
     }
 
-    pub(crate) fn add_class_cstr(&mut self, c_desc: &CString) -> ClassHandle {
-        // SAFETY: `self.raw` is live and `c_desc` is NUL-terminated.
-        ClassHandle(unsafe { sys::abc_builder_add_class(self.raw, c_desc.as_ptr()) })
+    pub(super) fn add_class_bytes(&mut self, mutf8_desc: &[u8]) -> ClassHandle {
+        let item = self.container.get_or_create_class(mutf8_desc, mutf8_desc);
+        let idx = self.classes.len() as u32;
+        self.classes.push(item);
+        ClassHandle(idx)
     }
 
     /// Add a foreign (external) class.
     pub fn add_foreign_class(&mut self, descriptor: &str) -> ClassHandle {
-        let c_desc = self.mutf8_of(descriptor);
-        // SAFETY: `self.raw` is live and `c_desc` is NUL-terminated.
-        ClassHandle(unsafe { sys::abc_builder_add_foreign_class(self.raw, c_desc.as_ptr()) })
+        let bytes = mutf8_encode_cow(descriptor);
+        self.add_foreign_class_bytes(&bytes)
     }
 
     /// Add a foreign class from raw MUTF-8 descriptor bytes (#30).
     pub fn add_foreign_class_mutf8(&mut self, raw: &[u8]) -> Result<ClassHandle, Error> {
-        let c_desc = Self::mutf8_cstr(raw)?;
-        // SAFETY: `self.raw` is live and `c_desc` is NUL-terminated.
-        Ok(ClassHandle(unsafe {
-            sys::abc_builder_add_foreign_class(self.raw, c_desc.as_ptr())
-        }))
+        let norm = Self::normalize_mutf8_raw(raw)?;
+        Ok(self.add_foreign_class_bytes(&norm))
     }
 
-    pub(crate) fn add_foreign_class_cstr(&mut self, c_desc: &CString) -> ClassHandle {
-        // SAFETY: `self.raw` is live and `c_desc` is NUL-terminated.
-        ClassHandle(unsafe { sys::abc_builder_add_foreign_class(self.raw, c_desc.as_ptr()) })
+    pub(super) fn add_foreign_class_bytes(&mut self, mutf8_desc: &[u8]) -> ClassHandle {
+        let item = self.container.get_or_create_foreign_class(mutf8_desc);
+        let idx = self.foreign_classes.len() as u32;
+        self.foreign_classes.push(item);
+        ClassHandle(idx | FOREIGN_HANDLE_BIT)
     }
 
     /// Add the global class (`L_GLOBAL;`).
     pub fn add_global_class(&mut self) -> ClassHandle {
-        // SAFETY: `self.raw` is a live `AbcBuilder`.
-        ClassHandle(unsafe { sys::abc_builder_add_global_class(self.raw) })
+        let item = self.container.get_or_create_global_class();
+        let idx = self.classes.len() as u32;
+        self.classes.push(item);
+        ClassHandle(idx)
     }
 
     pub fn class_set_access_flags(&mut self, cls: ClassHandle, flags: AccessFlags) {
-        // SAFETY: `self.raw` is live; `cls.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_class_set_access_flags(self.raw, cls.0, flags.bits()) };
+        if let Some(&cid) = self.classes.get(cls.0 as usize) {
+            self.container.class_set_access_flags(cid, flags.bits());
+        }
     }
 
     pub fn class_set_source_lang(&mut self, cls: ClassHandle, lang: SourceLang) {
-        // SAFETY: `self.raw` is live; `cls.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_class_set_source_lang(self.raw, cls.0, lang as u8) };
+        if let Some(&cid) = self.classes.get(cls.0 as usize) {
+            self.container.class_set_source_lang(cid, lang as u8);
+        }
     }
 
     pub fn class_set_super_class(&mut self, cls: ClassHandle, super_cls: ClassHandle) {
-        // SAFETY: `self.raw` is live; both class handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_set_super_class(self.raw, cls.0, super_cls.0) };
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return;
+        };
+        let Some(sup) = self.resolve_class_handle(super_cls.0) else {
+            return;
+        };
+        self.container.class_set_super_class(cid, sup);
     }
 
     pub fn class_add_interface(&mut self, cls: ClassHandle, iface: ClassHandle) {
-        // SAFETY: `self.raw` is live; both class handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_add_interface(self.raw, cls.0, iface.0) };
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return;
+        };
+        let Some(iface_id) = self.resolve_class_handle(iface.0) else {
+            return;
+        };
+        self.container.class_add_interface(cid, iface_id);
     }
 
     pub fn class_set_source_file(&mut self, cls: ClassHandle, file: StringHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_set_source_file(self.raw, cls.0, file.0) };
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return;
+        };
+        let Some(&sid) = self.strings.get(file.0 as usize) else {
+            return;
+        };
+        self.container.class_set_source_file(cid, sid);
     }
 
     // --- Proto ---
 
     /// Create a proto (method signature) with type descriptors.
     pub fn create_proto(&mut self, ret_type: Type, args: &[Type]) -> ProtoHandle {
-        let arg_bytes: Vec<u8> = args.iter().map(|t| t.as_raw_u8()).collect();
-        let ptr = if arg_bytes.is_empty() {
-            std::ptr::null()
-        } else {
-            arg_bytes.as_ptr()
-        };
-        // SAFETY: `self.raw` is live; `ptr` is null when `args` is empty or valid
-        // for `args.len()` bytes for the duration of the call.
-        ProtoHandle(unsafe {
-            sys::abc_builder_create_proto(self.raw, ret_type.as_raw_u8(), ptr, args.len() as u32)
-        })
+        let bc_ver = self.bc_version();
+        let ret_item = TypeItemId::Primitive(
+            self.container
+                .get_or_create_primitive_type(ret_type.as_raw_u8()),
+        );
+        let mut params = Vec::with_capacity(args.len());
+        for arg in args {
+            let pt = self.container.get_or_create_primitive_type(arg.as_raw_u8());
+            params.push(TypeItemId::Primitive(pt));
+        }
+        let proto = self
+            .container
+            .get_or_create_proto(ret_item, &params, bc_ver);
+        let idx = self.protos.len() as u32;
+        self.protos.push(proto);
+        ProtoHandle(idx)
     }
 
     /// Create a proto with reference type support.
@@ -357,30 +488,23 @@ impl Builder {
         args: &[Type],
         arg_classes: &[Option<ClassHandle>],
     ) -> ProtoHandle {
-        let params: Vec<sys::AbcProtoParam> = args
-            .iter()
-            .zip(arg_classes.iter())
-            .map(|(ty, cls)| sys::AbcProtoParam {
-                type_id: ty.as_raw_u8(),
-                class_handle: cls.map_or(0, |h| h.0),
-            })
-            .collect();
-        let ptr = if params.is_empty() {
-            std::ptr::null()
-        } else {
-            params.as_ptr()
+        let bc_ver = self.bc_version();
+        let Some(ret_item) = self.resolve_type(ret_type.as_raw_u8(), ret_class) else {
+            return ProtoHandle(u32::MAX);
         };
-        // SAFETY: `self.raw` is live; `ptr` is null when `params` is empty or valid
-        // for `params.len()` elements for the duration of the call.
-        ProtoHandle(unsafe {
-            sys::abc_builder_create_proto_ex(
-                self.raw,
-                ret_type.as_raw_u8(),
-                ret_class.map_or(0, |h| h.0),
-                ptr,
-                params.len() as u32,
-            )
-        })
+        let mut params = Vec::with_capacity(args.len());
+        for (ty, cls) in args.iter().zip(arg_classes.iter()) {
+            let Some(pt) = self.resolve_type(ty.as_raw_u8(), *cls) else {
+                return ProtoHandle(u32::MAX);
+            };
+            params.push(pt);
+        }
+        let proto = self
+            .container
+            .get_or_create_proto(ret_item, &params, bc_ver);
+        let idx = self.protos.len() as u32;
+        self.protos.push(proto);
+        ProtoHandle(idx)
     }
 
     // --- Methods ---
@@ -388,7 +512,7 @@ impl Builder {
     /// Add a method to a class with inline code.
     #[expect(
         clippy::too_many_arguments,
-        reason = "builder method creation mirrors the C bridge entry point"
+        reason = "builder method creation preserves the canonical multi-argument signature"
     )]
     pub fn class_add_method(
         &mut self,
@@ -400,39 +524,47 @@ impl Builder {
         num_vregs: u32,
         num_args: u32,
     ) -> MethodHandle {
-        let c_name = self.mutf8_of(name);
-        self.class_add_method_cstr(cls, &c_name, proto, flags, code, num_vregs, num_args)
+        let name_bytes = mutf8_encode_cow(name);
+        self.class_add_method_bytes(cls, &name_bytes, proto, flags, code, num_vregs, num_args)
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "builder method creation mirrors the C bridge entry point"
+        reason = "builder method creation preserves the canonical multi-argument signature"
     )]
-    pub(crate) fn class_add_method_cstr(
+    pub(super) fn class_add_method_bytes(
         &mut self,
         cls: ClassHandle,
-        c_name: &CString,
+        mutf8_name: &[u8],
         proto: ProtoHandle,
         flags: AccessFlags,
         code: &[u8],
         num_vregs: u32,
         num_args: u32,
     ) -> MethodHandle {
-        // SAFETY: `self.raw` is live, `c_name` is NUL-terminated, and `code` is
-        // valid for `code.len()` bytes during the call.
-        MethodHandle(unsafe {
-            sys::abc_builder_class_add_method_with_proto(
-                self.raw,
-                cls.0,
-                c_name.as_ptr(),
-                proto.0,
-                flags.bits(),
-                code.as_ptr(),
-                code.len() as u32,
-                num_vregs,
-                num_args,
-            )
-        })
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return MethodHandle(u32::MAX);
+        };
+        let Some(&pid) = self.protos.get(proto.0 as usize) else {
+            return MethodHandle(u32::MAX);
+        };
+        let name_item = self.container.get_or_create_string(mutf8_name);
+        let method_id = self
+            .container
+            .class_add_method(cid, name_item, pid, flags.bits());
+
+        if !code.is_empty() {
+            let code_id = self
+                .container
+                .create_code(num_vregs, num_args, code.to_vec());
+            self.container.methods[method_id.idx()].code = Some(code_id);
+        }
+
+        let idx = self.methods.len() as u32;
+        self.methods.push(method_id);
+        self.method_compile_param_anns.push(Vec::new());
+        self.method_runtime_param_anns.push(Vec::new());
+        MethodHandle(idx)
     }
 
     /// Add a foreign method.
@@ -443,32 +575,36 @@ impl Builder {
         proto: ProtoHandle,
         flags: AccessFlags,
     ) -> MethodHandle {
-        let c_name = self.mutf8_of(name);
-        self.add_foreign_method_cstr(cls, &c_name, proto, flags)
+        let name_bytes = mutf8_encode_cow(name);
+        self.add_foreign_method_bytes(cls, &name_bytes, proto, flags)
     }
 
-    pub(crate) fn add_foreign_method_cstr(
+    pub(super) fn add_foreign_method_bytes(
         &mut self,
         cls: ClassHandle,
-        c_name: &CString,
+        mutf8_name: &[u8],
         proto: ProtoHandle,
         flags: AccessFlags,
     ) -> MethodHandle {
-        // SAFETY: `self.raw` is live and `c_name` is NUL-terminated.
-        MethodHandle(unsafe {
-            sys::abc_builder_add_foreign_method(
-                self.raw,
-                cls.0,
-                c_name.as_ptr(),
-                proto.0,
-                flags.bits(),
-            )
-        })
+        let Some(cls_id) = self.resolve_class_handle(cls.0) else {
+            return MethodHandle(u32::MAX);
+        };
+        let Some(&pid) = self.protos.get(proto.0 as usize) else {
+            return MethodHandle(u32::MAX);
+        };
+        let name_item = self.container.get_or_create_string(mutf8_name);
+        let fm_id = self
+            .container
+            .create_foreign_method(cls_id, name_item, pid, flags.bits());
+        let idx = self.foreign_methods.len() as u32;
+        self.foreign_methods.push(fm_id);
+        MethodHandle(idx | FOREIGN_HANDLE_BIT)
     }
 
     pub fn method_set_source_lang(&mut self, m: MethodHandle, lang: SourceLang) {
-        // SAFETY: `self.raw` is live; `m.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_method_set_source_lang(self.raw, m.0, lang as u8) };
+        if let Some(&mid) = self.methods.get(m.0 as usize) {
+            self.container.method_set_source_lang(mid, lang as u8);
+        }
     }
 
     pub fn method_set_function_kind(&mut self, m: MethodHandle, kind: FunctionKind) {
@@ -476,23 +612,68 @@ impl Builder {
     }
 
     pub(crate) fn method_set_function_kind_raw(&mut self, m: MethodHandle, raw_kind: u8) {
-        // SAFETY: `self.raw` is live; `m.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_method_set_function_kind(self.raw, m.0, raw_kind) };
+        if let Some(&mid) = self.methods.get(m.0 as usize) {
+            self.container.method_set_function_kind(mid, raw_kind);
+        }
     }
 
     pub fn method_set_debug_info(&mut self, m: MethodHandle, debug: DebugInfoHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_set_debug_info(self.raw, m.0, debug.0) };
+        let Some(&mid) = self.methods.get(m.0 as usize) else {
+            return;
+        };
+        let Some(&did) = self.debug_infos.get(debug.0 as usize) else {
+            return;
+        };
+        self.container.methods[mid.idx()].debug_info = Some(did);
     }
 
     pub fn method_set_code(&mut self, m: MethodHandle, code: CodeHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_set_code(self.raw, m.0, code.0) };
+        let Some(&mid) = self.methods.get(m.0 as usize) else {
+            return;
+        };
+        let code_idx = code.0 as usize;
+        let Some(&cid) = self.code_items.get(code_idx) else {
+            return;
+        };
+        self.container.methods[mid.idx()].code = Some(cid);
+        self.code_owners[code_idx] = Some(mid);
+
+        let pending = std::mem::take(&mut self.pending_try_blocks_by_code[code_idx]);
+        for tb in pending {
+            let mut catches = Vec::with_capacity(tb.catches.len());
+            for cb in tb.catches {
+                let resolved_cls = cb.type_class.and_then(|h| self.resolve_class_handle(h.0));
+                if let Some(c) = resolved_cls {
+                    self.container.method_add_index_dep(mid, c.as_indexed());
+                }
+                catches.push(CatchBlockData {
+                    owner_method: mid,
+                    type_class: resolved_cls,
+                    handler_pc: cb.handler_pc,
+                    code_size: cb.code_size,
+                });
+            }
+            self.container.codes[cid.idx()]
+                .try_blocks
+                .push(TryBlockData {
+                    start_pc: tb.start_pc,
+                    length: tb.length,
+                    catches,
+                });
+        }
     }
 
     pub fn method_add_param(&mut self, m: MethodHandle, ty: Type) -> ParamHandle {
-        // SAFETY: `self.raw` is live; `m.0` is bounds-checked in C++.
-        ParamHandle(unsafe { sys::abc_builder_method_add_param(self.raw, m.0, ty.as_raw_u8()) })
+        let m_idx = m.0 as usize;
+        let Some(&mid) = self.methods.get(m_idx) else {
+            return ParamHandle(u32::MAX);
+        };
+        let _ = self.container.get_or_create_primitive_type(ty.as_raw_u8());
+        let param_idx = self.container.methods[mid.idx()].num_params;
+        self.container.methods[mid.idx()].num_params = param_idx + 1;
+        self.method_compile_param_anns[m_idx].push(Vec::new());
+        self.method_runtime_param_anns[m_idx].push(Vec::new());
+        ParamHandle(param_idx)
     }
 
     /// Add a typed parameter with reference-type support.
@@ -502,31 +683,30 @@ impl Builder {
         ty: Type,
         class: Option<ClassHandle>,
     ) -> ParamHandle {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        ParamHandle(unsafe {
-            sys::abc_builder_method_add_param_ex(
-                self.raw,
-                m.0,
-                ty.as_raw_u8(),
-                class.map_or(0, |h| h.0),
-            )
-        })
+        let m_idx = m.0 as usize;
+        let Some(&mid) = self.methods.get(m_idx) else {
+            return ParamHandle(u32::MAX);
+        };
+        if self.resolve_type(ty.as_raw_u8(), class).is_none() {
+            return ParamHandle(u32::MAX);
+        }
+        let param_idx = self.container.methods[mid.idx()].num_params;
+        self.container.methods[mid.idx()].num_params = param_idx + 1;
+        self.method_compile_param_anns[m_idx].push(Vec::new());
+        self.method_runtime_param_anns[m_idx].push(Vec::new());
+        ParamHandle(param_idx)
     }
 
     /// Seal staged param annotations into a `ParamAnnotationsItem`
     /// (`is_runtime`: `false` = compile-time `PARAM_ANNOTATION`, `true` =
-    /// runtime `RUNTIME_PARAM_ANNOTATION`). `AbcBuilder` maintains independent
-    /// staging buckets for compile-time vs. runtime parameter annotations.
+    /// runtime `RUNTIME_PARAM_ANNOTATION`).
     pub fn method_seal_param_annotations(
         &mut self,
         m: MethodHandle,
         is_runtime: bool,
     ) -> Result<(), Error> {
-        // SAFETY: `self.raw` is live; `m.0` is bounds-checked in C++.
-        if unsafe {
-            sys::abc_builder_method_seal_param_annotations(self.raw, m.0, is_runtime as i32)
-        } == 0
-        {
+        let m_idx = m.0 as usize;
+        let Some(&mid) = self.methods.get(m_idx) else {
             return Err(Error::Malformed {
                 field: "param_annotations",
                 context: format!(
@@ -534,7 +714,19 @@ impl Builder {
                     m.0
                 ),
             });
+        };
+        let num_params = self.container.methods[mid.idx()].num_params as usize;
+        let staged = if is_runtime {
+            &self.method_runtime_param_anns[m_idx]
+        } else {
+            &self.method_compile_param_anns[m_idx]
+        };
+        let mut snap = Vec::with_capacity(num_params);
+        for i in 0..num_params {
+            snap.push(staged.get(i).cloned().unwrap_or_default());
         }
+        self.container
+            .create_param_annotations(mid, snap, is_runtime);
         Ok(())
     }
 
@@ -548,27 +740,29 @@ impl Builder {
         ty: Type,
         flags: AccessFlags,
     ) -> FieldHandle {
-        let c_name = self.mutf8_of(name);
-        self.class_add_field_cstr(cls, &c_name, ty, flags)
+        let name_bytes = mutf8_encode_cow(name);
+        self.class_add_field_bytes(cls, &name_bytes, ty, flags)
     }
 
-    pub(crate) fn class_add_field_cstr(
+    pub(super) fn class_add_field_bytes(
         &mut self,
         cls: ClassHandle,
-        c_name: &CString,
+        mutf8_name: &[u8],
         ty: Type,
         flags: AccessFlags,
     ) -> FieldHandle {
-        // SAFETY: `self.raw` is live and `c_name` is NUL-terminated.
-        FieldHandle(unsafe {
-            sys::abc_builder_class_add_field(
-                self.raw,
-                cls.0,
-                c_name.as_ptr(),
-                ty.as_raw_u8(),
-                flags.bits(),
-            )
-        })
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return FieldHandle(u32::MAX);
+        };
+        let name_item = self.container.get_or_create_string(mutf8_name);
+        let type_item =
+            TypeItemId::Primitive(self.container.get_or_create_primitive_type(ty.as_raw_u8()));
+        let fid = self
+            .container
+            .class_add_field(cid, name_item, type_item, flags.bits());
+        let idx = self.fields.len() as u32;
+        self.fields.push(fid);
+        FieldHandle(idx)
     }
 
     /// Add a field with a reference type.
@@ -580,101 +774,134 @@ impl Builder {
         ref_class: ClassHandle,
         flags: AccessFlags,
     ) -> FieldHandle {
-        let c_name = self.mutf8_of(name);
-        self.class_add_field_ex_cstr(cls, &c_name, ty, ref_class, flags)
+        let name_bytes = mutf8_encode_cow(name);
+        self.class_add_field_ex_bytes(cls, &name_bytes, ty, ref_class, flags)
     }
 
-    pub(crate) fn class_add_field_ex_cstr(
+    pub(super) fn class_add_field_ex_bytes(
         &mut self,
         cls: ClassHandle,
-        c_name: &CString,
+        mutf8_name: &[u8],
         ty: Type,
         ref_class: ClassHandle,
         flags: AccessFlags,
     ) -> FieldHandle {
-        // SAFETY: `self.raw` is live and `c_name` is NUL-terminated.
-        FieldHandle(unsafe {
-            sys::abc_builder_class_add_field_ex(
-                self.raw,
-                cls.0,
-                c_name.as_ptr(),
-                ty.as_raw_u8(),
-                ref_class.0,
-                flags.bits(),
-            )
-        })
+        let Some(&cid) = self.classes.get(cls.0 as usize) else {
+            return FieldHandle(u32::MAX);
+        };
+        let name_item = self.container.get_or_create_string(mutf8_name);
+        let Some(type_item) = self.resolve_type(ty.as_raw_u8(), Some(ref_class)) else {
+            return FieldHandle(u32::MAX);
+        };
+        let fid = self
+            .container
+            .class_add_field(cid, name_item, type_item, flags.bits());
+        let idx = self.fields.len() as u32;
+        self.fields.push(fid);
+        FieldHandle(idx)
     }
 
     /// Add a foreign field.
     pub fn add_foreign_field(&mut self, cls: ClassHandle, name: &str, ty: Type) -> FieldHandle {
-        let c_name = self.mutf8_of(name);
-        self.add_foreign_field_cstr(cls, &c_name, ty)
+        let name_bytes = mutf8_encode_cow(name);
+        self.add_foreign_field_bytes(cls, &name_bytes, ty)
     }
 
-    pub(crate) fn add_foreign_field_cstr(
+    pub(super) fn add_foreign_field_bytes(
         &mut self,
         cls: ClassHandle,
-        c_name: &CString,
+        mutf8_name: &[u8],
         ty: Type,
     ) -> FieldHandle {
-        // SAFETY: `self.raw` is live and `c_name` is NUL-terminated.
-        FieldHandle(unsafe {
-            sys::abc_builder_add_foreign_field(self.raw, cls.0, c_name.as_ptr(), ty.as_raw_u8())
-        })
+        let Some(cls_id) = self.resolve_class_handle(cls.0) else {
+            return FieldHandle(u32::MAX);
+        };
+        let name_item = self.container.get_or_create_string(mutf8_name);
+        let type_item =
+            TypeItemId::Primitive(self.container.get_or_create_primitive_type(ty.as_raw_u8()));
+        let ff_id = self
+            .container
+            .create_foreign_field(cls_id, name_item, type_item);
+        let idx = self.foreign_fields.len() as u32;
+        self.foreign_fields.push(ff_id);
+        FieldHandle(idx | FOREIGN_HANDLE_BIT)
     }
 
     pub fn field_set_value_i32(&mut self, f: FieldHandle, value: i32) {
-        // SAFETY: `self.raw` is live; `f.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_field_set_value_i32(self.raw, f.0, value) };
+        if let Some(&fid) = self.fields.get(f.0 as usize) {
+            let sid = self
+                .container
+                .create_scalar_value(ScalarValueKind::Integer(value as u32));
+            self.container.field_set_value(fid, ValueRef::Scalar(sid));
+        }
     }
 
     pub fn field_set_value_i64(&mut self, f: FieldHandle, value: i64) {
-        // SAFETY: `self.raw` is live; `f.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_field_set_value_i64(self.raw, f.0, value) };
+        if let Some(&fid) = self.fields.get(f.0 as usize) {
+            let sid = self
+                .container
+                .create_scalar_value(ScalarValueKind::Long(value as u64));
+            self.container.field_set_value(fid, ValueRef::Scalar(sid));
+        }
     }
 
     pub fn field_set_value_f32(&mut self, f: FieldHandle, value: f32) {
-        // SAFETY: `self.raw` is live; `f.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_field_set_value_f32(self.raw, f.0, value) };
+        if let Some(&fid) = self.fields.get(f.0 as usize) {
+            let sid = self
+                .container
+                .create_scalar_value(ScalarValueKind::Float(value.to_bits()));
+            self.container.field_set_value(fid, ValueRef::Scalar(sid));
+        }
     }
 
     pub fn field_set_value_f64(&mut self, f: FieldHandle, value: f64) {
-        // SAFETY: `self.raw` is live; `f.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_field_set_value_f64(self.raw, f.0, value) };
+        if let Some(&fid) = self.fields.get(f.0 as usize) {
+            let sid = self
+                .container
+                .create_scalar_value(ScalarValueKind::Double(value.to_bits()));
+            self.container.field_set_value(fid, ValueRef::Scalar(sid));
+        }
     }
 
     /// Set a field's initial value to a literal-array item reference.
-    ///
-    /// The vendored writer stores the item's LAYOUT offset inline
-    /// (`ScalarValueItem` Type::ID → `FieldTag::VALUE` + u32), so the
-    /// reference relocates with the item automatically. This is how es2abc
-    /// stores `_ESModuleRecord` / `_ESScopeNamesRecord` field values.
     pub fn field_set_value_literalarray(
         &mut self,
         f: FieldHandle,
         la: LiteralArrayHandle,
     ) -> Result<(), Error> {
-        // SAFETY: the builder is live; the bridge validates both handles.
-        if unsafe { sys::abc_builder_field_set_value_literalarray(self.raw, f.0, la.0) } != 0 {
+        let Some(&fid) = self.fields.get(f.0 as usize) else {
             return Err(Error::ModuleData(
                 "field_set_value_literalarray: invalid field or literal-array handle".into(),
             ));
-        }
+        };
+        let Some(&lid) = self.literal_arrays.get(la.0 as usize) else {
+            return Err(Error::ModuleData(
+                "field_set_value_literalarray: invalid field or literal-array handle".into(),
+            ));
+        };
+        let sid = self
+            .container
+            .get_or_create_id_value(EntityItemRef::LiteralArray(lid));
+        self.container.field_set_value(fid, ValueRef::Scalar(sid));
         Ok(())
     }
 
     /// Set a field's initial value to a string item reference.
-    ///
-    /// Emits `ScalarValueItem` `Type::ID` over `StringItem`, so the writer
-    /// stores the string item's layout offset inline (`FieldTag::VALUE` + u32)
-    /// and relocates it automatically (`--merge-abc` `jsonFileContent`).
     pub fn field_set_value_string(&mut self, f: FieldHandle, s: StringHandle) -> Result<(), Error> {
-        // SAFETY: the builder is live; the bridge validates both handles.
-        if unsafe { sys::abc_builder_field_set_value_string(self.raw, f.0, s.0) } != 0 {
+        let Some(&fid) = self.fields.get(f.0 as usize) else {
             return Err(Error::ModuleData(
                 "field_set_value_string: invalid field or string handle".into(),
             ));
-        }
+        };
+        let Some(&str_id) = self.strings.get(s.0 as usize) else {
+            return Err(Error::ModuleData(
+                "field_set_value_string: invalid field or string handle".into(),
+            ));
+        };
+        let sid = self
+            .container
+            .get_or_create_id_value(EntityItemRef::String(str_id));
+        self.container.field_set_value(fid, ValueRef::Scalar(sid));
         Ok(())
     }
 
@@ -682,16 +909,14 @@ impl Builder {
 
     /// Create a standalone code item.
     pub fn create_code(&mut self, insns: &[u8], num_vregs: u32, num_args: u32) -> CodeHandle {
-        // SAFETY: `self.raw` is live and `insns` is valid for `insns.len()` bytes.
-        CodeHandle(unsafe {
-            sys::abc_builder_create_code(
-                self.raw,
-                num_vregs,
-                num_args,
-                insns.as_ptr(),
-                insns.len() as u32,
-            )
-        })
+        let cid = self
+            .container
+            .create_code(num_vregs, num_args, insns.to_vec());
+        let idx = self.code_items.len() as u32;
+        self.code_items.push(cid);
+        self.code_owners.push(None);
+        self.pending_try_blocks_by_code.push(Vec::new());
+        CodeHandle(idx)
     }
 
     /// Add a try-catch block to a code item.
@@ -702,60 +927,88 @@ impl Builder {
         length: u32,
         catches: &[CatchBlockDef],
     ) {
-        let ffi_catches: Vec<sys::AbcCatchBlockDef> = catches
-            .iter()
-            .map(|c| sys::AbcCatchBlockDef {
-                type_class_handle: c.type_class.map_or(u32::MAX, |h| h.0),
-                handler_pc: c.handler_pc,
-                code_size: c.code_size,
-            })
-            .collect();
-        // SAFETY: `self.raw` is live and `ffi_catches` is valid for `ffi_catches.len()` items.
-        unsafe {
-            sys::abc_builder_code_add_try_block(
-                self.raw,
-                code.0,
+        let code_idx = code.0 as usize;
+        let Some(&cid) = self.code_items.get(code_idx) else {
+            return;
+        };
+        let Some(owner_mid) = self.code_owners[code_idx] else {
+            let pending_catches = catches
+                .iter()
+                .map(|c| PendingCatch {
+                    type_class: c.type_class,
+                    handler_pc: c.handler_pc,
+                    code_size: c.code_size,
+                })
+                .collect();
+            self.pending_try_blocks_by_code[code_idx].push(PendingTryBlock {
                 start_pc,
                 length,
-                ffi_catches.as_ptr(),
-                ffi_catches.len() as u32,
-            );
+                catches: pending_catches,
+            });
+            return;
+        };
+
+        let mut catch_blocks = Vec::with_capacity(catches.len());
+        for c in catches {
+            let resolved_cls = c.type_class.and_then(|h| self.resolve_class_handle(h.0));
+            if let Some(cls) = resolved_cls {
+                self.container
+                    .method_add_index_dep(owner_mid, cls.as_indexed());
+            }
+            catch_blocks.push(CatchBlockData {
+                owner_method: owner_mid,
+                type_class: resolved_cls,
+                handler_pc: c.handler_pc,
+                code_size: c.code_size,
+            });
         }
+        self.container.codes[cid.idx()]
+            .try_blocks
+            .push(TryBlockData {
+                start_pc,
+                length,
+                catches: catch_blocks,
+            });
     }
 
     // --- Literal arrays ---
 
     /// Create a literal array with the given ID string.
     pub fn add_literal_array(&mut self, id: &str) -> LiteralArrayHandle {
-        let c_id = self.mutf8_of(id);
-        // SAFETY: `self.raw` is live and `c_id` is NUL-terminated.
-        LiteralArrayHandle(unsafe { sys::abc_builder_add_literal_array(self.raw, c_id.as_ptr()) })
+        let id_bytes = mutf8_encode_cow(id);
+        let lid = self.container.get_or_create_literal_array(&id_bytes);
+        let idx = self.literal_arrays.len() as u32;
+        self.literal_arrays.push(lid);
+        self.literal_items_staging.push(Vec::new());
+        LiteralArrayHandle(idx)
     }
 
-    /// Append a raw one-byte item. Combine with a preceding tag item (e.g.
-    /// `literal_array_add_u8(la, LiteralTag::Accessor as u8)`) to form a
-    /// complete literal.
+    /// Append a raw one-byte item.
     pub fn literal_array_add_u8(&mut self, la: LiteralArrayHandle, val: u8) {
-        // SAFETY: `self.raw` is live; `la.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_u8(self.raw, la.0, val) };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::B1(val));
+        }
     }
 
-    /// Append a raw two-byte item; see [`Self::literal_array_add_u8`].
+    /// Append a raw two-byte item.
     pub fn literal_array_add_u16(&mut self, la: LiteralArrayHandle, val: u16) {
-        // SAFETY: `self.raw` is live; `la.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_u16(self.raw, la.0, val) };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::B2(val));
+        }
     }
 
-    /// Append a raw four-byte item; see [`Self::literal_array_add_u8`].
+    /// Append a raw four-byte item.
     pub fn literal_array_add_u32(&mut self, la: LiteralArrayHandle, val: u32) {
-        // SAFETY: `self.raw` is live; `la.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_u32(self.raw, la.0, val) };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::B4(val));
+        }
     }
 
-    /// Append a raw eight-byte item; see [`Self::literal_array_add_u8`].
+    /// Append a raw eight-byte item.
     pub fn literal_array_add_u64(&mut self, la: LiteralArrayHandle, val: u64) {
-        // SAFETY: `self.raw` is live; `la.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_u64(self.raw, la.0, val) };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::B8(val));
+        }
     }
 
     /// Append a complete `BOOL` literal (`[tag][value]` pair).
@@ -770,8 +1023,7 @@ impl Builder {
         self.literal_array_add_u32(la, val);
     }
 
-    /// Append a complete `METHODAFFILIATE` literal (`[tag][value]` pair) —
-    /// used by the module-record encoding for module request indices.
+    /// Append a complete `METHODAFFILIATE` literal (`[tag][value]` pair).
     pub fn literal_array_add_method_affiliate(&mut self, la: LiteralArrayHandle, val: u16) {
         self.literal_array_add_u8(la, LiteralTag::MethodAffiliate as u8);
         self.literal_array_add_u16(la, val);
@@ -800,18 +1052,27 @@ impl Builder {
     }
 
     pub(crate) fn literal_array_add_raw_bool(&mut self, la: LiteralArrayHandle, val: bool) {
-        // SAFETY: `self.raw` is live; `la.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_bool(self.raw, la.0, val as u8) };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::B1(u8::from(val)));
+        }
     }
 
     pub(crate) fn literal_array_add_raw_string(&mut self, la: LiteralArrayHandle, s: StringHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_string(self.raw, la.0, s.0) };
+        let Some(&sid) = self.strings.get(s.0 as usize) else {
+            return;
+        };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::String(sid));
+        }
     }
 
     pub(crate) fn literal_array_add_raw_method(&mut self, la: LiteralArrayHandle, m: MethodHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_method(self.raw, la.0, m.0) };
+        let Some(&mid) = self.methods.get(m.0 as usize) else {
+            return;
+        };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::Method(mid));
+        }
     }
 
     pub(crate) fn literal_array_add_raw_literalarray(
@@ -819,114 +1080,236 @@ impl Builder {
         la: LiteralArrayHandle,
         ref_la: LiteralArrayHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_literal_array_add_literalarray(self.raw, la.0, ref_la.0) };
+        let Some(&ref_lid) = self.literal_arrays.get(ref_la.0 as usize) else {
+            return;
+        };
+        if let Some(st) = self.literal_items_staging.get_mut(la.0 as usize) {
+            st.push(LiteralItemData::LiteralArray(ref_lid));
+        }
     }
 
-    /// Stage a complete module-record blob (the UNTAGGED vendored
-    /// `ModuleDataAccessor` layout: request count + request strings, then
-    /// per-tag section counts and entries) into a literal array created by
-    /// [`Self::add_literal_array`]. The vendored writer emits the u32
-    /// item-count header itself. Nothing is staged if any input is invalid.
+    /// Stage a complete module-record blob (untagged `ModuleDataAccessor` layout)
+    /// into a literal array created by [`Self::add_literal_array`].
     pub fn literal_array_add_module_data(
         &mut self,
         la: LiteralArrayHandle,
         requests: &[StringHandle],
         records: &[ModuleRecordDef],
     ) -> Result<(), Error> {
-        let raw_requests: Vec<u32> = requests.iter().map(|h| h.as_raw()).collect();
-        let raw_records: Vec<sys::AbcModuleRecordDef> =
-            records.iter().map(ModuleRecordDef::as_raw).collect();
-        // SAFETY: the builder is live; both slices outlive the call; the
-        // bridge validates all handles and record fields before staging.
-        let rc = unsafe {
-            sys::abc_builder_literal_array_add_module_data(
-                self.raw,
-                la.0,
-                raw_requests.as_ptr(),
-                raw_requests.len() as u32,
-                raw_records.as_ptr(),
-                raw_records.len() as u32,
-            )
+        let reject = || {
+            Error::ModuleData(format!(
+                "module-record blob staging rejected ({} records)",
+                records.len()
+            ))
         };
-        if rc != 0 {
-            return Err(Error::ModuleData(format!(
-                "module-record blob staging rejected ({records} records)",
-                records = records.len()
-            )));
+        if (la.0 as usize) >= self.literal_items_staging.len() {
+            return Err(reject());
         }
+
+        let mut req_ids = Vec::with_capacity(requests.len());
+        for &req in requests {
+            let sid = *self.strings.get(req.0 as usize).ok_or_else(reject)?;
+            req_ids.push(sid);
+        }
+
+        let str_of = |h: StringHandle| -> Result<StringItemId, Error> {
+            self.strings.get(h.0 as usize).copied().ok_or_else(reject)
+        };
+
+        let mut regular_imports = Vec::new();
+        let mut namespace_imports = Vec::new();
+        let mut local_exports = Vec::new();
+        let mut indirect_exports = Vec::new();
+        let mut star_exports = Vec::new();
+
+        for &rec in records {
+            match rec {
+                ModuleRecordDef::RegularImport {
+                    local_name,
+                    import_name,
+                    module_request_idx,
+                } => {
+                    regular_imports.push((
+                        str_of(local_name)?,
+                        str_of(import_name)?,
+                        module_request_idx,
+                    ));
+                }
+                ModuleRecordDef::NamespaceImport {
+                    local_name,
+                    module_request_idx,
+                } => {
+                    namespace_imports.push((str_of(local_name)?, module_request_idx));
+                }
+                ModuleRecordDef::LocalExport {
+                    local_name,
+                    export_name,
+                } => {
+                    local_exports.push((str_of(local_name)?, str_of(export_name)?));
+                }
+                ModuleRecordDef::IndirectExport {
+                    export_name,
+                    import_name,
+                    module_request_idx,
+                } => {
+                    indirect_exports.push((
+                        str_of(export_name)?,
+                        str_of(import_name)?,
+                        module_request_idx,
+                    ));
+                }
+                ModuleRecordDef::StarExport { module_request_idx } => {
+                    star_exports.push(module_request_idx);
+                }
+            }
+        }
+
+        let staging = &mut self.literal_items_staging[la.0 as usize];
+        staging.push(LiteralItemData::B4(req_ids.len() as u32));
+        for sid in req_ids {
+            staging.push(LiteralItemData::String(sid));
+        }
+
+        staging.push(LiteralItemData::B4(regular_imports.len() as u32));
+        for (local, import, idx) in regular_imports {
+            staging.push(LiteralItemData::String(local));
+            staging.push(LiteralItemData::String(import));
+            staging.push(LiteralItemData::B2(idx));
+        }
+
+        staging.push(LiteralItemData::B4(namespace_imports.len() as u32));
+        for (local, idx) in namespace_imports {
+            staging.push(LiteralItemData::String(local));
+            staging.push(LiteralItemData::B2(idx));
+        }
+
+        staging.push(LiteralItemData::B4(local_exports.len() as u32));
+        for (local, export) in local_exports {
+            staging.push(LiteralItemData::String(local));
+            staging.push(LiteralItemData::String(export));
+        }
+
+        staging.push(LiteralItemData::B4(indirect_exports.len() as u32));
+        for (export, import, idx) in indirect_exports {
+            staging.push(LiteralItemData::String(export));
+            staging.push(LiteralItemData::String(import));
+            staging.push(LiteralItemData::B2(idx));
+        }
+
+        staging.push(LiteralItemData::B4(star_exports.len() as u32));
+        for idx in star_exports {
+            staging.push(LiteralItemData::B2(idx));
+        }
+
         Ok(())
     }
 
-    /// Stage a module-request-phase blob: one raw u8 lazy flag per module
-    /// request after the u32 item-count header the vendored writer emits
-    /// itself. UNtagged — matches the vendored runtime reader
-    /// (`ModuleLazyImportFlagAccessor`); do not add LiteralTag bytes.
+    /// Stage an untagged module-request-phase blob (`ModuleLazyImportFlagAccessor`).
     pub fn literal_array_add_module_request_phase(
         &mut self,
         la: LiteralArrayHandle,
         flags: &[u8],
     ) -> Result<(), Error> {
-        // SAFETY: the builder is live; the slice outlives the call.
-        let rc = unsafe {
-            sys::abc_builder_literal_array_add_module_request_phase(
-                self.raw,
-                la.0,
-                flags.as_ptr(),
-                flags.len() as u32,
-            )
-        };
-        if rc != 0 {
+        let Some(staging) = self.literal_items_staging.get_mut(la.0 as usize) else {
             return Err(Error::ModuleData(format!(
-                "module-request-phase blob staging rejected ({flags} flags)",
-                flags = flags.len()
+                "module-request-phase blob staging rejected ({} flags)",
+                flags.len()
             )));
+        };
+        for &flag in flags {
+            staging.push(LiteralItemData::B1(flag));
         }
         Ok(())
     }
 
     // --- MethodHandle items ---
 
-    /// Create a method handle item.
-    /// `handle_type`: 0-3 = field ops, 4-8 = method ops.
-    /// `entity_handle`: field or method handle (high bit = foreign).
+    /// Create a method handle item (`0..=3` = field ops, `4..=8` = method ops).
     pub fn create_method_handle(
         &mut self,
         handle_type: u8,
         entity_handle: u32,
     ) -> MethodHandleItemHandle {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        MethodHandleItemHandle(unsafe {
-            sys::abc_builder_create_method_handle(self.raw, handle_type, entity_handle)
-        })
+        let entity = if handle_type <= sys::MethodHandleType_GET_INSTANCE {
+            if (entity_handle & FOREIGN_HANDLE_BIT) != 0 {
+                let idx = (entity_handle & FOREIGN_HANDLE_MASK) as usize;
+                self.foreign_fields
+                    .get(idx)
+                    .copied()
+                    .map(EntityItemRef::ForeignField)
+            } else {
+                self.fields
+                    .get(entity_handle as usize)
+                    .copied()
+                    .map(EntityItemRef::Field)
+            }
+        } else if (entity_handle & FOREIGN_HANDLE_BIT) != 0 {
+            let idx = (entity_handle & FOREIGN_HANDLE_MASK) as usize;
+            self.foreign_methods
+                .get(idx)
+                .copied()
+                .map(EntityItemRef::ForeignMethod)
+        } else {
+            self.methods
+                .get(entity_handle as usize)
+                .copied()
+                .map(EntityItemRef::Method)
+        };
+        let Some(entity_ref) = entity else {
+            return MethodHandleItemHandle(u32::MAX);
+        };
+        let id = self.container.create_method_handle(handle_type, entity_ref);
+        let idx = self.method_handle_items.len() as u32;
+        self.method_handle_items.push(id);
+        MethodHandleItemHandle(idx)
     }
 
     // --- Debug info ---
 
     /// Create a line number program.
     pub fn create_lnp(&mut self) -> LnpHandle {
-        // SAFETY: `self.raw` is a live `AbcBuilder`.
-        LnpHandle(unsafe { sys::abc_builder_create_lnp(self.raw) })
+        let id = self.container.create_lnp();
+        let idx = self.lnps.len() as u32;
+        self.lnps.push(id);
+        LnpHandle(idx)
     }
 
     pub fn lnp_emit_end(&mut self, lnp: LnpHandle) {
-        // SAFETY: `self.raw` is live; `lnp.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_end(self.raw, lnp.0) };
+        if let Some(&lid) = self.lnps.get(lnp.0 as usize) {
+            self.lnp_staging.push(StagedLnpOp::End { lnp: lid });
+        }
     }
 
     pub fn lnp_emit_advance_pc(&mut self, lnp: LnpHandle, debug: DebugInfoHandle, value: u32) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_advance_pc(self.raw, lnp.0, debug.0, value) };
+        let (Some(&lid), Some(&did)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::AdvancePc {
+            lnp: lid,
+            debug: did,
+            value,
+        });
     }
 
     pub fn lnp_emit_advance_line(&mut self, lnp: LnpHandle, debug: DebugInfoHandle, value: i32) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_advance_line(self.raw, lnp.0, debug.0, value) };
+        let (Some(&lid), Some(&did)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::AdvanceLine {
+            lnp: lid,
+            debug: did,
+            value,
+        });
     }
 
-    /// Emit a DWARF special opcode (or `ADVANCE_PC` + `ADVANCE_LINE` +
-    /// `EmitSpecialOpcode(0, 0)` fallback when the delta exceeds the compact
-    /// single-byte range), recording a `(pc, line)` row in the line table.
+    /// Emit a DWARF special opcode (with `ADVANCE_PC` + `ADVANCE_LINE` +
+    /// `EmitSpecialOpcode(0, 0)` fallback when out of compact range).
     pub fn lnp_emit_special_opcode(
         &mut self,
         lnp: LnpHandle,
@@ -934,10 +1317,18 @@ impl Builder {
         pc_inc: u32,
         line_inc: i32,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_lnp_emit_special_opcode(self.raw, lnp.0, debug.0, pc_inc, line_inc);
-        }
+        let (Some(&lid), Some(&did)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::Special {
+            lnp: lid,
+            debug: did,
+            pc_inc,
+            line_inc,
+        });
     }
 
     pub fn lnp_emit_column(
@@ -947,8 +1338,18 @@ impl Builder {
         pc_inc: u32,
         column: u32,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_column(self.raw, lnp.0, debug.0, pc_inc, column) };
+        let (Some(&lid), Some(&did)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::Column {
+            lnp: lid,
+            debug: did,
+            pc_inc,
+            column,
+        });
     }
 
     pub fn lnp_emit_start_local(
@@ -959,17 +1360,22 @@ impl Builder {
         name: StringHandle,
         type_handle: StringHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_lnp_emit_start_local(
-                self.raw,
-                lnp.0,
-                debug.0,
-                reg,
-                name.0,
-                type_handle.0,
-            );
-        }
+        let (Some(&lid), Some(&did), Some(&nid), Some(&tid)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+            self.strings.get(name.0 as usize),
+            self.strings.get(type_handle.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::StartLocal {
+            lnp: lid,
+            debug: did,
+            reg,
+            name: nid,
+            ty: tid,
+            sig: None,
+        });
     }
 
     pub fn lnp_emit_start_local_extended(
@@ -981,23 +1387,30 @@ impl Builder {
         type_handle: StringHandle,
         type_sig: StringHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_lnp_emit_start_local_extended(
-                self.raw,
-                lnp.0,
-                debug.0,
-                reg,
-                name.0,
-                type_handle.0,
-                type_sig.0,
-            );
-        }
+        let (Some(&lid), Some(&did), Some(&nid), Some(&tid)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+            self.strings.get(name.0 as usize),
+            self.strings.get(type_handle.0 as usize),
+        ) else {
+            return;
+        };
+        let sig = self.strings.get(type_sig.0 as usize).copied();
+        self.lnp_staging.push(StagedLnpOp::StartLocal {
+            lnp: lid,
+            debug: did,
+            reg,
+            name: nid,
+            ty: tid,
+            sig,
+        });
     }
 
     pub fn lnp_emit_end_local(&mut self, lnp: LnpHandle, reg: i32) {
-        // SAFETY: `self.raw` is live; `lnp.0` is bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_end_local(self.raw, lnp.0, reg) };
+        if let Some(&lid) = self.lnps.get(lnp.0 as usize) {
+            self.lnp_staging
+                .push(StagedLnpOp::EndLocal { lnp: lid, reg });
+        }
     }
 
     pub fn lnp_emit_set_file(
@@ -1006,8 +1419,18 @@ impl Builder {
         debug: DebugInfoHandle,
         source_file: StringHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_lnp_emit_set_file(self.raw, lnp.0, debug.0, source_file.0) };
+        let (Some(&lid), Some(&did), Some(&sf)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+            self.strings.get(source_file.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::SetFile {
+            lnp: lid,
+            debug: did,
+            file: sf,
+        });
     }
 
     pub fn lnp_emit_set_source_code(
@@ -1016,25 +1439,98 @@ impl Builder {
         debug: DebugInfoHandle,
         source_code: StringHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_lnp_emit_set_source_code(self.raw, lnp.0, debug.0, source_code.0);
-        }
+        let (Some(&lid), Some(&did), Some(&sc)) = (
+            self.lnps.get(lnp.0 as usize),
+            self.debug_infos.get(debug.0 as usize),
+            self.strings.get(source_code.0 as usize),
+        ) else {
+            return;
+        };
+        self.lnp_staging.push(StagedLnpOp::SetSourceCode {
+            lnp: lid,
+            debug: did,
+            code: sc,
+        });
     }
 
     /// Create a debug info item.
     pub fn create_debug_info(&mut self, lnp: LnpHandle, line_number: u32) -> DebugInfoHandle {
-        // SAFETY: `self.raw` is live; `lnp.0` is bounds-checked in C++.
-        DebugInfoHandle(unsafe { sys::abc_builder_create_debug_info(self.raw, lnp.0, line_number) })
+        let Some(&lid) = self.lnps.get(lnp.0 as usize) else {
+            return DebugInfoHandle(u32::MAX);
+        };
+        let did = self.container.create_debug_info(lid, line_number);
+        let idx = self.debug_infos.len() as u32;
+        self.debug_infos.push(did);
+        DebugInfoHandle(idx)
     }
 
     /// Add a parameter name to a debug info item.
     pub fn debug_add_param(&mut self, debug: DebugInfoHandle, name: StringHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_debug_add_param(self.raw, debug.0, name.0) };
+        let (Some(&did), Some(&sid)) = (
+            self.debug_infos.get(debug.0 as usize),
+            self.strings.get(name.0 as usize),
+        ) else {
+            return;
+        };
+        self.container.debug_infos[did.idx()].parameters.push(sid);
     }
 
     // --- Annotations ---
+
+    fn resolve_entity_by_tag(&self, tag: u8, handle: u32) -> Option<EntityItemRef> {
+        match tag {
+            b'C' | b'V' => self
+                .strings
+                .get(handle as usize)
+                .copied()
+                .map(EntityItemRef::String),
+            b'D' | b'W' => self.resolve_class_handle(handle).map(EntityItemRef::Class),
+            b'E' | b'X' => {
+                if (handle & FOREIGN_HANDLE_BIT) != 0 {
+                    let idx = (handle & FOREIGN_HANDLE_MASK) as usize;
+                    self.foreign_methods
+                        .get(idx)
+                        .copied()
+                        .map(EntityItemRef::ForeignMethod)
+                } else {
+                    self.methods
+                        .get(handle as usize)
+                        .copied()
+                        .map(EntityItemRef::Method)
+                }
+            }
+            b'F' | b'Y' => {
+                if (handle & FOREIGN_HANDLE_BIT) != 0 {
+                    let idx = (handle & FOREIGN_HANDLE_MASK) as usize;
+                    self.foreign_fields
+                        .get(idx)
+                        .copied()
+                        .map(EntityItemRef::ForeignField)
+                } else {
+                    self.fields
+                        .get(handle as usize)
+                        .copied()
+                        .map(EntityItemRef::Field)
+                }
+            }
+            b'G' | b'Z' => self
+                .annotations
+                .get(handle as usize)
+                .copied()
+                .map(EntityItemRef::Annotation),
+            b'J' | b'@' => self
+                .method_handle_items
+                .get(handle as usize)
+                .copied()
+                .map(EntityItemRef::MethodHandle),
+            b'#' => self
+                .literal_arrays
+                .get(handle as usize)
+                .copied()
+                .map(EntityItemRef::LiteralArray),
+            _ => None,
+        }
+    }
 
     /// Create an annotation with simple elements.
     pub fn create_annotation(
@@ -1042,23 +1538,25 @@ impl Builder {
         cls: ClassHandle,
         elements: &[AnnotationElemDef],
     ) -> AnnotationHandle {
-        let ffi_elems: Vec<sys::AbcAnnotationElemDef> = elements
-            .iter()
-            .map(|e| sys::AbcAnnotationElemDef {
-                name_string_handle: e.name.0,
-                tag: e.tag as std::os::raw::c_char,
-                value: e.value,
-            })
-            .collect();
-        // SAFETY: `self.raw` is live and `ffi_elems` is valid for `ffi_elems.len()` items.
-        AnnotationHandle(unsafe {
-            sys::abc_builder_create_annotation(
-                self.raw,
-                cls.0,
-                ffi_elems.as_ptr(),
-                ffi_elems.len() as u32,
-            )
-        })
+        let Some(cls_id) = self.resolve_class_handle(cls.0) else {
+            return AnnotationHandle(u32::MAX);
+        };
+        let mut entries = Vec::with_capacity(elements.len());
+        for e in elements {
+            let name = self.strings.get(e.name.0 as usize).copied();
+            let val = self
+                .container
+                .create_scalar_value(ScalarValueKind::Integer(e.value));
+            entries.push(AnnotationElemEntry {
+                name,
+                value: ValueRef::Scalar(val),
+                tag: e.tag,
+            });
+        }
+        let aid = self.container.create_annotation(cls_id, entries);
+        let idx = self.annotations.len() as u32;
+        self.annotations.push(aid);
+        AnnotationHandle(idx)
     }
 
     /// Create an annotation with extended elements (array and 64-bit support).
@@ -1067,145 +1565,117 @@ impl Builder {
         cls: ClassHandle,
         elements: &[AnnotationElemDefEx],
     ) -> AnnotationHandle {
-        let mut widened_arrays: Vec<Vec<u64>> = Vec::new();
-        let mut ffi_elems: Vec<sys::AbcAnnotationElemDefEx> = Vec::with_capacity(elements.len());
+        let Some(cls_id) = self.resolve_class_handle(cls.0) else {
+            return AnnotationHandle(u32::MAX);
+        };
+        let mut entries = Vec::with_capacity(elements.len());
         for e in elements {
-            let elem = match &e.value {
-                AnnotationElemValue::Scalar(v) => sys::AbcAnnotationElemDefEx {
-                    name_string_handle: e.name.0,
-                    tag: e.tag as std::os::raw::c_char,
-                    is_array: 0,
-                    scalar_value: *v,
-                    scalar_value_64: 0,
-                    array_values: std::ptr::null(),
-                    array_count: 0,
-                },
-                AnnotationElemValue::Scalar64(v) => sys::AbcAnnotationElemDefEx {
-                    name_string_handle: e.name.0,
-                    tag: e.tag as std::os::raw::c_char,
-                    is_array: 2,
-                    scalar_value: 0,
-                    scalar_value_64: *v,
-                    array_values: std::ptr::null(),
-                    array_count: 0,
-                },
-                AnnotationElemValue::Array(arr) => {
-                    let widened: Vec<u64> = arr.iter().map(|&x| u64::from(x)).collect();
-                    let ptr = widened.as_ptr();
-                    let len = widened.len() as u32;
-                    widened_arrays.push(widened);
-                    sys::AbcAnnotationElemDefEx {
-                        name_string_handle: e.name.0,
-                        tag: e.tag as std::os::raw::c_char,
-                        is_array: 1,
-                        scalar_value: 0,
-                        scalar_value_64: 0,
-                        array_values: ptr,
-                        array_count: len,
-                    }
+            let name = self.strings.get(e.name.0 as usize).copied();
+            let value = match &e.value {
+                AnnotationElemValue::Scalar(v) => ValueRef::Scalar(
+                    self.container
+                        .create_scalar_value(ScalarValueKind::Integer(*v)),
+                ),
+                AnnotationElemValue::Scalar64(v) => {
+                    let kind = if e.tag == b'B' {
+                        ScalarValueKind::Double(*v)
+                    } else {
+                        ScalarValueKind::Long(*v)
+                    };
+                    ValueRef::Scalar(self.container.create_scalar_value(kind))
                 }
-                AnnotationElemValue::Array64(arr) => sys::AbcAnnotationElemDefEx {
-                    name_string_handle: e.name.0,
-                    tag: e.tag as std::os::raw::c_char,
-                    is_array: 1,
-                    scalar_value: 0,
-                    scalar_value_64: 0,
-                    array_values: arr.as_ptr(),
-                    array_count: arr.len() as u32,
-                },
-                AnnotationElemValue::EntityRef(h) => sys::AbcAnnotationElemDefEx {
-                    name_string_handle: e.name.0,
-                    tag: e.tag as std::os::raw::c_char,
-                    is_array: 3,
-                    scalar_value: *h,
-                    scalar_value_64: 0,
-                    array_values: std::ptr::null(),
-                    array_count: 0,
-                },
+                AnnotationElemValue::Array(arr) => {
+                    let items: Vec<ScalarValueKind> = arr
+                        .iter()
+                        .map(|&x| scalar_kind_from_array_elem(e.tag, u64::from(x)))
+                        .collect();
+                    let comp = component_type_from_tag(e.tag);
+                    ValueRef::Array(self.container.create_array_value(comp, items))
+                }
+                AnnotationElemValue::Array64(arr) => {
+                    let items: Vec<ScalarValueKind> = arr
+                        .iter()
+                        .map(|&raw| scalar_kind_from_array_elem(e.tag, raw))
+                        .collect();
+                    let comp = component_type_from_tag(e.tag);
+                    ValueRef::Array(self.container.create_array_value(comp, items))
+                }
+                AnnotationElemValue::EntityRef(h) => {
+                    let kind = match self.resolve_entity_by_tag(e.tag, *h) {
+                        Some(entity) => ScalarValueKind::Id(entity),
+                        None => ScalarValueKind::Integer(*h),
+                    };
+                    ValueRef::Scalar(self.container.create_scalar_value(kind))
+                }
                 AnnotationElemValue::EntityArray(arr) => {
-                    let widened: Vec<u64> = arr.iter().map(|&x| u64::from(x)).collect();
-                    let ptr = widened.as_ptr();
-                    let len = widened.len() as u32;
-                    widened_arrays.push(widened);
-                    sys::AbcAnnotationElemDefEx {
-                        name_string_handle: e.name.0,
-                        tag: e.tag as std::os::raw::c_char,
-                        is_array: 4,
-                        scalar_value: 0,
-                        scalar_value_64: 0,
-                        array_values: ptr,
-                        array_count: len,
-                    }
+                    let items: Vec<ScalarValueKind> = arr
+                        .iter()
+                        .map(|&raw_h| match self.resolve_entity_by_tag(e.tag, raw_h) {
+                            Some(entity) => ScalarValueKind::Id(entity),
+                            None => ScalarValueKind::Integer(raw_h),
+                        })
+                        .collect();
+                    let comp = component_type_from_tag(e.tag);
+                    ValueRef::Array(self.container.create_array_value(comp, items))
                 }
             };
-            ffi_elems.push(elem);
+            entries.push(AnnotationElemEntry {
+                name,
+                value,
+                tag: e.tag,
+            });
         }
-        // SAFETY: `self.raw` is live; `ffi_elems`, `widened_arrays`, and `elements`
-        // all remain alive until after `abc_builder_create_annotation_ex` returns.
-        let handle = AnnotationHandle(unsafe {
-            sys::abc_builder_create_annotation_ex(
-                self.raw,
-                cls.0,
-                ffi_elems.as_ptr(),
-                ffi_elems.len() as u32,
-            )
-        });
-        drop(widened_arrays);
-        handle
+        let aid = self.container.create_annotation(cls_id, entries);
+        let idx = self.annotations.len() as u32;
+        self.annotations.push(aid);
+        AnnotationHandle(idx)
     }
 
-    // Annotation attachment helpers.
-    // Note: upstream OpenHarmony `ItemContainer` (`ClassItem`, `MethodItem`,
-    // `FieldItem`) stores a single unified `annotations_` vector emitted under
-    // the `ANNOTATION` tag, so the runtime/type convenience methods below fold
-    // into that list on serialization.
+    // Annotation attachment helpers (runtime/type buckets fold into unified
+    // `ANNOTATION` list per upstream `ItemContainer`).
 
     /// Attach an annotation to a class (`ClassTag::ANNOTATION`).
     pub fn class_add_annotation(&mut self, cls: ClassHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_add_annotation(self.raw, cls.0, ann.0) };
+        if let (Some(&cid), Some(&aid)) = (
+            self.classes.get(cls.0 as usize),
+            self.annotations.get(ann.0 as usize),
+        ) {
+            self.container.class_add_annotation(cid, aid);
+        }
     }
-    /// Attach a runtime annotation to a class (folded into `ClassItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime annotation to a class (folded into `ClassItem::AddAnnotation`).
     pub fn class_add_runtime_annotation(&mut self, cls: ClassHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_add_runtime_annotation(self.raw, cls.0, ann.0) };
+        self.class_add_annotation(cls, ann);
     }
-    /// Attach a type annotation to a class (folded into `ClassItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a type annotation to a class (folded into `ClassItem::AddAnnotation`).
     pub fn class_add_type_annotation(&mut self, cls: ClassHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_add_type_annotation(self.raw, cls.0, ann.0) };
+        self.class_add_annotation(cls, ann);
     }
-    /// Attach a runtime type annotation to a class (folded into
-    /// `ClassItem::AddAnnotation` by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime type annotation to a class (folded into `ClassItem::AddAnnotation`).
     pub fn class_add_runtime_type_annotation(&mut self, cls: ClassHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_class_add_runtime_type_annotation(self.raw, cls.0, ann.0) };
+        self.class_add_annotation(cls, ann);
     }
 
     /// Attach an annotation to a method (`MethodTag::ANNOTATION`).
     pub fn method_add_annotation(&mut self, m: MethodHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_add_annotation(self.raw, m.0, ann.0) };
+        if let (Some(&mid), Some(&aid)) = (
+            self.methods.get(m.0 as usize),
+            self.annotations.get(ann.0 as usize),
+        ) {
+            self.container.method_add_annotation(mid, aid);
+        }
     }
-    /// Attach a runtime annotation to a method (folded into `MethodItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime annotation to a method (folded into `MethodItem::AddAnnotation`).
     pub fn method_add_runtime_annotation(&mut self, m: MethodHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_add_runtime_annotation(self.raw, m.0, ann.0) };
+        self.method_add_annotation(m, ann);
     }
-    /// Attach a type annotation to a method (folded into `MethodItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a type annotation to a method (folded into `MethodItem::AddAnnotation`).
     pub fn method_add_type_annotation(&mut self, m: MethodHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_add_type_annotation(self.raw, m.0, ann.0) };
+        self.method_add_annotation(m, ann);
     }
-    /// Attach a runtime type annotation to a method (folded into
-    /// `MethodItem::AddAnnotation` by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime type annotation to a method (folded into `MethodItem::AddAnnotation`).
     pub fn method_add_runtime_type_annotation(&mut self, m: MethodHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_add_runtime_type_annotation(self.raw, m.0, ann.0) };
+        self.method_add_annotation(m, ann);
     }
 
     /// Stage an annotation on a method parameter; call
@@ -1216,97 +1686,225 @@ impl Builder {
         param: ParamHandle,
         ann: AnnotationHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_method_param_add_annotation(self.raw, m.0, param.0, ann.0) };
+        let Some(&aid) = self.annotations.get(ann.0 as usize) else {
+            return;
+        };
+        if let Some(bucket) = self
+            .method_compile_param_anns
+            .get_mut(m.0 as usize)
+            .and_then(|b| b.get_mut(param.0 as usize))
+        {
+            bucket.push(aid);
+        }
     }
-    /// Stage a runtime parameter annotation (shares `MethodParamItem`'s staged
-    /// annotation vector; select retention via [`Self::method_seal_param_annotations`]).
+    /// Stage a runtime parameter annotation.
     pub fn method_param_add_runtime_annotation(
         &mut self,
         m: MethodHandle,
         param: ParamHandle,
         ann: AnnotationHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_method_param_add_runtime_annotation(self.raw, m.0, param.0, ann.0);
+        let Some(&aid) = self.annotations.get(ann.0 as usize) else {
+            return;
+        };
+        if let Some(bucket) = self
+            .method_runtime_param_anns
+            .get_mut(m.0 as usize)
+            .and_then(|b| b.get_mut(param.0 as usize))
+        {
+            bucket.push(aid);
         }
     }
-    /// Stage a type parameter annotation (shares `MethodParamItem`'s staged
-    /// annotation vector; select retention via [`Self::method_seal_param_annotations`]).
+    /// Stage a type parameter annotation (compile-time bucket).
     pub fn method_param_add_type_annotation(
         &mut self,
         m: MethodHandle,
         param: ParamHandle,
         ann: AnnotationHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_method_param_add_type_annotation(self.raw, m.0, param.0, ann.0);
-        }
+        self.method_param_add_annotation(m, param, ann);
     }
-    /// Stage a runtime type parameter annotation (shares `MethodParamItem`'s
-    /// staged annotation vector; select retention via [`Self::method_seal_param_annotations`]).
+    /// Stage a runtime type parameter annotation (runtime bucket).
     pub fn method_param_add_runtime_type_annotation(
         &mut self,
         m: MethodHandle,
         param: ParamHandle,
         ann: AnnotationHandle,
     ) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe {
-            sys::abc_builder_method_param_add_runtime_type_annotation(
-                self.raw, m.0, param.0, ann.0,
-            );
-        }
+        self.method_param_add_runtime_annotation(m, param, ann);
     }
 
     /// Attach an annotation to a field (`FieldTag::ANNOTATION`).
     pub fn field_add_annotation(&mut self, f: FieldHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_field_add_annotation(self.raw, f.0, ann.0) };
+        if let (Some(&fid), Some(&aid)) = (
+            self.fields.get(f.0 as usize),
+            self.annotations.get(ann.0 as usize),
+        ) {
+            self.container.field_add_annotation(fid, aid);
+        }
     }
-    /// Attach a runtime annotation to a field (folded into `FieldItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime annotation to a field (folded into `FieldItem::AddAnnotation`).
     pub fn field_add_runtime_annotation(&mut self, f: FieldHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_field_add_runtime_annotation(self.raw, f.0, ann.0) };
+        self.field_add_annotation(f, ann);
     }
-    /// Attach a type annotation to a field (folded into `FieldItem::AddAnnotation`
-    /// by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a type annotation to a field (folded into `FieldItem::AddAnnotation`).
     pub fn field_add_type_annotation(&mut self, f: FieldHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_field_add_type_annotation(self.raw, f.0, ann.0) };
+        self.field_add_annotation(f, ann);
     }
-    /// Attach a runtime type annotation to a field (folded into
-    /// `FieldItem::AddAnnotation` by the vendored OpenHarmony `ItemContainer` writer).
+    /// Attach a runtime type annotation to a field (folded into `FieldItem::AddAnnotation`).
     pub fn field_add_runtime_type_annotation(&mut self, f: FieldHandle, ann: AnnotationHandle) {
-        // SAFETY: `self.raw` is live; handles are bounds-checked in C++.
-        unsafe { sys::abc_builder_field_add_runtime_type_annotation(self.raw, f.0, ann.0) };
+        self.field_add_annotation(f, ann);
     }
 
-    // --- Deduplication ---
+    // --- Staging Flushes & Deduplication ---
+
+    fn flush_literal_staging(&mut self) {
+        for (i, staged) in self.literal_items_staging.iter().enumerate() {
+            if !staged.is_empty() {
+                let lid = self.literal_arrays[i];
+                self.container.literal_array_set_items(lid, staged);
+            }
+        }
+    }
+
+    fn flush_lnp_staging(&mut self) -> Result<(), Error> {
+        if self.lnp_staging.is_empty() {
+            return Ok(());
+        }
+        self.flush_literal_staging();
+        let bc_ver = self.bc_version();
+        self.container.compute_layout(bc_ver)?;
+
+        let ops = std::mem::take(&mut self.lnp_staging);
+        for op in ops {
+            match op {
+                StagedLnpOp::End { lnp } => {
+                    ItemContainer::lnp_emit_end(&mut self.container.lnps[lnp.idx()]);
+                }
+                StagedLnpOp::AdvancePc { lnp, debug, value } => {
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_advance_pc(lnp_item, cp, value);
+                }
+                StagedLnpOp::AdvanceLine { lnp, debug, value } => {
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_advance_line(lnp_item, cp, value);
+                }
+                StagedLnpOp::Special {
+                    lnp,
+                    debug,
+                    pc_inc,
+                    line_inc,
+                } => {
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_special_with_fallback(lnp_item, cp, pc_inc, line_inc);
+                }
+                StagedLnpOp::Column {
+                    lnp,
+                    debug,
+                    pc_inc,
+                    column,
+                } => {
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_column(lnp_item, cp, pc_inc, column);
+                }
+                StagedLnpOp::StartLocal {
+                    lnp,
+                    debug,
+                    reg,
+                    name,
+                    ty,
+                    sig,
+                } => {
+                    let name_off = self.container.string_offset(name);
+                    let ty_off = self.container.string_offset(ty);
+                    let sig_off = sig.map(|s| self.container.string_offset(s));
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_start_local(
+                        lnp_item, cp, reg, name_off, ty_off, sig_off,
+                    );
+                }
+                StagedLnpOp::EndLocal { lnp, reg } => {
+                    ItemContainer::lnp_emit_end_local(&mut self.container.lnps[lnp.idx()], reg);
+                }
+                StagedLnpOp::SetFile { lnp, debug, file } => {
+                    let file_off = self.container.string_offset(file);
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_set_file(lnp_item, cp, file_off);
+                }
+                StagedLnpOp::SetSourceCode { lnp, debug, code } => {
+                    let code_off = self.container.string_offset(code);
+                    let cp = &mut self.container.debug_infos[debug.idx()].constant_pool;
+                    let lnp_item = &mut self.container.lnps[lnp.idx()];
+                    ItemContainer::lnp_emit_set_source_code(lnp_item, cp, code_off);
+                }
+            }
+        }
+        self.container.invalidate_layout();
+        Ok(())
+    }
+
+    #[inline]
+    fn record_error(&mut self, err: Error) {
+        if self.deferred_error.is_none() {
+            self.deferred_error = Some(err);
+        }
+    }
 
     pub fn deduplicate(&mut self) {
-        // SAFETY: `self.raw` is a live `AbcBuilder`.
-        unsafe { sys::abc_builder_deduplicate(self.raw) };
+        if self.deferred_error.is_some() {
+            return;
+        }
+        let bc_ver = self.bc_version();
+        let res = self
+            .flush_lnp_staging()
+            .and_then(|()| self.container.compute_layout(bc_ver).map(|_| ()))
+            .and_then(|()| self.container.deduplicate_code_and_debug_info())
+            .and_then(|()| self.container.deduplicate_annotations());
+        self.container.invalidate_layout();
+        if let Err(e) = res {
+            self.record_error(e);
+        }
     }
 
     pub fn deduplicate_code_and_debug_info(&mut self) {
-        // SAFETY: `self.raw` is a live `AbcBuilder`.
-        unsafe { sys::abc_builder_deduplicate_code_and_debug_info(self.raw) };
+        if self.deferred_error.is_some() {
+            return;
+        }
+        let bc_ver = self.bc_version();
+        let res = self
+            .flush_lnp_staging()
+            .and_then(|()| self.container.compute_layout(bc_ver).map(|_| ()))
+            .and_then(|()| self.container.deduplicate_code_and_debug_info());
+        self.container.invalidate_layout();
+        if let Err(e) = res {
+            self.record_error(e);
+        }
     }
 
     pub fn deduplicate_annotations(&mut self) {
-        // SAFETY: `self.raw` is a live `AbcBuilder`.
-        unsafe { sys::abc_builder_deduplicate_annotations(self.raw) };
+        if self.deferred_error.is_some() {
+            return;
+        }
+        let bc_ver = self.bc_version();
+        let res = self
+            .flush_lnp_staging()
+            .and_then(|()| self.container.compute_layout(bc_ver).map(|_| ()))
+            .and_then(|()| self.container.deduplicate_annotations());
+        self.container.invalidate_layout();
+        if let Err(e) = res {
+            self.record_error(e);
+        }
     }
 
-    // --- Finalize ---
+    // --- Relocation & Finalize ---
 
-    /// Resolve an instruction's ID operand after the upstream writer assigns
-    /// method-local indices. `byte_offset` is an instruction start and
-    /// `operand` is its ID ordinal (excluding register/immediate operands).
+    /// Resolve an instruction's ID operand after layout assigns method-local indices.
     pub fn relocate_code_id(
         &mut self,
         method: MethodHandle,
@@ -1314,52 +1912,105 @@ impl Builder {
         operand: u32,
         target: CodeEntity,
     ) -> Result<(), Error> {
-        use sys::{
-            AbcCodeEntityKind_ABC_CODE_CLASS as CLASS, AbcCodeEntityKind_ABC_CODE_FIELD as FIELD,
-            AbcCodeEntityKind_ABC_CODE_LITERAL_ARRAY as LITERAL,
-            AbcCodeEntityKind_ABC_CODE_METHOD as METHOD,
-            AbcCodeEntityKind_ABC_CODE_STRING as STRING,
-        };
-        let (kind, handle) = match target {
-            CodeEntity::String(h) => (STRING, h.0),
-            CodeEntity::Method(h) => (METHOD, h.0),
-            CodeEntity::LiteralArray(h) => (LITERAL, h.0),
-            CodeEntity::Class(h) => (CLASS, h.0),
-            CodeEntity::Field(h) => (FIELD, h.0),
-        };
-        // SAFETY: builder handle lives for the duration of this call. C++
-        // validates ownership and stores only pointers owned by the builder.
-        let ok = unsafe {
-            sys::abc_builder_relocate_code_id(
-                self.raw,
-                method.0,
-                byte_offset,
-                operand,
-                kind,
-                handle,
-            )
-        };
-        if ok == 0 {
-            return Err(Error::CodeRelocation(format!(
+        let reject = || {
+            Error::CodeRelocation(format!(
                 "invalid builder target or code location at {byte_offset:#x}"
-            )));
+            ))
+        };
+        let owner = *self.methods.get(method.0 as usize).ok_or_else(reject)?;
+        let code_id = self.container.methods[owner.idx()]
+            .code
+            .ok_or_else(reject)?;
+        if (byte_offset as usize) >= self.container.codes[code_id.idx()].instructions.len() {
+            return Err(reject());
         }
+
+        let target_ref = match target {
+            CodeEntity::String(h) => self
+                .strings
+                .get(h.0 as usize)
+                .copied()
+                .map(IndexedRef::String),
+            CodeEntity::Method(h) => {
+                if (h.0 & FOREIGN_HANDLE_BIT) != 0 {
+                    let idx = (h.0 & FOREIGN_HANDLE_MASK) as usize;
+                    self.foreign_methods
+                        .get(idx)
+                        .copied()
+                        .map(IndexedRef::ForeignMethod)
+                } else {
+                    self.methods
+                        .get(h.0 as usize)
+                        .copied()
+                        .map(IndexedRef::Method)
+                }
+            }
+            CodeEntity::LiteralArray(h) => self
+                .literal_arrays
+                .get(h.0 as usize)
+                .copied()
+                .map(IndexedRef::LiteralArray),
+            CodeEntity::Class(h) => self.resolve_class_handle(h.0).map(BaseClassId::as_indexed),
+            CodeEntity::Field(h) => {
+                if (h.0 & FOREIGN_HANDLE_BIT) != 0 {
+                    let idx = (h.0 & FOREIGN_HANDLE_MASK) as usize;
+                    self.foreign_fields
+                        .get(idx)
+                        .copied()
+                        .map(IndexedRef::ForeignField)
+                } else {
+                    self.fields
+                        .get(h.0 as usize)
+                        .copied()
+                        .map(IndexedRef::Field)
+                }
+            }
+        }
+        .ok_or_else(reject)?;
+
+        self.container.method_add_index_dep(owner, target_ref);
+        self.code_id_relocations.push(CodeIdRelocation {
+            owner,
+            byte_offset,
+            operand,
+            target: target_ref,
+        });
+        self.container.invalidate_layout();
         Ok(())
     }
 
-    /// Finalize the builder and return the serialized ABC file bytes.
+    /// Finalize the builder and return the serialized `.abc` file bytes.
     pub fn finalize(&mut self) -> Result<Vec<u8>, Error> {
-        let mut out_len: u32 = 0;
-        // SAFETY: raw is valid; out_len is stack-allocated.
-        let ptr = unsafe {
-            sys::abc_builder_finalize_with_code_ids(self.raw, &mut out_len, Some(update_code_id))
-        };
-        if ptr.is_null() {
-            return Err(Error::Finalize);
+        if let Some(err) = &self.deferred_error {
+            return Err(err.clone());
         }
-        // SAFETY: ptr points to out_len bytes owned by the builder; copy before free.
-        let data = unsafe { std::slice::from_raw_parts(ptr, out_len as usize) }.to_vec();
-        Ok(data)
+        let bc_ver = self.bc_version();
+        self.flush_lnp_staging()?;
+        self.flush_literal_staging();
+        self.container.compute_layout(bc_ver)?;
+
+        for reloc in &self.code_id_relocations {
+            let new_id = self
+                .container
+                .get_index_for_method(reloc.target, reloc.owner)
+                .ok_or(Error::Finalize)?;
+            let code_id = self.container.methods[reloc.owner.idx()]
+                .code
+                .ok_or(Error::Finalize)?;
+            let insns = &mut self.container.codes[code_id.idx()].instructions;
+            let start = reloc.byte_offset as usize;
+            if start >= insns.len() {
+                return Err(Error::Finalize);
+            }
+            erek_abc_isa::relocate_entity_id(
+                &mut insns[start..],
+                reloc.operand,
+                erek_abc_isa::EntityId(new_id),
+            )
+            .map_err(|_| Error::Finalize)?;
+        }
+
+        self.container.write_bytes(bc_ver)
     }
 }
 
@@ -1369,23 +2020,94 @@ impl Default for Builder {
     }
 }
 
-impl Drop for Builder {
-    fn drop(&mut self) {
-        // SAFETY: raw was allocated by abc_builder_new.
-        unsafe { sys::abc_builder_free(self.raw) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::c_mutf8;
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
-    fn c_mutf8_encodes_nul_and_astral_without_panicking() {
-        let cs = c_mutf8("a\0\u{1F600}z");
-        assert_eq!(
-            cs.as_bytes(),
-            &[b'a', 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, b'z']
+    fn builder_is_send_and_sync() {
+        assert_send_sync::<Builder>();
+    }
+
+    #[test]
+    fn normalize_mutf8_encodes_astral_and_rejects_embedded_nul() {
+        let raw_astral = "a\u{1F600}z".as_bytes();
+        let norm = Builder::normalize_mutf8_raw(raw_astral).unwrap();
+        assert_eq!(&*norm, &[b'a', 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, b'z']);
+        assert!(Builder::normalize_mutf8_raw(b"bad\0nul").is_err());
+    }
+
+    #[test]
+    fn conflicting_foreign_and_regular_class_descriptor_rejected_on_finalize() {
+        // Foreign first, then regular with the same descriptor.
+        let mut b1 = Builder::new();
+        b1.set_api(12, "beta1");
+        let _ext = b1.add_foreign_class("LX;");
+        let _reg = b1.add_class("LX;");
+        assert!(matches!(
+            b1.finalize(),
+            Err(Error::Malformed { field: "class", .. })
+        ));
+        // Repeated finalize remains idempotent.
+        assert!(matches!(
+            b1.finalize(),
+            Err(Error::Malformed { field: "class", .. })
+        ));
+
+        // Regular first, then foreign with the same descriptor.
+        let mut b2 = Builder::new();
+        b2.set_api(12, "beta1");
+        let _reg = b2.add_class("LY;");
+        let _ext = b2.add_foreign_class("LY;");
+        assert!(matches!(
+            b2.finalize(),
+            Err(Error::Malformed { field: "class", .. })
+        ));
+
+        // Global class (`_GLOBAL` -> `"L_GLOBAL;"`) conflicting with foreign `"L_GLOBAL;"`.
+        let mut b3 = Builder::new();
+        b3.set_api(12, "beta1");
+        let _g = b3.add_global_class();
+        let _fg = b3.add_foreign_class("L_GLOBAL;");
+        assert!(matches!(
+            b3.finalize(),
+            Err(Error::Malformed { field: "class", .. })
+        ));
+    }
+
+    #[test]
+    fn non_ex_create_proto_with_reference_rejected_pre_v12() {
+        let mut b = Builder::new();
+        b.set_api(9, "");
+        let cls = b.add_global_class();
+        b.class_set_source_lang(cls, SourceLang::EcmaScript);
+        let proto = b.create_proto(Type::Reference(crate::StringId::new(0)), &[Type::I32]);
+        let _m = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &[0x65], 0, 1);
+        assert!(matches!(
+            b.finalize(),
+            Err(Error::Malformed { field: "proto", .. })
+        ));
+    }
+
+    #[test]
+    fn deduplicate_annotations_surfaces_error_on_finalize() {
+        let mut b = Builder::new();
+        b.set_api(12, "beta1");
+        let cls = b.add_global_class();
+        b.class_set_source_lang(cls, SourceLang::EcmaScript);
+        // Out-of-bounds StringHandle(999) leaves `elem.name = None`.
+        let bad_ann = b.create_annotation(
+            cls,
+            &[AnnotationElemDef {
+                name: StringHandle(999),
+                tag: b'7',
+                value: 1,
+            }],
         );
+        b.class_add_annotation(cls, bad_ann);
+        b.deduplicate_annotations();
+        assert_eq!(b.finalize(), Err(Error::Finalize));
     }
 }

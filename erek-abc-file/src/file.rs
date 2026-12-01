@@ -7,12 +7,12 @@
 
 #![forbid(unsafe_code)]
 
-use erek_abc_file_sys as sys;
 use erek_abc_isa::Version;
 
 use crate::error::Error;
 use crate::string_pool::{StringId, StringPool};
-use crate::types::{Dialect, TypeId, field_encoding_to_type_id};
+use crate::types::{Dialect, FileType, TypeId, field_encoding_to_type_id};
+use crate::vendor_enums as sys;
 
 const MAGIC: [u8; 8] = *b"PANDA\0\0\0";
 const BASE_HEADER_SIZE: usize = 60;
@@ -165,10 +165,10 @@ pub fn validate_checksum(data: &[u8]) -> bool {
 /// bounds across dynamic (`60B`) and static (`0.0.0.5` `64B`, `0.0.0.6` `72B`,
 /// `0.1.0.7` `60B`/`72B`) layouts.
 #[must_use]
-pub fn file_type(data: &[u8]) -> sys::FileType {
+pub fn file_type(data: &[u8]) -> FileType {
     match AbcReader::open(data) {
         Ok(reader) => reader.file_type(),
-        Err(_) => sys::FileType::Invalid,
+        Err(_) => FileType::Invalid,
     }
 }
 
@@ -395,7 +395,7 @@ fn parse_and_validate_layout(
 pub(crate) struct AbcReader<'a> {
     data: &'a [u8],
     header: RawHeader,
-    file_type: sys::FileType,
+    file_type: FileType,
     index_regions: Vec<IndexRegion>,
     regions_disjoint_sorted: bool,
 }
@@ -489,9 +489,9 @@ impl<'a> AbcReader<'a> {
         };
 
         let file_type = if Dialect::is_static_version(version) {
-            sys::FileType::Static
+            FileType::Static
         } else {
-            sys::FileType::Dynamic
+            FileType::Dynamic
         };
 
         Ok(Self {
@@ -535,7 +535,7 @@ impl<'a> AbcReader<'a> {
     }
 
     #[inline]
-    pub fn file_type(&self) -> sys::FileType {
+    pub fn file_type(&self) -> FileType {
         self.file_type
     }
 
@@ -1977,7 +1977,7 @@ mod tests {
     #[test]
     fn pure_rust_reader_opens_and_validates_checksum() {
         let data = minimal_abc();
-        assert_eq!(file_type(&data), sys::FileType::Dynamic);
+        assert_eq!(file_type(&data), FileType::Dynamic);
         assert!(validate_checksum(&data));
         let reader = AbcReader::open(&data).expect("open minimal abc");
         assert_eq!(reader.checksum(), reader.compute_checksum());
@@ -1991,7 +1991,7 @@ mod tests {
 
         let mut padded = expected_bytes.clone();
         padded.resize(padded.len() + 4096, 0);
-        assert_eq!(file_type(&padded), sys::FileType::Dynamic);
+        assert_eq!(file_type(&padded), FileType::Dynamic);
         let zf = AbcReader::open(&padded).expect("open zero-padded");
         assert_eq!(zf.version(), expected.version());
         assert_eq!(zf.checksum(), expected.checksum());

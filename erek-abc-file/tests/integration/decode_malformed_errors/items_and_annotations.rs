@@ -866,9 +866,10 @@ fn proto_reference_slot_oob_is_hard_error() {
     let proto_off = method_proto_offset(&data, m_off) as usize;
     // Shorty word 0 holds the return-type nibble; the ref list follows.
     let shorty0 = u16::from_le_bytes(data[proto_off..proto_off + 2].try_into().unwrap());
+    const TYPE_ID_REFERENCE: u16 = 13; // Type::TypeId::REFERENCE
     assert_eq!(
         shorty0 & 0xF,
-        erek_abc_file_sys::Type_TypeId_REFERENCE as u16,
+        TYPE_ID_REFERENCE,
         "the return-type nibble must be REFERENCE"
     );
     assert_eq!(shorty0 >> 4, 0, "fixture proto has a single shorty nibble");
@@ -910,7 +911,7 @@ fn proto_arg_type_nibble_unknown_is_hard_error() {
     let proto_off = method_proto_offset(&data, m_off) as usize;
     // Shorty word 0 = [ret, arg1, arg2, 0] nibbles; arg2 is bits 8-11.
     let shorty0 = u16::from_le_bytes(data[proto_off..proto_off + 2].try_into().unwrap());
-    let tagged = erek_abc_file_sys::Type_TypeId_TAGGED as u16;
+    let tagged: u16 = 14; // Type::TypeId::TAGGED
     assert_eq!(
         shorty0,
         tagged | (tagged << 4) | (tagged << 8),

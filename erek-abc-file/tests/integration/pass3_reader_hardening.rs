@@ -26,7 +26,6 @@ use erek_abc_file::{
     LiteralValue, LocalVarInfo, MethodCode, MethodDebugInfo, MethodEntities, MethodIdx, SourceLang,
     StringId, Type, adler32_abc, decode, decode_lazy, decode_with_options, encode, inspect_summary,
 };
-use erek_abc_file_sys as sys;
 
 fn refresh_size_and_checksum(buf: &mut [u8]) {
     let fsize = buf.len() as u32;
@@ -76,7 +75,7 @@ fn build_diamond_annotation_dag(depth: usize, fanout: usize, num_attach_methods:
             ann_cls,
             &[AnnotationElemDefEx {
                 name: elem_name,
-                tag: sys::AnnotationValueType::ArrayAnnotation as u8,
+                tag: b'Z', // ArrayAnnotation
                 value: AnnotationElemValue::EntityArray(children),
             }],
         );

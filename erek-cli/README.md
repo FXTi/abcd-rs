@@ -36,7 +36,7 @@ Full specification in [`../design/cli.md`](../design/cli.md), [`../design/standa
 - **`0` — Success**: primary artifacts (`.pa`, `.js`/`.ts`/`.ets`, `.abc`, aligned text, or `--json` object/array) are written strictly to `stdout` or `-o <path>` with zero diagnostic chatter on `stdout` (`BrokenPipe` on `stdout` exits `0` cleanly without panicking; `--timings` and `--forensic` diagnostics go exclusively to `stderr`).
 - **`1` — User / Invocation Error**: invalid CLI flags (`clap` parse errors remapped from `2` to `1`, `--jobs 0`, `--forensic` on unsupported subcommands, conflicting `--pta` / `--pta-budget` with `--alias-rung < 2`, or unsupported `asm --version`), unreadable inputs, undisambiguated multi-module containers, existing `extract` targets without `--force`, unparseable `.pa` text, or invalid `taint.toml` / `--preset` arguments (`stderr`).
 - **`2` — Tool / Processing Error**: corrupt `.abc`/ZIP inputs (in strict mode), unsafe container module names, `decode`/`lift`/`verify`/`lower`/`encode` failures, I/O write errors, or `--verify`/`--check` failures (`stderr`; writer commands are all-or-nothing and never emit partial files).
-- **Binary-only `mimalloc` (`ADR-12`)**: `erek-cli` ([`src/main.rs`](src/main.rs)) is the **only** crate in the workspace that sets `#[global_allocator]` (`mimalloc::MiMalloc` across Linux, macOS, and Windows MSVC); all library crates stay allocator-neutral and silent on stdio.
+- **Binary-only `mimalloc` (`ADR-12`)**: `erek-cli` ([`src/main.rs`](src/main.rs)) is the **only** crate in the workspace that sets `#[global_allocator]` (`mimalloc::MiMalloc` across Linux, macOS, and Windows MSVC), gated behind the default-enabled `mimalloc` Cargo feature so `--no-default-features` builds with the system allocator and zero C/C++ toolchain dependencies; all library crates stay allocator-neutral and silent on stdio.
 - **Determinism & zero panics (`N20`)**: `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` enforced across library modules (`#![deny(clippy::unwrap_used)]` in `main.rs`) with bit-exact deterministic output.
 
 ## 4. Quick Start & `taint.toml` Schema
@@ -96,6 +96,7 @@ clears = []
 ```sh
 ./scripts/test-local.sh crate erek-cli
 cargo test -p erek-cli
+cargo test -p erek-cli --no-default-features
 cargo clippy -p erek-cli --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p erek-cli --no-deps
 ```

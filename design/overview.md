@@ -1,16 +1,16 @@
 # Architecture Overview
 
-`erek` is a pure-Rust + minimal-FFI toolkit for inspecting, disassembling, assembling, optimizing, rewriting, analyzing, and decompiling OpenHarmony / HarmonyOS NEXT ArkCompiler (`.abc`) bytecode and application packages (`.hap`, `.hsp`, `.app`, `.hqf`).
+`erek` is a 100% pure-Rust toolkit for inspecting, disassembling, assembling, optimizing, rewriting, analyzing, and decompiling OpenHarmony / HarmonyOS NEXT ArkCompiler (`.abc`) bytecode and application packages (`.hap`, `.hsp`, `.app`, `.hqf`), backed by an isolated C++17 differential oracle suite (`oracles/abc-cpp/`).
 
 ---
 
 ## 1. Layered Workspace Architecture
 
-The workspace comprises **13 crates** organized around a strict one-way dependency ring separating `.abc`/ISA container details from the semantic SSA IR:
+The default Cargo workspace comprises **12 pure-Rust crates** organized around a strict one-way dependency ring separating `.abc`/ISA container details from the semantic SSA IR (with vendored C++17 differential oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
 
 ```mermaid
 flowchart TD
-    CLI["erek-cli (abcd binary)"]
+    CLI["erek-cli (erek binary)"]
     HAP["erek-pkg (.hap/.hsp/.app/.hqf)"]
     DEC["erek-decompile (JS/TS + ArkUI)"]
     TNT["erek-taint (IFDS + OHOS rules)"]
@@ -21,8 +21,6 @@ flowchart TD
     IR["erek-ir (94-op SSA IR + Verifier)"]
     FIL["erek-abc-file (.abc decode / encode / pandasm)"]
     ISA["erek-abc-isa (Bytecode decode / encode / legacy 0.0.0.2)"]
-    FSYS["erek-abc-file-sys (C99 libpandafile bridge)"]
-    ISYS["erek-abc-isa-sys (C99 BytecodeEmitter bridge)"]
 
     CLI --> HAP & FIL & ISA & IR & LFT & OPT & LWR & ANA & TNT & DEC
     DEC --> IR & ANA
@@ -30,19 +28,18 @@ flowchart TD
     ANA --> IR
     OPT --> IR
     LFT --> FIL & IR & ISA
-    LWR --> IR & ANA & FIL & ISA
-    FIL --> FSYS & ISA
-    ISA --> ISYS
+    LWR --> IR & FIL & ISA
+    FIL --> ISA
 ```
 
 ### Crate Responsibilities
 
 | Crate | Role |
 | :--- | :--- |
-| `erek-abc-isa-sys` | Pre-generated Rust/C++ ISA tables + `cc::Build` C99 bridge over upstream `BytecodeEmitter` and format-version tables |
+| `erek` | Top-level pure-Rust facade (`pkg`, `abc_isa`, `ir`, wire-magic payload classification) |
 | `erek-abc-isa` | Safe `Bytecode` enum, modern (`9.0.0.0`–`24.0.0.0`) decoder/encoder, legacy (`0.0.0.2`) decoder, and entity operand metadata |
-| `erek-abc-file-sys` | Exception-guarded, span-clamped C99 bridge over vendored `libpandafile` reader/writer/debug/annotation classes |
-| `erek-abc-file` | `.abc` `decode` & `encode`, lossless dual-bucket MUTF-8 `StringPool`, structural module/literal/annotation relocation, and `pandasm` `.pa` disassembler/assembler |
+| `erek-abc-file` | Pure Safe Rust `.abc` `decode` & `ItemContainer` `encode`, lossless MUTF-8 `StringPool`, structural relocation, and `pandasm` `.pa` disassembler/assembler |
+| `oracles/abc-cpp` | Excluded C++17 differential oracle workspace (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) |
 | `erek-pkg` | Pure-Rust, zero-C reader for `.hap`, `.hsp`, `.app`, and `.hqf` OpenHarmony packages |
 | `erek-ir` | Format-independent `94`-op SSA IR (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `frame::FrameSlots`, `verify_module`) |
 | `erek-abc-lift` | `File → Module` converter: entity resolution, literal trees, ES module records, Braun SSA construction, and exception CFG |

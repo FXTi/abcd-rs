@@ -13,8 +13,11 @@ use std::process::ExitCode;
 use clap::Parser;
 
 // The final binary owns the global allocator (libraries never set one).
-// mimalloc is used across all target platforms (Linux, macOS, Windows MSVC);
-// see design/cli.md §4 and design/decisions.md (ADR-12).
+// mimalloc is enabled by default across all target platforms (Linux, macOS,
+// Windows MSVC) and gated behind the `mimalloc` feature so
+// `--no-default-features` builds with the system allocator and zero C/C++
+// toolchain dependencies; see design/cli.md §4 and design/decisions.md (ADR-12).
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

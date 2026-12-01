@@ -196,7 +196,7 @@ fn nested_literal_arrays_roundtrip() {
 /// Finding #4, model level: typed ARRAY_* literal values must be DELIVERED
 /// to the model — the tolerant enumerator once returned without invoking
 /// the callback for ARRAY_U1…ARRAY_STRING, silently dropping every
-/// typed-array literal. (Bridge-level delivery is pinned by erek-abc-file-sys's
+/// typed-array literal. (Bridge-level delivery is pinned in `oracles/abc-cpp`'s
 /// `literal_array_tag_value_is_delivered`; this pins the model mapping.)
 ///
 /// Format facts (vendored `literal_data_accessor-inl.h:94-115`): an ARRAY_*

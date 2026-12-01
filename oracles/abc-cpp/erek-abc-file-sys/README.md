@@ -1,6 +1,6 @@
 # erek-abc-file-sys
 
-Low-level C FFI bindings over ArkCompiler's `libpandafile` C++17 container reader and `ItemContainer` writer for `.abc` bytecode files. Downstream workspace crates should depend on the safe [`erek-abc-file`](../erek-abc-file/README.md) wrapper rather than calling raw `erek-abc-file-sys` FFI symbols directly.
+Low-level C FFI differential-oracle bindings over ArkCompiler's `libpandafile` C++17 container reader and `ItemContainer` writer for `.abc` bytecode files, housed inside the excluded [`oracles/abc-cpp/`](../Cargo.toml) nested workspace (`ADR-25`, `#108`). Production workspace crates depend solely on pure Safe Rust [`erek-abc-file`](../../../erek-abc-file/README.md); `erek-abc-file-sys` is linked exclusively by [`abc-cpp-oracle`](../abc-cpp-oracle/README.md) for C++ differential verification.
 
 ## Purpose & Layering Contract
 
@@ -30,7 +30,7 @@ Low-level C FFI bindings over ArkCompiler's `libpandafile` C++17 container reade
 - **Bounds-checked untrusted input**: `abc_file_open` enforces `header.file_size <= len` and zero-pads the backing buffer by 16 bytes against fixed-width LEB128 reads; annotation array reads clamp counts against payload spans; `abc_literal_enumerate_vals` tolerates truncated header-table items while `abc_literal_enumerate_vals_checked` enforces strict structural validation for offset-referenced literal arrays.
 - **Isolated, idempotent `AbcBuilder`**: Each builder scopes its `(api, sub_api)` version policy under an internal mutex (`BuilderVersionScope`), stages literal/module/LNP items so layout order never corrupts string offsets, supports 8-/16-/32-/64-bit scalar and entity annotation arrays, and computes the header Adler-32 checksum on every `finalize`.
 
-Design references: [`../design/file-format.md`](../design/file-format.md), [`../design/vendor-sync.md`](../design/vendor-sync.md), and [`../design/decisions.md`](../design/decisions.md).
+Design references: [`design/file-format.md`](../../../design/file-format.md), [`design/vendor-sync.md`](../../../design/vendor-sync.md), and [`design/decisions.md`](../../../design/decisions.md).
 
 ## Quick Start
 
@@ -63,14 +63,11 @@ unsafe {
 
 ## Verification
 
-Run local build, test, lint, and documentation checks without Docker:
+Run local build, test, lint, and codegen checks without Docker:
 
 ```sh
-./scripts/test-local.sh crate erek-abc-file-sys
+./scripts/test-local.sh oracle
 python3 scripts/vendor-gen.py verify
-cargo test -p erek-abc-file-sys -p erek-abc-file
-cargo clippy -p erek-abc-file-sys -p erek-abc-file --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p erek-abc-file-sys -p erek-abc-file --no-deps
 ```
 
 After modifying `bridge/file_bridge.h`, regenerate and verify offline bindings via `python3 scripts/vendor-gen.py codegen && python3 scripts/vendor-gen.py verify`.

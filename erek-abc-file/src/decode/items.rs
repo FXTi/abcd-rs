@@ -4,8 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use erek_abc_file_sys as sys;
-
 use crate::code::{CatchBlock, TryBlock};
 use crate::debug::{ModelDebugSink, decode_method_debug_item};
 use crate::error::Error;
@@ -14,7 +12,9 @@ use crate::file::{
 };
 use crate::literal::decode_literal_array_values;
 use crate::model::*;
-use crate::types::{AccessFlags, Dialect, FunctionKind, SourceLang, Type, TypeId};
+use crate::types::{
+    AccessFlags, AnnotationValueType, Dialect, FunctionKind, SourceLang, Type, TypeId,
+};
 use crate::{StringId, StringPool};
 
 use super::{
@@ -1156,7 +1156,7 @@ fn decode_annotation_at_inner(
     visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
 ) -> Result<Annotation, Error> {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
 
     let mut stack: Vec<AnnDecodeFrame<'_>> = vec![open_ann_frame(
         reader, root_off, entity_map, visiting, ann_budget,
@@ -1438,8 +1438,8 @@ fn decode_annotation_at_inner(
 fn annotation_array_elem_size(
     tag: u8,
     entity_offset: u32,
-) -> Result<(sys::AnnotationValueType, usize), Error> {
-    use sys::AnnotationValueType as AVT;
+) -> Result<(AnnotationValueType, usize), Error> {
+    use AnnotationValueType as AVT;
 
     match AVT::try_from(tag) {
         Ok(t @ (AVT::ArrayU1 | AVT::ArrayI8 | AVT::ArrayU8)) => Ok((t, 1)),
@@ -1473,7 +1473,7 @@ pub(super) fn read_annotation_array_from_elem(
     tag: u8,
     entity_offset: u32,
     ann_budget: Option<&mut usize>,
-) -> Result<(sys::AnnotationValueType, Vec<u64>), Error> {
+) -> Result<(AnnotationValueType, Vec<u64>), Error> {
     // Match `abc_annotation_get_array_element` check first: `[uleb count]` must
     // satisfy `count <= rem_bytes` inside `get_span(entity_offset)`.
     let mut check_sp = reader
@@ -1517,14 +1517,14 @@ pub(super) fn read_annotation_array_from_elem(
 fn convert_annotation_array_values(
     reader: &AbcReader<'_>,
     tag: u8,
-    avt: sys::AnnotationValueType,
+    avt: AnnotationValueType,
     entity_offset: u32,
     raw_values: Vec<u64>,
     entity_map: &HashMap<u32, StringId>,
     strings: &mut StringPool,
     str_cache: &mut StringItemCache,
 ) -> Result<Vec<AnnotationValue>, Error> {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
 
     let mut out = Vec::with_capacity(raw_values.len());
     for raw in raw_values {

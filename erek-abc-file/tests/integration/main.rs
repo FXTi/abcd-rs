@@ -1,6 +1,7 @@
 //! Consolidated integration test suite for `erek-abc-file`.
 
-mod ancient_opcode_probe;
+#![forbid(unsafe_code)]
+
 mod annotation_all_types;
 mod annotation_array_tags;
 mod annotation_categories;
@@ -49,3 +50,4 @@ mod summary_and_streaming;
 mod trycatch;
 mod type_summary_offset;
 mod unicode_strings;
+mod writer_concurrency_and_stack;

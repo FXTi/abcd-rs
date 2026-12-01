@@ -39,14 +39,25 @@
 //! # Safety
 //!
 //! All public types are safe, owned structs with no lifetimes.
-//! The `.abc` container reader, header/checksum validator, DWARF/LNP decoder,
-//! `StringPool`, and `pandasm` emitter/assembler are 100% pure Safe Rust
-//! (`#![forbid(unsafe_code)]`); `unsafe` is confined solely to the `Builder`
-//! FFI writer bridge in `src/encode/builder.rs` calling [`erek_abc_file_sys`].
+//! The entire crate—including the `.abc` container reader, header/checksum
+//! validator, DWARF/LNP decoder, `StringPool`, `.abc` container writer
+//! (`Builder` / `encode`), and `pandasm` emitter/assembler—is 100% pure Safe
+//! Rust (`#![forbid(unsafe_code)]`) with zero runtime C/C++ FFI dependencies.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-pub use erek_abc_file_sys::FileType;
+#[allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    reason = "pre-generated vendor enum constants emitted by scripts/vendor-gen.py"
+)]
+pub(crate) mod vendor_enums {
+    include!("generated/vendor_enums.rs");
+}
+
 pub use erek_abc_isa::Version;
 
 pub mod string_pool;
@@ -56,7 +67,7 @@ mod error;
 pub use error::Error;
 
 mod types;
-pub use types::{AccessFlags, Dialect, FunctionKind, HasAccessFlags, SourceLang, Type};
+pub use types::{AccessFlags, Dialect, FileType, FunctionKind, HasAccessFlags, SourceLang, Type};
 
 mod model;
 pub use model::*;
@@ -68,8 +79,8 @@ pub use decode::{
     inspect_summary_zeropadded,
 };
 // V-I1 vendor-name pins: compared against the vendor's own constants by
-// tests/file-sys-file/main.rs (via the bridge's abc_vendor_* exports) or
-// behaviorally pinned in tests/module_record_fields.rs.
+// oracles/abc-cpp/abc-cpp-oracle/tests/vendor_name_pins.rs (via the bridge's
+// abc_vendor_* exports) or behaviorally pinned in tests/integration/module_record_fields.rs.
 pub use decode::{
     ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD,
     MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, SCOPE_NAMES_FIELD,

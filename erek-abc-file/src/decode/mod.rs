@@ -12,13 +12,12 @@ pub use summary::{FileSummary, VerifySummary, inspect_summary, inspect_summary_z
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use erek_abc_file_sys as sys;
-
 use crate::error::Error;
 use crate::file::{AbcReader, RawClass, RawField, RawMethod, StringItemCache};
 use crate::literal::{decode_literal_array_values, walk_raw_literal_array};
 use crate::model::*;
-use crate::types::{AccessFlags, Dialect, FunctionKind, SourceLang};
+use crate::types::{AccessFlags, Dialect, FileType, FunctionKind, SourceLang};
+use crate::vendor_enums as sys;
 use crate::{StringId, StringPool};
 
 use items::{
@@ -148,7 +147,7 @@ pub(super) fn decode_function_kind_from_flags(raw_flags: u32) -> Result<Function
 
 #[inline]
 pub(super) fn check_supported_dialect(
-    file_type: sys::FileType,
+    file_type: FileType,
     version: erek_abc_isa::Version,
 ) -> Result<Dialect, Error> {
     match Dialect::from_header(file_type, version) {

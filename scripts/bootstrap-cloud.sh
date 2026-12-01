@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# bootstrap-cloud.sh — Idempotent cloud host setup, Git identity guard & warmup.
+# bootstrap-cloud.sh — Idempotent cloud host setup, 32 GiB cgroup cap, Git identity guard & warmup.
 #
 # Prepares a fresh Linux/macOS cloud workspace (e.g., `refmon3`) for EREK with
-# zero Docker dependency:
-#   1. Ensures `~/.cargo/bin` toolchains (`stable` + MSRV `1.88.0`, `rustfmt`,
-#      `clippy`, `cargo-nextest`) and required CLI tools (`python3`, `zstd`, `jq`,
-#      plus C++17 & `ruby` until Issue #108 lands).
+# zero C++, zero Ruby, and zero Docker dependency for the default workspace:
+#   1. Configures shared `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`)
+#      via `scripts/run-capped.sh` so EREK never starves co-located PVE/CI workloads,
+#      and ensures `~/.cargo/bin` toolchains (`stable` + MSRV `1.88.0`, `rustfmt`,
+#      `clippy`, `cargo-nextest`) plus pure-Rust host tools (`python3`, `zstd`, `jq`, `curl`).
 #   2. Locks repo-local Git `user.name` / `user.email` (when supplied or already
 #      configured) and installs a `.git/hooks/pre-commit` guard preventing
 #      accidental commits under non-GitHub host/GitLab identities.
@@ -18,6 +19,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+
+# Provision and enter the shared 32 GiB cgroup v2 slice (`erek.slice`) immediately.
+if [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${CI:-}" != "true" ] \
+    && [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1 \
+    && [ -r /proc/self/cgroup ] && ! grep -q '/erek\.slice/' /proc/self/cgroup; then
+    exec "${ROOT}/scripts/run-capped.sh" "${ROOT}/scripts/bootstrap-cloud.sh" "$@"
+fi
 
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
@@ -46,7 +54,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-echo "==> [1/4] Checking cloud host toolchains..."
+echo "==> [1/4] Checking cloud host toolchains (zero C++ / zero Ruby default workspace)..."
 if ! command -v rustup >/dev/null 2>&1; then
   echo "==> Installing rustup (stable + rustfmt + clippy)..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -70,17 +78,17 @@ if ! cargo nextest --version >/dev/null 2>&1; then
 fi
 
 MISSING=()
-for cmd in git python3 curl jq zstd ruby; do
+for cmd in git python3 curl jq zstd; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     MISSING+=("${cmd}")
   fi
 done
-if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
-  MISSING+=("g++/clang++")
+if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+  MISSING+=("cc (gcc/clang host linker)")
 fi
 if [ "${#MISSING[@]}" -gt 0 ]; then
   echo "FATAL: Missing required host packages: ${MISSING[*]}" >&2
-  echo "Hint (Debian/Ubuntu): sudo apt-get update && sudo apt-get install -y zstd ruby jq curl build-essential" >&2
+  echo "Hint (Debian/Ubuntu): sudo apt-get update && sudo apt-get install -y zstd jq curl python3 gcc libc6-dev" >&2
   exit 1
 fi
 
@@ -88,6 +96,11 @@ echo "    rustc:   $(rustc --version)"
 echo "    msrv:    $(cargo +1.88.0 --version)"
 echo "    python3: $(python3 --version)"
 echo "    zstd:    $(zstd --version | head -n1)"
+if command -v c++ >/dev/null 2>&1 || command -v g++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1; then
+  echo "    c++17:   present (optional ./scripts/test-local.sh oracle available)"
+else
+  echo "    c++17:   absent (not required for default workspace; only needed for ./scripts/test-local.sh oracle)"
+fi
 
 echo "==> [2/4] Verifying Git identity isolation & installing pre-commit guard..."
 if [ -n "${GIT_NAME}" ]; then

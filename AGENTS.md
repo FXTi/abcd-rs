@@ -26,19 +26,20 @@ For binding architectural rules and historical design rulings, read:
 
 | Layer | Crates | Allowed Workspace Dependencies |
 | :--- | :--- | :--- |
-| **FFI & Container Base** | `erek-abc-isa-sys`, `erek-abc-isa`, `erek-abc-file-sys`, `erek-abc-file`, `erek-pkg` | `erek-abc-isa` → *(none — `erek-abc-isa-sys` in `[dev-dependencies]` only)*; `erek-abc-file` → `erek-abc-file-sys`, `erek-abc-isa`; `erek-pkg` → *(none)* |
+| **Container & ISA Base** | `erek-abc-isa`, `erek-abc-file`, `erek-pkg` | `erek-abc-isa` → *(none)*; `erek-abc-file` → `erek-abc-isa`; `erek-pkg` → *(none)* (all `#![forbid(unsafe_code)]`, zero `*-sys`) |
 | **Semantic SSA IR** | `erek-ir` | *(none — zero internal workspace dependencies)* |
 | **IR Passes & Analysis** | `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile` | `erek-opt`, `erek-analysis` → `erek-ir`; `erek-taint`, `erek-decompile` → `erek-ir`, `erek-analysis` |
 | **Format Converters** | `erek-abc-lift`, `erek-abc-lower` | `erek-abc-lift` → `erek-abc-file`, `erek-ir`, `erek-abc-isa`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa` |
-| **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` |
+| **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` (gated behind optional default feature `mimalloc`) |
+| **Excluded C++ Oracles** | `oracles/abc-cpp` (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) | Excluded from default Cargo workspace (`./scripts/test-local.sh oracle`); zero impact on default `cargo build/test --workspace` |
 
 ### Multi-Agent Coordination Rule
 - **Sub-crate threads (`EREK · erek-<name>`)** own code, unit/integration tests, and `README.md` strictly inside their assigned crate directory (`erek-<name>/**`). Sub-crate threads must **never** run mutating `git` commands (`commit`, `checkout`, `restore`, `clean`, `push`).
-- **Coordinator thread (`EREK 主线程`)** exclusively owns root files (`Cargo.toml`, `README.md`, `AGENTS.md`, `design/**`, `tests/**`, `scripts/**`, `.github/**`) and serializes all Git/GitHub operations and CI checks.
+- **Coordinator thread (`EREK 主线程`)** exclusively owns root files (`Cargo.toml`, `README.md`, `AGENTS.md`, `design/**`, `tests/**`, `scripts/**`, `.github/**`, `oracles/abc-cpp/**`) and serializes all Git/GitHub operations and CI checks.
 - **Fix at the Right Architectural Layer (Coordinator Cross-Crate Routing Duty)**: Because sub-crate threads are strictly confined to `erek-<name>/**`, pushing a cross-cutting bug, precision gap, or scaling bottleneck solely onto a downstream consumer (`erek-taint`, `erek-decompile`, `erek-cli`) structurally pressures that worker into building local workarounds or shadow analyses. Whenever diagnosis shows a symptom originates in an upstream layer (`erek-abc-file`, `erek-abc-lift`, `erek-ir`, `erek-opt`, `erek-analysis`), the Coordinator (`EREK 主线程`) **must** intercept immediately and route the fix—or file a dedicated issue—in the canonical owning upstream crate (`design/standards.md` §2.5). Sub-crate threads that uncover an upstream root cause must stop and report the boundary mismatch to the Coordinator rather than papering over it locally.
 - **T3 Code Dispatch Protocol**:
-  - **Crate implementation waves**: Always dispatch per-crate tasks to the persistent `EREK · erek-<name>` threads via `t3_thread_list` → `t3_thread_send` (pass `freshContext: true` across major milestone boundaries when accumulated thread history is stale/heavy) followed by `t3_thread_wait` + `t3_thread_read`. This preserves a clean 1-thread-per-crate sidebar, live `running` status in T3 Code, and `full-access` command permissions.
-  - **Cross-provider / multi-model blind reviews**: Dispatch read-only review agents via `delegate_task` (`orchestrator_capabilities` → `delegate_task`).
+  - **Crate implementation waves**: Always dispatch per-crate tasks to the persistent `EREK · erek-<name>` threads via `t3_thread_list` → `t3_thread_send` (pass `freshContext: true` across major milestone boundaries when accumulated thread history is stale/heavy) followed by `t3_thread_wait` + `t3_thread_read`, and immediately settle completed subthreads via `t3_thread_organize(action: "settle")`. This preserves a clean 1-thread-per-crate sidebar, live `running` status in T3 Code, and `full-access` command permissions.
+  - **Cross-provider / multi-model blind reviews (read-only audit only)**: Dispatch strictly read-only review agents (`role: "review"`) via `delegate_task` (`orchestrator_capabilities` → `delegate_task`). External audit models (including Claude-family models) may **only** audit/review and must **never** write or modify code in the repository.
   - **Ban on provider-internal `invoke_subagent` under T3 Code**: Never spawn ACP `invoke_subagent` workers in T3 Code — `creationSource: "provider"` subagents neither expose a T3 `latestRunId` (rendering as `idle` in the UI) nor inherit T3 `full-access` command permissions.
 
 ---
@@ -58,15 +59,18 @@ For binding architectural rules and historical design rulings, read:
 
 ---
 
-## 4. Host Verification & Cloud CI Policy
+## 4. Host Verification, 32 GiB Shared-Host Memory Ceiling & Cloud CI Policy
 
-- **Zero Host Docker Requirement**: Never invoke `docker` or `orbctl` during interactive development on local or cloud dev hosts (`refmon3`). Public corpora hydrate over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh`; cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, 3-way parallel `Coverage`, and containerized `ark_js_vm` / `es2abc` oracle comparisons run on GitHub Actions CI (`22` jobs across 4 tiers + `erek-private-bench`).
+- **Hard 32 GiB Physical-RAM Ceiling on Shared PVE Hosts (`refmon3`)**: Shared hosts such as `refmon3` run co-located team services (including GitLab CI runners) on shared physical memory. Every `erek` build, test, or CLI command on Linux dev hosts **must** run inside the shared systemd user cgroup slice `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`, plus polite `CARGO_BUILD_JOBS=8` / `RUST_TEST_THREADS=8` / `RAYON_NUM_THREADS=8`). `./scripts/run-capped.sh`, `./scripts/test-local.sh`, and `./scripts/bootstrap-cloud.sh` wrap the entire `cargo` / `rustc` / linker process tree in `erek.slice`, whereas `.cargo/config.toml` (`target.*.runner = "./scripts/run-capped.sh"`) wraps executed test/CLI binaries only — **never** run bare `cargo build|test|clippy` outside `./scripts/run-capped.sh` on `refmon3`.
+- **Zero Host Docker / C++ / Ruby Default Requirement**: Never invoke `docker` or `orbctl` during interactive development on local or cloud dev hosts (`refmon3`). Feature-free workspace builds (`cargo test --workspace --no-default-features`) compile **zero C and zero C++ crates** (requiring only `cargo`, the standard host linker `cc`, and `python3`); default workspace builds (`./scripts/test-local.sh full`) add only `erek-cli`'s optional default `mimalloc` allocator (`0` ArkCompiler C++, `0` Ruby, `0` Docker), while vendored C++17 differential oracles live in the excluded `oracles/abc-cpp/` workspace (`./scripts/test-local.sh oracle`). Public corpora hydrate over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh`; cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, 3-way parallel `Coverage`, and containerized `ark_js_vm` / `es2abc` oracle comparisons run on GitHub Actions CI (`22` jobs across 4 tiers + `erek-private-bench`).
 - **Standard Cloud Bootstrap & Gate Runners**:
   ```sh
-  ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + pre-commit identity guard + corpus hydration + full L1 gate
+  ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + 32G erek.slice + pre-commit guard + corpus hydration + full L1 gate
   ./scripts/fetch-corpus.sh both       # hydrate 5,517 .abc + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
+  ./scripts/run-capped.sh <cmd...>     # run any ad-hoc cargo/python/CLI command inside shared 32 GiB erek.slice
   ./scripts/test-local.sh quick        # fmt + clippy + fast unit tests (<5s incremental)
   ./scripts/test-local.sh full         # fmt + clippy + rustdoc (-D warnings) + vendor-verify + workspace L1 tests (<15s)
+  ./scripts/test-local.sh oracle       # optional C++17 differential oracle workspace (oracles/abc-cpp)
   ./scripts/test-local.sh corpus       # host-native #[ignore] corpus suites against hydrated exports/
   ./scripts/test-local.sh all          # full + corpus (zero Docker)
   ```

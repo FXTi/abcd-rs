@@ -10,7 +10,6 @@ keywords = ["arkcompiler", "bytecode", "abc", "panda"]
 categories = ["compilers", "parser-implementations"]
 
 [dependencies]
-erek-abc-file-sys.workspace = true
 erek-abc-isa.workspace = true
 thiserror.workspace = true
 bitflags.workspace = true

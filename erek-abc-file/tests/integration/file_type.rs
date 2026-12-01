@@ -1,8 +1,7 @@
 //! Regression tests for review finding #4 (file-type detection was stubbed
 //! to always report Dynamic).
 
-use erek_abc_file::{AccessFlags, Builder, SourceLang, Type, file_type};
-use erek_abc_file_sys::FileType;
+use erek_abc_file::{AccessFlags, Builder, FileType, SourceLang, Type, file_type};
 
 fn minimal_file() -> Vec<u8> {
     let mut b = Builder::new();

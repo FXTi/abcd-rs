@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
-use erek_abc_file_sys as sys;
 use hashbrown::HashTable;
 
 use crate::debug::decode_method_debug_item;
@@ -16,7 +15,7 @@ use crate::file::{
 };
 use crate::literal::{LiteralWalkError, RawLiteralElem, walk_raw_literal_array};
 use crate::model::MethodHandleType;
-use crate::types::{Dialect, Type, TypeId};
+use crate::types::{AnnotationValueType, Dialect, Type, TypeId};
 
 use super::items::read_annotation_array_from_elem;
 use super::{
@@ -1475,7 +1474,7 @@ fn inspect_annotation_at_inner(
     ann_verified: &mut CompactU32Set,
     lit_probe_cache: &mut HashMap<u32, bool>,
 ) -> Result<(), Error> {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
 
     let mut stack = vec![open_summary_ann_frame(
         reader,

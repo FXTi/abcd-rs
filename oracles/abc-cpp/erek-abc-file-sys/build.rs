@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
-    let local_vendor = format!("{manifest}/vendor");
-    let vendor_root = if Path::new(&format!("{local_vendor}/arkcompiler_runtime_core")).is_dir() {
-        local_vendor
-    } else {
-        format!("{manifest}/../vendor")
-    };
+    let vendor_root = [
+        format!("{manifest}/vendor"),
+        format!("{manifest}/../vendor"),
+        format!("{manifest}/../../../vendor"),
+    ]
+    .into_iter()
+    .find(|cand| Path::new(&format!("{cand}/arkcompiler_runtime_core")).is_dir())
+    .expect("locate workspace vendor/arkcompiler_runtime_core directory");
 
     let ark = format!("{vendor_root}/arkcompiler_runtime_core");
     let vendor_pf = format!("{ark}/libpandafile");
