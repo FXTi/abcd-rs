@@ -1040,3 +1040,88 @@ fn global_channel_projections_dedup_100_keys_to_single_wildcard() {
     assert_eq!(r1.global_origins(), r2.global_origins());
     assert_eq!(r1.raw_path_edges(), r2.raw_path_edges());
 }
+
+#[test]
+fn consecutive_identical_projected_facts_cached_without_reinterning() {
+    use std::hash::Hasher;
+    thread_local! {
+        static PROJ_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CountedFact(u32);
+    impl Hash for CountedFact {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            if self.0 == 999 {
+                PROJ_HASHES.with(|c| c.set(c.get() + 1));
+            }
+            self.0.hash(state);
+        }
+    }
+    struct MultiScopeProjProblem(FuncId, InstId);
+    impl IfdsProblem for MultiScopeProjProblem {
+        type Fact = CountedFact;
+        fn zero(&self) -> CountedFact {
+            CountedFact(0)
+        }
+        fn initial_seeds(&self) -> Vec<(FuncId, CountedFact)> {
+            vec![(self.0, CountedFact(1))]
+        }
+        fn sparse_enabled(&self) -> bool {
+            true
+        }
+        fn is_global_channel_fact(&self, _id: FactId, f: &CountedFact) -> bool {
+            f.0 != 0
+        }
+        fn collect_global_channel_projections(
+            &self,
+            _m: &Module,
+            _pub_inst: InstId,
+            _scope: u32,
+            _id: FactId,
+            fact: &CountedFact,
+            out: &mut Vec<(CountedFact, u32)>,
+        ) {
+            if fact.0 == 1 {
+                out.extend((1..=120u32).map(|s| (CountedFact(999), s)));
+            }
+        }
+        fn collect_global_fact_readers(
+            &self,
+            _m: &Module,
+            _pub_inst: InstId,
+            scope: u32,
+            _id: FactId,
+            fact: &CountedFact,
+            out: &mut Vec<InstId>,
+        ) {
+            if fact.0 == 999 && scope == 120 {
+                out.push(self.1);
+            }
+        }
+    }
+
+    let mut m = mk_module();
+    let (pub_fn, _) = add_static_fn(&mut m, "pub_fn", 0);
+    let (reader_fn, _) = add_static_fn(&mut m, "reader_fn", 0);
+    let b_pub = entry_of(&m, pub_fn);
+    let b_r = entry_of(&m, reader_fn);
+    let _ = emit_void(&mut m, b_pub, Op::Return { value: None });
+    let r_inst = emit_void(&mut m, b_r, Op::Return { value: None });
+    let cg = CallGraph::build(&m);
+    PROJ_HASHES.with(|c| c.set(0));
+    let res = IfdsSolver::new(
+        &m,
+        &MultiScopeProjProblem(pub_fn, r_inst),
+        &cg,
+        IfdsConfig {
+            follow_returns_past_seeds: true,
+            step_budget: None,
+        },
+    )
+    .solve();
+    let hashes_during_solve = PROJ_HASHES.with(Cell::get);
+    assert!(res.is_reached(r_inst, &CountedFact(999)));
+    // Without `last_proj` caching, 120 identical projections hash `CountedFact(999)` >= 121 times;
+    // with `last_proj` caching, `intern_fact` runs once (`get` miss + `insert` = 2 hashes).
+    assert_eq!(hashes_during_solve, 2);
+}

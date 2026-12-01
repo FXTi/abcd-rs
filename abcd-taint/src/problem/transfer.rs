@@ -80,7 +80,7 @@ impl<'m> TaintProblem<'m> {
                 && self.fresh_result_site(object).is_none()
                 && !self.has_closed_non_unknown_param_sites(object);
         };
-        if site == super::channel::ESCAPED_SITE_WILDCARD_ID {
+        if super::channel::is_escaped_wildcard_site(site) {
             let obj = self.oracle.borrow().site_info_at(object, at);
             return obj.has_unknown
                 && !self.cannot_be_user_heap_site(object)
@@ -219,6 +219,289 @@ impl<'m> TaintProblem<'m> {
         )
     }
 
+    pub(super) fn is_provably_primitive_value(&self, value: ValueId) -> bool {
+        if !self.cannot_be_user_heap_site(value) {
+            return false;
+        }
+        let pv = crate::names::peel_movs_fast(self.module, value);
+        match self.module.value(pv).map(|v| v.def) {
+            Some(ValueDef::Const(cid)) => !matches!(
+                self.module.consts.get(cid),
+                Some(Const::MethodRef { .. }) | None
+            ),
+            Some(ValueDef::Inst(diid)) => match self.module.inst(diid).map(|i| &i.op) {
+                Some(Op::LoadConst(cid)) => !matches!(
+                    self.module.consts.get(*cid),
+                    Some(Const::MethodRef { .. }) | None
+                ),
+                Some(
+                    Op::TryGetGlobal { .. }
+                    | Op::LoadModuleVar { .. }
+                    | Op::LoadGlobalObject
+                    | Op::GetModuleNamespace { .. },
+                ) => false,
+                _ => true,
+            },
+            Some(ValueDef::Param(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn is_bounded_primitive_expr(&self, root: ValueId) -> bool {
+        let is_prim_const = |cid: ConstId| -> bool {
+            matches!(
+                self.module.consts.get(cid),
+                Some(
+                    Const::Undefined
+                        | Const::Hole
+                        | Const::Null
+                        | Const::LitNull(_)
+                        | Const::Bool(_)
+                        | Const::Int8(_)
+                        | Const::Int32(_)
+                        | Const::Int64(_)
+                        | Const::UInt64(_)
+                        | Const::Float32(_)
+                        | Const::Number(_)
+                        | Const::String(_)
+                        | Const::BigInt(_)
+                )
+            )
+        };
+        let mut stack: Vec<(ValueId, u8)> = vec![(root, 0)];
+        let mut visited: super::DetHashSet<ValueId> = super::DetHashSet::default();
+        while let Some((raw_v, depth)) = stack.pop() {
+            let pv = crate::names::peel_movs_fast(self.module, raw_v);
+            if !visited.insert(pv) {
+                continue;
+            }
+            if visited.len() > 32 {
+                return false;
+            }
+            match self.module.value(pv).map(|v| v.def) {
+                Some(ValueDef::Const(cid)) => {
+                    if !is_prim_const(cid) {
+                        return false;
+                    }
+                }
+                Some(ValueDef::Param(_)) => {
+                    if depth >= 3 || self.in_path_replay {
+                        return false;
+                    }
+                    self.ensure_param_owner();
+                    let owner_opt = self
+                        .param_owner
+                        .borrow()
+                        .as_ref()
+                        .and_then(|m| m.get(&pv).copied());
+                    let Some((fid, slot)) = owner_opt else {
+                        return false;
+                    };
+                    if self.oracle.borrow().is_func_externally_invocable(fid)
+                        || Some(fid) == self.harness.fid
+                        || self.rev_gap_callers.contains_key(&fid)
+                        || self.param_seeds.iter().any(|(sf, _)| *sf == fid)
+                    {
+                        return false;
+                    }
+                    let ParamBinding::Precise {
+                        this_slot,
+                        formal_base,
+                    } = param_binding(self.module, fid)
+                    else {
+                        return false;
+                    };
+                    if this_slot == Some(slot) || slot < formal_base {
+                        return false;
+                    }
+                    let ai = slot - formal_base;
+                    let callers = self.callgraph.callers_of(fid);
+                    if callers.is_empty() || callers.len() > 64 {
+                        return false;
+                    }
+                    for &call_iid in callers {
+                        let Some(Op::Call {
+                            args,
+                            kind:
+                                CallKind::Direct
+                                | CallKind::Dynamic
+                                | CallKind::New
+                                | CallKind::Super
+                                | CallKind::SuperArrow
+                                | CallKind::ClassInit,
+                            ..
+                        }) = self.module.inst(call_iid).map(|i| &i.op)
+                        else {
+                            return false;
+                        };
+                        if let Some(&av) = args.get(ai) {
+                            stack.push((av, depth + 1));
+                        }
+                    }
+                }
+                Some(ValueDef::Inst(diid)) => match self.module.inst(diid).map(|i| &i.op) {
+                    Some(Op::LoadConst(cid)) => {
+                        if !is_prim_const(*cid) {
+                            return false;
+                        }
+                    }
+                    Some(
+                        Op::BinaryOp { .. }
+                        | Op::UnaryOp { .. }
+                        | Op::Compare { .. }
+                        | Op::GetResumeMode { .. },
+                    ) => {}
+                    Some(Op::Phi { entries }) => {
+                        if entries.is_empty() {
+                            return false;
+                        }
+                        for (_, inc) in entries {
+                            stack.push((*inc, depth));
+                        }
+                    }
+                    Some(Op::LoadProp { object, name }) => {
+                        let is_arr_len = !self.in_path_replay
+                            && self.module.sym.resolve(*name) == Some("length")
+                            && {
+                                let info = self.oracle.borrow().site_info_at(*object, diid);
+                                !info.has_unknown
+                                    && !info.sites.is_empty()
+                                    && info.sites.iter().all(|s| {
+                                        matches!(
+                                            self.module.inst(s).map(|i| &i.op),
+                                            Some(Op::AllocArray { .. })
+                                        )
+                                    })
+                            };
+                        if !is_arr_len && !self.is_immutable_builtin_numeric_load(diid) {
+                            return false;
+                        }
+                    }
+                    Some(Op::Call { callee, kind, .. }) => {
+                        let mut prim_call = false;
+                        if self.arkui.is_non_host_escaping_call(diid)
+                            && let Oracle::Rung2(o, _) = &*self.oracle.borrow()
+                        {
+                            let ans = o.query(pv, diid);
+                            if !ans.has_unknown
+                                && !ans.capped
+                                && !ans.unbalanced
+                                && ans.sites.is_empty()
+                            {
+                                prim_call = true;
+                            }
+                        }
+                        if !prim_call
+                            && !matches!(kind, CallKind::New | CallKind::NewSpread)
+                            && !self.call_has_body_callee(diid)
+                        {
+                            if !self.in_path_replay {
+                                let pc = crate::names::peel_movs_fast(self.module, *callee);
+                                if let Some(ValueDef::Inst(ciid)) =
+                                    self.module.value(pc).map(|v| v.def)
+                                    && let Some(Op::TryGetGlobal { name, .. }) =
+                                        self.module.inst(ciid).map(|i| &i.op)
+                                    && !self.has_dyn_global_store
+                                    && !self.global_stores.contains_key(name)
+                                    && self.module.sym.resolve(*name).is_some_and(|s| {
+                                        matches!(
+                                            s,
+                                            "Boolean"
+                                                | "Number"
+                                                | "String"
+                                                | "BigInt"
+                                                | "Symbol"
+                                                | "parseInt"
+                                                | "parseFloat"
+                                                | "isNaN"
+                                                | "isFinite"
+                                                | "encodeURI"
+                                                | "encodeURIComponent"
+                                                | "decodeURI"
+                                                | "decodeURIComponent"
+                                        )
+                                    })
+                                {
+                                    prim_call = true;
+                                }
+                            }
+                            if !prim_call {
+                                prim_call =
+                                    if let Some(cached_cls) = self.site_class.borrow().get(&diid) {
+                                        matches!(
+                                            cached_cls,
+                                            SiteClass::Summary { name, .. }
+                                                if Self::is_primitive_return_summary(name)
+                                        )
+                                    } else {
+                                        matches!(
+                                            self.compute_class(diid, true).0,
+                                            SiteClass::Summary { ref name, .. }
+                                                if Self::is_primitive_return_summary(name)
+                                        )
+                                    };
+                            }
+                        }
+                        if !prim_call
+                            && depth < 3
+                            && !self.in_path_replay
+                            && !matches!(kind, CallKind::New | CallKind::NewSpread)
+                        {
+                            let callees = self.callgraph.callees_of_call_at(diid);
+                            if !callees.is_empty()
+                                && !self.arkui.has_custom_call_flow(diid)
+                                && !self.arkui.is_modeled_arkui_ctr_call(diid)
+                                && !self.gap_call_sites.contains(&diid)
+                                && !self.call_return_sources.contains(&diid)
+                                && callees.iter().all(|&cf| {
+                                    !self.func_has_super_forward_args.get(cf.index())
+                                        && self.module.func(cf).is_some_and(|cfd| {
+                                            matches!(
+                                                cfd.kind,
+                                                abcd_ir::FunctionKind::Function
+                                                    | abcd_ir::FunctionKind::Getter
+                                                    | abcd_ir::FunctionKind::Setter
+                                                    | abcd_ir::FunctionKind::Arrow
+                                            )
+                                        })
+                                })
+                                && !self.call_resolution_incomplete(diid)
+                                && (self.config.extra_summaries.is_empty()
+                                    || matches!(
+                                        self.compute_class(diid, true).0,
+                                        SiteClass::BodyStep
+                                    ))
+                            {
+                                for &cf in callees {
+                                    if let Some(cfd) = self.module.func(cf) {
+                                        for &b in &cfd.blocks {
+                                            if let Some(bb) = self.module.block(b) {
+                                                for &ri in &bb.insts {
+                                                    if let Some(Op::Return { value: Some(rv) }) =
+                                                        self.module.inst(ri).map(|i| &i.op)
+                                                    {
+                                                        stack.push((*rv, depth + 1));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                prim_call = true;
+                            }
+                        }
+                        if !prim_call {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn cannot_be_user_heap_site_uncached(&self, value: ValueId) -> bool {
         let pv = crate::names::peel_movs_fast(self.module, value);
         let is_non_container_const = |cid: ConstId| -> bool {
@@ -244,6 +527,7 @@ impl<'m> TaintProblem<'m> {
         };
         match self.module.value(pv).map(|v| v.def) {
             Some(ValueDef::Const(cid)) => is_non_container_const(cid),
+            Some(ValueDef::Param(_)) => self.is_bounded_primitive_expr(pv),
             Some(ValueDef::Inst(diid)) => match self.module.inst(diid).map(|i| &i.op) {
                 Some(Op::LoadConst(cid)) => is_non_container_const(*cid),
                 Some(
@@ -254,7 +538,7 @@ impl<'m> TaintProblem<'m> {
                     | Op::LoadGlobalObject
                     | Op::GetModuleNamespace { .. },
                 ) => true,
-                Some(Op::LoadProp { .. }) => self.is_immutable_builtin_numeric_load(diid),
+                Some(Op::Phi { .. } | Op::LoadProp { .. }) => self.is_bounded_primitive_expr(pv),
                 Some(Op::TryGetGlobal { name, .. }) => {
                     !self.has_dyn_global_store && !self.global_stores.contains_key(name)
                 }
@@ -264,17 +548,8 @@ impl<'m> TaintProblem<'m> {
                     .and_then(|cid| self.links.external_load(cid, *index))
                     .is_some_and(|t| t.slots.is_empty()),
                 Some(Op::Call { callee, kind, .. }) => {
-                    if self.arkui.is_non_host_escaping_call(diid)
-                        && let Oracle::Rung2(o, _) = &*self.oracle.borrow()
-                    {
-                        let ans = o.query(pv, diid);
-                        if !ans.has_unknown
-                            && !ans.capped
-                            && !ans.unbalanced
-                            && ans.sites.is_empty()
-                        {
-                            return true;
-                        }
+                    if self.is_bounded_primitive_expr(pv) {
+                        return true;
                     }
                     if !matches!(kind, CallKind::New | CallKind::NewSpread)
                         && !self.call_has_body_callee(diid)
@@ -578,6 +853,27 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
+    /// Whether reading `key` matches the leading field of `fields` (`fields.is_empty()`
+    /// or `fields[0]` compatible with `key`), without allocating a leftover [`FieldChain`].
+    #[inline]
+    pub(super) fn can_cut_first(&self, fields: &FieldChain, key: FieldKey) -> bool {
+        let Some(&first) = fields.elements().first() else {
+            return true;
+        };
+        match (first, key) {
+            (FieldKey::Named(a), FieldKey::Named(b)) => a == b,
+            (FieldKey::Named(a), _) | (_, FieldKey::Named(a)) if is_synthetic_slot_sym(a) => false,
+            (FieldKey::AnyIndex, FieldKey::Named(prop))
+            | (FieldKey::Named(prop), FieldKey::AnyIndex) => self
+                .module
+                .sym
+                .resolve(prop)
+                .is_none_or(is_any_index_compatible_prop_str),
+            // AnyIndex/AnyDynamic are wildcards on public properties (heap.rs discipline).
+            _ => true,
+        }
+    }
+
     /// Access-path leading-field cut: what remains of `fields` after reading `key`.
     ///
     /// - Whole-object taint (`fields.is_empty()`): any property read produces
@@ -587,35 +883,16 @@ impl<'m> TaintProblem<'m> {
     ///   (`FieldChain::new()` when `fields.len() == 1`). Synthetic private/lexical
     ///   symbols never wildcard-match `AnyIndex` or `AnyDynamic`.
     pub(super) fn cut_first(&self, fields: &FieldChain, key: FieldKey) -> Option<FieldChain> {
-        if fields.is_empty() {
-            return Some(FieldChain::new());
+        if !self.can_cut_first(fields, key) {
+            return None;
         }
-        let first = fields.elements()[0];
-        let compatible = match (first, key) {
-            (FieldKey::Named(a), FieldKey::Named(b)) => a == b,
-            (FieldKey::Named(a), _) | (_, FieldKey::Named(a)) if is_synthetic_slot_sym(a) => false,
-            (FieldKey::AnyIndex, FieldKey::Named(prop))
-            | (FieldKey::Named(prop), FieldKey::AnyIndex)
-                if self
-                    .module
-                    .sym
-                    .resolve(prop)
-                    .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
-            {
-                false
-            }
-            // AnyIndex/AnyDynamic are wildcards on public properties (heap.rs discipline).
-            _ => true,
-        };
-        if compatible {
-            let mut rest = FieldChain::new();
-            for &k in &fields.elements()[1..] {
+        let mut rest = FieldChain::new();
+        if let Some(tail) = fields.elements().get(1..) {
+            for &k in tail {
                 rest = rest.pushed(k, self.cap());
             }
-            Some(rest)
-        } else {
-            None
         }
+        Some(rest)
     }
 
     /// Access-path load rule: `result = object.key` at instruction `at`.
@@ -625,15 +902,21 @@ impl<'m> TaintProblem<'m> {
         object: ValueId,
         key: FieldKey,
         at: InstId,
+        succ: Option<InstId>,
         out: &mut FlowSink<Fact>,
     ) {
         let Some(result) = self.module.inst(at).and_then(|i| i.result) else {
             return;
         };
+        if !self.can_emit_any_local_at(result, succ) {
+            return;
+        }
         let try_cut = |fields: &FieldChain| self.cut_first(fields, key);
         match &fact.base {
             TaintBase::Local(v) if self.local_alias_evidence(*v, object, at) => {
-                if let Some(rest) = try_cut(&fact.fields) {
+                if let Some(rest) = try_cut(&fact.fields)
+                    && self.can_emit_local_fields(result, &rest)
+                {
                     out.emit(Fact::of(
                         fact.with_fields(rest).rebased(TaintBase::Local(result)),
                     ));
@@ -642,6 +925,7 @@ impl<'m> TaintProblem<'m> {
             TaintBase::Heap(hk) => {
                 if self.heap_may_reach(*hk, object, at)
                     && let Some(rest) = try_cut(&fact.fields)
+                    && self.can_emit_local_fields(result, &rest)
                 {
                     out.emit(Fact::of(
                         fact.with_fields(rest).rebased(TaintBase::Local(result)),
@@ -649,6 +933,7 @@ impl<'m> TaintProblem<'m> {
                 }
                 if let Some(elem_site) = hk.site()
                     && matches!(key, FieldKey::AnyIndex | FieldKey::AnyDynamic)
+                    && self.can_emit_local_fields(result, &fact.fields)
                     && self.summary_container_reaches(elem_site, object, at, false)
                 {
                     out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
@@ -766,24 +1051,26 @@ impl<'m> TaintProblem<'m> {
             if w == u {
                 return;
             }
-            if self.is_cyclic_store_from(at, u, w) && incoming_fields.len() >= 2 && no_synth {
-                let cyc_chain = FieldChain::new()
-                    .pushed(key, self.cap())
-                    .pushed(FieldKey::AnyDynamic, self.cap());
+            if incoming_fields.len() >= 2 && no_synth {
+                let sub_chain = if self.is_cyclic_store_from(at, u, w) {
+                    FieldChain::new()
+                        .pushed(key, self.cap())
+                        .pushed(FieldKey::AnyDynamic, self.cap())
+                } else {
+                    FieldChain::new()
+                        .pushed(key, self.cap())
+                        .pushed(incoming_fields.elements()[0], self.cap())
+                        .pushed(FieldKey::AnyDynamic, self.cap())
+                };
                 out.emit(Fact::of(TaintFact {
                     base: TaintBase::Heap(HeapKey::weak(w)),
-                    fields: cyc_chain,
+                    fields: sub_chain,
                 }));
                 return;
             }
         } else if let Some(lvs) = local_val_sites
             && incoming_fields.len() >= 2
             && no_synth
-            && self
-                .oracle
-                .borrow()
-                .rung2_scanned_concrete_sites(object)
-                .is_some_and(|po| po.contains(w))
             && lvs.iter().all(|u| self.is_cyclic_store_from(at, u, w))
         {
             let cyc_chain = FieldChain::new()
@@ -913,12 +1200,36 @@ impl<'m> TaintProblem<'m> {
                     .rung2_store_self_subsumed(u, object, key, value, at)
             });
         if !is_exceptional && value_matches && !self_subsumed {
+            let val_prim = !self.in_path_replay
+                && !fact.fields.is_empty()
+                && self.is_provably_primitive_value(value)
+                && self.fresh_result_site(value).is_none();
+            let empty_fields = FieldChain::new();
+            let eff_in_fields = if val_prim {
+                &empty_fields
+            } else {
+                &fact.fields
+            };
+            let no_synth = eff_in_fields.len() >= 2
+                && !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
+                && !eff_in_fields
+                    .elements()
+                    .iter()
+                    .any(|k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)));
+            let val_open = no_synth && {
+                let vi = self.oracle.borrow().site_info_at(value, at);
+                vi.has_unknown
+                    && !self.cannot_be_user_heap_site(value)
+                    && self.fresh_result_site(value).is_none()
+                    && self.closed_param_sites(value).is_none()
+            };
             let mut chain = FieldChain::new().pushed(key, self.cap());
-            for &k in fact.fields.elements() {
+            for &k in eff_in_fields.elements() {
                 chain = chain.pushed(k, self.cap());
             }
             if let Some(this_param) = self.new_ctor_this_param(object, at) {
                 let mut emitted_ctor_heap = false;
+                let mut all_ctor_subsumed = false;
                 if can_subsume_heap
                     && let Some(u) = heap_u
                     && let Some(fid) = self.links.inst_func(self.module, at)
@@ -937,6 +1248,7 @@ impl<'m> TaintProblem<'m> {
                             )
                         })
                     {
+                        all_ctor_subsumed = true;
                         if ctor_sites.len() == 1 && ctor_sites.contains(u) {
                             emitted_ctor_heap = true;
                         } else if ctor_sites
@@ -955,7 +1267,7 @@ impl<'m> TaintProblem<'m> {
                                     key,
                                     value,
                                     at,
-                                    &fact.fields,
+                                    eff_in_fields,
                                     &chain,
                                     out,
                                 );
@@ -965,15 +1277,35 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
                 if !emitted_ctor_heap {
+                    let ctor_fields = if val_open {
+                        FieldChain::new()
+                            .pushed(key, self.cap())
+                            .pushed(FieldKey::AnyDynamic, self.cap())
+                    } else if all_ctor_subsumed && no_synth {
+                        FieldChain::new()
+                            .pushed(key, self.cap())
+                            .pushed(eff_in_fields.elements()[0], self.cap())
+                            .pushed(FieldKey::AnyDynamic, self.cap())
+                    } else {
+                        chain
+                    };
                     out.emit(Fact::of(TaintFact {
                         base: TaintBase::Local(this_param),
-                        fields: chain,
+                        fields: ctor_fields,
                     }));
                 }
             } else {
                 let injected = {
                     let oracle = self.oracle.borrow();
-                    oracle.aliases_of_store(fact, object, key, at, self.cap())
+                    if val_prim {
+                        let flat_fact = TaintFact {
+                            base: fact.base,
+                            fields: FieldChain::new(),
+                        };
+                        oracle.aliases_of_store(&flat_fact, object, key, at, self.cap())
+                    } else {
+                        oracle.aliases_of_store(fact, object, key, at, self.cap())
+                    }
                 };
                 if !injected.is_empty() {
                     for tf in injected {
@@ -988,7 +1320,7 @@ impl<'m> TaintProblem<'m> {
                                 key,
                                 value,
                                 at,
-                                &fact.fields,
+                                eff_in_fields,
                                 &tf.fields,
                                 out,
                             );
@@ -1003,21 +1335,18 @@ impl<'m> TaintProblem<'m> {
                     };
                     let has_unk = resolved.has_unknown || obj_info.has_unknown;
                     if all_sites.is_empty() || has_unk {
-                        let cut_local_cyc = !all_sites.is_empty()
-                            && fact.fields.len() >= 2
-                            && !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
-                            && !fact.fields.elements().iter().any(
-                                |k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)),
-                            )
-                            && ((can_subsume_heap
-                                && heap_u.is_some_and(|u| {
-                                    all_sites.iter().all(|w| {
-                                        self.is_cyclic_store_from(at, u, w)
-                                            && self.oracle.borrow().rung2_store_site_subsumed(
-                                                u, w, object, key, value, at,
-                                            )
-                                    })
-                                }))
+                        let cut_local_cyc = no_synth
+                            && (all_sites.is_empty()
+                                || (has_unk && val_open)
+                                || (can_subsume_heap
+                                    && heap_u.is_some_and(|u| {
+                                        all_sites.iter().all(|w| {
+                                            self.is_cyclic_store_from(at, u, w)
+                                                && self.oracle.borrow().rung2_store_site_subsumed(
+                                                    u, w, object, key, value, at,
+                                                )
+                                        })
+                                    }))
                                 || local_val_sites.as_ref().is_some_and(|lvs| {
                                     all_sites.iter().all(|w| {
                                         lvs.iter().all(|u| self.is_cyclic_store_from(at, u, w))
@@ -1037,11 +1366,7 @@ impl<'m> TaintProblem<'m> {
                     }
                     if all_sites.is_empty() {
                         if !self.suppress_empty_heap_wildcard() {
-                            let unk_fields = if fact.fields.len() >= 2
-                                && !matches!(key, FieldKey::Named(s) if is_synthetic_slot_sym(s))
-                                && !fact.fields.elements().iter().any(
-                                    |k| matches!(k, FieldKey::Named(s) if is_synthetic_slot_sym(*s)),
-                                ) {
+                            let unk_fields = if no_synth {
                                 FieldChain::new()
                                     .pushed(key, self.cap())
                                     .pushed(FieldKey::AnyDynamic, self.cap())
@@ -1076,7 +1401,7 @@ impl<'m> TaintProblem<'m> {
                                 key,
                                 value,
                                 at,
-                                &fact.fields,
+                                eff_in_fields,
                                 &chain,
                                 out,
                             );
@@ -1141,9 +1466,21 @@ impl<'m> TaintProblem<'m> {
                                             )
                                         };
                                         if p_sites.is_empty() || p_res.has_unknown {
+                                            let p_local_fields = if val_open
+                                                && !is_synthetic_slot_sym(*parent_prop)
+                                            {
+                                                FieldChain::new()
+                                                    .pushed(
+                                                        FieldKey::Named(*parent_prop),
+                                                        self.cap(),
+                                                    )
+                                                    .pushed(FieldKey::AnyDynamic, self.cap())
+                                            } else {
+                                                parent_chain.clone()
+                                            };
                                             out.emit(Fact::of(TaintFact {
                                                 base: TaintBase::Local(*parent),
-                                                fields: parent_chain.clone(),
+                                                fields: p_local_fields,
                                             }));
                                         }
                                         if !p_sites.is_empty() {
@@ -1322,44 +1659,57 @@ impl<'m> TaintProblem<'m> {
         };
         match path {
             None => Some(fact.fields.clone()),
-            Some(path) => {
-                let elems = fact.fields.elements();
-                let p = path.elements();
-                if elems.len() < p.len() {
-                    return None;
-                }
-                for (a, b) in elems.iter().zip(p.iter()) {
-                    match (a, b) {
-                        (FieldKey::Named(x), FieldKey::Named(y)) => {
-                            if x != y {
-                                return None;
-                            }
-                        }
-                        (FieldKey::Named(x), _) | (_, FieldKey::Named(x))
-                            if is_synthetic_slot_sym(*x) =>
-                        {
-                            return None;
-                        }
-                        (FieldKey::Named(x), FieldKey::AnyIndex)
-                        | (FieldKey::AnyIndex, FieldKey::Named(x))
-                            if self
-                                .module
-                                .sym
-                                .resolve(*x)
-                                .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
-                        {
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                let mut rest = FieldChain::new();
-                for &k in &elems[p.len()..] {
-                    rest = rest.pushed(k, usize::MAX);
-                }
-                Some(rest)
+            Some(path) => self.match_field_prefix(fact.fields.elements(), path.elements(), false),
+        }
+    }
+
+    fn match_field_prefix(
+        &self,
+        elems: &[FieldKey],
+        want: &[FieldKey],
+        allow_sticky_short: bool,
+    ) -> Option<FieldChain> {
+        if elems.len() < want.len() {
+            if !allow_sticky_short || elems.last() != Some(&FieldKey::AnyDynamic) {
+                return None;
+            }
+            if want[elems.len()..]
+                .iter()
+                .any(|k| matches!(k, FieldKey::Named(x) if is_synthetic_slot_sym(*x)))
+            {
+                return None;
             }
         }
+        for (a, b) in elems.iter().zip(want.iter()) {
+            match (a, b) {
+                (FieldKey::Named(x), FieldKey::Named(y)) => {
+                    if x != y {
+                        return None;
+                    }
+                }
+                (FieldKey::Named(x), _) | (_, FieldKey::Named(x)) if is_synthetic_slot_sym(*x) => {
+                    return None;
+                }
+                (FieldKey::Named(x), FieldKey::AnyIndex)
+                | (FieldKey::AnyIndex, FieldKey::Named(x))
+                    if self
+                        .module
+                        .sym
+                        .resolve(*x)
+                        .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let mut rest = FieldChain::new();
+        if elems.len() >= want.len() {
+            for &k in &elems[want.len()..] {
+                rest = rest.pushed(k, usize::MAX);
+            }
+        }
+        Some(rest)
     }
 
     /// Match a summary FLOW's source endpoint against an incoming fact
@@ -1394,6 +1744,20 @@ impl<'m> TaintProblem<'m> {
     ) -> Option<(FieldChain, bool)> {
         if let Some(leftover) = self.match_endpoint(endpoint, fact, args, base) {
             return Some((leftover, false));
+        }
+        if let TaintBase::Local(local) = fact.base {
+            if let Endpoint::Field(path) = endpoint
+                && base.is_some_and(|b| {
+                    b == local
+                        || crate::names::peel_movs_fast(self.module, b)
+                            == crate::names::peel_movs_fast(self.module, local)
+                })
+                && let Some(leftover) =
+                    self.match_field_prefix(fact.fields.elements(), path.elements(), true)
+            {
+                return Some((leftover, false));
+            }
+            return None;
         }
         let TaintBase::Heap(hk) = fact.base else {
             return None;
@@ -1443,43 +1807,7 @@ impl<'m> TaintProblem<'m> {
         };
         let leftover = match path {
             None => fact.fields.clone(),
-            Some(p) => {
-                let elems = fact.fields.elements();
-                let want = p.elements();
-                if elems.len() < want.len() {
-                    return None;
-                }
-                for (a, b) in elems.iter().zip(want.iter()) {
-                    match (a, b) {
-                        (FieldKey::Named(x), FieldKey::Named(y)) => {
-                            if x != y {
-                                return None;
-                            }
-                        }
-                        (FieldKey::Named(x), _) | (_, FieldKey::Named(x))
-                            if is_synthetic_slot_sym(*x) =>
-                        {
-                            return None;
-                        }
-                        (FieldKey::Named(x), FieldKey::AnyIndex)
-                        | (FieldKey::AnyIndex, FieldKey::Named(x))
-                            if self
-                                .module
-                                .sym
-                                .resolve(*x)
-                                .is_some_and(|s| !is_any_index_compatible_prop_str(s)) =>
-                        {
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                let mut rest = FieldChain::new();
-                for &k in &elems[want.len()..] {
-                    rest = rest.pushed(k, usize::MAX);
-                }
-                rest
-            }
+            Some(p) => self.match_field_prefix(fact.fields.elements(), p.elements(), true)?,
         };
         Some((leftover, true))
     }

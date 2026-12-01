@@ -338,10 +338,10 @@ impl ThisFilterIndex {
                         Op::StoreModuleVar { .. } => {
                             carrier_insts.push((fd.class_id, iid));
                         }
-                        Op::Call { .. } if arkui.is_observed_decorator_call(iid) => {
-                            if inst.result.is_some() {
-                                carrier_insts.push((fd.class_id, iid));
-                            }
+                        Op::Call { .. }
+                            if arkui.is_observed_decorator_call(iid) && inst.result.is_some() =>
+                        {
+                            carrier_insts.push((fd.class_id, iid));
                         }
                         _ => {}
                     }

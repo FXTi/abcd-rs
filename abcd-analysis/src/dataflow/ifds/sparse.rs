@@ -39,6 +39,7 @@ pub(super) struct SparseJumpCache {
     cur_gen: u32,
     stack: Vec<InstId>,
     hits: Vec<InstId>,
+    bypassed_calls: Vec<u64>,
 }
 
 impl SparseJumpCache {
@@ -55,7 +56,23 @@ impl SparseJumpCache {
             cur_gen: 0,
             stack: Vec::new(),
             hits: Vec::new(),
+            bypassed_calls: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn mark_bypassed_call(&mut self, inst: InstId) {
+        let idx = inst.index();
+        let wi = idx >> 6;
+        if wi >= self.bypassed_calls.len() {
+            self.bypassed_calls.resize(wi + 1, 0);
+        }
+        self.bypassed_calls[wi] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    pub(super) fn into_bypassed_calls(self) -> Box<[u64]> {
+        self.bypassed_calls.into_boxed_slice()
     }
 
     #[inline]
@@ -129,6 +146,7 @@ impl SparseJumpCache {
         if fg.slot_is_exit(start_slot) {
             return JumpSpan::SELF;
         }
+        let start_is_call = fg.slot_is_call(start_slot);
         let cls_opt = self.fact_class_of(module, problem, func, fact_id, fact);
         if let Some(cls) = cls_opt {
             if let Some(&span) = self.at_by_class.get(&(start_inst, cls)) {
@@ -147,6 +165,9 @@ impl SparseJumpCache {
             }
             return span;
         }
+        if start_is_call {
+            self.mark_bypassed_call(start_inst);
+        }
 
         // `start_inst` is irrelevant -> its `at` targets equal its `after` targets.
         let cached_after = match cls_opt {
@@ -155,7 +176,9 @@ impl SparseJumpCache {
         };
         let span = match cached_after {
             Some(s) => s,
-            None => self.search_after_span(fg, module, problem, func, start_slot, fact_id, fact),
+            None => self.search_after_span(
+                fg, module, problem, func, start_inst, start_slot, fact_id, fact,
+            ),
         };
         if let Some(cls) = cls_opt {
             self.after_by_class.insert((start_inst, cls), span);
@@ -199,7 +222,16 @@ impl SparseJumpCache {
             return JumpSpan::EMPTY;
         };
 
-        let span = self.search_after_span(fg, module, problem, func, origin_slot, fact_id, fact);
+        let span = self.search_after_span(
+            fg,
+            module,
+            problem,
+            func,
+            origin_inst,
+            origin_slot,
+            fact_id,
+            fact,
+        );
         if let Some(cls) = cls_opt {
             self.after_by_class.insert((origin_inst, cls), span);
             self.at_by_class.insert((origin_inst, cls), span);
@@ -220,10 +252,14 @@ impl SparseJumpCache {
         module: &Module,
         problem: &P,
         func: FuncId,
+        origin_inst: InstId,
         origin_slot: usize,
         fact_id: FactId,
         fact: &P::Fact,
     ) -> JumpSpan {
+        if fg.slot_is_call(origin_slot) {
+            self.mark_bypassed_call(origin_inst);
+        }
         let stamp = self.bump_gen(fg.slot_len());
         self.visited_gen[origin_slot] = stamp;
         self.stack.clear();
@@ -241,6 +277,9 @@ impl SparseJumpCache {
             if fg.slot_is_exit(slot) || problem.is_sparse_relevant(module, func, u, fact_id, fact) {
                 self.hits.push(u);
             } else {
+                if fg.slot_is_call(slot) {
+                    self.mark_bypassed_call(u);
+                }
                 self.stack.extend_from_slice(fg.succs_of_slot(slot));
             }
         }

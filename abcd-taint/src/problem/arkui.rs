@@ -20,7 +20,6 @@ use abcd_ir::{CallKind, ClassId, Const, FuncId, InstId, Module, Op, Sym, ValueDe
 use crate::fact::{Fact, TaintBase, TaintFact};
 use crate::oracle::Oracle;
 
-use super::TaintProblem;
 pub(super) use super::arkui_ohos::{
     APP_STORAGE_ANY_SYM, LOCAL_STORAGE_ANY_SYM, PROVIDE_ANY_SYM, StorageChannel,
     is_app_storage_sym, is_local_storage_sym, is_provide_sym, is_storage_sym,
@@ -31,13 +30,15 @@ use super::arkui_ohos::{
     provide_sym, storage_any_sym, storage_sym, storage_sym_or_any,
 };
 use super::arkui_storage::{
-    StorageHandleInfo, collect_local_storage_and_shadowing, propagate_storage_handle_vals,
+    StorageHandleInfo, WrapperReadPruneCtx, collect_local_storage_and_shadowing,
+    propagate_storage_handle_vals, prune_pure_wrapper_channel_reads,
 };
 use super::arkui_view::{
     DeclareWatchInfo, ForEachUpdateInfo, LazyForEachCreateInfo, LazyForEachPopInfo,
     ParamSyncCallInfo, RenderClosureInfo,
 };
 use super::lex_env::is_synthetic_slot_sym;
+use super::{FuncBitSet, TaintProblem};
 
 type ScopedPropKey = (ClassId, Option<InstId>, Sym);
 
@@ -142,9 +143,9 @@ pub(super) struct ArkUiTaintIndex {
     /// Imperative `AppStorage` / `LocalStorage` reactive handle allocation sites.
     pub(super) storage_handles: HashMap<InstId, StorageHandleInfo>,
     /// `h.get()` / `h.getUnmonitored()` calls resolved to storage handle sites.
-    handle_get_calls: HashMap<InstId, Vec<InstId>>,
+    pub(super) handle_get_calls: HashMap<InstId, Vec<InstId>>,
     /// `h.set(val)` / `h.reset(val)` calls resolved to `(handle_sites, val)`.
-    handle_set_calls: HashMap<InstId, (Vec<InstId>, ValueId)>,
+    pub(super) handle_set_calls: HashMap<InstId, (Vec<InstId>, ValueId)>,
     /// `(store_iid, owner_obj, handle_sites)` for `HeapSiteIndex::store_edges`.
     handle_prop_stores: Vec<(InstId, ValueId, Vec<InstId>)>,
     /// Unshadowed `new LocalStorage(...)` constructor calls.
@@ -155,6 +156,10 @@ pub(super) struct ArkUiTaintIndex {
     pub(super) sdk_super_ctor_calls: HashMap<InstId, Option<ValueId>>,
     /// Pure void/primitive `ViewPU`, OHOS SDK `super`, wrapper, and storage bookkeeping calls.
     pub(super) bookkeeping_noop_calls: HashSet<InstId>,
+    /// Packed `InstId::index() -> bool` bitset of all modeled ArkUI call sites (`#99`).
+    pub(super) modeled_call_bits: FuncBitSet,
+    /// Packed `InstId::index() -> bool` bitset of ArkUI call sites with CTR transfers (`#99`).
+    pub(super) ctr_call_bits: FuncBitSet,
 }
 
 impl ArkUiTaintIndex {
@@ -399,6 +404,7 @@ impl ArkUiTaintIndex {
 
         // Pass 1: Harvest wrapper constructors, `@Provide` / `@Consume`, `AppStorage` /
         // `LocalStorage`, `@Link` (`SynchedTwoWay`), and `ObservedObject.GetRawObject`.
+        let mut wrapper_channel_read_cands: Vec<(FuncId, InstId, Option<ValueId>)> = Vec::new();
         for (fi, fd) in module.functions.iter().enumerate() {
             if fd.blocks.is_empty() {
                 continue;
@@ -447,6 +453,7 @@ impl ArkUiTaintIndex {
                                         let psym = provide_sym(alias);
                                         consume_calls.insert(iid, psym);
                                         channel_read_calls.insert(iid, psym);
+                                        wrapper_channel_read_cands.push((fid, iid, inst.result));
                                         if let Some(res) = inst.result {
                                             push_sym_uniq(&mut readable_wrapper_vals, res, psym);
                                             push_sym_uniq(&mut writable_wrapper_vals, res, psym);
@@ -473,6 +480,11 @@ impl ArkUiTaintIndex {
                                                 alias_opt.map_or(PROVIDE_ANY_SYM, provide_sym);
                                             consume_calls.insert(iid, psym);
                                             channel_read_calls.insert(iid, psym);
+                                            wrapper_channel_read_cands.push((
+                                                fid,
+                                                iid,
+                                                inst.result,
+                                            ));
                                             if let Some(res) = inst.result {
                                                 push_sym_uniq(
                                                     &mut readable_wrapper_vals,
@@ -552,6 +564,11 @@ impl ArkUiTaintIndex {
                                                 },
                                             );
                                             channel_read_calls.insert(iid, ssym);
+                                            wrapper_channel_read_cands.push((
+                                                fid,
+                                                iid,
+                                                inst.result,
+                                            ));
                                             if has_default_arg && let Some(&init_v) = args.get(1) {
                                                 wrapper_init_args.insert(iid, init_v);
                                                 channel_write_calls
@@ -737,6 +754,11 @@ impl ArkUiTaintIndex {
                                                             },
                                                         );
                                                         channel_read_calls.insert(iid, ssym);
+                                                        wrapper_channel_read_cands.push((
+                                                            fid,
+                                                            iid,
+                                                            inst.result,
+                                                        ));
                                                         if matches!(
                                                             mname,
                                                             "setAndLink"
@@ -1072,6 +1094,28 @@ impl ArkUiTaintIndex {
         let synched_two_way_props: HashMap<ScopedPropKey, Vec<(InstId, ValueId)>> =
             synched_two_way_props_map.into_iter().collect();
 
+        if !wrapper_channel_read_cands.is_empty() {
+            prune_pure_wrapper_channel_reads(
+                &WrapperReadPruneCtx {
+                    module,
+                    links,
+                    func_class_sites: &func_class_sites,
+                    readable_channel_props: &readable_channel_props,
+                    wrapper_get_calls: &wrapper_get_calls,
+                    wrapper_set_calls: &wrapper_set_calls,
+                    handle_get_calls: &handle_get_calls,
+                    handle_set_calls: &handle_set_calls,
+                    bookkeeping_noop_calls: &bookkeeping_noop_calls,
+                    provide_calls: &provide_calls,
+                    storage_handles: &storage_handles,
+                    channel_write_calls: &channel_write_calls,
+                },
+                &wrapper_channel_read_cands,
+                &mut channel_read_calls,
+                &mut wrapper_init_args,
+            );
+        }
+
         // Pass 3: Collect global reader/writer functions and post-init channel value writes.
         let mut reader_set: BTreeSet<(Sym, FuncId)> = BTreeSet::new();
         let mut post_read_dyn_loads: Vec<(InstId, Sym)> = Vec::new();
@@ -1387,6 +1431,8 @@ impl ArkUiTaintIndex {
             local_storage_new_inits,
             sdk_super_ctor_calls: HashMap::new(),
             bookkeeping_noop_calls,
+            modeled_call_bits: FuncBitSet::default(),
+            ctr_call_bits: FuncBitSet::default(),
         }
     }
 
@@ -1702,8 +1748,8 @@ impl ArkUiTaintIndex {
         self.specialized_thin_storage_calls.contains(&call)
     }
 
-    #[inline]
-    pub(super) fn is_modeled_arkui_call(&self, call: InstId) -> bool {
+    #[cfg(debug_assertions)]
+    pub(super) fn is_modeled_arkui_call_slow(&self, call: InstId) -> bool {
         self.channel_write_calls.contains_key(&call)
             || self.channel_read_calls.contains_key(&call)
             || self.specialized_thin_storage_calls.contains(&call)
@@ -1718,6 +1764,43 @@ impl ArkUiTaintIndex {
             || self.has_custom_call_flow(call)
             || self.view_create_calls.contains(&call)
             || self.param_sync_calls.contains_key(&call)
+    }
+
+    #[inline]
+    pub(super) fn is_modeled_arkui_call(&self, call: InstId) -> bool {
+        let ans = self.modeled_call_bits.get(call.index());
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(ans, self.is_modeled_arkui_call_slow(call));
+        }
+        ans
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn is_modeled_arkui_ctr_call_slow(&self, call: InstId) -> bool {
+        self.sdk_super_ctor_calls
+            .get(&call)
+            .is_some_and(Option::is_some)
+            || self.local_storage_new_inits.contains_key(&call)
+            || self.handle_get_calls.contains_key(&call)
+            || self.handle_set_calls.contains_key(&call)
+            || self.wrapper_init_args.contains_key(&call)
+            || self.get_raw_object_calls.contains_key(&call)
+            || self.wrapper_get_calls.contains_key(&call)
+            || self.channel_read_calls.contains_key(&call)
+            || self.channel_write_calls.contains_key(&call)
+            || self.wrapper_set_calls.contains_key(&call)
+            || self.param_sync_calls.contains_key(&call)
+    }
+
+    #[inline]
+    pub(super) fn is_modeled_arkui_ctr_call(&self, call: InstId) -> bool {
+        let ans = self.ctr_call_bits.get(call.index());
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(ans, self.is_modeled_arkui_ctr_call_slow(call));
+        }
+        ans
     }
 }
 
@@ -1868,12 +1951,15 @@ impl<'m> TaintProblem<'m> {
         object: ValueId,
         name: Sym,
         curr: InstId,
+        succ: Option<InstId>,
         out: &mut FlowSink<Fact>,
     ) {
         for &peer in self.arkui.bridged_peers_of(name) {
-            self.load_rule(fact, object, FieldKey::Named(peer), curr, out);
+            self.load_rule(fact, object, FieldKey::Named(peer), curr, succ, out);
         }
         if matches!(fact.base, TaintBase::Global(_) | TaintBase::Heap(_))
+            && let Some(result) = self.module.inst(curr).and_then(|i| i.result)
+            && self.can_emit_local_result(result, &fact.fields, succ)
             && let Some(fid) = self.links.inst_func(self.module, curr)
             && let Some(cid) = self
                 .links
@@ -1884,7 +1970,6 @@ impl<'m> TaintProblem<'m> {
                     .readable_channel_props
                     .get(&(cid, self.arkui.func_class_site(fid), name))
             && syms.iter().any(|&sym| self.channel_fact_matches(sym, fact))
-            && let Some(result) = self.module.inst(curr).and_then(|i| i.result)
         {
             out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
         }
@@ -1998,6 +2083,9 @@ impl<'m> TaintProblem<'m> {
         fact: &TaintFact,
         out: &mut FlowSink<Fact>,
     ) {
+        if !self.arkui.is_modeled_arkui_ctr_call(call) {
+            return;
+        }
         if let Some(&Some(own_this)) = self.arkui.sdk_super_ctor_calls.get(&call)
             && let Some(res) = result
             && self.operand_matches_fact(own_this, fact, call)

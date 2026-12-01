@@ -311,10 +311,10 @@ impl ArkUiPropertyIndex {
                             }
                         }
                         Op::CopyDataProps { dst: object, .. }
-                        | Op::SetObjectWithProto { obj: object, .. } => {
-                            if is_global_obj_val(module, *object) {
-                                has_dyn_global_store = true;
-                            }
+                        | Op::SetObjectWithProto { obj: object, .. }
+                            if is_global_obj_val(module, *object) =>
+                        {
+                            has_dyn_global_store = true;
                         }
                         _ => {}
                     }
@@ -421,8 +421,9 @@ impl ArkUiPropertyIndex {
                             this,
                             args,
                             kind: CallKind::Direct | CallKind::Dynamic,
-                        } if args.len() == 1 && this.is_none_or(|t| is_nullish_val(module, t)) => {
-                            if resolve_clean_sdk_ident(
+                        } if args.len() == 1
+                            && this.is_none_or(|t| is_nullish_val(module, t))
+                            && resolve_clean_sdk_ident(
                                 module,
                                 links,
                                 &global_written_syms,
@@ -430,12 +431,11 @@ impl ArkUiPropertyIndex {
                                 fid,
                                 *callee,
                             )
-                            .is_some_and(|s| matches!(s.as_str(), "Observed" | "ObservedV2"))
-                            {
-                                observed_decorator_calls.insert(iid);
-                                if inst.result.is_some() {
-                                    carrier_insts.push((fd.class_id, iid));
-                                }
+                            .is_some_and(|s| matches!(s.as_str(), "Observed" | "ObservedV2")) =>
+                        {
+                            observed_decorator_calls.insert(iid);
+                            if inst.result.is_some() {
+                                carrier_insts.push((fd.class_id, iid));
                             }
                         }
                         _ => {}

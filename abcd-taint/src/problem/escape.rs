@@ -12,7 +12,7 @@ use crate::names::call_base_value;
 use crate::oracle::Oracle;
 use crate::summary::Endpoint;
 
-use super::channel::ESCAPED_SITE_WILDCARD_ID;
+use super::channel::{ESCAPED_SITE_WILDCARD_ID, escaped_wildcard_owner, is_escaped_wildcard_site};
 use super::indexes::is_global_object;
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
 use super::{ParamBinding, SiteClass, TaintProblem, param_binding};
@@ -26,7 +26,7 @@ pub(super) enum LocalSiteEscape {
 
 impl<'m> TaintProblem<'m> {
     pub(super) fn classify_local_site_escape(&self, site: InstId) -> LocalSiteEscape {
-        if site == ESCAPED_SITE_WILDCARD_ID || self.in_path_replay {
+        if is_escaped_wildcard_site(site) || self.in_path_replay {
             return LocalSiteEscape::Escapes;
         }
         let idx = site.index();
@@ -539,6 +539,9 @@ impl<'m> TaintProblem<'m> {
     pub(super) fn site_escapes_upward_from_owner(&self, site: InstId) -> bool {
         if site == ESCAPED_SITE_WILDCARD_ID || self.in_path_replay {
             return true;
+        }
+        if escaped_wildcard_owner(site).is_some() {
+            return false;
         }
         if let Some(&cached) = self.site_upward_escape_memo.borrow().get(&site) {
             return cached;
@@ -2049,7 +2052,7 @@ impl<'m> TaintProblem<'m> {
 
     #[inline]
     pub(super) fn site_may_reach_unknown(&self, site: InstId) -> bool {
-        if site == ESCAPED_SITE_WILDCARD_ID {
+        if is_escaped_wildcard_site(site) {
             return true;
         }
         if self.classify_local_site_escape(site) == LocalSiteEscape::DirectOnly {
@@ -2164,7 +2167,7 @@ impl<'m> TaintProblem<'m> {
                         return false;
                     }
                 } else {
-                    if sites.site() == Some(ESCAPED_SITE_WILDCARD_ID) {
+                    if sites.site().is_some_and(is_escaped_wildcard_site) {
                         return false;
                     }
                     if !self.in_path_replay && source_id.0 != 0 {

@@ -15,15 +15,15 @@ use abcd_ir::{
 };
 
 use crate::fact::{Fact, TaintBase, TaintFact};
-use crate::names::call_base_value;
+use crate::names::{call_base_value, peel_movs_fast};
 
-use super::TaintProblem;
 use super::arkui::ArkUiTaintIndex;
 use super::arkui_hierarchy::{
     LocalViewHierarchy, is_modeled_sdk_view_method_name, is_view_bookkeeping_method_name,
 };
 use super::arkui_ohos::{is_ohos_lifecycle_method_name, is_sdk_storage_ident};
 use super::indexes::is_global_object;
+use super::{FuncBitSet, TaintProblem};
 
 /// Synthetic `ValueId` tag (`0x7FFF_0000..=0x7FFF_FFFE`) bridging void `LazyForEach.create`
 /// `getData` returns to a paired `LazyForEach.pop` when `create` lacks `inst.result`.
@@ -571,6 +571,12 @@ impl<'m> TaintProblem<'m> {
                             view_hier.is_direct_sdk_super_ctor_call(module, fid, *kind, *callee)
                     {
                         let own_this = this.or_else(|| self.ctor_this_of(ctor_fid));
+                        if let Some(ot) = own_this {
+                            let uses = lazy_pop_uses.entry(iid).or_default();
+                            if !uses.contains(&ot) {
+                                uses.push(ot);
+                            }
+                        }
                         bookkeeping_noop_calls.insert(iid);
                         sdk_super_ctor_calls.insert(iid, own_this);
                         continue;
@@ -929,7 +935,10 @@ impl<'m> TaintProblem<'m> {
                 let bridge_val = if let Some(pop_iid) = paired_pop {
                     let bv = match c_inst.result {
                         Some(rv) => {
-                            lazy_pop_uses.entry(pop_iid).or_default().push(rv);
+                            let uses = lazy_pop_uses.entry(pop_iid).or_default();
+                            if !uses.contains(&rv) {
+                                uses.push(rv);
+                            }
                             rv
                         }
                         None => {
@@ -939,6 +948,12 @@ impl<'m> TaintProblem<'m> {
                             sv
                         }
                     };
+                    if get_data_funcs.is_empty() {
+                        let uses = lazy_pop_uses.entry(pop_iid).or_default();
+                        if !uses.contains(&ds_val) {
+                            uses.push(ds_val);
+                        }
+                    }
                     insert_gap_callees(edges, pop_iid, &gen_funcs);
                     lazy_pops.insert(
                         pop_iid,
@@ -994,6 +1009,172 @@ impl<'m> TaintProblem<'m> {
         self.arkui.param_sync_calls = param_sync_calls;
         self.arkui.sdk_super_ctor_calls = sdk_super_ctor_calls;
         self.arkui.bookkeeping_noop_calls = bookkeeping_noop_calls;
+    }
+
+    pub(super) fn finalize_arkui_tables(&mut self) {
+        for (&call_iid, writes) in &self.arkui.channel_write_calls {
+            let uses = self.arkui.lazy_pop_uses.entry(call_iid).or_default();
+            for &(csym, val_v) in writes {
+                if !uses.contains(&val_v) {
+                    uses.push(val_v);
+                }
+                if super::arkui::is_provide_sym(csym) {
+                    let pv = peel_movs_fast(self.module, val_v);
+                    if let Some(ValueDef::Inst(liid)) = self.module.value(pv).map(|v| v.def)
+                        && let Some(Op::LoadProp { object, .. }) =
+                            self.module.inst(liid).map(|i| &i.op)
+                        && !uses.contains(object)
+                    {
+                        uses.push(*object);
+                    }
+                }
+            }
+        }
+        for uses in self.arkui.lazy_pop_uses.values_mut() {
+            uses.sort_by_key(|v| v.raw());
+            uses.dedup();
+        }
+
+        let n_insts = self.module.insts.len();
+        let mut ctr_bits = FuncBitSet::new(n_insts);
+        let mark = |bits: &mut FuncBitSet, iter: &mut dyn Iterator<Item = InstId>| {
+            for iid in iter {
+                if iid.index() < n_insts {
+                    let _ = bits.set(iid.index());
+                }
+            }
+        };
+        mark(
+            &mut ctr_bits,
+            &mut self
+                .arkui
+                .sdk_super_ctor_calls
+                .iter()
+                .filter_map(|(&iid, opt)| opt.map(|_| iid)),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.local_storage_new_inits.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.handle_get_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.handle_set_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.wrapper_init_args.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.get_raw_object_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.wrapper_get_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.channel_read_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.channel_write_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.wrapper_set_calls.keys().copied(),
+        );
+        mark(
+            &mut ctr_bits,
+            &mut self.arkui.param_sync_calls.keys().copied(),
+        );
+
+        let mut bits = ctr_bits.clone();
+        mark(
+            &mut bits,
+            &mut self.arkui.specialized_thin_storage_calls.iter().copied(),
+        );
+        mark(
+            &mut bits,
+            &mut self.arkui.sdk_super_ctor_calls.keys().copied(),
+        );
+        mark(
+            &mut bits,
+            &mut self.arkui.declare_watch_calls.keys().copied(),
+        );
+        mark(
+            &mut bits,
+            &mut self.arkui.render_closure_calls.keys().copied(),
+        );
+        mark(
+            &mut bits,
+            &mut self.arkui.foreach_update_calls.keys().copied(),
+        );
+        mark(&mut bits, &mut self.arkui.animate_to_calls.keys().copied());
+        mark(&mut bits, &mut self.arkui.lazy_creates.keys().copied());
+        mark(&mut bits, &mut self.arkui.lazy_pops.keys().copied());
+        mark(&mut bits, &mut self.arkui.view_create_calls.iter().copied());
+        self.arkui.ctr_call_bits = ctr_bits;
+        self.arkui.modeled_call_bits = bits;
+    }
+
+    pub(super) fn is_arkui_call_relevant_for_non_operand_local(
+        &self,
+        module: &Module,
+        call: InstId,
+        v: ValueId,
+        pv: ValueId,
+    ) -> bool {
+        self.arkui
+            .sdk_super_ctor_this(call)
+            .is_some_and(|ot| ot == v || peel_movs_fast(module, ot) == pv)
+            || self.arkui.declare_watch_at(call).is_some_and(|dw| {
+                peel_movs_fast(module, dw.recv_this) == pv
+                    || peel_movs_fast(module, dw.prop_arg) == pv
+                    || self.local_alias_evidence(v, dw.recv_this, call)
+            })
+            || self.arkui.foreach_update_at(call).is_some_and(|fe| {
+                peel_movs_fast(module, fe.arr) == pv || self.local_alias_evidence(v, fe.arr, call)
+            })
+            || self.arkui.lazy_pop_at(call).is_some_and(|lp| {
+                lp.bridge_val == v
+                    || (!lp.has_resolved_get_data
+                        && (lp.data_source == v || peel_movs_fast(module, lp.data_source) == pv))
+            })
+            || self.arkui.lazy_create_at(call).is_some_and(|lc| {
+                lc.data_source == v || peel_movs_fast(module, lc.data_source) == pv
+            })
+            || self.arkui.param_sync_call(call).is_some_and(|ps| {
+                ps.val == v
+                    || peel_movs_fast(module, ps.val) == pv
+                    || ps.recv_this == v
+                    || peel_movs_fast(module, ps.recv_this) == pv
+            })
+            || self
+                .arkui
+                .channel_write_calls
+                .get(&call)
+                .is_some_and(|writes| {
+                    writes.iter().any(|&(csym, val_v)| {
+                        let pval = peel_movs_fast(module, val_v);
+                        val_v == v
+                            || pval == pv
+                            || (super::arkui::is_provide_sym(csym)
+                                && matches!(
+                                    module.value(pval).map(|val| val.def),
+                                    Some(ValueDef::Inst(liid))
+                                        if matches!(
+                                            module.inst(liid).map(|i| &i.op),
+                                            Some(Op::LoadProp { object, .. })
+                                                if self.local_alias_evidence(v, *object, call)
+                                        )
+                                ))
+                    })
+                })
     }
 
     fn has_closure_arg_at(&self, call_iid: InstId, args: &[ValueId]) -> bool {

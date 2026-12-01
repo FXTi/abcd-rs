@@ -649,6 +649,163 @@ pub(super) fn propagate_storage_handle_vals(
     (val_handles, handle_prop_stores)
 }
 
+pub(super) struct WrapperReadPruneCtx<'a> {
+    pub(super) module: &'a Module,
+    pub(super) links: &'a ModuleLinkTable,
+    pub(super) func_class_sites: &'a [Option<InstId>],
+    pub(super) readable_channel_props: &'a HashMap<(ClassId, Option<InstId>, Sym), Vec<Sym>>,
+    pub(super) wrapper_get_calls: &'a HashMap<InstId, ValueId>,
+    pub(super) wrapper_set_calls: &'a HashMap<InstId, (ValueId, ValueId)>,
+    pub(super) handle_get_calls: &'a HashMap<InstId, Vec<InstId>>,
+    pub(super) handle_set_calls: &'a HashMap<InstId, (Vec<InstId>, ValueId)>,
+    pub(super) bookkeeping_noop_calls: &'a HashSet<InstId>,
+    pub(super) provide_calls: &'a HashMap<InstId, (Sym, ValueId)>,
+    pub(super) storage_handles: &'a HashMap<InstId, StorageHandleInfo>,
+    pub(super) channel_write_calls: &'a HashMap<InstId, Vec<(Sym, ValueId)>>,
+}
+
+/// Prune wrapper/handle-allocating calls (`Consume`, `initializeConsume`, `createStorage*`,
+/// `AppStorage.link/prop/setAndLink/setAndProp`) from `channel_read_calls` (and default-arg
+/// storage `wrapper_init_args`) when their SSA result is used exclusively as a reactive
+/// wrapper/handle (`#97`, `#99`).
+pub(super) fn prune_pure_wrapper_channel_reads(
+    ctx: &WrapperReadPruneCtx<'_>,
+    candidates: &[(FuncId, InstId, Option<ValueId>)],
+    channel_read_calls: &mut HashMap<InstId, Sym>,
+    wrapper_init_args: &mut HashMap<InstId, ValueId>,
+) {
+    let module = ctx.module;
+    let mut start = 0usize;
+    while start < candidates.len() {
+        let fid = candidates[start].0;
+        let mut end = start + 1;
+        while end < candidates.len() && candidates[end].0 == fid {
+            end += 1;
+        }
+        let Some(fd) = module.func(fid) else {
+            start = end;
+            continue;
+        };
+        let f_cid = ctx.links.func_class(fid).unwrap_or(fd.class_id);
+        let cls_site = ctx.func_class_sites.get(fid.index()).copied().flatten();
+
+        let mut mov_outs: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut uses_of: HashMap<ValueId, Vec<InstId>> = HashMap::new();
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &uiid in &bb.insts {
+                let Some(uinst) = module.inst(uiid) else {
+                    continue;
+                };
+                if let Op::Mov { src } = &uinst.op
+                    && let Some(dst) = uinst.result
+                {
+                    mov_outs.entry(*src).or_default().push(dst);
+                }
+                uinst.op.for_each_operand(|ov| {
+                    let list = uses_of.entry(ov).or_default();
+                    if list.last() != Some(&uiid) {
+                        list.push(uiid);
+                    }
+                });
+            }
+        }
+
+        for &(_, cand_iid, res_opt) in &candidates[start..end] {
+            let mut pure = true;
+            if let Some(v_wrap) = res_opt {
+                let v_root = peel_movs(module, v_wrap);
+                let mut aliases: Vec<ValueId> = vec![v_wrap];
+                let mut q_idx = 0usize;
+                while q_idx < aliases.len() {
+                    let cur = aliases[q_idx];
+                    q_idx += 1;
+                    if let Some(outs) = mov_outs.get(&cur) {
+                        for &dst in outs {
+                            if !aliases.contains(&dst) {
+                                aliases.push(dst);
+                            }
+                        }
+                    }
+                }
+
+                let is_wrap_val =
+                    |v: ValueId| -> bool { aliases.contains(&v) || peel_movs(module, v) == v_root };
+
+                'uses: for &av in &aliases {
+                    let Some(use_list) = uses_of.get(&av) else {
+                        continue;
+                    };
+                    for &use_iid in use_list {
+                        let Some(uinst) = module.inst(use_iid) else {
+                            pure = false;
+                            break 'uses;
+                        };
+                        let ok = match &uinst.op {
+                            Op::Mov { src } => aliases.contains(src),
+                            Op::StoreProp {
+                                object,
+                                name,
+                                value,
+                            }
+                            | Op::StoreOwnPropName {
+                                object,
+                                name,
+                                value,
+                                ..
+                            } => {
+                                is_wrap_val(*value)
+                                    && !is_wrap_val(*object)
+                                    && is_plausible_view_this_recv(module, *object)
+                                    && ctx
+                                        .readable_channel_props
+                                        .contains_key(&(f_cid, cls_site, *name))
+                            }
+                            Op::Call {
+                                callee, this, args, ..
+                            } if use_iid != cand_iid => {
+                                let no_arg_or_cal =
+                                    !is_wrap_val(*callee) && args.iter().all(|&a| !is_wrap_val(a));
+                                let modeled_recv = ctx
+                                    .wrapper_get_calls
+                                    .get(&use_iid)
+                                    .is_some_and(|&r| is_wrap_val(r))
+                                    || ctx.wrapper_set_calls.get(&use_iid).is_some_and(
+                                        |&(r, val_v)| is_wrap_val(r) && !is_wrap_val(val_v),
+                                    )
+                                    || (ctx.handle_get_calls.contains_key(&use_iid)
+                                        && this.is_some_and(is_wrap_val))
+                                    || (ctx
+                                        .handle_set_calls
+                                        .get(&use_iid)
+                                        .is_some_and(|&(_, val_v)| !is_wrap_val(val_v))
+                                        && this.is_some_and(is_wrap_val));
+                                (no_arg_or_cal && modeled_recv)
+                                    || ctx.bookkeeping_noop_calls.contains(&use_iid)
+                                    || ctx.provide_calls.contains_key(&use_iid)
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            pure = false;
+                            break 'uses;
+                        }
+                    }
+                }
+            }
+            if pure {
+                channel_read_calls.remove(&cand_iid);
+                if ctx.storage_handles.contains_key(&cand_iid)
+                    && ctx.channel_write_calls.contains_key(&cand_iid)
+                {
+                    wrapper_init_args.remove(&cand_iid);
+                }
+            }
+        }
+        start = end;
+    }
+}
+
 impl TaintProblem<'_> {
     /// Lazily pre-index all candidate heap allocation sites written to channel `want`
     /// (including dynamic-writer fallbacks) so `channel_fact_matches` runs in `O(1)`

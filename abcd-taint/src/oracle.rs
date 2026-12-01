@@ -400,6 +400,27 @@ impl<'m> Oracle<'m> {
         w_ok && Self::rung2_store_value_subsumed(pta, memo, u, key, value, at)
     }
 
+    /// Whether uncapped whole-module [`Self::Rung2`] PTA recorded concrete site `u`
+    /// on `value` at `Op::PutLexVar` (`#98`, `#99`).
+    #[must_use]
+    pub fn rung2_lex_put_subsumed(
+        &self,
+        u: InstId,
+        value: ValueId,
+        check_closed: Option<&AllocSiteSet>,
+    ) -> bool {
+        let Oracle::Rung2(pta, _) = self else {
+            return false;
+        };
+        if pta.closed_dispatch().is_none() {
+            return false;
+        }
+        let Some(pv) = pta.scanned_concrete_sites_at(value) else {
+            return false;
+        };
+        pv.contains(u) && check_closed.is_none_or(|cs| !cs.contains(u) || pv.contains(u))
+    }
+
     /// The rung-2 environment-identity channel: the lexical environment
     /// a `GetLexVar`/`PutLexVar` at `at` with scope-chain `level`
     /// denotes. `None` on rungs 0/1 — the legacy `(level, slot)` keying

@@ -3,6 +3,8 @@
 //! sites), call-to-return bypass, and exceptional paths (intra- AND
 //! inter-procedural, including an exception-ONLY path to a sink).
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::testutil::*;
 use abcd_ir::{BlockId, ClassId, Const, EdgeKind, FunctionKind, Op, ValueId};

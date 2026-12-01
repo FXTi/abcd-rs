@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 
 use abcd_analysis::control::block_succs;
-use abcd_analysis::dataflow::heap::FieldKey;
+use abcd_analysis::dataflow::heap::{FieldChain, FieldKey};
 use abcd_analysis::dataflow::ifds::FactId;
 use abcd_ir::op::SuperKey;
 use abcd_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
@@ -21,9 +21,16 @@ use crate::names::call_base_value;
 use crate::summary::Endpoint;
 
 use super::arkui::{is_app_storage_sym, is_local_storage_sym, is_provide_sym};
+use super::channel_index::{AllowedIdBySliceMemo, Batch3cMemo, BatchHpubMemo, ProjRootBatch};
+use super::channel_subsumption::{
+    CandUcMemo, ChannelBaseKey, StickyDeliveryMap, is_sticky_subsumer_chain,
+};
 use super::escape::LocalSiteEscape;
 use super::lex_env::{LEX_ENV_WILDCARD_ID, extract_lex_slot, is_synthetic_slot_sym};
-use super::sparse::{CALL_ARKUI, CALL_GAP, CALL_SPREAD, CALL_VARIADIC};
+use super::sparse::{
+    ARKUI_DECLARE_WATCH, ARKUI_FOREACH_UPDATE, ARKUI_LAZY_CREATE, CALL_ARKUI, CALL_GAP,
+    CALL_SPREAD, CALL_VARIADIC,
+};
 use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
 
 pub(super) const HARNESS_PUB_TAG: u32 = 1 << 31;
@@ -34,8 +41,50 @@ pub(super) const POST_ENTRY_POS: u32 = u32::MAX - 1;
 pub(super) const ESCAPED_SITE_WILDCARD_ID: InstId = InstId::new(u32::MAX - 3);
 pub(super) const HARNESS_ROOT_ENTER_TAG: u32 = 0xF000_0000;
 pub(super) const ACTIVE_USER_CALL_ROOT_TAG: u32 = 0xE000_0000;
-const HARNESS_ROOT_MASK: u32 = 0x0FFF_FFFF;
-const PUB_INST_MASK: u32 = (1 << 28) - 1;
+pub(super) const ESCAPED_OWNER_WILDCARD_TAG: u32 = 0xD000_0000;
+pub(super) const ESCAPED_OWNER_WILDCARD_MASK: u32 = 0x0FFF_FFFF;
+pub(super) const PROJ_CASE3_BASE_TAG: u32 = 0xC000_0000;
+pub(super) const PROJ_ROOT_BATCH_TAG: u32 = 0xB000_0000;
+pub(super) const OVERFLOW_CASE3_PUB_TAG: u32 = 0x9000_0000;
+pub(super) const HARNESS_ROOT_MASK: u32 = 0x0FFF_FFFF;
+pub(super) const PUB_INST_MASK: u32 = (1 << 28) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecodedScopeKey {
+    HarnessRootEnter {
+        enter_root_idx: u32,
+    },
+    ActiveUserCallRoot {
+        uc_root_idx: u32,
+    },
+    ProjCase3Base {
+        pub_pid: u32,
+    },
+    ProjRootBatch {
+        batch_id: usize,
+    },
+    HarnessPub {
+        hc_pub: InstId,
+    },
+    UserRootPub {
+        pub_iid: InstId,
+    },
+    Case3Profile {
+        pub_pid: u32,
+        req_cid: Option<ClassId>,
+    },
+}
+
+#[inline]
+pub(super) fn escaped_wildcard_owner(site: InstId) -> Option<FuncId> {
+    ((site.raw() & 0xF000_0000) == ESCAPED_OWNER_WILDCARD_TAG)
+        .then(|| FuncId::new(site.raw() & ESCAPED_OWNER_WILDCARD_MASK))
+}
+
+#[inline]
+pub(super) fn is_escaped_wildcard_site(site: InstId) -> bool {
+    site == ESCAPED_SITE_WILDCARD_ID || escaped_wildcard_owner(site).is_some()
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum EntryRoot {
@@ -113,9 +162,9 @@ impl FuncInstCfg {
 
         let mut block_reaches: Vec<FuncBitSet> = Vec::with_capacity(nb);
         let mut q: VecDeque<u32> = VecDeque::new();
-        for start in 0..nb {
+        for start_adj in &adj {
             let mut vis = FuncBitSet::new(nb);
-            for &nx in &adj[start] {
+            for &nx in start_adj {
                 if vis.set(nx as usize) {
                     q.push_back(nx);
                 }
@@ -234,6 +283,8 @@ pub(super) struct PidGroupedPostings {
     pub(super) items: Box<[(FuncId, InstId)]>,
 }
 
+const DIRECT_BITSET_PID_THRESHOLD: usize = 256;
+
 impl PidGroupedPostings {
     pub(super) fn from_vec(mut raw: Vec<CandInst>) -> Self {
         if raw.is_empty() {
@@ -266,6 +317,21 @@ impl PidGroupedPostings {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn for_each_in_bitset(
+        &self,
+        bits: &FuncBitSet,
+        mut f: impl FnMut(&[(FuncId, InstId)]),
+    ) {
+        for (ib, &p) in self.pids.iter().enumerate() {
+            if bits.get(p as usize) {
+                let start = self.offsets[ib] as usize;
+                let end = self.offsets[ib + 1] as usize;
+                f(&self.items[start..end]);
+            }
+        }
     }
 
     #[inline]
@@ -343,6 +409,18 @@ fn gallop_lower_bound(slice: &[u32], lo: usize, target: u32) -> usize {
     prev + 1 + slice[prev + 1..hi].partition_point(|&x| x < target)
 }
 
+/// Property-partitioned CSR observer postings for a concrete allocation `site`
+/// (`#99`, `N20`), avoiding `O(total_site_ops)` scans on `(site, [Named(prop)])`.
+pub(super) struct SiteObserverPostings {
+    pub(super) by_prop: DetHashMap<Sym, PidGroupedPostings>,
+    pub(super) dyn_wildcards: PidGroupedPostings,
+    pub(super) any_index_readers: PidGroupedPostings,
+    pub(super) unfiltered: PidGroupedPostings,
+    pub(super) all_readers: PidGroupedPostings,
+    #[cfg(debug_assertions)]
+    pub(super) all_iids: Box<[InstId]>,
+}
+
 /// One-time lazy index of `(concrete_singleton_site, prop_sym)` pairs that have
 /// at least one potential `D5` overwrite in `active_funcs` (`#99`).
 pub(super) struct StrongKillIndex {
@@ -354,6 +432,10 @@ pub(super) type EnterRootsSlice = std::rc::Rc<[(u32, u32)]>;
 pub(super) type EnterRootsMemo<K> = std::cell::RefCell<DetHashMap<K, EnterRootsSlice>>;
 pub(super) type PidReach3cMemo =
     std::cell::RefCell<DetHashMap<u32, Option<std::rc::Rc<MultiSourceCfgReach>>>>;
+pub(super) type ProjKey = (InstId, FieldChain);
+pub(super) type OverflowCase3PubEntry = (u32, Option<ClassId>, bool);
+pub(super) type OverflowCase3PubMap =
+    std::cell::RefCell<DetHashMap<(u32, Option<ClassId>, u32, bool), u32>>;
 type DescFilter<'a> = Option<(FuncId, &'a FuncBitSet)>;
 
 /// Incremental per-`FactId` channel profile delivery state (`#99`, `N20`).
@@ -371,8 +453,10 @@ pub(super) struct ChannelObserverIndex {
     #[cfg(debug_assertions)]
     pub(super) reachable_blocks: FuncBitSet,
     pub(super) roots: Box<[EntryRoot]>,
+    pub(super) root_entry_pos: Box<[u32]>,
     pub(super) num_profiles: usize,
     pub(super) profile_of_func: Box<[u32]>,
+    pub(super) funcs_of_profile: Box<[Box<[FuncId]>]>,
     pub(super) profile_roots: Box<[Box<[u32]>]>,
     pub(super) pids_of_root_bits: Box<[FuncBitSet]>,
     pub(super) harness_roots: Box<[(u32, InstId, u32, FuncId)]>,
@@ -385,6 +469,15 @@ pub(super) struct ChannelObserverIndex {
     pub(super) min_seeded_pos: std::cell::RefCell<Box<[u32]>>,
     pub(super) user_call_root_by_inst: DetHashMap<InstId, u32>,
     pub(super) tainted_user_roots: std::cell::RefCell<FuncBitSet>,
+    pub(super) tainted_uc_epoch: std::cell::Cell<u32>,
+    pub(super) pid_pub_scope_memo: std::cell::RefCell<Vec<(u32, Option<u32>)>>,
+    pub(super) all_pids_bits: FuncBitSet,
+    pub(super) pid_subset_scratch: std::cell::RefCell<FuncBitSet>,
+    pub(super) cand_uc_memo: CandUcMemo,
+    pub(super) reopened_unbalanced: std::cell::RefCell<Vec<FuncId>>,
+    pub(super) reopened_bits: std::cell::RefCell<FuncBitSet>,
+    pub(super) overflow_case3_pubs: std::cell::RefCell<Vec<OverflowCase3PubEntry>>,
+    pub(super) overflow_case3_by_key: OverflowCase3PubMap,
     pub(super) harness_cfg: Option<FuncInstCfg>,
     pub(super) user_root_cfgs: DetHashMap<FuncId, FuncInstCfg>,
     pub(super) g_user_adj: Box<[Box<[FuncId]>]>,
@@ -392,25 +485,41 @@ pub(super) struct ChannelObserverIndex {
     pub(super) downward_pids_bits_memo:
         std::cell::RefCell<DetHashMap<FuncId, std::rc::Rc<FuncBitSet>>>,
     pub(super) fact_delivery: std::cell::RefCell<DetHashMap<u32, FactChannelDelivery>>,
+    pub(super) sticky_bases: std::cell::RefCell<DetHashSet<ChannelBaseKey>>,
+    pub(super) sticky_delivery: StickyDeliveryMap,
     pub(super) enter_roots_by_site: EnterRootsMemo<InstId>,
     pub(super) enter_roots_by_env_site: EnterRootsMemo<(InstId, Option<u16>)>,
     pub(super) enter_roots_by_global: EnterRootsMemo<Sym>,
     pub(super) enter_roots_by_modvar: EnterRootsMemo<(ClassId, u32)>,
     pub(super) pid_reach3c_memo: PidReach3cMemo,
-    pub(super) global_by_sym: DetHashMap<Sym, Box<[CandInst]>>,
+    pub(super) case3_base_pids_memo:
+        std::cell::RefCell<DetHashMap<(u32, u32), std::rc::Rc<FuncBitSet>>>,
+    pub(super) allowed_slice_by_id: std::cell::RefCell<Vec<EnterRootsSlice>>,
+    pub(super) allowed_id_by_slice: AllowedIdBySliceMemo,
+    pub(super) allowed_id_by_site: std::cell::RefCell<DetHashMap<InstId, u32>>,
+    pub(super) allowed_id_by_env_site: std::cell::RefCell<DetHashMap<(InstId, Option<u16>), u32>>,
+    pub(super) allowed_id_by_global: std::cell::RefCell<DetHashMap<Sym, u32>>,
+    pub(super) allowed_id_by_modvar: std::cell::RefCell<DetHashMap<(ClassId, u32), u32>>,
+    pub(super) proj_root_batches: std::cell::RefCell<Vec<ProjRootBatch>>,
+    pub(super) batch_id_by_roots: std::cell::RefCell<DetHashMap<Box<[u32]>, u32>>,
+    pub(super) batch_3c_memo: Batch3cMemo,
+    pub(super) batch_hpub_memo: BatchHpubMemo,
+    pub(super) proj_emitted_scopes: std::cell::RefCell<DetHashSet<(ProjKey, u32)>>,
+    pub(super) proj_emitted_roots: std::cell::RefCell<DetHashMap<ProjKey, FuncBitSet>>,
+    pub(super) global_by_sym: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) dyn_global_insts: PidGroupedPostings,
     pub(super) arkui_provide_insts: PidGroupedPostings,
     pub(super) arkui_app_storage_insts: PidGroupedPostings,
     pub(super) arkui_local_storage_insts: PidGroupedPostings,
-    pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), Box<[CandInst]>>,
-    pub(super) lexvar_by_slot: DetHashMap<u16, Box<[CandInst]>>,
-    pub(super) heap_by_site: DetHashMap<InstId, Box<[CandInst]>>,
-    pub(super) unknown_empty_by_prop: DetHashMap<Sym, Box<[CandInst]>>,
+    pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), PidGroupedPostings>,
+    pub(super) lexvar_by_slot: DetHashMap<u16, PidGroupedPostings>,
+    pub(super) heap_by_site: DetHashMap<InstId, SiteObserverPostings>,
+    pub(super) unknown_empty_by_prop: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) unknown_empty_dyn_wildcards: PidGroupedPostings,
     pub(super) unknown_empty_unfiltered: PidGroupedPostings,
     pub(super) unknown_empty_any_index_readers: PidGroupedPostings,
     pub(super) all_unknown_empty_readers: PidGroupedPostings,
-    pub(super) unknown_escaped_by_prop: DetHashMap<Sym, Box<[CandInst]>>,
+    pub(super) unknown_escaped_by_prop: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) unknown_escaped_dyn_wildcards: PidGroupedPostings,
     pub(super) unknown_escaped_unfiltered: PidGroupedPostings,
     pub(super) unknown_escaped_any_index_readers: PidGroupedPostings,
@@ -616,59 +725,95 @@ impl<'m> TaintProblem<'m> {
         self.ensure_channel_observer_index(module);
         let idx_borrow = self.channel_observer_index.borrow();
         let idx = idx_borrow.as_ref()?;
-        if Some(pub_func) == self.harness.fid && publisher.raw() <= PUB_INST_MASK {
-            return Some(HARNESS_PUB_TAG | publisher.raw());
+        if Some(pub_func) == self.harness.fid {
+            return (publisher.raw() <= PUB_INST_MASK).then_some(HARNESS_PUB_TAG | publisher.raw());
         }
         let pid = *idx.profile_of_func.get(pub_func.index())?;
         if pid == u32::MAX {
             return None;
         }
-        if idx.is_user_root_func.get(pub_func.index()) && publisher.raw() <= PUB_INST_MASK {
-            return Some(USER_ROOT_PUB_TAG | publisher.raw());
-        }
-        if let TaintBase::LexVar(LEX_ENV_WILDCARD_ID, _) = tf.base
-            && self.links.has_multi_record_esm()
-            && let Some(cid) = self.links.func_class(pub_func)
-            && pid < (1 << 15)
-            && cid.raw() < (1 << 14)
-        {
-            return Some(LEX_CLASS_PUB_TAG | (pid << 14) | cid.raw());
+        if idx.is_user_root_func.get(pub_func.index()) {
+            return (publisher.raw() <= PUB_INST_MASK)
+                .then_some(USER_ROOT_PUB_TAG | publisher.raw());
         }
         let is_esm_wildcard = matches!(tf.base, TaintBase::LexVar(LEX_ENV_WILDCARD_ID, _))
             && self.links.has_multi_record_esm();
-        if !is_esm_wildcard
-            && pid < (1 << 20)
-            && let Some(uc_roots) = idx.pid_user_call_roots.get(&pid)
-        {
-            let tainted = idx.tainted_user_roots.borrow();
-            let active_cnt = uc_roots
-                .iter()
-                .filter(|&&ri| tainted.get(ri as usize))
-                .count()
-                .min(255) as u32;
-            return Some(DYNAMIC_USER_CALL_PUB_TAG | (pid << 8) | active_cnt);
+        if is_esm_wildcard && let Some(cid) = self.links.func_class(pub_func) {
+            if pid < (1 << 14) && cid.raw() < (1 << 14) {
+                return Some(LEX_CLASS_PUB_TAG | (pid << 14) | cid.raw());
+            }
+            return idx.intern_overflow_case3_pub(pid, Some(cid), 0, false);
         }
-        Some(pid)
+        if !is_esm_wildcard && (pid as usize) < idx.num_profiles {
+            let cur_epoch = idx.tainted_uc_epoch.get();
+            if let Some(&(ep, cached)) = idx.pid_pub_scope_memo.borrow().get(pid as usize)
+                && ep == cur_epoch
+            {
+                return cached;
+            }
+            let ans = if let Some(uc_roots) = idx.pid_user_call_roots.get(&pid) {
+                let tainted = idx.tainted_user_roots.borrow();
+                let active_cnt = uc_roots
+                    .iter()
+                    .filter(|&&ri| tainted.get(ri as usize))
+                    .count() as u32;
+                drop(tainted);
+                if pid < (1 << 20) && uc_roots.len() <= 255 {
+                    Some(DYNAMIC_USER_CALL_PUB_TAG | (pid << 8) | active_cnt)
+                } else {
+                    // Intern `(pid, None, active_cnt, false)` under disjoint `0x9000_0000` so `GlobalLane`
+                    // neither saturates/deduplicates across the `255 -> 256` boundary nor drops
+                    // publications (`GlobalLane::publish` treats `None` as zero valid readers).
+                    idx.intern_overflow_case3_pub(pid, None, active_cnt, false)
+                }
+            } else if pid < 0x1000_0000 {
+                Some(pid)
+            } else {
+                idx.intern_overflow_case3_pub(pid, None, 0, false)
+            };
+            if let Some(slot) = idx.pid_pub_scope_memo.borrow_mut().get_mut(pid as usize) {
+                *slot = (cur_epoch, ans);
+            }
+            return ans;
+        }
+        if pid < 0x1000_0000 {
+            Some(pid)
+        } else {
+            idx.intern_overflow_case3_pub(pid, None, 0, false)
+        }
     }
 
     #[inline]
-    fn can_factor_site_unknown_escaped(
+    pub(super) fn projected_escaped_wildcard_site(
         &self,
         site: InstId,
         fact_id: FactId,
         tf: &TaintFact,
-    ) -> bool {
-        !self.in_path_replay
-            && !self.disable_sparse_for_test
-            && self.config.follow_returns_past_seeds
-            && site != ESCAPED_SITE_WILDCARD_ID
-            && !self.is_env_alloc_site(site)
-            && self.site_may_reach_unknown(site)
-            && self.links.inst_func(self.module, site).is_none_or(|owner| {
-                Some(owner) == self.harness.fid
-                    || (self.classify_local_site_escape(site) == LocalSiteEscape::Escapes
-                        && !self.state_leave_owner_blocks(owner, fact_id, tf))
-            })
+    ) -> Option<InstId> {
+        if self.in_path_replay
+            || self.disable_sparse_for_test
+            || !self.config.follow_returns_past_seeds
+            || is_escaped_wildcard_site(site)
+            || self.is_env_alloc_site(site)
+            || self.is_variadic_args_site(site)
+            || !self.site_may_reach_unknown(site)
+        {
+            return None;
+        }
+        match self.links.inst_func(self.module, site) {
+            None => Some(ESCAPED_SITE_WILDCARD_ID),
+            Some(owner) if Some(owner) == self.harness.fid => Some(ESCAPED_SITE_WILDCARD_ID),
+            Some(owner) if self.classify_local_site_escape(site) == LocalSiteEscape::Escapes => {
+                if !self.state_leave_owner_blocks(owner, fact_id, tf) {
+                    Some(ESCAPED_SITE_WILDCARD_ID)
+                } else if owner.raw() <= ESCAPED_OWNER_WILDCARD_MASK {
+                    Some(InstId::new(ESCAPED_OWNER_WILDCARD_TAG | owner.raw()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn passes_site_owner_confinement(
@@ -681,6 +826,11 @@ impl<'m> TaintProblem<'m> {
         if let TaintBase::Heap(HeapKey::Site { site: s, .. }) = tf.base {
             if s == ESCAPED_SITE_WILDCARD_ID {
                 return true;
+            }
+            if let Some(owner) = escaped_wildcard_owner(s) {
+                return Some(owner) == self.harness.fid
+                    || read_func == owner
+                    || idx.func_in_downward_cone(owner, read_func, self.module.functions.len());
             }
             if let Some(owner) = self.links.inst_func(self.module, s)
                 && Some(owner) != self.harness.fid
@@ -727,112 +877,107 @@ impl<'m> TaintProblem<'m> {
             return false;
         }
         let read_roots = &idx.profile_roots[read_pid as usize];
+        let Some(decoded) = idx.decode_scope_key(scope_key) else {
+            return false;
+        };
 
-        if (scope_key & 0xF000_0000) == HARNESS_ROOT_ENTER_TAG {
-            let enter_root_idx = scope_key & HARNESS_ROOT_MASK;
-            return !idx.is_user_root_func.get(read_func.index())
-                && read_roots.binary_search(&enter_root_idx).is_ok();
-        }
-        if (scope_key & 0xF000_0000) == ACTIVE_USER_CALL_ROOT_TAG {
-            let uc_root_idx = scope_key & HARNESS_ROOT_MASK;
-            let Some(&EntryRoot::UserCall {
-                root_func: rf1,
-                r_idx: ri1,
-                ..
-            }) = idx.roots.get(uc_root_idx as usize)
-            else {
-                return false;
-            };
-            if let Some(rcfg) = idx.user_root_cfgs.get(&read_func) {
-                let obs_idx = rcfg.inst_idx(obs_iid);
-                return rf1 == read_func && obs_idx.is_none_or(|i2| rcfg.inst_reaches_idx(ri1, i2));
+        let (pub_pid, req_cid, is_proj_case3_base) = match decoded {
+            DecodedScopeKey::HarnessRootEnter { enter_root_idx } => {
+                return !idx.is_user_root_func.get(read_func.index())
+                    && read_roots.binary_search(&enter_root_idx).is_ok();
             }
-            if read_roots.binary_search(&uc_root_idx).is_ok() {
-                return true;
+            DecodedScopeKey::ActiveUserCallRoot { uc_root_idx } => {
+                let Some(&EntryRoot::UserCall {
+                    root_func: rf1,
+                    r_idx: ri1,
+                    ..
+                }) = idx.roots.get(uc_root_idx as usize)
+                else {
+                    return false;
+                };
+                if let Some(rcfg) = idx.user_root_cfgs.get(&read_func) {
+                    let obs_idx = rcfg.inst_idx(obs_iid);
+                    return rf1 == read_func
+                        && obs_idx.is_none_or(|i2| rcfg.inst_reaches_idx(ri1, i2));
+                }
+                if read_roots.binary_search(&uc_root_idx).is_ok() {
+                    return true;
+                }
+                return idx.user_root_cfgs.get(&rf1).is_some_and(|rcfg| {
+                    read_roots.iter().any(|&r2| {
+                        matches!(
+                            idx.roots[r2 as usize],
+                            EntryRoot::UserCall {
+                                root_func: rf2,
+                                r_idx: ri2,
+                                ..
+                            } if rf2 == rf1 && rcfg.inst_reaches_idx(ri1, ri2)
+                        )
+                    })
+                });
             }
-            return idx.user_root_cfgs.get(&rf1).is_some_and(|rcfg| {
-                read_roots.iter().any(|&r2| {
-                    matches!(
-                        idx.roots[r2 as usize],
-                        EntryRoot::UserCall {
-                            root_func: rf2,
-                            r_idx: ri2,
-                            ..
-                        } if rf2 == rf1 && rcfg.inst_reaches_idx(ri1, ri2)
+            DecodedScopeKey::ProjRootBatch { batch_id } => {
+                return !idx.is_user_root_func.get(read_func.index())
+                    && idx.batch_contains_any_root(batch_id, read_roots);
+            }
+            DecodedScopeKey::HarnessPub { hc_pub } => {
+                let Some(hcfg) = idx.harness_cfg.as_ref() else {
+                    return false;
+                };
+                let hc_pub_idx = hcfg.inst_idx(hc_pub);
+                return read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
+                    EntryRoot::Harness {
+                        h_call,
+                        h_idx,
+                        callee,
+                    } => {
+                        (hc_pub == h_call
+                            || hc_pub_idx.is_none_or(|i1| hcfg.inst_reaches_idx(i1, h_idx)))
+                            && self.allow_state_across_harness(h_call, callee, tf, true)
+                    }
+                    EntryRoot::UserCall { .. } | EntryRoot::UserSelf { .. } | EntryRoot::Direct => {
+                        false
+                    }
+                });
+            }
+            DecodedScopeKey::UserRootPub { pub_iid } => {
+                let Some(pub_func) = self.links.inst_func(self.module, pub_iid) else {
+                    return false;
+                };
+                if let TaintBase::LexVar(LEX_ENV_WILDCARD_ID, _) = tf.base
+                    && self.links.has_multi_record_esm()
+                    && let (Some(pcid), Some(rcid)) = (
+                        self.links.func_class(pub_func),
+                        self.links.func_class(read_func),
                     )
-                })
-            });
-        }
-
-        // Case 1: Publisher inside `__abcd_ohos_harness__`:
-        if (scope_key & HARNESS_PUB_TAG) != 0 {
-            let hc_pub = InstId::new(scope_key & PUB_INST_MASK);
-            let Some(hcfg) = idx.harness_cfg.as_ref() else {
-                return false;
-            };
-            let hc_pub_idx = hcfg.inst_idx(hc_pub);
-            return read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
-                EntryRoot::Harness {
-                    h_call,
-                    h_idx,
-                    callee,
-                } => {
-                    (hc_pub == h_call
-                        || hc_pub_idx.is_none_or(|i1| hcfg.inst_reaches_idx(i1, h_idx)))
-                        && self.allow_state_across_harness(h_call, callee, tf, true)
+                    && pcid != rcid
+                {
+                    return false;
                 }
-                EntryRoot::UserCall { .. } | EntryRoot::UserSelf { .. } | EntryRoot::Direct => {
-                    false
+                let Some(rcfg) = idx.user_root_cfgs.get(&pub_func) else {
+                    return false;
+                };
+                if read_func == pub_func {
+                    return rcfg.inst_reaches(pub_iid, obs_iid);
                 }
-            });
-        }
-
-        // Case 2: Publisher directly inside a decomposed top-level `UserRoot` (`func_main_0`):
-        if (scope_key & USER_ROOT_PUB_TAG) != 0 {
-            let pub_iid = InstId::new(scope_key & PUB_INST_MASK);
-            let Some(pub_func) = self.links.inst_func(self.module, pub_iid) else {
-                return false;
-            };
-            if let TaintBase::LexVar(LEX_ENV_WILDCARD_ID, _) = tf.base
-                && self.links.has_multi_record_esm()
-                && let (Some(pcid), Some(rcid)) = (
-                    self.links.func_class(pub_func),
-                    self.links.func_class(read_func),
-                )
-                && pcid != rcid
-            {
-                return false;
+                let pub_idx = rcfg.inst_idx(pub_iid);
+                return read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
+                    EntryRoot::UserCall {
+                        root_func,
+                        r_call,
+                        r_idx,
+                    } => {
+                        root_func == pub_func
+                            && (pub_iid == r_call
+                                || pub_idx.is_none_or(|i1| rcfg.inst_reaches_idx(i1, r_idx)))
+                    }
+                    EntryRoot::Harness { .. } | EntryRoot::UserSelf { .. } | EntryRoot::Direct => {
+                        false
+                    }
+                });
             }
-            let Some(rcfg) = idx.user_root_cfgs.get(&pub_func) else {
-                return false;
-            };
-            if read_func == pub_func {
-                return rcfg.inst_reaches(pub_iid, obs_iid);
-            }
-            let pub_idx = rcfg.inst_idx(pub_iid);
-            return read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
-                EntryRoot::UserCall {
-                    root_func,
-                    r_call,
-                    r_idx,
-                } => {
-                    root_func == pub_func
-                        && (pub_iid == r_call
-                            || pub_idx.is_none_or(|i1| rcfg.inst_reaches_idx(i1, r_idx)))
-                }
-                EntryRoot::Harness { .. } | EntryRoot::UserSelf { .. } | EntryRoot::Direct => false,
-            });
-        }
-
-        // Case 3: Profile-classified non-root publisher:
-        let (pub_pid, req_cid) = if (scope_key & DYNAMIC_USER_CALL_PUB_TAG) != 0 {
-            ((scope_key & !DYNAMIC_USER_CALL_PUB_TAG) >> 8, None)
-        } else if (scope_key & LEX_CLASS_PUB_TAG) != 0 {
-            let pid = (scope_key & !LEX_CLASS_PUB_TAG) >> 14;
-            let cid = ClassId::new(scope_key & 0x3fff);
-            (pid, Some(cid))
-        } else {
-            (scope_key, None)
+            DecodedScopeKey::ProjCase3Base { pub_pid } => (pub_pid, None, true),
+            DecodedScopeKey::Case3Profile { pub_pid, req_cid } => (pub_pid, req_cid, false),
         };
         if let Some(cid) = req_cid
             && let Some(rcid) = self.links.func_class(read_func)
@@ -895,6 +1040,10 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
+        if is_proj_case3_base {
+            return false;
+        }
+
         // Subcase 3c: cross-harness `ohos_lifecycle` path when `self.harness.fid.is_some()`.
         let Some(hcfg) = idx.harness_cfg.as_ref() else {
             return false;
@@ -902,7 +1051,7 @@ impl<'m> TaintProblem<'m> {
         if !self.can_state_exit_to_harness(tf) {
             return false;
         }
-        let Some(reach3c) = self.idx_pid_reach3c(idx, hcfg, pub_pid) else {
+        let Some(reach3c) = idx.pid_reach3c(hcfg, pub_pid) else {
             return false;
         };
         read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
@@ -918,7 +1067,7 @@ impl<'m> TaintProblem<'m> {
         })
     }
 
-    fn idx_allowed_enter_harness_roots(
+    pub(super) fn idx_allowed_enter_harness_roots(
         &self,
         idx: &ChannelObserverIndex,
         tf: &TaintFact,
@@ -981,24 +1130,6 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
-    fn idx_pid_reach3c(
-        &self,
-        idx: &ChannelObserverIndex,
-        hcfg: &FuncInstCfg,
-        pid: u32,
-    ) -> Option<std::rc::Rc<MultiSourceCfgReach>> {
-        if let Some(cached) = idx.pid_reach3c_memo.borrow().get(&pid) {
-            return cached.clone();
-        }
-        let built = idx
-            .pid_harness_h_indices
-            .get(pid as usize)
-            .filter(|s| !s.is_empty())
-            .map(|s| std::rc::Rc::new(hcfg.build_multi_reach(s)));
-        idx.pid_reach3c_memo.borrow_mut().insert(pid, built.clone());
-        built
-    }
-
     pub(super) fn collect_global_fact_readers_impl(
         &self,
         module: &Module,
@@ -1022,65 +1153,61 @@ impl<'m> TaintProblem<'m> {
             return;
         };
 
-        let is_harness_root_enter = (scope_key & 0xF000_0000) == HARNESS_ROOT_ENTER_TAG;
-        let is_uc_root_enter = (scope_key & 0xF000_0000) == ACTIVE_USER_CALL_ROOT_TAG;
-        let enter_root_idx = scope_key & HARNESS_ROOT_MASK;
-        let uc_root_idx = scope_key & HARNESS_ROOT_MASK;
-        let is_harness_pub =
-            !is_harness_root_enter && !is_uc_root_enter && (scope_key & HARNESS_PUB_TAG) != 0;
-        let is_user_root_pub =
-            !is_harness_root_enter && !is_uc_root_enter && (scope_key & USER_ROOT_PUB_TAG) != 0;
-        let user_root_pub_iid = InstId::new(scope_key & PUB_INST_MASK);
+        let Some(decoded) = idx.decode_scope_key(scope_key) else {
+            return;
+        };
+        let is_harness_root_enter = matches!(decoded, DecodedScopeKey::HarnessRootEnter { .. });
+        let is_uc_root_enter = matches!(decoded, DecodedScopeKey::ActiveUserCallRoot { .. });
+        let is_proj_case3_base = matches!(decoded, DecodedScopeKey::ProjCase3Base { .. });
+        let is_proj_root_batch = matches!(decoded, DecodedScopeKey::ProjRootBatch { .. });
+        let is_harness_pub = matches!(decoded, DecodedScopeKey::HarnessPub { .. });
+        let is_user_root_pub = matches!(decoded, DecodedScopeKey::UserRootPub { .. });
+        let enter_root_idx = match decoded {
+            DecodedScopeKey::HarnessRootEnter { enter_root_idx } => enter_root_idx,
+            _ => 0,
+        };
+        let uc_root_idx = match decoded {
+            DecodedScopeKey::ActiveUserCallRoot { uc_root_idx } => uc_root_idx,
+            _ => 0,
+        };
+        let batch_id = match decoded {
+            DecodedScopeKey::ProjRootBatch { batch_id } => batch_id,
+            _ => 0,
+        };
+        let user_root_pub_iid = match decoded {
+            DecodedScopeKey::HarnessPub { hc_pub } => hc_pub,
+            DecodedScopeKey::UserRootPub { pub_iid } => pub_iid,
+            _ => InstId::new(0),
+        };
         let user_root_pub_func = is_user_root_pub
             .then(|| self.links.inst_func(module, user_root_pub_iid))
             .flatten();
-        let root_pos = |r: EntryRoot| -> u32 {
-            match r {
-                EntryRoot::Harness { h_call, .. } => self
-                    .harness
-                    .entry_call_pos
-                    .get(&h_call)
-                    .map_or(POST_ENTRY_POS, |&p| p as u32),
-                EntryRoot::UserCall { .. } | EntryRoot::UserSelf { .. } | EntryRoot::Direct => {
-                    POST_ENTRY_POS
-                }
-            }
+        let non_root_pub_pid = match decoded {
+            DecodedScopeKey::ProjCase3Base { pub_pid }
+            | DecodedScopeKey::Case3Profile { pub_pid, .. } => pub_pid,
+            _ => u32::MAX,
         };
-        let decode_non_root_pid = |sk: u32| -> u32 {
-            if (sk & DYNAMIC_USER_CALL_PUB_TAG) != 0 {
-                (sk & !DYNAMIC_USER_CALL_PUB_TAG) >> 8
-            } else if (sk & LEX_CLASS_PUB_TAG) != 0 {
-                (sk & !LEX_CLASS_PUB_TAG) >> 14
-            } else {
-                sk
-            }
-        };
-        let non_root_pub_pid = decode_non_root_pid(scope_key);
-        let req_cid: Option<ClassId> =
-            if is_harness_root_enter || is_uc_root_enter || is_harness_pub {
-                None
-            } else if is_user_root_pub {
+        let req_cid: Option<ClassId> = match decoded {
+            DecodedScopeKey::UserRootPub { .. }
                 if matches!(tf.base, TaintBase::LexVar(LEX_ENV_WILDCARD_ID, _))
-                    && self.links.has_multi_record_esm()
-                {
-                    user_root_pub_func.and_then(|pf| self.links.func_class(pf))
-                } else {
-                    None
-                }
-            } else if (scope_key & LEX_CLASS_PUB_TAG) != 0 {
-                Some(ClassId::new(scope_key & 0x3fff))
-            } else {
-                None
-            };
+                    && self.links.has_multi_record_esm() =>
+            {
+                user_root_pub_func.and_then(|pf| self.links.func_class(pf))
+            }
+            DecodedScopeKey::Case3Profile { req_cid, .. } => req_cid,
+            _ => None,
+        };
         let pub_min_pos = if !self.harness.has_entry_order {
             0
         } else if is_harness_root_enter {
-            idx.roots
+            idx.root_entry_pos
                 .get(enter_root_idx as usize)
                 .copied()
-                .map_or(POST_ENTRY_POS, root_pos)
+                .unwrap_or(POST_ENTRY_POS)
         } else if is_uc_root_enter {
             POST_ENTRY_POS
+        } else if is_proj_root_batch {
+            idx.batch_min_pos(batch_id)
         } else if is_harness_pub {
             self.harness
                 .entry_call_pos
@@ -1090,65 +1217,14 @@ impl<'m> TaintProblem<'m> {
             user_root_pub_func
                 .and_then(|pf| idx.profile_of_func.get(pf.index()).copied())
                 .and_then(|pid| idx.profile_roots.get(pid as usize))
-                .and_then(|rs| rs.iter().map(|&ri| root_pos(idx.roots[ri as usize])).min())
+                .and_then(|rs| rs.iter().map(|&ri| idx.root_entry_pos[ri as usize]).min())
                 .unwrap_or(0)
         } else {
             idx.profile_roots
                 .get(non_root_pub_pid as usize)
-                .and_then(|rs| rs.iter().map(|&ri| root_pos(idx.roots[ri as usize])).min())
+                .and_then(|rs| rs.iter().map(|&ri| idx.root_entry_pos[ri as usize]).min())
                 .unwrap_or(POST_ENTRY_POS)
         };
-        let has_user_roots = !idx.user_root_cfgs.is_empty();
-        let mut pub_user_triggers: Vec<(FuncId, InstId)> = Vec::new();
-        if has_user_roots && !is_harness_root_enter {
-            if is_uc_root_enter {
-                if let Some(&EntryRoot::UserCall {
-                    root_func, r_call, ..
-                }) = idx.roots.get(uc_root_idx as usize)
-                {
-                    pub_user_triggers.push((root_func, r_call));
-                }
-            } else if is_user_root_pub {
-                if let Some(pf) = user_root_pub_func {
-                    pub_user_triggers.push((pf, user_root_pub_iid));
-                }
-            } else if !is_harness_pub
-                && let Some(uc_roots) = idx.pid_user_call_roots.get(&non_root_pub_pid)
-            {
-                for &ri in uc_roots.iter() {
-                    if idx.is_root_active(ri)
-                        && let EntryRoot::UserCall {
-                            root_func, r_call, ..
-                        } = idx.roots[ri as usize]
-                        && !pub_user_triggers.contains(&(root_func, r_call))
-                    {
-                        pub_user_triggers.push((root_func, r_call));
-                    }
-                }
-            }
-        }
-        let mut cand_uc_roots: Vec<u32> = Vec::new();
-        if !pub_user_triggers.is_empty() {
-            let tainted = idx.tainted_user_roots.borrow();
-            for &(rf1, tiid) in &pub_user_triggers {
-                if let Some(rcfg) = idx.user_root_cfgs.get(&rf1)
-                    && let Some(uc_list) = idx.user_call_roots_of_func.get(&rf1)
-                {
-                    let ti_opt = rcfg.inst_idx(tiid);
-                    for &(r2, rc2, ri2) in uc_list.iter() {
-                        if !tainted.get(r2 as usize)
-                            && (tiid == rc2
-                                || ti_opt.is_none_or(|ti| rcfg.inst_reaches_idx(ti, ri2)))
-                            && !cand_uc_roots.contains(&r2)
-                        {
-                            cand_uc_roots.push(r2);
-                        }
-                    }
-                }
-            }
-        }
-        let track_user_seeded = !cand_uc_roots.is_empty();
-
         let owner_desc = if let TaintBase::Heap(HeapKey::Site { site, .. }) = tf.base
             && self.is_env_alloc_site(site)
         {
@@ -1161,14 +1237,14 @@ impl<'m> TaintProblem<'m> {
         };
         let desc_ref = owner_desc.as_ref().map(|(o, d)| (*o, d));
 
-        let mut flat_slices: Vec<(&[CandInst], DescFilter<'_>)> = Vec::with_capacity(2);
-        let mut grouped_buckets: Vec<&PidGroupedPostings> = Vec::with_capacity(3);
+        let mut flat_slices: Vec<(&[CandInst], DescFilter<'_>)> = Vec::with_capacity(1);
+        let mut grouped_buckets: Vec<&PidGroupedPostings> = Vec::with_capacity(6);
         match &tf.base {
             TaintBase::Global(sym) => {
-                if let Some(s) = idx.global_by_sym.get(sym)
-                    && !s.is_empty()
+                if let Some(p) = idx.global_by_sym.get(sym)
+                    && !p.is_empty()
                 {
-                    flat_slices.push((s, None));
+                    grouped_buckets.push(p);
                 }
                 if !idx.dyn_global_insts.is_empty() {
                     grouped_buckets.push(&idx.dyn_global_insts);
@@ -1186,25 +1262,25 @@ impl<'m> TaintProblem<'m> {
                 }
             }
             TaintBase::ModuleVar(cid, slot) => {
-                if let Some(s) = idx.modvar_by_slot.get(&(*cid, *slot))
-                    && !s.is_empty()
+                if let Some(p) = idx.modvar_by_slot.get(&(*cid, *slot))
+                    && !p.is_empty()
                 {
-                    flat_slices.push((s, None));
+                    grouped_buckets.push(p);
                 }
             }
             TaintBase::LexVar(_, slot) => {
-                if let Some(s) = idx.lexvar_by_slot.get(slot)
-                    && !s.is_empty()
+                if let Some(p) = idx.lexvar_by_slot.get(slot)
+                    && !p.is_empty()
                 {
-                    flat_slices.push((s, None));
+                    grouped_buckets.push(p);
                 }
             }
             TaintBase::Heap(HeapKey::Unknown) => match tf.fields.elements().first() {
                 Some(&FieldKey::Named(prop)) => {
-                    if let Some(s) = idx.unknown_empty_by_prop.get(&prop)
-                        && !s.is_empty()
+                    if let Some(p) = idx.unknown_empty_by_prop.get(&prop)
+                        && !p.is_empty()
                     {
-                        flat_slices.push((s, None));
+                        grouped_buckets.push(p);
                     }
                     if !idx.unknown_empty_unfiltered.is_empty() {
                         grouped_buckets.push(&idx.unknown_empty_unfiltered);
@@ -1225,13 +1301,35 @@ impl<'m> TaintProblem<'m> {
                 }
             },
             TaintBase::Heap(HeapKey::Site { site, .. }) => {
-                let push_unk_esc = if *site == ESCAPED_SITE_WILDCARD_ID {
+                let push_unk_esc = if is_escaped_wildcard_site(*site) {
                     true
                 } else {
-                    if let Some(s) = idx.heap_by_site.get(site)
-                        && !s.is_empty()
-                    {
-                        flat_slices.push((s, None));
+                    if let Some(sp) = idx.heap_by_site.get(site) {
+                        match tf.fields.elements().first() {
+                            Some(&FieldKey::Named(prop)) => {
+                                if let Some(p) = sp.by_prop.get(&prop)
+                                    && !p.is_empty()
+                                {
+                                    grouped_buckets.push(p);
+                                }
+                                if !sp.unfiltered.is_empty() {
+                                    grouped_buckets.push(&sp.unfiltered);
+                                }
+                                if !is_synthetic_slot_sym(prop) && !sp.dyn_wildcards.is_empty() {
+                                    grouped_buckets.push(&sp.dyn_wildcards);
+                                }
+                            }
+                            Some(FieldKey::AnyIndex) => {
+                                if !sp.any_index_readers.is_empty() {
+                                    grouped_buckets.push(&sp.any_index_readers);
+                                }
+                            }
+                            None | Some(FieldKey::AnyDynamic) => {
+                                if !sp.all_readers.is_empty() {
+                                    grouped_buckets.push(&sp.all_readers);
+                                }
+                            }
+                        }
                     }
                     if self.is_env_alloc_site(*site) {
                         let cls_key = if self.links.has_multi_record_esm() {
@@ -1254,16 +1352,18 @@ impl<'m> TaintProblem<'m> {
                         false
                     } else {
                         self.site_may_reach_unknown(*site)
-                            && !self.can_factor_site_unknown_escaped(*site, fact_id, tf)
+                            && self
+                                .projected_escaped_wildcard_site(*site, fact_id, tf)
+                                .is_none()
                     }
                 };
                 if push_unk_esc {
                     match tf.fields.elements().first() {
                         Some(&FieldKey::Named(prop)) => {
-                            if let Some(s) = idx.unknown_escaped_by_prop.get(&prop)
-                                && !s.is_empty()
+                            if let Some(p) = idx.unknown_escaped_by_prop.get(&prop)
+                                && !p.is_empty()
                             {
-                                flat_slices.push((s, None));
+                                grouped_buckets.push(p);
                             }
                             if !idx.unknown_escaped_unfiltered.is_empty() {
                                 grouped_buckets.push(&idx.unknown_escaped_unfiltered);
@@ -1289,10 +1389,29 @@ impl<'m> TaintProblem<'m> {
             }
             TaintBase::Local(_) => {}
         }
+        if flat_slices.is_empty() && grouped_buckets.is_empty() {
+            #[cfg(not(debug_assertions))]
+            return;
+            #[cfg(debug_assertions)]
+            if idx.active_funcs_count > 64 {
+                return;
+            }
+        }
+        let cand_uc = self.resolve_cand_uc_set(idx, decoded, user_root_pub_func);
+        let track_user_seeded = cand_uc.as_ref().is_some_and(|c| c.count > 0);
         let n_funcs = module.functions.len();
         let is_site_heap = matches!(tf.base, TaintBase::Heap(HeapKey::Site { .. }));
-        let mut entry_seeded_new: Vec<FuncId> = Vec::new();
+        let mut entry_seeded_new: Vec<(FuncId, u32)> = Vec::new();
         let mut user_seeded_readers: Vec<FuncId> = Vec::new();
+        let eff_pos_for_pid = |rpid: u32| -> u32 {
+            if !self.harness.has_entry_order {
+                0
+            } else if is_proj_root_batch {
+                idx.batch_eff_pos_for_pid(batch_id, rpid)
+            } else {
+                pub_min_pos
+            }
+        };
         let mut last_owner_func: Option<(FuncId, bool)> = None;
         let mut owner_bitsets: Option<(FuncBitSet, FuncBitSet)> = None;
         let mut check_owner_ok = |read_func: FuncId| -> bool {
@@ -1334,10 +1453,7 @@ impl<'m> TaintProblem<'m> {
         };
 
         let use_wildcard_fast_obs = match tf.base {
-            TaintBase::Heap(HeapKey::Site {
-                site: ESCAPED_SITE_WILDCARD_ID,
-                ..
-            }) => true,
+            TaintBase::Heap(HeapKey::Site { site, .. }) if is_escaped_wildcard_site(site) => true,
             TaintBase::Heap(HeapKey::Unknown) => {
                 !self.suppress_empty_heap_wildcard()
                     && !matches!(*self.oracle.borrow(), crate::oracle::Oracle::Rung0(_))
@@ -1345,277 +1461,132 @@ impl<'m> TaintProblem<'m> {
             _ => false,
         };
         let min_seeded_slice = idx.min_seeded_pos.borrow();
-        let total_flat_cands: usize = flat_slices.iter().map(|(s, _)| s.len()).sum();
         let mut already_obs_uc_pids: Vec<u32> = Vec::new();
         #[cfg(debug_assertions)]
         let mut pre_delivered_pids: Option<FuncBitSet> = None;
-        if total_flat_cands <= 32 && grouped_buckets.is_empty() {
-            let mut pid_cache: Vec<(u32, bool)> = Vec::new();
-            let mut reach3c_state: Option<Option<std::rc::Rc<MultiSourceCfgReach>>> = None;
-            let mut enter_memo: Vec<(u32, bool)> = Vec::new();
-            let mut check_root_enter = |r2: u32, hc: InstId, cal: FuncId| -> bool {
-                if let Some(&(_, ent)) = enter_memo.iter().find(|&&(r, _)| r == r2) {
-                    ent
-                } else {
-                    let ent = self.allow_state_across_harness(hc, cal, tf, true);
-                    enter_memo.push((r2, ent));
-                    ent
+        if !flat_slices.is_empty() || !grouped_buckets.is_empty() {
+            let local_only_owner: Option<FuncId> = match tf.base {
+                TaintBase::Heap(HeapKey::Site { site, .. }) if !is_escaped_wildcard_site(site) => {
+                    self.links.inst_func(module, site).filter(|&owner| {
+                        Some(owner) != self.harness.fid
+                            && self.classify_local_site_escape(site) != LocalSiteEscape::Escapes
+                    })
                 }
-            };
-            for &(slice, desc_filter) in &flat_slices {
-                for &cand in slice {
-                    let (read_pid, read_func, iid) = (cand.pid, cand.func, cand.iid);
-                    if let Some((owner, desc)) = desc_filter
-                        && read_func != owner
-                        && !desc.get(read_func.index())
-                    {
-                        continue;
-                    }
-                    let can_reach = if idx.is_user_root_func.get(read_func.index()) {
-                        self.can_reach_observer(idx, scope_key, iid, read_func, fact_id, tf)
-                    } else {
-                        if let Some(cid) = req_cid
-                            && let Some(rcid) = self.links.func_class(read_func)
-                            && rcid != cid
-                        {
-                            continue;
-                        }
-                        if !check_owner_ok(read_func) {
-                            continue;
-                        }
-                        if let Some(&(_, ok)) = pid_cache.iter().find(|&&(p, _)| p == read_pid) {
-                            ok
-                        } else {
-                            let read_roots = &idx.profile_roots[read_pid as usize];
-                            let ok = if is_harness_root_enter {
-                                read_roots.binary_search(&enter_root_idx).is_ok()
-                            } else if is_uc_root_enter {
-                                if let Some(&EntryRoot::UserCall {
-                                    root_func: rf1,
-                                    r_idx: ri1,
-                                    ..
-                                }) = idx.roots.get(uc_root_idx as usize)
-                                {
-                                    read_roots.binary_search(&uc_root_idx).is_ok()
-                                        || idx.user_root_cfgs.get(&rf1).is_some_and(|rcfg| {
-                                            read_roots.iter().any(|&r2| {
-                                                matches!(
-                                                    idx.roots[r2 as usize],
-                                                    EntryRoot::UserCall {
-                                                        root_func: rf2,
-                                                        r_idx: ri2,
-                                                        ..
-                                                    } if rf2 == rf1 && rcfg.inst_reaches_idx(ri1, ri2)
-                                                )
-                                            })
-                                        })
-                                } else {
-                                    false
-                                }
-                            } else if is_harness_pub {
-                                if let Some(hcfg) = idx.harness_cfg.as_ref() {
-                                    let hc_pub_idx = hcfg.inst_idx(user_root_pub_iid);
-                                    read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
-                                        EntryRoot::Harness {
-                                            h_call,
-                                            h_idx,
-                                            callee,
-                                        } => {
-                                            (user_root_pub_iid == h_call
-                                                || hc_pub_idx.is_none_or(|i1| {
-                                                    hcfg.inst_reaches_idx(i1, h_idx)
-                                                }))
-                                                && check_root_enter(r2, h_call, callee)
-                                        }
-                                        EntryRoot::UserCall { .. }
-                                        | EntryRoot::UserSelf { .. }
-                                        | EntryRoot::Direct => false,
-                                    })
-                                } else {
-                                    false
-                                }
-                            } else if is_user_root_pub {
-                                if let Some(pub_func) = user_root_pub_func
-                                    && let Some(rcfg) = idx.user_root_cfgs.get(&pub_func)
-                                {
-                                    let pub_idx = rcfg.inst_idx(user_root_pub_iid);
-                                    read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
-                                        EntryRoot::UserCall {
-                                            root_func,
-                                            r_call,
-                                            r_idx,
-                                        } => {
-                                            root_func == pub_func
-                                                && (user_root_pub_iid == r_call
-                                                    || pub_idx.is_none_or(|i1| {
-                                                        rcfg.inst_reaches_idx(i1, r_idx)
-                                                    }))
-                                        }
-                                        EntryRoot::Harness { .. }
-                                        | EntryRoot::UserSelf { .. }
-                                        | EntryRoot::Direct => false,
-                                    })
-                                } else {
-                                    false
-                                }
-                            } else if let Some(pub_roots) =
-                                idx.profile_roots.get(non_root_pub_pid as usize)
-                            {
-                                let shared_ok = if has_user_roots {
-                                    pub_roots.iter().any(|&r1| {
-                                        idx.is_root_active(r1)
-                                            && read_roots.binary_search(&r1).is_ok()
-                                    })
-                                } else {
-                                    sorted_slices_intersect(pub_roots, read_roots)
-                                };
-                                let sib_ok = !shared_ok
-                                    && idx.pid_user_call_roots.get(&non_root_pub_pid).is_some_and(
-                                        |uc_roots| {
-                                            uc_roots.iter().any(|&r1| {
-                                                if let EntryRoot::UserCall {
-                                                    root_func: rf1,
-                                                    r_idx: ri1,
-                                                    ..
-                                                } = idx.roots[r1 as usize]
-                                                    && idx.is_root_active(r1)
-                                                    && let Some(rcfg) = idx.user_root_cfgs.get(&rf1)
-                                                {
-                                                    read_roots.iter().any(|&r2| {
-                                                        matches!(
-                                                            idx.roots[r2 as usize],
-                                                            EntryRoot::UserCall {
-                                                                root_func: rf2,
-                                                                r_idx: ri2,
-                                                                ..
-                                                            } if rf2 == rf1 && rcfg.inst_reaches_idx(ri1, ri2)
-                                                        )
-                                                    })
-                                                } else {
-                                                    false
-                                                }
-                                            })
-                                        },
-                                    );
-                                if shared_ok || sib_ok {
-                                    true
-                                } else if let Some(hcfg) = idx.harness_cfg.as_ref() {
-                                    let reach3c_opt = reach3c_state.get_or_insert_with(|| {
-                                        self.can_state_exit_to_harness(tf)
-                                            .then(|| {
-                                                self.idx_pid_reach3c(idx, hcfg, non_root_pub_pid)
-                                            })
-                                            .flatten()
-                                    });
-                                    if let Some(reach3c) = reach3c_opt.as_ref() {
-                                        read_roots.iter().any(|&r2| match idx.roots[r2 as usize] {
-                                            EntryRoot::Harness {
-                                                h_call: hc2,
-                                                h_idx: hi2,
-                                                callee: cal2,
-                                            } => {
-                                                reach3c.reaches_idx(hi2, hcfg)
-                                                    && check_root_enter(r2, hc2, cal2)
-                                            }
-                                            EntryRoot::UserCall { .. }
-                                            | EntryRoot::UserSelf { .. }
-                                            | EntryRoot::Direct => false,
-                                        })
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            pid_cache.push((read_pid, ok));
-                            ok
-                        }
-                    };
-                    let is_obs = can_reach
-                        && if use_wildcard_fast_obs {
-                            self.is_indexed_wildcard_heap_observer_fast(
-                                module, read_func, iid, fact_id, tf,
-                            )
-                        } else {
-                            self.is_direct_state_observer(module, read_func, iid, fact_id, tf)
-                        };
-                    if is_obs {
-                        out.push(iid);
-                        if self.harness.has_entry_order
-                            && min_seeded_slice
-                                .get(read_func.index())
-                                .is_some_and(|&cur| pub_min_pos < cur)
-                            && !entry_seeded_new.contains(&read_func)
-                        {
-                            entry_seeded_new.push(read_func);
-                        }
-                        if track_user_seeded
-                            && !idx.is_user_root_func.get(read_func.index())
-                            && !user_seeded_readers.contains(&read_func)
-                        {
-                            user_seeded_readers.push(read_func);
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut reachable_pids = FuncBitSet::new(idx.num_profiles);
-            let mut marked_roots = FuncBitSet::new(idx.roots.len());
-            let mark_pid = |p: u32, pids: &mut FuncBitSet| {
-                if (p as usize) < idx.num_profiles {
-                    let _ = pids.set(p as usize);
-                }
-            };
-            let mark_root = |r: u32, m_roots: &mut FuncBitSet, pids: &mut FuncBitSet| {
-                if m_roots.set(r as usize)
-                    && let Some(rb) = idx.pids_of_root_bits.get(r as usize)
-                {
-                    pids.or_with(rb);
-                }
+                _ => None,
             };
 
-            if is_harness_root_enter {
-                mark_root(enter_root_idx, &mut marked_roots, &mut reachable_pids);
-            } else if is_uc_root_enter {
-                if let Some(&EntryRoot::UserCall {
-                    root_func: rf1,
-                    r_idx: ri1,
-                    ..
-                }) = idx.roots.get(uc_root_idx as usize)
+            let mut reachable_pids = if let Some(owner) = local_only_owner {
+                let mut pids = FuncBitSet::new(idx.num_profiles);
+                if let Some(&owner_pid) = idx.profile_of_func.get(owner.index())
+                    && (owner_pid as usize) < idx.num_profiles
                 {
-                    mark_root(uc_root_idx, &mut marked_roots, &mut reachable_pids);
-                    if let Some(&rf_pid) = idx.profile_of_func.get(rf1.index()) {
-                        mark_pid(rf_pid, &mut reachable_pids);
+                    let owner_reachable = if idx.is_user_root_func.get(owner.index()) {
+                        if is_harness_root_enter || is_proj_root_batch || is_harness_pub {
+                            false
+                        } else if is_uc_root_enter {
+                            matches!(
+                                idx.roots.get(uc_root_idx as usize),
+                                Some(&EntryRoot::UserCall { root_func, .. }) if root_func == owner
+                            )
+                        } else if is_user_root_pub {
+                            user_root_pub_func == Some(owner)
+                        } else {
+                            let o_roots = &idx.profile_roots[owner_pid as usize];
+                            idx.profile_roots
+                                .get(non_root_pub_pid as usize)
+                                .is_some_and(|pub_roots| {
+                                    pub_roots.iter().any(|&r1| {
+                                        idx.is_root_active(r1) && o_roots.binary_search(&r1).is_ok()
+                                    })
+                                })
+                                || idx.pid_user_call_roots.get(&non_root_pub_pid).is_some_and(
+                                    |uc_roots| {
+                                        uc_roots.iter().any(|&r1| {
+                                            idx.is_root_active(r1)
+                                                && matches!(
+                                                    idx.roots[r1 as usize],
+                                                    EntryRoot::UserCall { root_func, .. } if root_func == owner
+                                                )
+                                        })
+                                    },
+                                )
+                        }
+                    } else {
+                        self.can_reach_observer(idx, scope_key, InstId::new(0), owner, fact_id, tf)
+                    };
+                    if owner_reachable {
+                        let _ = pids.set(owner_pid as usize);
                     }
-                    if let Some(rcfg) = idx.user_root_cfgs.get(&rf1)
-                        && let Some(sibs) = idx.user_call_roots_of_func.get(&rf1)
+                }
+                pids
+            } else if is_harness_root_enter {
+                idx.pids_of_root_bits
+                    .get(enter_root_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| FuncBitSet::new(idx.num_profiles))
+            } else if is_proj_case3_base {
+                idx.case3_base_pids(non_root_pub_pid)
+                    .map_or_else(|| FuncBitSet::new(idx.num_profiles), |rc| (*rc).clone())
+            } else if is_proj_root_batch {
+                idx.batch_pids_bits(batch_id)
+            } else if is_harness_pub {
+                if let Some(hcfg) = idx.harness_cfg.as_ref() {
+                    let allowed_id = self.fact_allowed_enter_roots_id(idx, tf);
+                    if let Some(b_id) = self.resolve_hpub_proj_batch(
+                        idx,
+                        hcfg,
+                        user_root_pub_iid,
+                        allowed_id,
+                        None,
+                        n_funcs,
+                    ) {
+                        idx.batch_pids_bits(b_id as usize)
+                    } else {
+                        FuncBitSet::new(idx.num_profiles)
+                    }
+                } else {
+                    FuncBitSet::new(idx.num_profiles)
+                }
+            } else if is_uc_root_enter || is_user_root_pub {
+                let mut pids = FuncBitSet::new(idx.num_profiles);
+                let mut marked_roots = FuncBitSet::new(idx.roots.len());
+                let mark_pid = |p: u32, bs: &mut FuncBitSet| {
+                    if (p as usize) < idx.num_profiles {
+                        let _ = bs.set(p as usize);
+                    }
+                };
+                let mark_root = |r: u32, m_roots: &mut FuncBitSet, bs: &mut FuncBitSet| {
+                    if m_roots.set(r as usize)
+                        && let Some(rb) = idx.pids_of_root_bits.get(r as usize)
                     {
-                        for &(r2, _, ri2) in sibs.iter() {
-                            if !marked_roots.get(r2 as usize) && rcfg.inst_reaches_idx(ri1, ri2) {
-                                mark_root(r2, &mut marked_roots, &mut reachable_pids);
+                        bs.or_with(rb);
+                    }
+                };
+                if is_uc_root_enter {
+                    if let Some(&EntryRoot::UserCall {
+                        root_func: rf1,
+                        r_idx: ri1,
+                        ..
+                    }) = idx.roots.get(uc_root_idx as usize)
+                    {
+                        mark_root(uc_root_idx, &mut marked_roots, &mut pids);
+                        if let Some(&rf_pid) = idx.profile_of_func.get(rf1.index()) {
+                            mark_pid(rf_pid, &mut pids);
+                        }
+                        if let Some(rcfg) = idx.user_root_cfgs.get(&rf1)
+                            && let Some(sibs) = idx.user_call_roots_of_func.get(&rf1)
+                        {
+                            for &(r2, _, ri2) in sibs.iter() {
+                                if !marked_roots.get(r2 as usize) && rcfg.inst_reaches_idx(ri1, ri2)
+                                {
+                                    mark_root(r2, &mut marked_roots, &mut pids);
+                                }
                             }
                         }
                     }
-                }
-            } else if is_harness_pub {
-                if let Some(hcfg) = idx.harness_cfg.as_ref() {
-                    let hc_pub_idx = hcfg.inst_idx(user_root_pub_iid);
-                    let allowed = self.idx_allowed_enter_harness_roots(idx, tf);
-                    for &(r2, h_idx) in allowed.iter() {
-                        if hc_pub_idx == Some(h_idx)
-                            || hc_pub_idx.is_none_or(|i1| hcfg.inst_reaches_idx(i1, h_idx))
-                        {
-                            mark_root(r2, &mut marked_roots, &mut reachable_pids);
-                        }
-                    }
-                }
-            } else if is_user_root_pub {
-                if let Some(pub_func) = user_root_pub_func {
+                } else if let Some(pub_func) = user_root_pub_func {
                     if let Some(&pf_pid) = idx.profile_of_func.get(pub_func.index()) {
-                        mark_pid(pf_pid, &mut reachable_pids);
+                        mark_pid(pf_pid, &mut pids);
                     }
                     if let Some(rcfg) = idx.user_root_cfgs.get(&pub_func)
                         && let Some(uc_list) = idx.user_call_roots_of_func.get(&pub_func)
@@ -1625,127 +1596,139 @@ impl<'m> TaintProblem<'m> {
                             if user_root_pub_iid == r_call
                                 || pub_idx.is_none_or(|i1| rcfg.inst_reaches_idx(i1, r_idx))
                             {
-                                mark_root(r2, &mut marked_roots, &mut reachable_pids);
+                                mark_root(r2, &mut marked_roots, &mut pids);
                             }
                         }
                     }
                 }
-            } else if let Some(pub_roots) = idx.profile_roots.get(non_root_pub_pid as usize) {
-                for &r1 in pub_roots.iter() {
-                    if !has_user_roots || idx.is_root_active(r1) {
-                        mark_root(r1, &mut marked_roots, &mut reachable_pids);
-                    }
-                }
-                if let Some(uc_roots) = idx.pid_user_call_roots.get(&non_root_pub_pid) {
-                    for &r1 in uc_roots.iter() {
-                        if idx.is_root_active(r1)
-                            && let EntryRoot::UserCall {
-                                root_func: rf1,
-                                r_idx: ri1,
-                                ..
-                            } = idx.roots[r1 as usize]
-                        {
-                            if let Some(&rf_pid) = idx.profile_of_func.get(rf1.index()) {
-                                mark_pid(rf_pid, &mut reachable_pids);
-                            }
-                            if let Some(rcfg) = idx.user_root_cfgs.get(&rf1)
-                                && let Some(sibs) = idx.user_call_roots_of_func.get(&rf1)
-                            {
-                                for &(r2, _, ri2) in sibs.iter() {
-                                    if !marked_roots.get(r2 as usize)
-                                        && rcfg.inst_reaches_idx(ri1, ri2)
-                                    {
-                                        mark_root(r2, &mut marked_roots, &mut reachable_pids);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                pids
+            } else {
+                let mut pids = idx
+                    .case3_base_pids(non_root_pub_pid)
+                    .map_or_else(|| FuncBitSet::new(idx.num_profiles), |rc| (*rc).clone());
                 if let Some(hcfg) = idx.harness_cfg.as_ref()
+                    && idx
+                        .pid_harness_h_indices
+                        .get(non_root_pub_pid as usize)
+                        .is_some_and(|s| !s.is_empty())
                     && self.can_state_exit_to_harness(tf)
-                    && let Some(reach3c) = self.idx_pid_reach3c(idx, hcfg, non_root_pub_pid)
                 {
-                    let allowed = self.idx_allowed_enter_harness_roots(idx, tf);
-                    for &(r2, hi2) in allowed.iter() {
-                        if !marked_roots.get(r2 as usize) && reach3c.reaches_idx(hi2, hcfg) {
-                            mark_root(r2, &mut marked_roots, &mut reachable_pids);
-                        }
+                    let allowed_id = self.fact_allowed_enter_roots_id(idx, tf);
+                    if let Some(b_id) = self.resolve_3c_proj_batch(
+                        idx,
+                        hcfg,
+                        allowed_id,
+                        non_root_pub_pid,
+                        None,
+                        n_funcs,
+                    ) {
+                        idx.or_batch_pids_into(b_id as usize, &mut pids);
                     }
                 }
-            }
+                pids
+            };
 
-            if !reachable_pids.is_empty()
+            if local_only_owner.is_none()
+                && !reachable_pids.is_empty()
                 && let TaintBase::Heap(HeapKey::Site { site, .. }) = tf.base
                 && site != ESCAPED_SITE_WILDCARD_ID
-                && let Some(owner) = self.links.inst_func(module, site)
-                && Some(owner) != self.harness.fid
             {
-                if self.classify_local_site_escape(site) != LocalSiteEscape::Escapes {
-                    let owner_pid = idx
-                        .profile_of_func
-                        .get(owner.index())
-                        .copied()
-                        .unwrap_or(u32::MAX);
-                    let keep = (owner_pid as usize) < idx.num_profiles
-                        && reachable_pids.get(owner_pid as usize);
-                    reachable_pids = FuncBitSet::new(idx.num_profiles);
-                    if keep {
-                        let _ = reachable_pids.set(owner_pid as usize);
+                if let Some(owner) = escaped_wildcard_owner(site) {
+                    if Some(owner) != self.harness.fid {
+                        reachable_pids.and_with(&idx.downward_pids_bits_of(owner, n_funcs));
                     }
-                } else if self.state_leave_owner_blocks(owner, fact_id, tf) {
-                    reachable_pids.and_with(&idx.downward_pids_bits_of(owner, n_funcs));
+                } else if let Some(owner) = self.links.inst_func(module, site)
+                    && Some(owner) != self.harness.fid
+                {
+                    if self.classify_local_site_escape(site) != LocalSiteEscape::Escapes {
+                        let owner_pid = idx
+                            .profile_of_func
+                            .get(owner.index())
+                            .copied()
+                            .unwrap_or(u32::MAX);
+                        let keep = (owner_pid as usize) < idx.num_profiles
+                            && reachable_pids.get(owner_pid as usize);
+                        reachable_pids = FuncBitSet::new(idx.num_profiles);
+                        if keep {
+                            let _ = reachable_pids.set(owner_pid as usize);
+                        }
+                    } else if self.state_leave_owner_blocks(owner, fact_id, tf) {
+                        reachable_pids.and_with(&idx.downward_pids_bits_of(owner, n_funcs));
+                    }
                 }
             }
 
-            let mut entry_seeded_set: Option<FuncBitSet> = None;
+            let mut entry_seeded_idx: Option<DetHashMap<FuncId, usize>> = None;
             let push_entry_seeded =
-                |rf: FuncId, list: &mut Vec<FuncId>, set: &mut Option<FuncBitSet>| {
-                    let is_new = if let Some(bs) = set.as_mut() {
-                        bs.set(rf.index())
-                    } else if list.contains(&rf) {
-                        false
-                    } else if list.len() >= 16 {
-                        let mut bs = FuncBitSet::new(n_funcs);
-                        for &f in list.iter() {
-                            let _ = bs.set(f.index());
+                |rf: FuncId,
+                 eff_pos: u32,
+                 list: &mut Vec<(FuncId, u32)>,
+                 map: &mut Option<DetHashMap<FuncId, usize>>| {
+                    if let Some(m) = map.as_mut() {
+                        if let Some(&pos) = m.get(&rf) {
+                            list[pos].1 = list[pos].1.min(eff_pos);
+                        } else {
+                            let pos = list.len();
+                            m.insert(rf, pos);
+                            list.push((rf, eff_pos));
                         }
-                        let added = bs.set(rf.index());
-                        *set = Some(bs);
-                        added
+                    } else if let Some(slot) = list.iter_mut().find(|(f, _)| *f == rf) {
+                        slot.1 = slot.1.min(eff_pos);
+                    } else if list.len() >= 16 {
+                        let mut m = DetHashMap::default();
+                        for (idx_i, &(f, _)) in list.iter().enumerate() {
+                            m.insert(f, idx_i);
+                        }
+                        m.insert(rf, list.len());
+                        list.push((rf, eff_pos));
+                        *map = Some(m);
                     } else {
-                        true
-                    };
-                    if is_new {
-                        list.push(rf);
+                        list.push((rf, eff_pos));
                     }
                 };
 
             if req_cid.is_none() && !reachable_pids.is_empty() {
+                let is_sticky = is_sticky_subsumer_chain(&tf.fields);
+                let mut lowered_sticky_pids: Vec<(u32, u32, usize)> = Vec::new();
                 let mut deliv_map = idx.fact_delivery.borrow_mut();
                 if let Some(st) = deliv_map.get_mut(&fact_id.0) {
                     #[cfg(debug_assertions)]
                     if idx.active_funcs_count <= 64 {
                         pre_delivered_pids = Some(st.delivered_pids.clone());
                     }
-                    if self.harness.has_entry_order || track_user_seeded {
+                    let need_entry_order_check = self.harness.has_entry_order
+                        && pub_min_pos < POST_ENTRY_POS
+                        && !st.obs_pid_funcs.is_empty();
+                    if !st.observer_pids.is_empty() && (need_entry_order_check || track_user_seeded)
+                    {
                         reachable_pids.for_each_in(&st.observer_pids, |pid| {
-                            if self.harness.has_entry_order
+                            if need_entry_order_check
                                 && let Some((prev_pos, funcs)) =
                                     st.obs_pid_funcs.get_mut(&(pid as u32))
                                 && pub_min_pos < *prev_pos
                             {
-                                *prev_pos = pub_min_pos;
-                                for &rf in funcs.iter() {
-                                    if min_seeded_slice
-                                        .get(rf.index())
-                                        .is_some_and(|&cur| pub_min_pos < cur)
-                                    {
-                                        push_entry_seeded(
-                                            rf,
-                                            &mut entry_seeded_new,
-                                            &mut entry_seeded_set,
-                                        );
+                                let eff_pos = eff_pos_for_pid(pid as u32);
+                                if eff_pos < *prev_pos {
+                                    *prev_pos = eff_pos;
+                                    if is_sticky {
+                                        lowered_sticky_pids.push((
+                                            pid as u32,
+                                            eff_pos,
+                                            funcs.len(),
+                                        ));
+                                    }
+                                    for &rf in funcs.iter() {
+                                        if min_seeded_slice
+                                            .get(rf.index())
+                                            .is_some_and(|&cur| eff_pos < cur)
+                                        {
+                                            push_entry_seeded(
+                                                rf,
+                                                eff_pos,
+                                                &mut entry_seeded_new,
+                                                &mut entry_seeded_idx,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1756,11 +1739,40 @@ impl<'m> TaintProblem<'m> {
                     }
                     reachable_pids.and_not_with(&st.delivered_pids);
                 }
+                drop(deliv_map);
+                if !lowered_sticky_pids.is_empty() {
+                    self.lower_sticky_obs_pos(idx, tf, &lowered_sticky_pids);
+                }
+                if !reachable_pids.is_empty() {
+                    #[cfg(debug_assertions)]
+                    let pre_deliv_arg =
+                        (idx.active_funcs_count <= 64).then_some(&mut pre_delivered_pids);
+                    #[cfg(not(debug_assertions))]
+                    let pre_deliv_arg: Option<&mut Option<FuncBitSet>> = None;
+                    self.apply_sticky_subsumption(
+                        idx,
+                        tf,
+                        pub_min_pos,
+                        eff_pos_for_pid,
+                        &min_seeded_slice,
+                        |rf, ep| {
+                            push_entry_seeded(rf, ep, &mut entry_seeded_new, &mut entry_seeded_idx);
+                        },
+                        track_user_seeded.then_some(&mut already_obs_uc_pids),
+                        &mut reachable_pids,
+                        pre_deliv_arg,
+                    );
+                }
             }
 
             if !reachable_pids.is_empty() {
                 let mut reachable_pid_list: Vec<u32> = Vec::new();
-                reachable_pids.for_each_set(|pid| reachable_pid_list.push(pid as u32));
+                if grouped_buckets
+                    .iter()
+                    .any(|b| b.pids.len() > DIRECT_BITSET_PID_THRESHOLD)
+                {
+                    reachable_pids.for_each_set(|pid| reachable_pid_list.push(pid as u32));
+                }
                 let mut new_obs_pids: Option<FuncBitSet> =
                     req_cid.is_none().then(|| FuncBitSet::new(idx.num_profiles));
                 let mut new_obs_funcs: DetHashMap<u32, Vec<FuncId>> = DetHashMap::default();
@@ -1798,29 +1810,36 @@ impl<'m> TaintProblem<'m> {
                         };
                         if is_obs {
                             out.push(iid);
+                            let cand_pid = idx
+                                .profile_of_func
+                                .get(read_func.index())
+                                .copied()
+                                .unwrap_or(u32::MAX);
                             if let Some(obs_bs) = new_obs_pids.as_mut()
-                                && let Some(&rpid) = idx.profile_of_func.get(read_func.index())
-                                && (rpid as usize) < idx.num_profiles
-                                && !idx.is_user_root_pid.get(rpid as usize)
+                                && (cand_pid as usize) < idx.num_profiles
+                                && !idx.is_user_root_pid.get(cand_pid as usize)
                             {
-                                let _ = obs_bs.set(rpid as usize);
+                                let _ = obs_bs.set(cand_pid as usize);
                                 if self.harness.has_entry_order {
-                                    let funcs = new_obs_funcs.entry(rpid).or_default();
+                                    let funcs = new_obs_funcs.entry(cand_pid).or_default();
                                     if funcs.last() != Some(&read_func) {
                                         funcs.push(read_func);
                                     }
                                 }
                             }
-                            if self.harness.has_entry_order
-                                && min_seeded_slice
+                            if self.harness.has_entry_order {
+                                let eff_pos = eff_pos_for_pid(cand_pid);
+                                if min_seeded_slice
                                     .get(read_func.index())
-                                    .is_some_and(|&cur| pub_min_pos < cur)
-                            {
-                                push_entry_seeded(
-                                    read_func,
-                                    &mut entry_seeded_new,
-                                    &mut entry_seeded_set,
-                                );
+                                    .is_some_and(|&cur| eff_pos < cur)
+                                {
+                                    push_entry_seeded(
+                                        read_func,
+                                        eff_pos,
+                                        &mut entry_seeded_new,
+                                        &mut entry_seeded_idx,
+                                    );
+                                }
                             }
                             if track_user_seeded && !idx.is_user_root_func.get(read_func.index()) {
                                 let is_new = if let Some(bs) = user_seeded_set.as_mut() {
@@ -1852,16 +1871,26 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
                 for &bucket in &grouped_buckets {
-                    bucket.for_each_matching_pid(&reachable_pid_list, |items| {
-                        for &(func, iid) in items {
-                            visit_cand(func, iid, None);
-                        }
-                    });
+                    if bucket.pids.len() <= DIRECT_BITSET_PID_THRESHOLD {
+                        bucket.for_each_in_bitset(&reachable_pids, |items| {
+                            for &(func, iid) in items {
+                                visit_cand(func, iid, None);
+                            }
+                        });
+                    } else {
+                        bucket.for_each_matching_pid(&reachable_pid_list, |items| {
+                            for &(func, iid) in items {
+                                visit_cand(func, iid, None);
+                            }
+                        });
+                    }
                 }
                 if let Some(obs_bs) = new_obs_pids {
                     let mut newly_delivered = reachable_pids;
                     newly_delivered.and_not_with(&idx.is_user_root_pid);
                     if !newly_delivered.is_empty() {
+                        let record_sticky = is_sticky_subsumer_chain(&tf.fields);
+                        let mut sticky_obs_entries: Vec<(u32, u32, Box<[FuncId]>)> = Vec::new();
                         let mut deliv_map = idx.fact_delivery.borrow_mut();
                         let st =
                             deliv_map
@@ -1878,12 +1907,24 @@ impl<'m> TaintProblem<'m> {
                                 if let Some(mut funcs) = new_obs_funcs.remove(&(pid as u32)) {
                                     funcs.sort_unstable();
                                     funcs.dedup();
-                                    st.obs_pid_funcs.insert(
-                                        pid as u32,
-                                        (pub_min_pos, funcs.into_boxed_slice()),
-                                    );
+                                    let ep = eff_pos_for_pid(pid as u32);
+                                    let boxed = funcs.into_boxed_slice();
+                                    if record_sticky {
+                                        sticky_obs_entries.push((pid as u32, ep, boxed.clone()));
+                                    }
+                                    st.obs_pid_funcs.insert(pid as u32, (ep, boxed));
                                 }
                             });
+                        }
+                        drop(deliv_map);
+                        if record_sticky {
+                            self.record_sticky_delivery(
+                                idx,
+                                tf,
+                                &newly_delivered,
+                                &obs_bs,
+                                &sticky_obs_entries,
+                            );
                         }
                     }
                 }
@@ -1897,7 +1938,9 @@ impl<'m> TaintProblem<'m> {
             out.dedup();
             let factored_site_cands = match tf.base {
                 TaintBase::Heap(HeapKey::Site { site, .. })
-                    if self.can_factor_site_unknown_escaped(site, fact_id, tf) =>
+                    if self
+                        .projected_escaped_wildcard_site(site, fact_id, tf)
+                        .is_some() =>
                 {
                     Some(idx.heap_by_site.get(&site))
                 }
@@ -1928,7 +1971,7 @@ impl<'m> TaintProblem<'m> {
                     };
                     for &iid in &bb.insts {
                         if let Some(site_cands) = factored_site_cands
-                            && !site_cands.is_some_and(|cs| cs.iter().any(|c| c.iid == iid))
+                            && site_cands.is_none_or(|cs| cs.all_iids.binary_search(&iid).is_err())
                         {
                             continue;
                         }
@@ -1948,9 +1991,8 @@ impl<'m> TaintProblem<'m> {
         self.propagate_seeded_reader_order(
             module,
             idx,
-            pub_min_pos,
             entry_seeded_new,
-            &cand_uc_roots,
+            cand_uc.as_deref(),
             user_seeded_readers,
             &already_obs_uc_pids,
         );
@@ -1971,72 +2013,115 @@ impl<'m> TaintProblem<'m> {
         let TaintBase::Heap(HeapKey::Site { site, .. }) = tf.base else {
             return;
         };
-        if !self.can_factor_site_unknown_escaped(site, fact_id, tf)
-            || (scope_key & 0xF000_0000) == HARNESS_ROOT_ENTER_TAG
-            || (scope_key & 0xF000_0000) == ACTIVE_USER_CALL_ROOT_TAG
-        {
+        let Some(wild_site) = self.projected_escaped_wildcard_site(site, fact_id, tf) else {
             return;
-        }
+        };
         self.ensure_channel_observer_index(module);
         let idx_borrow = self.channel_observer_index.borrow();
         let Some(idx) = idx_borrow.as_ref() else {
             return;
         };
-        let proj_fact = Fact::of(TaintFact {
-            base: TaintBase::Heap(HeapKey::weak(ESCAPED_SITE_WILDCARD_ID)),
-            fields: tf.fields.clone(),
-        });
-        if (scope_key & HARNESS_PUB_TAG) != 0 {
-            if let Some(hcfg) = idx.harness_cfg.as_ref() {
-                let hc_pub = InstId::new(scope_key & PUB_INST_MASK);
-                let hc_pub_idx = hcfg.inst_idx(hc_pub);
-                for &(r2, h_idx) in self.idx_allowed_enter_harness_roots(idx, tf).iter() {
-                    if hc_pub_idx == Some(h_idx)
-                        || hc_pub_idx.is_none_or(|i1| hcfg.inst_reaches_idx(i1, h_idx))
+        let Some(decoded) = idx.decode_scope_key(scope_key) else {
+            return;
+        };
+        let n_funcs = module.functions.len();
+        let owner_opt = escaped_wildcard_owner(wild_site);
+        let proj_key = (wild_site, tf.fields.clone());
+        let mk_proj_fact = || {
+            Fact::of(TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(wild_site)),
+                fields: tf.fields.clone(),
+            })
+        };
+        let non_root_pub_pid = match decoded {
+            DecodedScopeKey::HarnessRootEnter { .. }
+            | DecodedScopeKey::ActiveUserCallRoot { .. }
+            | DecodedScopeKey::ProjCase3Base { .. }
+            | DecodedScopeKey::ProjRootBatch { .. } => return,
+            DecodedScopeKey::HarnessPub { hc_pub } => {
+                if let Some(hcfg) = idx.harness_cfg.as_ref() {
+                    let allowed_id = self.fact_allowed_enter_roots_id(idx, tf);
+                    if let Some(batch_id) = self
+                        .resolve_hpub_proj_batch(idx, hcfg, hc_pub, allowed_id, owner_opt, n_funcs)
+                        && batch_id <= 0x0FFF_FFFF
                     {
-                        out.push((proj_fact.clone(), HARNESS_ROOT_ENTER_TAG | r2));
+                        let b_scope = PROJ_ROOT_BATCH_TAG | batch_id;
+                        if !idx.is_proj_scope_subsumed(wild_site, &tf.fields, b_scope)
+                            && idx.mark_proj_scope(proj_key, b_scope)
+                        {
+                            out.push((mk_proj_fact(), b_scope));
+                        }
                     }
                 }
+                return;
             }
-            return;
-        }
-        if (scope_key & USER_ROOT_PUB_TAG) != 0 {
-            out.push((proj_fact, scope_key));
-            return;
-        }
-        let non_root_pub_pid = if (scope_key & DYNAMIC_USER_CALL_PUB_TAG) != 0 {
-            (scope_key & !DYNAMIC_USER_CALL_PUB_TAG) >> 8
-        } else if (scope_key & LEX_CLASS_PUB_TAG) != 0 {
-            (scope_key & !LEX_CLASS_PUB_TAG) >> 14
-        } else {
-            scope_key
+            DecodedScopeKey::UserRootPub { .. } => {
+                if !idx.is_proj_scope_subsumed(wild_site, &tf.fields, scope_key)
+                    && idx.mark_proj_scope(proj_key, scope_key)
+                {
+                    out.push((mk_proj_fact(), scope_key));
+                }
+                return;
+            }
+            DecodedScopeKey::Case3Profile { pub_pid, .. } => pub_pid,
         };
         let has_user_roots = !idx.user_root_cfgs.is_empty();
-        if let Some(pub_roots) = idx.profile_roots.get(non_root_pub_pid as usize) {
+        if let Some(c3_scope) = idx.case3_proj_scope_for_pid(non_root_pub_pid, has_user_roots) {
+            if !idx.is_proj_scope_emitted(&proj_key, c3_scope)
+                && !idx.is_proj_scope_subsumed(wild_site, &tf.fields, c3_scope)
+            {
+                let owner_ok = owner_opt.is_none_or(|owner| {
+                    let down_pids = idx.downward_pids_bits_of(owner, n_funcs);
+                    idx.case3_base_pids(non_root_pub_pid)
+                        .is_some_and(|bp| idx.case3_base_reaches_owner(&bp, owner, &down_pids))
+                });
+                if owner_ok && idx.mark_proj_scope(proj_key.clone(), c3_scope) {
+                    out.push((mk_proj_fact(), c3_scope));
+                }
+            }
+        } else if let Some(pub_roots) = idx.profile_roots.get(non_root_pub_pid as usize) {
+            let owner_down = owner_opt.map(|o| (o, idx.downward_pids_bits_of(o, n_funcs)));
             for &r1 in pub_roots.iter() {
-                if !has_user_roots {
-                    out.push((proj_fact.clone(), HARNESS_ROOT_ENTER_TAG | r1));
-                } else if idx.is_root_active(r1) {
-                    match idx.roots[r1 as usize] {
-                        EntryRoot::UserCall { .. } => {
-                            out.push((proj_fact.clone(), ACTIVE_USER_CALL_ROOT_TAG | r1));
-                        }
-                        EntryRoot::Harness { .. }
-                        | EntryRoot::UserSelf { .. }
-                        | EntryRoot::Direct => {
-                            out.push((proj_fact.clone(), HARNESS_ROOT_ENTER_TAG | r1));
-                        }
-                    }
+                if r1 <= HARNESS_ROOT_MASK
+                    && (!has_user_roots || idx.is_root_active(r1))
+                    && !idx.is_proj_root_emitted(&proj_key, r1)
+                    && !idx.is_proj_root_subsumed(wild_site, &tf.fields, r1)
+                    && idx.root_reaches_owner(r1, owner_down.as_ref(), n_funcs)
+                    && idx.mark_proj_root(&proj_key, r1)
+                {
+                    let tag = if has_user_roots
+                        && matches!(idx.roots[r1 as usize], EntryRoot::UserCall { .. })
+                    {
+                        ACTIVE_USER_CALL_ROOT_TAG
+                    } else {
+                        HARNESS_ROOT_ENTER_TAG
+                    };
+                    out.push((mk_proj_fact(), tag | r1));
                 }
             }
         }
         if let Some(hcfg) = idx.harness_cfg.as_ref()
+            && idx
+                .pid_harness_h_indices
+                .get(non_root_pub_pid as usize)
+                .is_some_and(|s| !s.is_empty())
             && self.can_state_exit_to_harness(tf)
-            && let Some(reach3c) = self.idx_pid_reach3c(idx, hcfg, non_root_pub_pid)
         {
-            for &(r2, hi2) in self.idx_allowed_enter_harness_roots(idx, tf).iter() {
-                if reach3c.reaches_idx(hi2, hcfg) {
-                    out.push((proj_fact.clone(), HARNESS_ROOT_ENTER_TAG | r2));
+            let allowed_id = self.fact_allowed_enter_roots_id(idx, tf);
+            if let Some(batch_id) = self.resolve_3c_proj_batch(
+                idx,
+                hcfg,
+                allowed_id,
+                non_root_pub_pid,
+                owner_opt,
+                n_funcs,
+            ) && batch_id <= 0x0FFF_FFFF
+            {
+                let b_scope = PROJ_ROOT_BATCH_TAG | batch_id;
+                if !idx.is_proj_scope_subsumed(wild_site, &tf.fields, b_scope)
+                    && idx.mark_proj_scope(proj_key, b_scope)
+                {
+                    out.push((mk_proj_fact(), b_scope));
                 }
             }
         }
@@ -2069,9 +2154,9 @@ impl<'m> TaintProblem<'m> {
         fidx.call_info.get(&call_site).is_some_and(|ci| {
             (ci.flags & (CALL_SPREAD | CALL_VARIADIC | CALL_GAP)) != 0
                 || ((ci.flags & CALL_ARKUI) != 0
-                    && (self.arkui.declare_watch_at(call_site).is_some()
-                        || self.arkui.foreach_update_at(call_site).is_some()
-                        || self.arkui.lazy_create_at(call_site).is_some()))
+                    && (ci.arkui_mask
+                        & (ARKUI_DECLARE_WATCH | ARKUI_FOREACH_UPDATE | ARKUI_LAZY_CREATE))
+                        != 0)
         })
     }
 }

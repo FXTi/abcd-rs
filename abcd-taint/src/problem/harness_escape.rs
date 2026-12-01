@@ -45,6 +45,7 @@ pub(super) struct HarnessHeapEscape {
     esc_flags: Box<[u8]>,
     site_to_scc: Box<[u32]>,
     scc_labels: Box<[Rc<SiteHarnessLabels>]>,
+    scc_ms_gl_cone: std::cell::RefCell<super::DetHashMap<u32, Rc<super::FuncBitSet>>>,
     empty_labels: SiteHarnessLabels,
     pub(super) class_container_slots: HashMap<ClassId, Box<[u32]>>,
     pub(super) is_rung2: bool,
@@ -354,6 +355,7 @@ impl HarnessHeapEscape {
             esc_flags: esc_flags.into_boxed_slice(),
             site_to_scc: site_to_node.into_boxed_slice(),
             scc_labels: scc_labels.into_boxed_slice(),
+            scc_ms_gl_cone: std::cell::RefCell::new(super::DetHashMap::default()),
             empty_labels: SiteHarnessLabels::empty(),
             class_container_slots,
             is_rung2,
@@ -672,7 +674,7 @@ impl<'m> TaintProblem<'m> {
     }
 
     pub(super) fn site_can_exit_to_harness(&self, site: InstId) -> bool {
-        if site == super::channel::ESCAPED_SITE_WILDCARD_ID {
+        if super::channel::is_escaped_wildcard_site(site) {
             return false;
         }
         if !self.in_path_replay {
@@ -745,21 +747,40 @@ impl<'m> TaintProblem<'m> {
         let has_hr = esc.is_rung2 && esc.has_hr(site);
         if has_ms || has_gl || has_mc || has_hr {
             let labels = esc.labels_for(site);
-            if has_ms
-                && labels
-                    .module_slots
-                    .iter()
-                    .any(|&(cid, slot)| self.can_callee_read_module_var(cid, slot, callee))
-            {
-                return true;
-            }
-            if has_gl
-                && labels
-                    .globals
-                    .iter()
-                    .any(|&sym| self.can_callee_read_global(sym, callee))
-            {
-                return true;
+            if has_ms || has_gl {
+                let scc = esc
+                    .site_to_scc
+                    .get(site.index())
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                let cached = (scc != u32::MAX)
+                    .then(|| esc.scc_ms_gl_cone.borrow().get(&scc).cloned())
+                    .flatten();
+                let cone = if let Some(rc) = cached {
+                    rc
+                } else {
+                    let mut union = super::FuncBitSet::new(self.module.functions.len());
+                    for &(cid, slot) in labels.module_slots.iter() {
+                        let _ = self.can_callee_read_module_var(cid, slot, FuncId::new(0));
+                        if let Some(r) = self.module_var_readers.borrow().get(&(cid, slot)) {
+                            union.or_with(r);
+                        }
+                    }
+                    for &sym in labels.globals.iter() {
+                        let _ = self.can_callee_read_global(sym, FuncId::new(0));
+                        if let Some(r) = self.global_readers.borrow().get(&sym) {
+                            union.or_with(r);
+                        }
+                    }
+                    let rc = Rc::new(union);
+                    if scc != u32::MAX {
+                        esc.scc_ms_gl_cone.borrow_mut().insert(scc, Rc::clone(&rc));
+                    }
+                    rc
+                };
+                if cone.get(callee.index()) {
+                    return true;
+                }
             }
             if has_mc
                 && !labels.main_classes.is_empty()
@@ -859,41 +880,23 @@ impl<'m> TaintProblem<'m> {
         if self.in_path_replay || self.harness.calls.is_empty() {
             return true;
         }
-        if fact_id.0 != 0 {
-            let cached = self
-                .corridor_state
-                .harness_obs_memo
-                .borrow()
-                .get(fact_id.0 as usize)
-                .copied()
-                .unwrap_or(0);
-            if cached != 0 {
-                return cached == 2;
-            }
+        let cone_key = self.heap_cone_key(tf, sites);
+        if let Some(&cached) = self.corridor_state.harness_obs_memo.borrow().get(&cone_key) {
+            return cached;
         }
         let record_ans = |ans: bool| -> bool {
-            if fact_id.0 != 0 {
-                let idx = fact_id.0 as usize;
-                let mut memo = self.corridor_state.harness_obs_memo.borrow_mut();
-                if memo.len() <= idx {
-                    memo.resize(idx + 1, 0);
-                }
-                memo[idx] = if ans { 2 } else { 1 };
-            }
+            self.corridor_state
+                .harness_obs_memo
+                .borrow_mut()
+                .insert(cone_key, ans);
             ans
         };
 
-        let reader_cone_opt = if fact_id.0 != 0 {
-            let rc = self.heap_fact_reader_cone(fact_id, tf, sites);
-            if self.harness.empty_callee_calls.is_empty()
-                && !rc.intersects(&self.harness.callee_set)
-            {
-                return record_ans(false);
-            }
-            Some(rc)
-        } else {
-            None
-        };
+        let rc = self.heap_fact_reader_cone(fact_id, tf, sites);
+        if self.harness.empty_callee_calls.is_empty() && !rc.intersects(&self.harness.callee_set) {
+            return record_ans(false);
+        }
+        let reader_cone_opt = Some(rc);
 
         self.ensure_harness_heap_escape();
         let is_rung2 = self
@@ -945,12 +948,7 @@ impl<'m> TaintProblem<'m> {
                 let may_unk = self.site_may_reach_unknown(s);
                 if may_unk {
                     if let Some(prop) = named_non_env {
-                        if self
-                            .prop_unknown_cone
-                            .borrow()
-                            .get(&prop)
-                            .is_some_and(|r| r.intersects(h_callees))
-                        {
+                        if self.with_prop_unknown_cone(prop, |r| r.intersects(h_callees)) {
                             return true;
                         }
                     } else if let Some(idx) = self.heap_site_index.borrow().as_ref() {
@@ -983,11 +981,7 @@ impl<'m> TaintProblem<'m> {
                             return true;
                         }
                     }
-                    let cones = self.prop_read_cone.borrow();
-                    let Some(pr) = cones.get(&prop) else {
-                        return exp_h;
-                    };
-                    exp_h && pr.intersects(h_callees)
+                    exp_h && self.with_prop_read_cone(prop, |pr| pr.intersects(h_callees))
                 } else {
                     exp_h
                 }

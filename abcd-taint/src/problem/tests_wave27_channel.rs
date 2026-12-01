@@ -683,14 +683,8 @@ fn large_cyclic_store_scc_over_256_sites_collapses_chains() {
         let _ = store_prop(&mut m, b_loop, b_vals[i], s_g, c_vals[i]);
         let _ = store_prop(&mut m, b_loop, a_vals[i], s_f, b_vals[i]);
     }
-    for i in 0..4 {
-        let _ = call_direct(
-            &mut m,
-            b_loop,
-            f_step,
-            vec![a_vals[i], b_vals[i], c_vals[i]],
-            false,
-        );
+    for ((&av, &bv), &cv) in a_vals.iter().zip(&b_vals).zip(&c_vals).take(4) {
+        let _ = call_direct(&mut m, b_loop, f_step, vec![av, bv, cv], false);
     }
     cond_br(&mut m, b_loop, v_lcond, b_loop, b_after);
 
@@ -1706,4 +1700,378 @@ fn fact_channel_delivery_deduplicates_readers_and_lowers_min_seeded_pos() {
         "late-only steady-state publication must not flow backward into CompB::func_main_0: {:?}",
         sparse.hits
     );
+}
+
+/// Wave 36/38: Downward-cone-confined sites owned by `owner_a` factor onto
+/// `ESCAPED_OWNER_WILDCARD_TAG | owner_a`, reach `callee_a` via `PidGroupedPostings` +
+/// `downward_pids_bits_of(owner_a)` + `FactChannelDelivery`, do NOT leak to sibling
+/// `callee_b`, globally escaped sites factor onto `ESCAPED_SITE_WILDCARD_ID`, and
+/// `sparse_fact_class` encodes `TaintBase::Local` (`TAG_LOCAL`) and both wildcards.
+#[test]
+fn downward_cone_postings_confine_owner_wildcard_and_encode_sparse_classes() {
+    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave36ConePostings;");
+    let s_src = m.sym.intern("TAINT_W36_SRC");
+    let s_secret = m.sym.intern("secret");
+    let s_pub_secret = m.sym.intern("pubSecret");
+    let s_push = m.sym.intern("push");
+    let s_host_esc = m.sym.intern("hostEscape");
+    let s_get_unk = m.sym.intern("getHostObj");
+    let s_sink_cone = m.sym.intern("sink_w36_cone");
+    let s_sink_outside = m.sym.intern("sink_w36_outside");
+    let s_sink_global = m.sym.intern("sink_w36_global");
+    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+
+    let (f_consume, b_con) = add_fn_in(&mut m, cid, "consumeDown", FunctionKind::Function, 4);
+    ret(&mut m, b_con, None);
+
+    let (f_callee_a, b_cr) = add_fn_in(&mut m, cid, "calleeA", FunctionKind::Function, 3);
+    let (_, fn_gu1) = get_global(&mut m, b_cr, s_get_unk);
+    let (_, v_unk1) = push_op(
+        &mut m,
+        b_cr,
+        Op::Call {
+            callee: fn_gu1,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (load_cone_iid, v_c_sec) = load_prop(&mut m, b_cr, v_unk1, s_secret);
+    let _ = call_sink(&mut m, b_cr, s_sink_cone, v_c_sec);
+    ret(&mut m, b_cr, None);
+
+    let (f_callee_b, b_or) = add_fn_in(&mut m, cid, "calleeB", FunctionKind::Function, 3);
+    let (_, fn_gu2) = get_global(&mut m, b_or, s_get_unk);
+    let (_, v_unk2) = push_op(
+        &mut m,
+        b_or,
+        Op::Call {
+            callee: fn_gu2,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (load_out_iid, v_o_sec) = load_prop(&mut m, b_or, v_unk2, s_secret);
+    let _ = call_sink(&mut m, b_or, s_sink_outside, v_o_sec);
+    let (load_global_iid, v_g_sec) = load_prop(&mut m, b_or, v_unk2, s_pub_secret);
+    let _ = call_sink(&mut m, b_or, s_sink_global, v_g_sec);
+    ret(&mut m, b_or, None);
+
+    let (f_owner_a, b_oa) = add_fn_in(&mut m, cid, "ownerA", FunctionKind::Function, 3);
+    let (_, v_t) = get_global(&mut m, b_oa, s_src);
+    let (_, v_arr) = push_op(&mut m, b_oa, Op::AllocArray { shape: None }, true);
+    let (_, fn_push) = load_prop(&mut m, b_oa, v_arr, s_push);
+    let mut owner_a_sites = Vec::new();
+    for _ in 0..16 {
+        let (site, v_obj) = alloc_obj(&mut m, b_oa, c_shape);
+        owner_a_sites.push(site);
+        let _ = store_prop(&mut m, b_oa, v_obj, s_secret, v_t);
+        let _ = push_op(
+            &mut m,
+            b_oa,
+            Op::Call {
+                callee: fn_push,
+                this: Some(v_arr),
+                args: vec![v_obj],
+                kind: CallKind::Dynamic,
+            },
+            false,
+        );
+        let _ = call_direct(&mut m, b_oa, f_consume, vec![v_obj], false);
+    }
+    let _ = call_direct(&mut m, b_oa, f_callee_a, Vec::new(), false);
+    ret(&mut m, b_oa, None);
+
+    let (f_global_pub, b_gp) = add_fn_in(&mut m, cid, "globalPub", FunctionKind::Function, 3);
+    let (_, v_gt) = get_global(&mut m, b_gp, s_src);
+    let (_, fn_esc) = get_global(&mut m, b_gp, s_host_esc);
+    for _ in 0..8 {
+        let (_, v_gobj) = alloc_obj(&mut m, b_gp, c_shape);
+        let _ = store_prop(&mut m, b_gp, v_gobj, s_pub_secret, v_gt);
+        let _ = push_op(
+            &mut m,
+            b_gp,
+            Op::Call {
+                callee: fn_esc,
+                this: None,
+                args: vec![v_gobj],
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+    ret(&mut m, b_gp, None);
+
+    let (_, b_m) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let _ = call_direct(&mut m, b_m, f_global_pub, Vec::new(), false);
+    let _ = call_direct(&mut m, b_m, f_owner_a, Vec::new(), false);
+    let _ = call_direct(&mut m, b_m, f_callee_b, Vec::new(), false);
+    ret(&mut m, b_m, None);
+
+    assert!(abcd_ir::verify_module(&m).is_ok());
+    let cfg = mk_cfg(
+        &["TAINT_W36_SRC"],
+        &["sink_w36_cone", "sink_w36_outside", "sink_w36_global"],
+        false,
+    );
+    let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
+    let (sparse, res) = run_taint_with_sparse_for_test(&m, &cfg, true);
+    assert_eq!(dense.hits.len(), 2);
+    assert_eq!(sparse.hits.len(), 2);
+    assert!(
+        sparse
+            .hits
+            .iter()
+            .any(|h| h.sink == "sink_w36_cone" && h.path.len() >= 4)
+    );
+    assert!(
+        sparse
+            .hits
+            .iter()
+            .any(|h| h.sink == "sink_w36_global" && h.path.len() >= 4)
+    );
+    assert!(!sparse.hits.iter().any(|h| h.sink == "sink_w36_outside"));
+
+    let sites_at = |target: InstId| -> Vec<InstId> {
+        let mut sites: Vec<InstId> = res
+            .reached_node_facts()
+            .iter()
+            .filter_map(|&(node, fid)| {
+                (node == target)
+                    .then(|| res.fact_by_id(fid))
+                    .flatten()
+                    .and_then(|f| match f {
+                        Fact::Taint(tf) => match tf.base {
+                            TaintBase::Heap(HeapKey::Site { site, .. }) => Some(site),
+                            _ => None,
+                        },
+                        Fact::Zero => None,
+                    })
+            })
+            .collect();
+        sites.sort_by_key(|s| s.raw());
+        sites
+    };
+    let expected_owner_wild =
+        InstId::new(super::channel::ESCAPED_OWNER_WILDCARD_TAG | f_owner_a.raw());
+    assert_eq!(
+        super::channel::escaped_wildcard_owner(expected_owner_wild),
+        Some(f_owner_a)
+    );
+    assert_eq!(sites_at(load_cone_iid), vec![expected_owner_wild]);
+    assert!(!sites_at(load_cone_iid).contains(&super::channel::ESCAPED_SITE_WILDCARD_ID));
+    assert_eq!(owner_a_sites.len(), 16);
+    assert!(sites_at(load_out_iid).is_empty());
+    assert_eq!(
+        sites_at(load_global_iid),
+        vec![super::channel::ESCAPED_SITE_WILDCARD_ID]
+    );
+
+    with_prob(&m, &cfg, |prob| {
+        let f_loc_a = Fact::of(TaintFact::local(v_unk1));
+        let f_loc_b = Fact::of(TaintFact::local(v_unk1).pushed(FieldKey::Named(s_secret), 5));
+        let f_loc_b2 = Fact::of(
+            TaintFact::local(v_unk1)
+                .pushed(FieldKey::Named(s_secret), 5)
+                .pushed(FieldKey::AnyDynamic, 5),
+        );
+        let cls_loc_a = prob.sparse_fact_class(&m, f_callee_a, FactId(10), &f_loc_a);
+        let cls_loc_b = prob.sparse_fact_class(&m, f_callee_a, FactId(11), &f_loc_b);
+        let cls_loc_b2 = prob.sparse_fact_class(&m, f_callee_a, FactId(14), &f_loc_b2);
+        assert!(cls_loc_a.is_some());
+        assert!(cls_loc_b.is_some());
+        assert_ne!(cls_loc_a, cls_loc_b);
+        assert_eq!(cls_loc_b, cls_loc_b2);
+
+        let f_owner_wild = Fact::of(TaintFact {
+            base: TaintBase::Heap(HeapKey::weak(expected_owner_wild)),
+            fields: FieldChain::new().pushed(FieldKey::Named(s_secret), 5),
+        });
+        let f_global_wild = Fact::of(TaintFact {
+            base: TaintBase::Heap(HeapKey::weak(super::channel::ESCAPED_SITE_WILDCARD_ID)),
+            fields: FieldChain::new().pushed(FieldKey::Named(s_secret), 5),
+        });
+        let cls_ow = prob.sparse_fact_class(&m, f_callee_a, FactId(12), &f_owner_wild);
+        let cls_gw = prob.sparse_fact_class(&m, f_callee_a, FactId(13), &f_global_wild);
+        assert!(cls_ow.is_some());
+        assert!(cls_gw.is_some());
+        assert_ne!(cls_ow, cls_gw);
+        assert_ne!(cls_loc_a, cls_ow);
+    });
+}
+
+/// Wave 39/40: Coalesce `PROJ_CASE3_BASE_TAG` and arbitrary-subset `PROJ_ROOT_BATCH_TAG`
+/// scopes (`Subcase 3c` & `HARNESS_PUB_TAG`) and deduplicate repeated wildcard
+/// projections + `allowed_id` / `batch_id` tables across concrete sites.
+#[test]
+fn coalesced_case3_and_proj_root_batch_tags_dedup_wildcard_projections() {
+    let mut fx = build_wave35_multi_root_fixture();
+    let s_host_esc = fx.module.sym.intern("hostEscape");
+    let s_g_esc_bridge = fx.module.sym.intern("G_W35_ESC_BRIDGE");
+    let c_shape = fx.module.consts.push_object(Vec::new(), Vec::new());
+    let pub_func = fx
+        .module
+        .blocks
+        .iter()
+        .position(|bb| bb.insts.contains(&fx.pub_late_iid))
+        .and_then(|bi| {
+            let bid = abcd_ir::BlockId::new(bi as u32);
+            fx.module
+                .functions
+                .iter()
+                .position(|fd| fd.blocks.contains(&bid))
+                .map(|fi| FuncId::new(fi as u32))
+        })
+        .expect("late pub func");
+    let pub_bb = fx.module.functions[pub_func.index()].blocks[0];
+    let ret_inst = fx.module.blocks[pub_bb.index()]
+        .insts
+        .pop()
+        .expect("ret inst");
+    let (_, fn_esc) = get_global(&mut fx.module, pub_bb, s_host_esc);
+    let _ = get_global(&mut fx.module, pub_bb, s_g_esc_bridge);
+    let mut extra_sites = Vec::new();
+    for _ in 0..6 {
+        let (site, v_obj) = alloc_obj(&mut fx.module, pub_bb, c_shape);
+        let _ = store_prop(&mut fx.module, pub_bb, v_obj, fx.s_secret, fn_esc);
+        let _ = store_glob(&mut fx.module, pub_bb, s_g_esc_bridge, v_obj);
+        let _ = push_op(
+            &mut fx.module,
+            pub_bb,
+            Op::Call {
+                callee: fn_esc,
+                this: None,
+                args: vec![v_obj],
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+        extra_sites.push(site);
+    }
+    fx.module.blocks[pub_bb.index()].insts.push(ret_inst);
+    assert!(abcd_ir::verify_module(&fx.module).is_ok());
+
+    let cfg = mk_cfg(
+        &["TAINT_W35_EARLY", "TAINT_W35_LATE"],
+        &[
+            "sink_w35_early_unbal",
+            "sink_w35_unk_wild",
+            "sink_w35_steady",
+            "sink_w35_late_to_early_bad",
+        ],
+        true,
+    );
+    let prepared = crate::driver::PreparedModule::borrowed(&fx.module, &cfg);
+    let pm = prepared.module();
+    let links = prepared.links();
+    let hfid = prepared.harness().and_then(|h| h.func);
+    let ps = ClassPropStores::build(pm);
+    let base_cg = CallGraph::build_with_links(pm, links);
+    let pta_cfg = PtaConfig {
+        harness_func: hfid,
+        ..PtaConfig::default()
+    };
+    let (cg, tables, stats) =
+        analyze_with_links_and_roots(pm, links, &base_cg, &pta_cfg, None).into_parts();
+    let oracle = Oracle::rung2(Rung2AliasOracle::new(pm, tables, stats));
+    let reg = SummaryRegistry::with_builtins();
+    let prob =
+        TaintProblem::new_with_indexed(pm, Cow::Borrowed(links), ps, &cg, oracle, &reg, &cfg, hfid);
+
+    let mut first_projs = Vec::new();
+    for (i, &site) in extra_sites.iter().enumerate() {
+        let concrete = Fact::of(TaintFact {
+            base: TaintBase::Heap(HeapKey::weak(site)),
+            fields: FieldChain::new().pushed(FieldKey::Named(fx.s_secret), 5),
+        });
+        let fid = FactId(200 + i as u32);
+        let scope = prob
+            .classify_global_publication(pm, fx.pub_late_iid, fid, &concrete)
+            .expect("late scope");
+        let mut projs = Vec::new();
+        prob.collect_global_channel_projections(
+            pm,
+            fx.pub_late_iid,
+            scope,
+            fid,
+            &concrete,
+            &mut projs,
+        );
+        if i == 0 {
+            assert_eq!(projs.len(), 2, "expected 1 case3 + 1 batch, got {projs:?}");
+            assert!(
+                projs
+                    .iter()
+                    .any(|&(_, sk)| (sk & 0xF000_0000) == super::channel::PROJ_CASE3_BASE_TAG),
+                "first site must emit coalesced PROJ_CASE3_BASE_TAG, got {projs:?}"
+            );
+            assert!(
+                projs
+                    .iter()
+                    .any(|&(_, sk)| (sk & 0xF000_0000) == super::channel::PROJ_ROOT_BATCH_TAG),
+                "partial-subset 3c must emit single PROJ_ROOT_BATCH_TAG, got {projs:?}"
+            );
+            first_projs = projs;
+        } else {
+            assert!(
+                projs.is_empty(),
+                "subsequent concrete sites with same wildcard key and pid must dedup to 0 projections, got {projs:?}"
+            );
+        }
+    }
+    let h_first_call = {
+        let idx_b = prob.channel_observer_index.borrow();
+        let idx = idx_b.as_ref().expect("channel index");
+        assert_eq!(idx.allowed_slice_by_id.borrow().len(), 1);
+        let allowed_len = idx.allowed_slice(0).len();
+        assert!(
+            allowed_len >= 2 && allowed_len < idx.harness_roots.len(),
+            "expected proper multi-root subset: allowed={allowed_len}, total={}",
+            idx.harness_roots.len()
+        );
+        idx.harness_roots[0].1
+    };
+    let hpub_concrete = Fact::of(TaintFact {
+        base: TaintBase::Heap(HeapKey::weak(extra_sites[0])),
+        fields: FieldChain::new(),
+    });
+    let mut hpub_projs = Vec::new();
+    prob.collect_global_channel_projections(
+        pm,
+        h_first_call,
+        super::channel::HARNESS_PUB_TAG | h_first_call.raw(),
+        FactId(290),
+        &hpub_concrete,
+        &mut hpub_projs,
+    );
+    assert_eq!(hpub_projs.len(), 1);
+    assert_eq!(
+        hpub_projs[0].1 & 0xF000_0000,
+        super::channel::PROJ_ROOT_BATCH_TAG
+    );
+
+    for (pf, p_scope) in &first_projs {
+        let mut readers = Vec::new();
+        prob.collect_global_fact_readers(
+            pm,
+            fx.pub_late_iid,
+            *p_scope,
+            FactId(300),
+            pf,
+            &mut readers,
+        );
+        if (*p_scope & 0xF000_0000) == super::channel::PROJ_ROOT_BATCH_TAG {
+            assert!(
+                readers.contains(&fx.unk_dyn_load_iid),
+                "PROJ_ROOT_BATCH_TAG must reach cross-component unk_dyn_load_iid, got {readers:?}"
+            );
+        }
+    }
+
+    let (dense, _) = run_taint_with_sparse_for_test(&fx.module, &cfg, false);
+    let (sparse, _) = run_taint_with_sparse_for_test(&fx.module, &cfg, true);
+    assert_eq!(dense.hits.len(), sparse.hits.len());
 }

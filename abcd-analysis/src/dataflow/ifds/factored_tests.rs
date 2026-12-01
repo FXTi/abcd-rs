@@ -1024,10 +1024,8 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
                 .is_some_and(|b| self.catch_blocks.contains(&b));
             match *source {
                 DiffFact::Zero | DiffFact::DeadLocal => {}
-                DiffFact::State(0..64) => {
-                    if (is_ret && !is_catch_rs) || (!is_ret && is_catch_rs) {
-                        out.pass_through();
-                    }
+                DiffFact::State(0..64) if (is_ret && !is_catch_rs) || (!is_ret && is_catch_rs) => {
+                    out.pass_through();
                 }
                 DiffFact::Out(_) => {
                     if callee == self.worker_ret {
@@ -1037,10 +1035,8 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
                         out.pass_through();
                     }
                 }
-                DiffFact::UncOut(_) => {
-                    if !is_ret && is_catch_rs {
-                        out.pass_through();
-                    }
+                DiffFact::UncOut(_) if !is_ret && is_catch_rs => {
+                    out.pass_through();
                 }
                 DiffFact::CalleeParam if is_ret && !is_catch_rs => {
                     out.emit(DiffFact::Out(0));
@@ -1548,20 +1544,21 @@ fn wave20_dense_anchor_bijection_identity_bitsets_and_inline_call_vid_regs() {
     };
     let res = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
 
-    // Verify `anchor_to_fact` compacted `2,101` anchors (`Zero` + `2,100` `Anchor(k)`,
-    // `33` `64`-bit words -> `HybridRepr::Dense`!) even though `facts` contains `4,300+`
-    // interned facts (`LocalNoise`, `FreshOut`, `Unc`)!
-    assert_eq!(res.anchor_to_fact.len(), 2101);
+    // Verify `hub`'s per-function `FuncAnchorTable` slot compacted `2,101` local
+    // anchors (`Zero` + `2,100` `Anchor(k)`, `33` `64`-bit words -> `HybridRepr::Dense`!)
+    // while `driver` stayed at `1` (`Zero`) even though `facts` contains `4,300+` facts!
+    assert_eq!(res.anchors.local_anchor_count(Some(hub)), 2101);
+    assert_eq!(res.anchors.local_anchor_count(Some(driver)), 1);
     assert!(res.facts.len() >= 4300);
 
     // Every `LocalNoise(k)` was interned in `driver`, NEVER entered any callee as `d3`,
-    // so `has_anchor_at(..., noise_id)` MUST return `false` (`fact_to_anchor == NO_ANCHOR`)!
+    // so `has_anchor_at(..., noise_id)` MUST return `false` (`anchors.lookup == None`)!
     let zero_fid = res.id_of_fact(&Wave20Fact::Zero).unwrap();
     let fresh0_fid = res.id_of_fact(&Wave20Fact::FreshOut(0)).unwrap();
     assert!(res.has_anchor_at(hub_ret_iid, fresh0_fid, zero_fid));
     for k in 0..160u16 {
         let noise_fid = res.id_of_fact(&Wave20Fact::LocalNoise(k)).unwrap();
-        assert_eq!(res.fact_to_anchor[noise_fid as usize], super::NO_ANCHOR);
+        assert_eq!(res.anchors.lookup(Some(hub), noise_fid), None);
         assert!(!res.has_anchor_at(hub_ret_iid, fresh0_fid, noise_fid));
     }
 

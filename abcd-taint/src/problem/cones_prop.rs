@@ -16,25 +16,29 @@ use super::indexes::is_any_index_compatible_prop_str;
 use super::lex_env::is_synthetic_slot_sym;
 use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, param_binding};
 
+pub(super) const MAX_FORMALS: usize = 15;
+
 pub(super) struct PropTouchIndex {
     pub(super) by_prop: HashMap<Sym, Vec<FuncId>>,
     pub(super) readers_by_prop: HashMap<Sym, Vec<FuncId>>,
     pub(super) writers_by_prop: HashMap<Sym, Vec<FuncId>>,
-    pub(super) dyn_funcs: Vec<FuncId>,
-    pub(super) dyn_read_funcs: Vec<FuncId>,
-    pub(super) idx_funcs: Vec<FuncId>,
-    pub(super) idx_read_funcs: Vec<FuncId>,
     pub(super) unk_readers_by_prop: HashMap<Sym, Vec<FuncId>>,
+    #[cfg(test)]
     pub(super) unk_named_wild_funcs: Vec<FuncId>,
-    pub(super) unk_idx_funcs: Vec<FuncId>,
+    pub(super) dyn_touch_cone: FuncBitSet,
+    pub(super) dyn_idx_touch_cone: FuncBitSet,
+    pub(super) dyn_read_cone: FuncBitSet,
+    pub(super) dyn_idx_read_cone: FuncBitSet,
+    pub(super) unk_wild_cone: FuncBitSet,
+    pub(super) unk_wild_idx_cone: FuncBitSet,
+    pub(super) indirect_param_write_cone: FuncBitSet,
 }
 
 impl<'m> TaintProblem<'m> {
     pub(super) fn ensure_this_ret_or_esc(&self) {
-        if self.this_ret_or_esc.borrow().is_some() {
+        if self.param_ret_or_esc.borrow().is_some() {
             return;
         }
-        const MAX_FORMALS: usize = 15;
         let n_funcs = self.module.functions.len();
         let mut func_ret_mask = vec![0u16; n_funcs];
         let mut func_esc_mask = vec![0u16; n_funcs];
@@ -404,24 +408,50 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        let mut out = FuncBitSet::new(n_funcs);
+        let mut combined = Vec::with_capacity(n_funcs);
         for fi in 0..n_funcs {
-            if ((func_ret_mask[fi] | func_esc_mask[fi]) & 1) != 0 {
-                let _ = out.set(fi);
-            }
+            combined.push(func_ret_mask[fi] | func_esc_mask[fi]);
         }
-        *self.this_ret_or_esc.borrow_mut() = Some(out);
+        *self.param_ret_or_esc.borrow_mut() = Some(combined.into_boxed_slice());
     }
 
     pub(super) fn can_callee_touch_this_prop(&self, prop: Sym, callee: FuncId) -> bool {
-        if self.in_path_replay || self.can_callee_touch_prop(prop, callee) {
+        if self.in_path_replay
+            || is_synthetic_slot_sym(prop)
+            || Some(callee) == self.harness.fid
+            || self.can_callee_touch_prop(prop, callee)
+        {
             return true;
         }
         self.ensure_this_ret_or_esc();
-        self.this_ret_or_esc
+        self.param_ret_or_esc
             .borrow()
             .as_ref()
-            .is_none_or(|bits| bits.get(callee.index()))
+            .and_then(|masks| masks.get(callee.index()))
+            .is_none_or(|&m| (m & 1) != 0)
+    }
+
+    pub(super) fn can_callee_touch_param_prop(
+        &self,
+        prop: Sym,
+        callee: FuncId,
+        arg_idx: usize,
+    ) -> bool {
+        if self.in_path_replay
+            || arg_idx >= MAX_FORMALS
+            || is_synthetic_slot_sym(prop)
+            || Some(callee) == self.harness.fid
+            || self.variadic_ops.contains_key(&callee)
+            || self.can_callee_touch_prop(prop, callee)
+        {
+            return true;
+        }
+        self.ensure_this_ret_or_esc();
+        self.param_ret_or_esc
+            .borrow()
+            .as_ref()
+            .and_then(|masks| masks.get(callee.index()))
+            .is_none_or(|&m| ((m >> (1 + arg_idx)) & 1) != 0)
     }
 
     pub(super) fn ensure_prop_touch_index(&self) {
@@ -440,6 +470,7 @@ impl<'m> TaintProblem<'m> {
         let mut unk_readers_by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
         let mut unk_named_wild_funcs: Vec<FuncId> = Vec::new();
         let mut unk_idx_funcs: Vec<FuncId> = Vec::new();
+        let mut indirect_param_write_funcs: Vec<FuncId> = Vec::new();
         let mut pending_unk_spreads: Vec<(FuncId, AllocSiteSet, Vec<Sym>)> = Vec::new();
         let push_prop_fn = |map: &mut HashMap<Sym, Vec<FuncId>>, sym: Sym, fid: FuncId| {
             let list = map.entry(sym).or_default();
@@ -465,6 +496,7 @@ impl<'m> TaintProblem<'m> {
             let mut has_idx_read = false;
             let mut has_unk_named_wild = false;
             let mut has_unk_idx = false;
+            let mut has_indirect_param_write = false;
             for &b in &f.blocks {
                 let Some(bb) = self.module.block(b) else {
                     continue;
@@ -569,6 +601,7 @@ impl<'m> TaintProblem<'m> {
                         Op::CopyDataProps { dst, src: recv } => {
                             has_dyn = true;
                             has_dyn_read = true;
+                            has_indirect_param_write = true;
                             if !has_unk_named_wild && recv_has_unknown(*recv, iid) {
                                 if is_rung2 {
                                     let dst_info = self.oracle.borrow().site_info_at(*dst, iid);
@@ -624,15 +657,35 @@ impl<'m> TaintProblem<'m> {
                                 has_dyn = true;
                             } else if let SiteClass::Summary { name, .. } =
                                 self.compute_class(iid, true).0
-                                && self.registry.peek(&name, args.len()).is_some_and(|sum| {
-                                    !sum.flows.is_empty()
-                                        || sum
-                                            .callback
-                                            .as_ref()
-                                            .is_some_and(|g| !g.enter.is_empty())
-                                })
+                                && let Some(sum) = self.registry.peek(&name, args.len())
                             {
-                                has_dyn = true;
+                                if !sum.flows.is_empty()
+                                    || sum.callback.as_ref().is_some_and(|g| !g.enter.is_empty())
+                                {
+                                    has_dyn = true;
+                                }
+                                for fl in &sum.flows {
+                                    match &fl.to {
+                                        crate::summary::Endpoint::Base
+                                        | crate::summary::Endpoint::Param(_)
+                                        | crate::summary::Endpoint::AnyParamFrom(_) => {
+                                            has_indirect_param_write = true;
+                                        }
+                                        crate::summary::Endpoint::Field(p) => {
+                                            match p.elements().first() {
+                                                Some(&FieldKey::Named(s)) => {
+                                                    push_prop_fn(&mut by_prop, s, fid);
+                                                    push_prop_fn(&mut writers_by_prop, s, fid);
+                                                }
+                                                None => has_indirect_param_write = true,
+                                                Some(FieldKey::AnyIndex | FieldKey::AnyDynamic) => {
+                                                }
+                                            }
+                                        }
+                                        crate::summary::Endpoint::Return
+                                        | crate::summary::Endpoint::ReturnField(_) => {}
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -656,6 +709,9 @@ impl<'m> TaintProblem<'m> {
             }
             if has_unk_idx {
                 unk_idx_funcs.push(fid);
+            }
+            if has_indirect_param_write {
+                indirect_param_write_funcs.push(fid);
             }
         }
 
@@ -694,18 +750,52 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
+        let n_funcs = self.module.functions.len();
+        let mut fn_queue = VecDeque::new();
+        let mut build_cone = |base: Option<&FuncBitSet>, seeds: &[FuncId]| -> FuncBitSet {
+            let mut cone = base.map_or_else(|| FuncBitSet::new(n_funcs), FuncBitSet::clone);
+            fn_queue.clear();
+            for &fid in seeds {
+                if fid.index() < n_funcs && cone.set(fid.index()) {
+                    fn_queue.push_back(fid);
+                }
+            }
+            self.expand_backward_callers(&mut cone, &mut fn_queue);
+            cone
+        };
+        let dyn_touch_cone = build_cone(None, &dyn_funcs);
+        let dyn_idx_touch_cone = build_cone(Some(&dyn_touch_cone), &idx_funcs);
+        let dyn_read_cone = build_cone(None, &dyn_read_funcs);
+        let dyn_idx_read_cone = build_cone(Some(&dyn_read_cone), &idx_read_funcs);
+        let unk_wild_cone = build_cone(None, &unk_named_wild_funcs);
+        let unk_wild_idx_cone = build_cone(Some(&unk_wild_cone), &unk_idx_funcs);
+        let indirect_param_write_cone = build_cone(None, &indirect_param_write_funcs);
         *self.prop_touch_index.borrow_mut() = Some(PropTouchIndex {
             by_prop,
             readers_by_prop,
             writers_by_prop,
-            dyn_funcs,
-            dyn_read_funcs,
-            idx_funcs,
-            idx_read_funcs,
             unk_readers_by_prop,
+            #[cfg(test)]
             unk_named_wild_funcs,
-            unk_idx_funcs,
+            dyn_touch_cone,
+            dyn_idx_touch_cone,
+            dyn_read_cone,
+            dyn_idx_read_cone,
+            unk_wild_cone,
+            unk_wild_idx_cone,
+            indirect_param_write_cone,
         });
+    }
+
+    pub(super) fn can_callee_emit_named_param_prop(&self, prop: Sym, callee: FuncId) -> bool {
+        if self.can_callee_write_prop(prop, callee) {
+            return true;
+        }
+        self.ensure_prop_touch_index();
+        self.prop_touch_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.indirect_param_write_cone.get(callee.index()))
     }
 
     pub(super) fn can_callee_write_prop(&self, prop: Sym, callee: FuncId) -> bool {
@@ -734,15 +824,12 @@ impl<'m> TaintProblem<'m> {
         ans
     }
 
-    pub(super) fn can_callee_read_prop(&self, prop: Sym, callee: FuncId) -> bool {
+    pub(super) fn with_prop_read_cone<R>(&self, prop: Sym, f: impl FnOnce(&FuncBitSet) -> R) -> R {
         if let Some(reach) = self.prop_read_cone.borrow().get(&prop) {
-            return reach.get(callee.index());
+            return f(reach);
         }
         self.ensure_prop_touch_index();
-
         let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
         let is_synth = is_synthetic_slot_sym(prop);
         let may_be_numeric = !is_synth
             && self
@@ -750,36 +837,56 @@ impl<'m> TaintProblem<'m> {
                 .sym
                 .resolve(prop)
                 .is_none_or(is_any_index_compatible_prop_str);
-        {
+        let mut fn_queue = VecDeque::new();
+        let mut reach = {
             let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if !is_synth {
-                    for &fid in &idx.dyn_read_funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+            let Some(idx) = idx_borrow.as_ref() else {
+                let empty = FuncBitSet::new(n_funcs);
+                return f(&empty);
+            };
+            let funcs = idx.readers_by_prop.get(&prop);
+            if !is_synth {
+                let base_cone = if may_be_numeric {
+                    &idx.dyn_idx_read_cone
+                } else {
+                    &idx.dyn_read_cone
+                };
+                if funcs.is_none_or(|fs| {
+                    fs.iter()
+                        .all(|&fid| fid.index() >= n_funcs || base_cone.get(fid.index()))
+                }) {
+                    return f(base_cone);
+                }
+                let mut r = base_cone.clone();
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if may_be_numeric {
-                        for &fid in &idx.idx_read_funcs {
-                            if fid.index() < n_funcs && reach.set(fid.index()) {
-                                fn_queue.push_back(fid);
-                            }
-                        }
-                    }
                 }
-                if let Some(funcs) = idx.readers_by_prop.get(&prop) {
-                    for &fid in funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+                r
+            } else {
+                let mut r = FuncBitSet::new(n_funcs);
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
                 }
+                r
             }
-        }
+        };
         self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
+        let ans = f(&reach);
         self.prop_read_cone.borrow_mut().insert(prop, reach);
         ans
+    }
+
+    #[inline]
+    pub(super) fn can_callee_read_prop(&self, prop: Sym, callee: FuncId) -> bool {
+        self.with_prop_read_cone(prop, |cone| cone.get(callee.index()))
     }
 
     pub(super) fn can_callee_touch_prop(&self, prop: Sym, callee: FuncId) -> bool {
@@ -787,10 +894,7 @@ impl<'m> TaintProblem<'m> {
             return reach.get(callee.index());
         }
         self.ensure_prop_touch_index();
-
         let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
         let is_synth = is_synthetic_slot_sym(prop);
         let may_be_numeric = !is_synth
             && self
@@ -798,47 +902,62 @@ impl<'m> TaintProblem<'m> {
                 .sym
                 .resolve(prop)
                 .is_none_or(is_any_index_compatible_prop_str);
-        {
+        let mut fn_queue = VecDeque::new();
+        let mut reach = {
             let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if !is_synth {
-                    for &fid in &idx.dyn_funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+            let Some(idx) = idx_borrow.as_ref() else {
+                return false;
+            };
+            let funcs = idx.by_prop.get(&prop);
+            if !is_synth {
+                let base_cone = if may_be_numeric {
+                    &idx.dyn_idx_touch_cone
+                } else {
+                    &idx.dyn_touch_cone
+                };
+                if funcs.is_none_or(|fs| {
+                    fs.iter()
+                        .all(|&fid| fid.index() >= n_funcs || base_cone.get(fid.index()))
+                }) {
+                    return base_cone.get(callee.index());
+                }
+                let mut r = base_cone.clone();
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if may_be_numeric {
-                        for &fid in &idx.idx_funcs {
-                            if fid.index() < n_funcs && reach.set(fid.index()) {
-                                fn_queue.push_back(fid);
-                            }
-                        }
-                    }
                 }
-                if let Some(funcs) = idx.by_prop.get(&prop) {
-                    for &fid in funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+                r
+            } else {
+                let mut r = FuncBitSet::new(n_funcs);
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
                 }
+                r
             }
-        }
+        };
         self.expand_backward_callers(&mut reach, &mut fn_queue);
         let ans = reach.get(callee.index());
         self.prop_touch_cone.borrow_mut().insert(prop, reach);
         ans
     }
 
-    pub(super) fn can_callee_unknown_read_named_prop(&self, prop: Sym, callee: FuncId) -> bool {
+    pub(super) fn with_prop_unknown_cone<R>(
+        &self,
+        prop: Sym,
+        f: impl FnOnce(&FuncBitSet) -> R,
+    ) -> R {
         if let Some(reach) = self.prop_unknown_cone.borrow().get(&prop) {
-            return reach.get(callee.index());
+            return f(reach);
         }
         self.ensure_prop_touch_index();
-
         let n_funcs = self.module.functions.len();
-        let mut reach = FuncBitSet::new(n_funcs);
-        let mut fn_queue = VecDeque::new();
         let is_synth = is_synthetic_slot_sym(prop);
         let may_be_numeric = !is_synth
             && self
@@ -846,36 +965,56 @@ impl<'m> TaintProblem<'m> {
                 .sym
                 .resolve(prop)
                 .is_none_or(is_any_index_compatible_prop_str);
-        {
+        let mut fn_queue = VecDeque::new();
+        let mut reach = {
             let idx_borrow = self.prop_touch_index.borrow();
-            if let Some(idx) = idx_borrow.as_ref() {
-                if !is_synth {
-                    for &fid in &idx.unk_named_wild_funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+            let Some(idx) = idx_borrow.as_ref() else {
+                let empty = FuncBitSet::new(n_funcs);
+                return f(&empty);
+            };
+            let funcs = idx.unk_readers_by_prop.get(&prop);
+            if !is_synth {
+                let base_cone = if may_be_numeric {
+                    &idx.unk_wild_idx_cone
+                } else {
+                    &idx.unk_wild_cone
+                };
+                if funcs.is_none_or(|fs| {
+                    fs.iter()
+                        .all(|&fid| fid.index() >= n_funcs || base_cone.get(fid.index()))
+                }) {
+                    return f(base_cone);
+                }
+                let mut r = base_cone.clone();
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if may_be_numeric {
-                        for &fid in &idx.unk_idx_funcs {
-                            if fid.index() < n_funcs && reach.set(fid.index()) {
-                                fn_queue.push_back(fid);
-                            }
-                        }
-                    }
                 }
-                if let Some(funcs) = idx.unk_readers_by_prop.get(&prop) {
-                    for &fid in funcs {
-                        if fid.index() < n_funcs && reach.set(fid.index()) {
+                r
+            } else {
+                let mut r = FuncBitSet::new(n_funcs);
+                if let Some(fs) = funcs {
+                    for &fid in fs {
+                        if fid.index() < n_funcs && r.set(fid.index()) {
                             fn_queue.push_back(fid);
                         }
                     }
                 }
+                r
             }
-        }
+        };
         self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
+        let ans = f(&reach);
         self.prop_unknown_cone.borrow_mut().insert(prop, reach);
         ans
+    }
+
+    #[inline]
+    pub(super) fn can_callee_unknown_read_named_prop(&self, prop: Sym, callee: FuncId) -> bool {
+        self.with_prop_unknown_cone(prop, |cone| cone.get(callee.index()))
     }
 
     /// Refine `unk_named_wild_funcs` for Rung-2 `CopyDataProps` /

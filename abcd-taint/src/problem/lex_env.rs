@@ -72,6 +72,8 @@ pub(super) struct LexEnvReaderIndex {
     imp_class_any: HashMap<Option<ClassId>, Vec<FuncId>>,
     imp_all_slot: HashMap<u16, Vec<FuncId>>,
     imp_all_any: Vec<FuncId>,
+    dirty_rung2_site_slots: HashSet<(InstId, u16)>,
+    clean_rung2_slot_memo: std::cell::RefCell<super::DetHashMap<(InstId, u16), bool>>,
 }
 
 fn collect_const_method_refs(module: &Module, root_cid: ConstId, out: &mut Vec<FuncId>) {
@@ -316,6 +318,7 @@ impl<'m> TaintProblem<'m> {
             return;
         }
         let is_rung2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
+        let has_r2_closed = self.oracle.borrow().has_rung2_closed_dispatch();
         let multi_esm = self.links.has_multi_record_esm();
         let mut by_site_slot: HashMap<(InstId, u16), Vec<FuncId>> = HashMap::new();
         let mut by_site_any: HashMap<InstId, Vec<FuncId>> = HashMap::new();
@@ -323,6 +326,7 @@ impl<'m> TaintProblem<'m> {
         let mut imp_class_any: HashMap<Option<ClassId>, Vec<FuncId>> = HashMap::new();
         let mut imp_all_slot: HashMap<u16, Vec<FuncId>> = HashMap::new();
         let mut imp_all_any: Vec<FuncId> = Vec::new();
+        let mut dirty_rung2_site_slots: HashSet<(InstId, u16)> = HashSet::new();
 
         fn push_dedup<K: Eq + std::hash::Hash>(
             map: &mut HashMap<K, Vec<FuncId>>,
@@ -392,21 +396,48 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    let Some(Op::GetLexVar {
+                    let Some(inst) = self.module.inst(iid) else {
+                        continue;
+                    };
+                    let Op::GetLexVar {
                         level, slot: gslot, ..
-                    }) = self.module.inst(iid).map(|i| &i.op)
+                    } = &inst.op
                     else {
                         continue;
                     };
-                    if let Some(env) = self.oracle.borrow().lex_env_at(iid, *level) {
+                    let env_opt = self.oracle.borrow().lex_env_at(iid, *level);
+                    if let Some(ref env) = env_opt {
                         for s in env.sites.iter() {
                             push_dedup(&mut by_site_slot, (s, *gslot), fid);
                             push_dedup(&mut by_site_any, s, fid);
                         }
                     }
-                    for &s in self.static_lex_env.explicit_sites_at(iid) {
+                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
+                    for &s in static_sites {
                         push_dedup(&mut by_site_slot, (s, *gslot), fid);
                         push_dedup(&mut by_site_any, s, fid);
+                    }
+                    if has_r2_closed {
+                        let ga_clean = env_opt
+                            .as_ref()
+                            .is_some_and(|ga| !ga.has_unknown && !ga.sites.is_empty());
+                        if ga_clean {
+                            let res_scanned = inst.result.is_none_or(|gr| {
+                                self.oracle
+                                    .borrow()
+                                    .rung2_scanned_concrete_sites(gr)
+                                    .is_some()
+                            });
+                            if !res_scanned && let Some(ref ga) = env_opt {
+                                for s in ga.sites.iter() {
+                                    dirty_rung2_site_slots.insert((s, *gslot));
+                                }
+                            }
+                        } else if !static_sites.is_empty() {
+                            for &s in static_sites {
+                                dirty_rung2_site_slots.insert((s, *gslot));
+                            }
+                        }
                     }
                     if self.is_get_lex_var_imprecise(iid, *level, is_rung2) {
                         if multi_esm {
@@ -430,7 +461,60 @@ impl<'m> TaintProblem<'m> {
             imp_class_any,
             imp_all_slot,
             imp_all_any,
+            dirty_rung2_site_slots,
+            clean_rung2_slot_memo: std::cell::RefCell::new(super::DetHashMap::default()),
         });
+    }
+
+    pub(super) fn is_lex_slot_rung2_clean(&self, env_site: InstId, slot: u16) -> bool {
+        if self.in_path_replay || !self.oracle.borrow().has_rung2_closed_dispatch() {
+            return false;
+        }
+        if !matches!(
+            self.module.inst(env_site).map(|i| &i.op),
+            Some(Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. })
+        ) {
+            return false;
+        }
+        self.ensure_lex_env_reader_index();
+        {
+            let idx_b = self.lex_env_reader_index.borrow();
+            if let Some(idx) = idx_b.as_ref()
+                && let Some(&cached) = idx.clean_rung2_slot_memo.borrow().get(&(env_site, slot))
+            {
+                return cached;
+            }
+        }
+        let ans = {
+            let idx_b = self.lex_env_reader_index.borrow();
+            if let Some(idx) = idx_b.as_ref() {
+                if idx.dirty_rung2_site_slots.contains(&(env_site, slot)) {
+                    false
+                } else {
+                    let cand_imprecise: Option<Vec<FuncId>> = if self.links.has_multi_record_esm() {
+                        let cid = self.links.inst_class(self.module, env_site);
+                        idx.imp_class_slot.get(&(cid, slot)).cloned()
+                    } else {
+                        idx.imp_all_slot.get(&slot).cloned()
+                    };
+                    drop(idx_b);
+                    !cand_imprecise.is_some_and(|funcs| {
+                        funcs
+                            .into_iter()
+                            .any(|f| self.func_may_hold_env_site(f, env_site))
+                    })
+                }
+            } else {
+                false
+            }
+        };
+        let idx_b = self.lex_env_reader_index.borrow();
+        if let Some(idx) = idx_b.as_ref() {
+            idx.clean_rung2_slot_memo
+                .borrow_mut()
+                .insert((env_site, slot), ans);
+        }
+        ans
     }
 
     pub(super) fn lexical_descendants_of(&self, owner: FuncId) -> FuncBitSet {

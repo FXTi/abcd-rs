@@ -581,19 +581,31 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
     );
     assert_eq!(pool.set.iter().collect::<BTreeSet<_>>(), one_inl_bt);
 
-    // Drain smaller `Spilled` (`6` blocks) -> reuses `spare_spilled` (`peak_spilled_cap`)!
+    // Drain smaller `Spilled` (`6` blocks) -> zero-copy pointer move, while `spare_spilled`
+    // retains `peak_spilled_cap` for subsequent `WordAcc::drain_into_scratch` cycles!
     let (mut small_sp, small_sp_bt) =
         build_set(&(0..6u32).map(|w| w * 64 + 29).collect::<Vec<_>>());
+    let orig_small_sp = small_sp.spilled_ptr_and_cap().unwrap();
     pool.drain_from(&mut small_sp);
     assert!(small_sp.is_inline_zero_cap() && small_sp.is_empty());
-    assert_eq!(pool.set.spilled_ptr_and_cap().unwrap().1, peak_spilled_cap);
+    assert_eq!(pool.set.spilled_ptr_and_cap(), Some(orig_small_sp));
+    assert_eq!(
+        pool.active_or_spare_caps(),
+        (peak_spilled_cap, peak_dense_cap)
+    );
     assert_eq!(pool.set.iter().collect::<BTreeSet<_>>(), small_sp_bt);
 
-    // Drain smaller `Dense` (`50` blocks) -> reuses `spare_dense` (`peak_dense_cap`)!
+    // Drain smaller `Dense` (`50` blocks) -> zero-copy pointer move, while `spare_dense`
+    // retains `peak_dense_cap`!
     let mut small_dn = dense_50.clone();
+    let orig_small_dn = small_dn.dense_ptr_and_cap().unwrap();
     pool.drain_from(&mut small_dn);
     assert!(small_dn.is_inline_zero_cap() && small_dn.is_empty());
-    assert_eq!(pool.set.dense_ptr_and_cap().unwrap().1, peak_dense_cap);
+    assert_eq!(pool.set.dense_ptr_and_cap(), Some(orig_small_dn));
+    assert_eq!(
+        pool.active_or_spare_caps(),
+        (peak_spilled_cap, peak_dense_cap)
+    );
     assert_eq!(pool.set.iter().collect::<BTreeSet<_>>(), dense_50_bt);
 
     // 3. Exhaustive 3D single-pass `propagate_into(src, &mut anchors, &mut delta)` matrix:
@@ -649,16 +661,14 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
 }
 
 #[test]
-fn wave23_spilled_hard_max_blocks_upgrades_ultra_sparse_high_words_to_dense() {
+fn wave23_density_guarded_upgrade_keeps_ultra_sparse_high_words_spilled() {
     use std::collections::BTreeSet;
 
-    // Stride 9 words (`576` IDs apart): `128` blocks reach `max_w = 127 * 9 = 1143 > 1024`,
-    // which is `< 25%` word occupancy (`1144 > 128 * 4 = 512`), so up to `128` blocks
-    // stays `Spilled` while the `129`th block (`max_w = 1152`) hits `SPILLED_HARD_MAX_BLOCKS`
-    // and upgrades to `Dense` with exact element preservation.
+    // Stride 9 words (`576` IDs apart): `129` blocks reach `max_w = 128 * 9 = 1152`,
+    // which is `< 25%` word occupancy (`1153 > 129 * 4 = 516`), so both `128` and `129+`
+    // ultra-sparse blocks MUST stay `Spilled` rather than allocating a zero-filled `Dense` Vec!
     let mut s = HybridBitSet::new();
     let mut expected = BTreeSet::new();
-    // Insert in scrambled stride order to exercise out-of-order `Spilled::insert` before upgrade.
     for step in 0..128u32 {
         let b = (step * 37) & 127;
         let id = (b * 9) * 64 + (b % 61);
@@ -672,19 +682,19 @@ fn wave23_spilled_hard_max_blocks_upgrades_ultra_sparse_high_words_to_dense() {
     );
     assert_eq!(s.iter().collect::<BTreeSet<_>>(), expected);
 
-    // 129th sparse block (`w = 128 * 9 = 1152 > 1024`) MUST upgrade `Spilled -> Dense`!
     let trigger_id = (128 * 9) * 64 + 19;
     assert!(s.insert(trigger_id));
     expected.insert(trigger_id);
     assert_eq!(s.len(), 129);
     assert!(
-        s.is_dense(),
-        "129th sparse block must upgrade to Dense via SPILLED_HARD_MAX_BLOCKS"
+        s.spilled_ptr_and_cap().is_some() && !s.is_dense(),
+        "129th ultra-sparse block (< 25% occupancy) must remain Spilled"
     );
     assert_eq!(s.iter().collect::<BTreeSet<_>>(), expected);
 
-    // Verify `union_with` and `propagate_into` across two 70-block sparse sets (`stride 8` words,
-    // combined `140 > 128` blocks, `max_w = 139 * 8 = 1112 > 1024`) also upgrade to `Dense`.
+    // Two 70-block ultra-sparse sets (`stride 8` words, `140` blocks, `max_w = 1112`, `< 25%`
+    // occupancy) stay `Spilled` across `union_with` and `propagate_into`, whereas `>= 25%`
+    // occupancy (`stride 3` words, `140` blocks, `max_w = 417`, `418 <= 560`) upgrades to `Dense`.
     let mut half_a = HybridBitSet::new();
     let mut half_b = HybridBitSet::new();
     let mut exp_ab = BTreeSet::new();
@@ -700,17 +710,28 @@ fn wave23_spilled_hard_max_blocks_upgrades_ultra_sparse_high_words_to_dense() {
 
     let mut u_ab = half_a.clone();
     assert_eq!(u_ab.union_with(&half_b), 70);
-    assert!(u_ab.is_dense());
+    assert!(u_ab.spilled_ptr_and_cap().is_some() && !u_ab.is_dense());
     assert_eq!(u_ab.iter().collect::<BTreeSet<_>>(), exp_ab);
 
-    let mut p_anc = half_a.clone();
+    let mut dense_a = HybridBitSet::new();
+    let mut dense_b = HybridBitSet::new();
+    let mut exp_dense = BTreeSet::new();
+    for k in 0..70u32 {
+        let id_a = (k * 6) * 64 + 3;
+        let id_b = (k * 6 + 3) * 64 + 41;
+        dense_a.insert(id_a);
+        dense_b.insert(id_b);
+        exp_dense.insert(id_a);
+        exp_dense.insert(id_b);
+    }
+    let mut p_anc = dense_a;
     let mut p_del = HybridBitSet::new();
     assert_eq!(
-        HybridBitSet::propagate_into(&half_b, &mut p_anc, &mut p_del),
+        HybridBitSet::propagate_into(&dense_b, &mut p_anc, &mut p_del),
         70
     );
     assert!(p_anc.is_dense());
-    assert_eq!(p_anc.iter().collect::<BTreeSet<_>>(), exp_ab);
+    assert_eq!(p_anc.iter().collect::<BTreeSet<_>>(), exp_dense);
     assert_eq!(p_del.len(), 70);
     let (_, retained_dense_cap) = p_anc.dense_ptr_and_cap().unwrap();
     p_anc.clear();
@@ -796,12 +817,12 @@ fn wave23_word_acc_multi_tier_union_and_scratch_recycling_zero_residual_bits() {
         exp_spilled.iter().copied().collect::<Vec<_>>()
     );
 
-    // 5. `> 128` sparse blocks (`stride 8` words, `140` blocks, `max_w = 1112 > 1024`)
+    // 5. `>= 25%` occupancy (`240+` blocks spanning `max_w = 900`, `901 <= 241 * 4`)
     //    via `Inline` + `Spilled` + `Dense` -> materializes `Dense`!
-    let (sp_hi1, bt_hi1) = build_set(&(0..75u32).map(|k| (k * 16) * 64 + 9).collect::<Vec<_>>());
+    let (sp_hi1, bt_hi1) = build_set(&(0..120u32).map(|k| (k * 6) * 64 + 9).collect::<Vec<_>>());
     let (sp_hi2, bt_hi2) = build_set(
-        &(0..65u32)
-            .map(|k| (k * 16 + 8) * 64 + 51)
+        &(0..120u32)
+            .map(|k| (k * 6 + 3) * 64 + 51)
             .collect::<Vec<_>>(),
     );
     let (dn_low, bt_dn_low) = build_set(&(0..36u32).map(|w| w * 64 + 1).collect::<Vec<_>>());
@@ -815,7 +836,7 @@ fn wave23_word_acc_multi_tier_union_and_scratch_recycling_zero_residual_bits() {
     assert!(acc.is_empty() && acc.all_words_zero());
     assert!(scratch.set.is_dense());
     let (_, peak_dense_cap) = scratch.active_or_spare_caps();
-    assert!(peak_dense_cap >= 1185);
+    assert!(peak_dense_cap >= 901);
     let mut exp_dense = bt_hi1;
     exp_dense.extend(&bt_hi2);
     exp_dense.extend(&bt_dn_low);

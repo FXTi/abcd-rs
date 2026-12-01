@@ -1,19 +1,13 @@
 //! Three-tier deterministic `u32` bitset (`HybridBitSet`: inline `[u32; 4]`,
-//! sparse `64`-bit `(word_idx, mask)` blocks up to `32`–`128` blocks, and flat
-//! `Vec<u64>` dense bitset above the density/hard block thresholds) plus `O(1)`
-//! dirty-word accumulator `WordAcc` for PTA and factored IFDS propagation
-//! (`#96`, `#98`, `#99`, `N20`).
+//! sparse `64`-bit `(word_idx, mask)` blocks when `<= 32` blocks or `< 25%` word
+//! occupancy, and flat `Vec<u64>` dense bitset once `> 32` blocks at `>= 25%`
+//! word occupancy) plus `O(1)` dirty-word accumulator `WordAcc` for PTA and
+//! factored IFDS propagation (`#96`, `#98`, `#99`, `N20`).
 
 /// Maximum number of `(word_idx, mask)` entries in [`HybridRepr::Spilled`]
 /// before auto-upgrading to a flat `0`-indexed [`HybridRepr::Dense`] `Vec<u64>`
 /// when word occupancy is at least `25%` (`(max_w + 1) <= blocks.len() * 4`).
 const SPILLED_MAX_BLOCKS: usize = 32;
-
-/// Hard upper bound on `(word_idx, mask)` entries in [`HybridRepr::Spilled`]
-/// regardless of word occupancy (`#99`), keeping sparse high-word sets (`<= 128`
-/// blocks) compact while bounding `Spilled::insert` `blocks.insert` `memmove`s
-/// to `<= 2 KiB` even when `max_w > 512`.
-const SPILLED_HARD_MAX_BLOCKS: usize = 128;
 
 #[derive(Clone, Debug)]
 enum HybridRepr {
@@ -59,15 +53,13 @@ pub(crate) struct HybridBitSet {
     repr: HybridRepr,
 }
 
-/// Representation-preserving zero-allocation scratch pool for draining transient
+/// Representation-preserving zero-copy scratch pool for draining transient
 /// `v_delta`, `e_delta`, and `pending_d3s` bitsets (`#99`):
-/// - Draining an `Inline` set keeps `self.set` `Inline` (`24`-byte register move,
-///   zero `memset`, zero trailing zero-word scans),
-/// - Draining a `Spilled` set keeps `self.set` `Spilled` (never inflating sparse
-///   blocks into a multi-hundred-word `Dense` vector),
-/// - Peak `Spilled` and `Dense` heap buffers are retained separately in
-///   `spare_spilled` and `spare_dense`, while `src` always resets to zero-heap
-///   `Inline`.
+/// - Moves `src`'s `Inline` / `Spilled` / `Dense` representation directly into
+///   `self.set` with **zero element copying**, while resetting `src` to zero-heap
+///   `Inline`,
+/// - Recycles any previously active `Spilled` or `Dense` buffer on `self.set`
+///   into `spare_spilled` / `spare_dense` for reuse by [`WordAcc::drain_into_scratch`].
 #[derive(Default)]
 pub(crate) struct DeltaScratch {
     pub(crate) set: HybridBitSet,
@@ -117,14 +109,6 @@ impl DeltaScratch {
                     if blocks.capacity() > self.spare_spilled.capacity() {
                         self.spare_spilled = blocks;
                     }
-                } else if self.spare_spilled.capacity() > blocks.capacity() {
-                    let mut reused = std::mem::take(&mut self.spare_spilled);
-                    reused.clear();
-                    reused.extend_from_slice(&blocks);
-                    self.set.repr = HybridRepr::Spilled {
-                        len,
-                        blocks: reused,
-                    };
                 } else {
                     self.set.repr = HybridRepr::Spilled { len, blocks };
                 }
@@ -135,11 +119,6 @@ impl DeltaScratch {
                     if words.capacity() > self.spare_dense.capacity() {
                         self.spare_dense = words;
                     }
-                } else if self.spare_dense.capacity() > words.capacity() {
-                    let mut reused = std::mem::take(&mut self.spare_dense);
-                    reused.clear();
-                    reused.extend_from_slice(&words);
-                    self.set.repr = HybridRepr::Dense { len, words: reused };
                 } else {
                     self.set.repr = HybridRepr::Dense { len, words };
                 }
@@ -339,8 +318,7 @@ impl Eq for HybridBitSet {}
 
 #[inline]
 fn should_upgrade_to_dense_dims(num_blocks: usize, max_w: usize) -> bool {
-    (num_blocks > SPILLED_MAX_BLOCKS && max_w.saturating_add(1) <= num_blocks.saturating_mul(4))
-        || num_blocks > SPILLED_HARD_MAX_BLOCKS
+    num_blocks > SPILLED_MAX_BLOCKS && max_w.saturating_add(1) <= num_blocks.saturating_mul(4)
 }
 
 #[inline]

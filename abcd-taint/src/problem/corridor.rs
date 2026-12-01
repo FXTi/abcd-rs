@@ -33,6 +33,22 @@ struct ContinuationSummary {
     calls: Rc<[(InstId, FuncId)]>,
 }
 
+/// Canonical `(site, first_field_or_lex_slot)` memo key for `TaintBase::Heap`
+/// corridor, reader-cone, and harness-acceptance queries (`#99`, `N20`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct HeapConeKey {
+    pub(super) site: InstId,
+    pub(super) subkey: u32,
+}
+
+/// Compact 12-byte memo key collapsing `TaintBase::Heap` across arbitrary tail
+/// `FieldChain`s while keeping `FactId` keying for non-heap facts (`#99`, `N20`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum StateMemoKey {
+    Heap(HeapConeKey),
+    OtherFact(u32),
+}
+
 /// Bundled `#99` corridor, Root-SCC `Zero`-seed, and continuation-observer state.
 #[derive(Default)]
 pub(super) struct CorridorState {
@@ -40,16 +56,16 @@ pub(super) struct CorridorState {
     root_zero_seeds: Vec<FuncId>,
     strict_ancestors: RefCell<HashMap<FuncId, (FuncBitSet, bool)>>,
     continuation_memo: RefCell<HashMap<InstId, ContinuationSummary>>,
-    retain_memo: RefCell<DetHashMap<(InstId, u32), bool>>,
-    upward_obs_memo: RefCell<DetHashMap<(FuncId, u32), bool>>,
-    /// Dense `fact_id.0 -> u8` memo (`0 = uncomputed`, `1 = false`, `2 = true`).
-    pub(super) harness_obs_memo: RefCell<Vec<u8>>,
-    /// Dense `fact_id.0 -> Option<Rc<FuncBitSet>>` non-empty `Heap` reader cone (`#99`).
-    pub(super) heap_fact_reader_cone: RefCell<Vec<Option<Rc<FuncBitSet>>>>,
-    /// Lazy `fact_id.0 -> Option<Rc<[InstId]>>` Rung-2 accepted harness calls (`#99`).
-    pub(super) comp_accepted_calls: RefCell<Vec<Option<Rc<[InstId]>>>>,
+    retain_memo: RefCell<DetHashMap<(InstId, StateMemoKey), bool>>,
+    upward_obs_memo: RefCell<DetHashMap<(FuncId, StateMemoKey), bool>>,
+    /// Sparse `HeapConeKey -> bool` memo for `can_harness_observe_returned_heap`.
+    pub(super) harness_obs_memo: RefCell<DetHashMap<HeapConeKey, bool>>,
+    /// Sparse `HeapConeKey -> Rc<FuncBitSet>` non-empty `Heap` reader cone (`#99`).
+    pub(super) heap_fact_reader_cone: RefCell<DetHashMap<HeapConeKey, Rc<FuncBitSet>>>,
+    /// Lazy `HeapConeKey -> Rc<[InstId]>` Rung-2 accepted harness calls (`#99`).
+    pub(super) comp_accepted_calls: RefCell<DetHashMap<HeapConeKey, Rc<[InstId]>>>,
     site_allowed_harness_calls: RefCell<DetHashMap<InstId, Rc<[InstId]>>>,
-    harness_branch_memo: RefCell<DetHashMap<(BlockId, u32), bool>>,
+    harness_branch_memo: RefCell<DetHashMap<(BlockId, StateMemoKey), bool>>,
 }
 
 impl CorridorState {
@@ -60,15 +76,51 @@ impl CorridorState {
         *self.continuation_memo.borrow_mut() = HashMap::new();
         *self.retain_memo.borrow_mut() = DetHashMap::default();
         *self.upward_obs_memo.borrow_mut() = DetHashMap::default();
-        *self.harness_obs_memo.borrow_mut() = Vec::new();
-        *self.heap_fact_reader_cone.borrow_mut() = Vec::new();
-        *self.comp_accepted_calls.borrow_mut() = Vec::new();
+        *self.harness_obs_memo.borrow_mut() = DetHashMap::default();
+        *self.heap_fact_reader_cone.borrow_mut() = DetHashMap::default();
+        *self.comp_accepted_calls.borrow_mut() = DetHashMap::default();
         *self.site_allowed_harness_calls.borrow_mut() = DetHashMap::default();
         *self.harness_branch_memo.borrow_mut() = DetHashMap::default();
     }
 }
 
 impl<'m> TaintProblem<'m> {
+    #[inline]
+    pub(super) fn heap_cone_key(&self, fact: &TaintFact, sites: HeapKey) -> HeapConeKey {
+        let field_subkey = |f: &TaintFact| -> u32 {
+            match f.fields.elements().first() {
+                None | Some(FieldKey::AnyDynamic) => 0,
+                Some(FieldKey::AnyIndex) => 1,
+                Some(FieldKey::Named(p)) => 2u32.saturating_add(p.raw()),
+            }
+        };
+        let Some(s) = sites.site() else {
+            return HeapConeKey {
+                site: InstId::new(u32::MAX),
+                subkey: field_subkey(fact),
+            };
+        };
+        let subkey = if self.is_env_alloc_site(s) {
+            match extract_lex_slot(fact) {
+                None => 0,
+                Some(slot) => u32::from(slot) + 1,
+            }
+        } else {
+            field_subkey(fact)
+        };
+        HeapConeKey { site: s, subkey }
+    }
+
+    #[inline]
+    pub(super) fn state_memo_key(&self, fact_id: FactId, tf: &TaintFact) -> Option<StateMemoKey> {
+        if self.in_path_replay {
+            return None;
+        }
+        match tf.base {
+            TaintBase::Heap(hk) => Some(StateMemoKey::Heap(self.heap_cone_key(tf, hk))),
+            _ => (fact_id.0 != 0).then_some(StateMemoKey::OtherFact(fact_id.0)),
+        }
+    }
     /// Initialize `S_corridor_safe` and Root-SCC `Zero` seeds after `zero_needed`
     /// and `gap_edges` are constructed (`#99`).
     pub(super) fn init_corridor_and_root_seeds(&mut self) {
@@ -270,6 +322,13 @@ impl<'m> TaintProblem<'m> {
         };
         let is_harness_caller = Some(caller_fid) == self.harness.fid;
         if !is_harness_caller && !matches!(tf.base, TaintBase::Heap(_)) {
+            if let TaintBase::Local(v) = tf.base
+                && v != crate::fact::UNCAUGHT_EXCEPTION_VALUE
+                && !self.keep_param_field_to_exit(v, tf)
+                && !self.should_retain_local_at(v, return_site)
+            {
+                return false;
+            }
             return true;
         }
         if let TaintBase::Heap(sites) = tf.base
@@ -290,12 +349,13 @@ impl<'m> TaintProblem<'m> {
         {
             return true;
         }
-        if fact_id.0 != 0
+        let memo_key = self.state_memo_key(fact_id, tf);
+        if let Some(mk) = memo_key
             && let Some(&cached) = self
                 .corridor_state
                 .retain_memo
                 .borrow()
-                .get(&(return_site, fact_id.0))
+                .get(&(return_site, mk))
         {
             return cached;
         }
@@ -369,11 +429,11 @@ impl<'m> TaintProblem<'m> {
             _ => true,
         };
 
-        if fact_id.0 != 0 {
+        if let Some(mk) = memo_key {
             self.corridor_state
                 .retain_memo
                 .borrow_mut()
-                .insert((return_site, fact_id.0), ans);
+                .insert((return_site, mk), ans);
         }
         ans
     }
@@ -391,15 +451,11 @@ impl<'m> TaintProblem<'m> {
             self.ensure_strict_caller_ancestors(caller_fid);
             let up_obs = match tf.fields.elements().first() {
                 Some(&FieldKey::Named(prop)) => {
-                    let _ = self.can_callee_unknown_read_named_prop(prop, caller_fid);
                     let strict_borrow = self.corridor_state.strict_ancestors.borrow();
                     strict_borrow
                         .get(&caller_fid)
                         .is_none_or(|(strict_anc, _)| {
-                            self.prop_unknown_cone
-                                .borrow()
-                                .get(&prop)
-                                .is_none_or(|r| r.intersects(strict_anc))
+                            self.with_prop_unknown_cone(prop, |r| r.intersects(strict_anc))
                         })
                 }
                 Some(&FieldKey::AnyIndex) => {
@@ -501,12 +557,13 @@ impl<'m> TaintProblem<'m> {
         source_id: FactId,
         fact: &TaintFact,
     ) -> bool {
-        if source_id.0 != 0
+        let memo_key = self.state_memo_key(source_id, fact);
+        if let Some(mk) = memo_key
             && let Some(&cached) = self
                 .corridor_state
                 .harness_branch_memo
                 .borrow()
-                .get(&(succ_block, source_id.0))
+                .get(&(succ_block, mk))
         {
             return cached;
         }
@@ -543,7 +600,7 @@ impl<'m> TaintProblem<'m> {
                     TaintBase::Heap(sites) => {
                         if sites.is_empty()
                             || !self.can_harness_observe_returned_heap(source_id, fact, *sites)
-                            || (source_id.0 != 0
+                            || (!self.in_path_replay
                                 && self.harness.empty_callee_calls.is_empty()
                                 && self.harness.branch_callees.get(&succ_block).is_some_and(
                                     |b_cals| {
@@ -575,46 +632,43 @@ impl<'m> TaintProblem<'m> {
                 }
             };
 
-        if source_id.0 != 0 {
+        if let Some(mk) = memo_key {
             self.corridor_state
                 .harness_branch_memo
                 .borrow_mut()
-                .insert((succ_block, source_id.0), ans);
+                .insert((succ_block, mk), ans);
         }
         ans
     }
 
-    /// Precompute and memoize per `FactId` the exact `FuncBitSet` of callees for
-    /// which non-empty `TaintBase::Heap(sites)` passes `allow_state_into_callee_id`
-    /// (`#99`), replacing `O(|callees| * |facts|)` `SipHash` lookups with `O(1)` bit tests.
+    /// Precompute and memoize per [`HeapConeKey`] the exact `FuncBitSet` of callees
+    /// for which non-empty `TaintBase::Heap(sites)` passes `allow_state_into_callee_id`
+    /// (`#99`), replacing `O(|callees| * |facts|)` lookups with `O(1)` bit tests.
     pub(super) fn heap_fact_reader_cone(
         &self,
-        fact_id: FactId,
+        _fact_id: FactId,
         fact: &TaintFact,
         sites: HeapKey,
     ) -> Rc<FuncBitSet> {
-        let cacheable = !self.in_path_replay && fact_id.0 != 0;
-        if cacheable {
-            let cached = self
+        let cone_key = (!self.in_path_replay).then(|| self.heap_cone_key(fact, sites));
+        if let Some(ck) = cone_key
+            && let Some(rc) = self
                 .corridor_state
                 .heap_fact_reader_cone
                 .borrow()
-                .get(fact_id.0 as usize)
-                .and_then(|opt| opt.as_ref().cloned());
-            if let Some(rc) = cached {
-                return rc;
-            }
+                .get(&ck)
+                .cloned()
+        {
+            return rc;
         }
 
         let finish = |bs: FuncBitSet| -> Rc<FuncBitSet> {
             let rc = Rc::new(bs);
-            if cacheable {
-                let idx = fact_id.0 as usize;
-                let mut memo = self.corridor_state.heap_fact_reader_cone.borrow_mut();
-                if memo.len() <= idx {
-                    memo.resize_with(idx + 1, || None);
-                }
-                memo[idx] = Some(Rc::clone(&rc));
+            if let Some(ck) = cone_key {
+                self.corridor_state
+                    .heap_fact_reader_cone
+                    .borrow_mut()
+                    .insert(ck, Rc::clone(&rc));
             }
             rc
         };
@@ -635,7 +689,6 @@ impl<'m> TaintProblem<'m> {
         let first = fact.fields.elements().first().copied();
         let has_env = sites.iter().any(|s| self.is_env_alloc_site(s));
         if !has_env && let Some(FieldKey::Named(prop)) = first {
-            let _ = self.can_callee_read_prop(prop, probe);
             let mut exp_union = FuncBitSet::new(n_funcs);
             for &s in &escaping_sites {
                 let _ = self.explicit_callee_uses_heap_site(s, probe);
@@ -643,9 +696,7 @@ impl<'m> TaintProblem<'m> {
                     exp_union.or_with(r);
                 }
             }
-            if let Some(pr) = self.prop_read_cone.borrow().get(&prop) {
-                exp_union.and_with(pr);
-            }
+            self.with_prop_read_cone(prop, |pr| exp_union.and_with(pr));
             let mut out = exp_union;
             if !is_synthetic_slot_sym(prop) {
                 for &s in &escaping_sites {
@@ -659,10 +710,7 @@ impl<'m> TaintProblem<'m> {
                 .iter()
                 .any(|&s| self.site_may_reach_unknown(s))
             {
-                let _ = self.can_callee_unknown_read_named_prop(prop, probe);
-                if let Some(ur) = self.prop_unknown_cone.borrow().get(&prop) {
-                    out.or_with(ur);
-                }
+                self.with_prop_unknown_cone(prop, |ur| out.or_with(ur));
             }
             finish(out)
         } else {
@@ -737,24 +785,24 @@ impl<'m> TaintProblem<'m> {
     }
 
     /// Lazily build and cache the sorted set of accepted `__abcd_ohos_harness__`
-    /// calls for Rung-2 `Heap(sites)` fact `source_id` (`#99`).
+    /// calls for Rung-2 `Heap(sites)` (`HeapConeKey`; `#99`).
     pub(super) fn ensure_comp_accepted_calls(
         &self,
         source_id: FactId,
         fact: &TaintFact,
         sites: HeapKey,
     ) -> Option<Rc<[InstId]>> {
-        if self.in_path_replay || source_id.0 == 0 {
+        if self.in_path_replay {
             return None;
         }
-        let idx = source_id.0 as usize;
-        let cached = self
+        let cone_key = self.heap_cone_key(fact, sites);
+        if let Some(rc) = self
             .corridor_state
             .comp_accepted_calls
             .borrow()
-            .get(idx)
-            .and_then(|opt| opt.as_ref().cloned());
-        if let Some(rc) = cached {
+            .get(&cone_key)
+            .cloned()
+        {
             return Some(rc);
         }
         self.ensure_harness_heap_escape();
@@ -786,13 +834,10 @@ impl<'m> TaintProblem<'m> {
         accepted.sort_unstable();
         accepted.dedup();
         let rc: Rc<[InstId]> = accepted.into();
-        {
-            let mut memo = self.corridor_state.comp_accepted_calls.borrow_mut();
-            if memo.len() <= idx {
-                memo.resize_with(idx + 1, || None);
-            }
-            memo[idx] = Some(Rc::clone(&rc));
-        }
+        self.corridor_state
+            .comp_accepted_calls
+            .borrow_mut()
+            .insert(cone_key, Rc::clone(&rc));
         Some(rc)
     }
 
@@ -998,12 +1043,14 @@ impl<'m> TaintProblem<'m> {
         tf: &TaintFact,
         sites: HeapKey,
     ) -> bool {
-        if fact_id.0 != 0
+        let memo_key =
+            (!self.in_path_replay).then(|| StateMemoKey::Heap(self.heap_cone_key(tf, sites)));
+        if let Some(mk) = memo_key
             && let Some(&cached) = self
                 .corridor_state
                 .upward_obs_memo
                 .borrow()
-                .get(&(caller_fid, fact_id.0))
+                .get(&(caller_fid, mk))
         {
             return cached;
         }
@@ -1087,10 +1134,7 @@ impl<'m> TaintProblem<'m> {
                             if may_unk {
                                 if let Some(prop) = first_named {
                                     if self
-                                        .prop_unknown_cone
-                                        .borrow()
-                                        .get(&prop)
-                                        .is_some_and(|r| r.intersects(strict_anc))
+                                        .with_prop_unknown_cone(prop, |r| r.intersects(strict_anc))
                                     {
                                         return true;
                                     }
@@ -1115,11 +1159,9 @@ impl<'m> TaintProblem<'m> {
                                 {
                                     return true;
                                 }
-                                let cones = self.prop_read_cone.borrow();
-                                let Some(pr) = cones.get(&prop) else {
-                                    return exp_anc;
-                                };
-                                exp_anc && pr.intersects(strict_anc)
+                                exp_anc
+                                    && self
+                                        .with_prop_read_cone(prop, |pr| pr.intersects(strict_anc))
                             } else {
                                 exp_anc
                             }
@@ -1134,11 +1176,11 @@ impl<'m> TaintProblem<'m> {
             }
         };
 
-        if fact_id.0 != 0 {
+        if let Some(mk) = memo_key {
             self.corridor_state
                 .upward_obs_memo
                 .borrow_mut()
-                .insert((caller_fid, fact_id.0), ans);
+                .insert((caller_fid, mk), ans);
         }
         ans
     }

@@ -21,7 +21,7 @@ use crate::prototype::PrototypeResolver;
 use crate::summary::{CallbackGap, FallbackStep};
 
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
-use super::liveness::{FuncAliasLoads, ValueAliasLoads};
+use super::liveness::FuncAliasLoads;
 use super::{FuncBitSet, SiteClass, TaintProblem};
 
 impl<'m> TaintProblem<'m> {
@@ -728,6 +728,113 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
+    pub(super) fn can_skip_call_callee_this(&self, iid: InstId) -> bool {
+        if self.module.inst(iid).is_none()
+            || self.arkui.is_modeled_arkui_ctr_call(iid)
+            || self.is_sink_call_site(iid)
+            || self.source_cb_edges.contains_key(&iid)
+        {
+            return false;
+        }
+        let is_render = self.arkui.render_closure_at(iid).is_some();
+        if !is_render
+            && !self.arkui.is_bookkeeping_noop_call(iid)
+            && !self.arkui.is_view_create_call(iid)
+        {
+            return false;
+        }
+        if !is_render && (self.gap_call_sites.contains(&iid) || self.call_has_body_callee(iid)) {
+            return false;
+        }
+        let cls = self
+            .site_class
+            .borrow()
+            .get(&iid)
+            .cloned()
+            .or_else(|| self.peek_site_class.borrow().get(&iid).cloned())
+            .unwrap_or_else(|| {
+                let c = self.compute_class(iid, true).0;
+                self.peek_site_class.borrow_mut().insert(iid, c.clone());
+                c
+            });
+        !matches!(cls, SiteClass::Summary { .. })
+    }
+
+    fn ensure_func_alias_loads(&self, fid: FuncId) {
+        let func_idx = fid.index();
+        let has_func_entry = self
+            .func_alias_loads
+            .borrow()
+            .get(func_idx)
+            .is_some_and(Option::is_some);
+        if !has_func_entry {
+            let coro_vals = self.incomplete_coro_suspend_vals(fid);
+            let built = {
+                let oracle = self.oracle.borrow();
+                FuncAliasLoads::build(
+                    self.module,
+                    fid,
+                    &oracle,
+                    &self.arkui,
+                    self.coroutine_idx.await_resume_map(),
+                    coro_vals,
+                    &|ciid| self.can_skip_call_callee_this(ciid),
+                )
+            };
+            if let Some(slot) = self.func_alias_loads.borrow_mut().get_mut(func_idx) {
+                *slot = Some(Box::new(built));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn can_emit_any_local_at(&self, result: ValueId, succ: Option<InstId>) -> bool {
+        if self.in_path_replay {
+            return true;
+        }
+        let Some(s_iid) = succ else {
+            return true;
+        };
+        matches!(self.module.inst(s_iid).map(|i| &i.op), Some(Op::Phi { .. }))
+            || self.should_retain_local_at(result, s_iid)
+    }
+
+    pub(super) fn can_emit_local_fields(
+        &self,
+        result: ValueId,
+        fields: &abcd_analysis::dataflow::heap::FieldChain,
+    ) -> bool {
+        if self.in_path_replay {
+            return true;
+        }
+        let Some(&FieldKey::Named(prop)) = fields.elements().first() else {
+            return true;
+        };
+        let Some(ValueDef::Inst(def_iid)) = self.module.value(result).map(|v| v.def) else {
+            return true;
+        };
+        let Some(fid) = self.links.inst_func(self.module, def_iid) else {
+            return true;
+        };
+        self.ensure_func_alias_loads(fid);
+        let fal_borrow = self.func_alias_loads.borrow();
+        let Some(Some(fal)) = fal_borrow.get(fid.index()) else {
+            return true;
+        };
+        fal.allowed_props_of(result)
+            .is_none_or(|allowed| allowed.binary_search(&prop).is_ok())
+    }
+
+    #[inline]
+    pub(super) fn can_emit_local_result(
+        &self,
+        result: ValueId,
+        fields: &abcd_analysis::dataflow::heap::FieldChain,
+        succ: Option<InstId>,
+    ) -> bool {
+        self.can_emit_any_local_at(result, succ) && self.can_emit_local_fields(result, fields)
+    }
+
     /// Whether `TaintBase::Local(v)` must survive pass-through onto `target_inst`.
     pub(super) fn should_retain_local_at(&self, v: ValueId, target_inst: InstId) -> bool {
         if v == UNCAUGHT_EXCEPTION_VALUE {
@@ -736,11 +843,27 @@ impl<'m> TaintProblem<'m> {
         if let Some(pop_iid) = self.arkui.synthetic_bridge_pop(v) {
             return target_inst.raw() <= pop_iid.raw();
         }
+        let coro_vals: &[ValueId] = self
+            .module
+            .inst(target_inst)
+            .and_then(|i| self.links.func_of_block(i.block))
+            .map_or(&[], |fid| self.incomplete_coro_suspend_vals(fid));
         let Some((fid, loc, live)) = self.liveness.resolve_loc_and_live(
             self.module,
             self.links.block_func_slice(),
             self.coroutine_idx.await_resume_map(),
             self.arkui.lazy_pop_uses(),
+            coro_vals,
+            Some(&self.arkui),
+            &|ciid| self.can_skip_call_callee_this(ciid),
+            &|qv| {
+                !self
+                    .oracle
+                    .borrow()
+                    .site_info_at(qv, InstId::new(0))
+                    .sites
+                    .is_empty()
+            },
             target_inst,
             v,
         ) else {
@@ -761,20 +884,7 @@ impl<'m> TaintProblem<'m> {
             Some(ValueDef::Inst(_) | ValueDef::ExceptionParam(_)) => {}
         }
         let func_idx = fid.index();
-        let has_func_entry = self
-            .func_alias_loads
-            .borrow()
-            .get(func_idx)
-            .is_some_and(Option::is_some);
-        if !has_func_entry {
-            let built = {
-                let oracle = self.oracle.borrow();
-                FuncAliasLoads::build(self.module, fid, &oracle)
-            };
-            if let Some(slot) = self.func_alias_loads.borrow_mut().get_mut(func_idx) {
-                *slot = Some(Box::new(built));
-            }
-        }
+        self.ensure_func_alias_loads(fid);
         let root = crate::names::peel_movs_fast(self.module, v);
         {
             let fal_borrow = self.func_alias_loads.borrow();
@@ -802,7 +912,7 @@ impl<'m> TaintProblem<'m> {
             let Some(Some(fal)) = fal_borrow.get(func_idx) else {
                 return true;
             };
-            return fal.any_reachable_at(loc, &entry.load_ids);
+            return fal.any_reachable_at(loc, entry);
         }
 
         let v_sites = self.oracle.borrow().site_info_at(v, InstId::new(0)).sites;
@@ -813,37 +923,30 @@ impl<'m> TaintProblem<'m> {
             return false;
         }
 
-        let matching = {
+        let built_vl = {
             let fal_borrow = self.func_alias_loads.borrow();
             let Some(Some(fal)) = fal_borrow.get(func_idx) else {
                 return true;
             };
-            fal.matching_loads_for(v, &v_sites)
+            fal.build_value_loads(self.module, fid, v, &v_sites)
         };
-        if matching.is_empty() {
+        let Some(vl) = built_vl else {
             if let Some(slot) = self.value_keep_flag.borrow_mut().get_mut(idx) {
                 *slot = 1;
             }
             return false;
-        }
-        let matching_box = matching.into_boxed_slice();
+        };
         let reachable = {
             let fal_borrow = self.func_alias_loads.borrow();
             let Some(Some(fal)) = fal_borrow.get(func_idx) else {
                 return true;
             };
-            fal.any_reachable_at(loc, &matching_box)
+            fal.any_reachable_at(loc, &vl)
         };
         if let Some(slot) = self.value_keep_flag.borrow_mut().get_mut(idx) {
             *slot = 2;
         }
-        self.value_alias_loads.borrow_mut().insert(
-            v,
-            ValueAliasLoads {
-                func: fid.raw(),
-                load_ids: matching_box,
-            },
-        );
+        self.value_alias_loads.borrow_mut().insert(v, vl);
         reachable
     }
 
@@ -882,6 +985,37 @@ impl<'m> TaintProblem<'m> {
         true
     }
 
+    /// Whether a field-bearing formal/receiver parameter `Local(v).fields` must
+    /// survive unconditionally to its owning function's exits so side-effect
+    /// mutations on `v` write back across `return_flow_out` (`#98`, `#99`).
+    #[inline]
+    pub(super) fn keep_param_field_to_exit(&self, v: ValueId, tf: &TaintFact) -> bool {
+        if tf.fields.is_empty()
+            || !matches!(
+                self.module.value(v).map(|val| val.def),
+                Some(ValueDef::Param(_))
+            )
+        {
+            return false;
+        }
+        if self.in_path_replay {
+            return true;
+        }
+        if let Some(&FieldKey::Named(prop)) = tf.fields.elements().first()
+            && !is_synthetic_slot_sym(prop)
+        {
+            self.ensure_param_owner();
+            if let Some(&(fid, _)) = self.param_owner.borrow().as_ref().and_then(|m| m.get(&v))
+                && Some(fid) != self.harness.fid
+                && self.ctor_this_of(fid) != Some(v)
+                && !self.can_callee_emit_named_param_prop(prop, fid)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Emit zero-copy pass-through survival of `source` into `target_inst` (`D6`),
     /// pruning dead non-aliased SSA local temporaries.
     #[inline]
@@ -894,12 +1028,7 @@ impl<'m> TaintProblem<'m> {
         if let Fact::Taint(tf) = source
             && let TaintBase::Local(v) = tf.base
         {
-            if !tf.fields.is_empty()
-                && matches!(
-                    self.module.value(v).map(|val| val.def),
-                    Some(ValueDef::Param(_))
-                )
-            {
+            if self.keep_param_field_to_exit(v, tf) {
                 out.pass_through();
                 return;
             }
@@ -1203,11 +1332,7 @@ impl<'m> TaintProblem<'m> {
                     if !matches!(*self.oracle.borrow(), Oracle::Rung0(_)) {
                         return match fact.fields.elements().first() {
                             Some(&FieldKey::Named(prop)) => {
-                                let _ = self.can_callee_unknown_read_named_prop(prop, caller_fid);
-                                self.prop_unknown_cone
-                                    .borrow()
-                                    .get(&prop)
-                                    .is_none_or(|r| r.intersects(anc))
+                                self.with_prop_unknown_cone(prop, |r| r.intersects(anc))
                             }
                             Some(&FieldKey::AnyIndex) => {
                                 self.ensure_heap_site_index();
@@ -1225,13 +1350,10 @@ impl<'m> TaintProblem<'m> {
                             }
                         };
                     }
-                    if let Some(&FieldKey::Named(prop)) = fact.fields.elements().first() {
-                        let _ = self.can_callee_read_prop(prop, caller_fid);
-                        if let Some(r) = self.prop_read_cone.borrow().get(&prop)
-                            && !r.intersects(anc)
-                        {
-                            return false;
-                        }
+                    if let Some(&FieldKey::Named(prop)) = fact.fields.elements().first()
+                        && !self.with_prop_read_cone(prop, |r| r.intersects(anc))
+                    {
+                        return false;
                     }
                     return true;
                 }
@@ -1266,12 +1388,7 @@ impl<'m> TaintProblem<'m> {
                     let may_unk = self.site_may_reach_unknown(s);
                     if may_unk {
                         if let Some(prop) = named_non_env {
-                            if self
-                                .prop_unknown_cone
-                                .borrow()
-                                .get(&prop)
-                                .is_some_and(|r| r.intersects(anc))
-                            {
+                            if self.with_prop_unknown_cone(prop, |r| r.intersects(anc)) {
                                 return true;
                             }
                         } else if let Some(idx) = self.heap_site_index.borrow().as_ref() {
@@ -1313,11 +1430,7 @@ impl<'m> TaintProblem<'m> {
                                 return true;
                             }
                         }
-                        let cones = self.prop_read_cone.borrow();
-                        let Some(pr) = cones.get(&prop) else {
-                            return exp_anc;
-                        };
-                        exp_anc && pr.intersects(anc)
+                        exp_anc && self.with_prop_read_cone(prop, |pr| pr.intersects(anc))
                     } else {
                         exp_anc
                     }

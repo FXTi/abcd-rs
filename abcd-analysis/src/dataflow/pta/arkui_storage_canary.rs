@@ -221,9 +221,9 @@ impl<'m> Pta<'m> {
             };
         for _ in 0..8 {
             let mut next = target_mask;
-            for vi in 0..8 {
+            for (vi, &views) in self.mega_storage_downstream_views.iter().enumerate() {
                 if (target_mask & (1 << vi)) != 0 {
-                    next |= self.mega_storage_downstream_views[vi];
+                    next |= views;
                 }
             }
             if next == target_mask {
@@ -650,9 +650,9 @@ impl<'m> Pta<'m> {
     ) {
         let mut grp_mask = 1u8 << group.idx();
         for _ in 0..4 {
-            for gi in 0..4 {
+            for (gi, &grp) in self.mega_storage_upstream_groups.iter().enumerate() {
                 if (grp_mask & (1 << gi)) != 0 {
-                    grp_mask |= self.mega_storage_upstream_groups[gi];
+                    grp_mask |= grp;
                 }
             }
         }
@@ -680,9 +680,9 @@ impl<'m> Pta<'m> {
     ) {
         let mut grp_mask = 1u8 << group.idx();
         for _ in 0..4 {
-            for gi in 0..4 {
+            for (gi, &grp) in self.mega_storage_upstream_groups.iter().enumerate() {
                 if (grp_mask & (1 << gi)) != 0 {
-                    grp_mask |= self.mega_storage_upstream_groups[gi];
+                    grp_mask |= grp;
                 }
             }
         }

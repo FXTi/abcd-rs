@@ -5,21 +5,22 @@ use std::collections::{HashMap, VecDeque};
 
 use abcd_analysis::control::block_succs;
 use abcd_analysis::dataflow::heap::FieldKey;
-use abcd_analysis::dataflow::ifds::{CallGraphOracle, FactId, IfdsProblem, IfdsResult};
+use abcd_analysis::dataflow::ifds::{CallGraphOracle, FactId, GlobalOrigin, IfdsResult};
 use abcd_ir::op::SuperKey;
 use abcd_ir::{
     BlockId, CallKind, ClassId, EdgeKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
-use crate::gap::GapCallGraph;
 use crate::names::{call_base_value, peel_movs_fast, resolve_namespace_classes_cached};
 
 use super::arkui::{is_app_storage_sym, is_local_storage_sym, is_provide_sym};
 use super::arkui_ohos::matches_channel_sym;
 use super::arkui_view::LAZY_BRIDGE_VAL_TAG;
 use super::indexes::is_global_object;
-use super::lex_env::{LEX_ENV_WILDCARD_ID, lex_slot_sym, normalize_lex_env_id};
+use super::lex_env::{
+    LEX_ENV_WILDCARD_ID, is_synthetic_slot_sym, lex_slot_sym, normalize_lex_env_id,
+};
 use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
 
 const CLASS_EXITS_ONLY: u64 = 1;
@@ -35,6 +36,8 @@ const TAG_HEAP_UNK_EMPTY: u64 = 0x50 << 56;
 const TAG_HEAP_UNK_ANY_DYN: u64 = 0x51 << 56;
 const TAG_HEAP_UNK_ANY_IDX: u64 = 0x52 << 56;
 const TAG_HEAP_UNK_NAMED: u64 = 0x53 << 56;
+const TAG_LOCAL_KILLABLE: u64 = 0x60 << 56;
+const TAG_LOCAL_PARAM_FIELD: u64 = 0x61 << 56;
 
 pub(super) const CALL_SPREAD: u8 = 1 << 0;
 pub(super) const CALL_ARKUI: u8 = 1 << 1;
@@ -44,10 +47,62 @@ pub(super) const CALL_SINK: u8 = 1 << 4;
 pub(super) const CALL_VARIADIC: u8 = 1 << 5;
 pub(super) const CALL_SOURCE_CB: u8 = 1 << 6;
 
+pub(super) const ARKUI_DECLARE_WATCH: u16 = 1 << 0;
+pub(super) const ARKUI_FOREACH_UPDATE: u16 = 1 << 1;
+pub(super) const ARKUI_LAZY_CREATE: u16 = 1 << 2;
+pub(super) const ARKUI_SDK_SUPER_CTOR: u16 = 1 << 3;
+pub(super) const ARKUI_LOCAL_STORAGE_NEW_INIT: u16 = 1 << 4;
+pub(super) const ARKUI_HANDLE_GET: u16 = 1 << 5;
+pub(super) const ARKUI_HANDLE_SET: u16 = 1 << 6;
+pub(super) const ARKUI_WRAPPER_INIT_OR_RAW_OR_GET: u16 = 1 << 7;
+pub(super) const ARKUI_CHANNEL_READ: u16 = 1 << 8;
+pub(super) const ARKUI_WRAPPER_GET: u16 = 1 << 9;
+pub(super) const ARKUI_CHANNEL_WRITE: u16 = 1 << 10;
+pub(super) const ARKUI_WRAPPER_SET: u16 = 1 << 11;
+pub(super) const ARKUI_PARAM_SYNC: u16 = 1 << 12;
+
 const INLINE_CALLEES_CAP: usize = 8;
+
+/// Precomputed direct-observer operand mask for `Op::Call` (`#99`), eliminating
+/// query-time `SiteClass` / `SummaryRegistry::peek` `HashMap` lookups and pruning
+/// non-summary/non-sink `CALL_GAP` calls from `SiteObserverPostings`.
+#[derive(Clone, Copy)]
+pub(super) struct CallDirectObsSpec {
+    pub(super) param_mask: u64,
+    pub(super) any_param_from: u16,
+    pub(super) has_direct_call_obs: bool,
+    pub(super) check_callee: bool,
+    pub(super) check_base: bool,
+    pub(super) check_base_container_may: bool,
+}
+
+impl CallDirectObsSpec {
+    pub(super) const NONE: Self = Self {
+        param_mask: 0,
+        any_param_from: u16::MAX,
+        has_direct_call_obs: false,
+        check_callee: false,
+        check_base: false,
+        check_base_container_may: false,
+    };
+
+    #[inline]
+    pub(super) fn uses_arg(&self, idx: usize) -> bool {
+        (idx < 64 && ((self.param_mask >> idx) & 1) != 0) || idx >= usize::from(self.any_param_from)
+    }
+
+    #[inline]
+    pub(super) fn uses_any_arg(&self, args_len: usize) -> bool {
+        (args_len > 0 && usize::from(self.any_param_from) < args_len)
+            || (self.param_mask != 0
+                && (args_len >= 64 || (self.param_mask & ((1u64 << args_len) - 1)) != 0))
+    }
+}
 
 pub(super) struct CallSparseInfo {
     pub(super) flags: u8,
+    pub(super) arkui_mask: u16,
+    pub(super) direct_obs: CallDirectObsSpec,
     pub(super) callees: Box<[FuncId]>,
 }
 
@@ -109,9 +164,37 @@ pub(super) struct FuncSparseIndex {
     all_solver_callees: Box<[FuncId]>,
     has_heap_non_call_op: bool,
     has_heap_call_op: bool,
+    succ_base_iid: u32,
+    succ_inst_ids: Box<[u32]>,
+    succ_offsets: Box<[u32]>,
+    succ_targets: Box<[InstId]>,
 }
 
 impl FuncSparseIndex {
+    #[inline]
+    fn succs_of(&self, inst: InstId) -> &[InstId] {
+        if self.succ_offsets.len() <= 1 {
+            return &[];
+        }
+        let slot = if self.succ_inst_ids.is_empty() {
+            let Some(off) = inst.raw().checked_sub(self.succ_base_iid) else {
+                return &[];
+            };
+            let off = off as usize;
+            if off + 1 >= self.succ_offsets.len() {
+                return &[];
+            }
+            off
+        } else {
+            let Ok(idx) = self.succ_inst_ids.binary_search(&inst.raw()) else {
+                return &[];
+            };
+            idx
+        };
+        let start = self.succ_offsets[slot] as usize;
+        let end = self.succ_offsets[slot + 1] as usize;
+        &self.succ_targets[start..end]
+    }
     #[inline]
     fn contains_sorted(slice: &[InstId], inst: InstId) -> bool {
         if slice.len() <= 8 {
@@ -197,10 +280,15 @@ impl FuncSparseIndex {
     }
 
     #[inline]
-    fn call_flags_and_callees(&self, call: InstId) -> (u8, CalleeBuf) {
+    fn call_flags_spec_and_callees(&self, call: InstId) -> (u8, u16, CallDirectObsSpec, CalleeBuf) {
         match self.call_info.get(&call) {
-            Some(info) => (info.flags, CalleeBuf::from_slice(&info.callees)),
-            None => (0, CalleeBuf::empty()),
+            Some(info) => (
+                info.flags,
+                info.arkui_mask,
+                info.direct_obs,
+                CalleeBuf::from_slice(&info.callees),
+            ),
+            None => (0, 0, CallDirectObsSpec::NONE, CalleeBuf::empty()),
         }
     }
 }
@@ -288,12 +376,39 @@ impl<'m> TaintProblem<'m> {
                 all_solver_callees: Box::new([]),
                 has_heap_non_call_op: false,
                 has_heap_call_op: false,
+                succ_base_iid: 0,
+                succ_inst_ids: Box::new([]),
+                succ_offsets: Box::new([]),
+                succ_targets: Box::new([]),
             };
         };
 
         let n_funcs = module.functions.len();
         let func_cid = self.links.func_class(func).unwrap_or(fd.class_id);
         let func_csite = self.arkui.func_class_site(func);
+
+        let mut handler_firsts_by_block: HashMap<BlockId, Vec<InstId>> = HashMap::new();
+        for tr in &fd.try_regions {
+            for ch in &tr.catches {
+                let Some(h_first) = module
+                    .block(ch.handler)
+                    .and_then(|hb| hb.insts.first().copied())
+                else {
+                    continue;
+                };
+                for &tb in &tr.protected {
+                    let list = handler_firsts_by_block.entry(tb).or_default();
+                    if !list.contains(&h_first) {
+                        list.push(h_first);
+                    }
+                }
+            }
+        }
+        let mut raw_succ_entries: Vec<(u32, u32, u32)> = Vec::new();
+        let mut all_succs: Vec<InstId> = Vec::new();
+        let mut succs_buf: Vec<InstId> = Vec::new();
+        let mut min_iid = u32::MAX;
+        let mut max_iid = 0u32;
 
         let mut raw_phi_feeders: DetHashMap<ValueId, Vec<InstId>> = DetHashMap::default();
         let mut raw_global_by_sym: DetHashMap<Sym, Vec<InstId>> = DetHashMap::default();
@@ -341,10 +456,46 @@ impl<'m> TaintProblem<'m> {
             }
 
             let b_has_catch_all = self.catch_all_blocks.get(b.index());
-            for &iid in &bb.insts {
+            let h_entries = handler_firsts_by_block
+                .get(&b)
+                .map_or(&[][..], Vec::as_slice);
+            for (pos, &iid) in bb.insts.iter().enumerate() {
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
+                succs_buf.clear();
+                if !matches!(inst.op, Op::Return { .. })
+                    && (!matches!(inst.op, Op::Throw { .. }) || b_has_catch_all)
+                {
+                    if !matches!(inst.op, Op::Throw { .. }) {
+                        if let Some(&next_iid) = bb.insts.get(pos + 1) {
+                            succs_buf.push(next_iid);
+                        } else {
+                            for sb in block_succs(module, b) {
+                                if let Some(s_first) =
+                                    module.block(sb).and_then(|sbb| sbb.insts.first().copied())
+                                    && !succs_buf.contains(&s_first)
+                                {
+                                    succs_buf.push(s_first);
+                                }
+                            }
+                        }
+                    }
+                    if !h_entries.is_empty() && inst.op.effects_in(module).may_throw {
+                        for &hf in h_entries {
+                            if !succs_buf.contains(&hf) {
+                                succs_buf.push(hf);
+                            }
+                        }
+                    }
+                }
+                let s_start = all_succs.len() as u32;
+                all_succs.extend_from_slice(&succs_buf);
+                let s_end = all_succs.len() as u32;
+                let raw = iid.raw();
+                min_iid = min_iid.min(raw);
+                max_iid = max_iid.max(raw);
+                raw_succ_entries.push((raw, s_start, s_end));
                 let has_res = inst.result.is_some();
                 match &inst.op {
                     Op::TryGetGlobal { name, .. } => {
@@ -462,7 +613,7 @@ impl<'m> TaintProblem<'m> {
                     Op::Throw { .. } if b_has_catch_all => {
                         has_heap_non_call_op = true;
                     }
-                    Op::Call { kind, .. } => {
+                    Op::Call { args, kind, .. } => {
                         if has_res {
                             if let Some(&rsym) = self.arkui.channel_read_calls.get(&iid) {
                                 arkui_channel_insts.push((iid, rsym));
@@ -536,11 +687,18 @@ impl<'m> TaintProblem<'m> {
                         if self.arkui.is_modeled_arkui_call(iid) {
                             flags |= CALL_ARKUI;
                         }
-                        let is_summary = self.site_class.borrow().get(&iid).map_or_else(
-                            || matches!(self.compute_class(iid, true).0, SiteClass::Summary { .. }),
-                            |c| matches!(c, SiteClass::Summary { .. }),
-                        );
-                        if is_summary {
+                        let cls = self
+                            .site_class
+                            .borrow()
+                            .get(&iid)
+                            .cloned()
+                            .or_else(|| self.peek_site_class.borrow().get(&iid).cloned())
+                            .unwrap_or_else(|| {
+                                let c = self.compute_class(iid, true).0;
+                                self.peek_site_class.borrow_mut().insert(iid, c.clone());
+                                c
+                            });
+                        if matches!(cls, SiteClass::Summary { .. }) {
                             flags |= CALL_SUMMARY;
                         }
                         if self.gap_call_sites.contains(&iid) {
@@ -557,10 +715,88 @@ impl<'m> TaintProblem<'m> {
                         }
                         if flags != 0 || !cals.is_empty() {
                             has_heap_call_op = true;
+                            let direct_obs = if (flags & CALL_SINK) != 0 {
+                                CallDirectObsSpec {
+                                    param_mask: u64::MAX,
+                                    any_param_from: 0,
+                                    has_direct_call_obs: true,
+                                    check_callee: true,
+                                    check_base: true,
+                                    check_base_container_may: (flags & CALL_GAP) != 0,
+                                }
+                            } else if (flags & (CALL_SUMMARY | CALL_GAP)) != 0 {
+                                if let SiteClass::Summary { name, .. } = &cls
+                                    && let Some(sum) = self.registry.peek(name, args.len())
+                                {
+                                    use crate::summary::Endpoint;
+                                    let mut check_base = false;
+                                    let mut param_mask = 0u64;
+                                    let mut any_param_from = if (flags & CALL_VARIADIC) != 0 {
+                                        0u16
+                                    } else {
+                                        u16::MAX
+                                    };
+                                    let mut note_ep = |ep: &Endpoint| match *ep {
+                                        Endpoint::Base | Endpoint::Field(_) => check_base = true,
+                                        Endpoint::Param(p) => {
+                                            if p < 64 {
+                                                param_mask |= 1u64 << p;
+                                            } else {
+                                                any_param_from = any_param_from.min(p);
+                                            }
+                                        }
+                                        Endpoint::AnyParamFrom(s) => {
+                                            any_param_from = any_param_from.min(s);
+                                        }
+                                        Endpoint::Return | Endpoint::ReturnField(_) => {}
+                                    };
+                                    for fl in &sum.flows {
+                                        note_ep(&fl.from);
+                                    }
+                                    for ep in &sum.clears {
+                                        note_ep(ep);
+                                    }
+                                    if let Some(cb) = &sum.callback {
+                                        for fl in &cb.enter {
+                                            note_ep(&fl.from);
+                                        }
+                                    }
+                                    CallDirectObsSpec {
+                                        param_mask,
+                                        any_param_from,
+                                        has_direct_call_obs: check_base
+                                            || param_mask != 0
+                                            || any_param_from != u16::MAX,
+                                        check_callee: false,
+                                        check_base,
+                                        check_base_container_may: (flags & CALL_GAP) != 0,
+                                    }
+                                } else {
+                                    CallDirectObsSpec::NONE
+                                }
+                            } else if (flags & CALL_VARIADIC) != 0 {
+                                CallDirectObsSpec {
+                                    param_mask: u64::MAX,
+                                    any_param_from: 0,
+                                    has_direct_call_obs: true,
+                                    check_callee: false,
+                                    check_base: false,
+                                    check_base_container_may: false,
+                                }
+                            } else {
+                                CallDirectObsSpec::NONE
+                            };
+                            let arkui_mask = if (flags & CALL_ARKUI) != 0 {
+                                self.compute_arkui_call_mask(iid)
+                            } else {
+                                0
+                            };
                             call_info.insert(
                                 iid,
                                 CallSparseInfo {
                                     flags,
+                                    arkui_mask,
+                                    direct_obs,
                                     callees: cals.into_boxed_slice(),
                                 },
                             );
@@ -590,6 +826,55 @@ impl<'m> TaintProblem<'m> {
         all_callees_vec.sort_unstable();
         all_callees_vec.dedup();
 
+        type PackedSuccCsr = (u32, Box<[u32]>, Box<[u32]>, Box<[InstId]>);
+        let (succ_base_iid, succ_inst_ids, succ_offsets, succ_targets): PackedSuccCsr =
+            if raw_succ_entries.is_empty() {
+                (0, Box::new([]), Box::new([]), Box::new([]))
+            } else {
+                raw_succ_entries.sort_unstable_by_key(|e| e.0);
+                raw_succ_entries.dedup_by_key(|e| e.0);
+                let n_insts = raw_succ_entries.len();
+                let span = (max_iid - min_iid) as usize + 1;
+                if span <= n_insts.saturating_mul(4).saturating_add(16) {
+                    let mut offsets = Vec::with_capacity(span + 1);
+                    let mut targets = Vec::with_capacity(all_succs.len());
+                    let mut cur = 0usize;
+                    for off in 0..span {
+                        offsets.push(targets.len() as u32);
+                        let want = min_iid + off as u32;
+                        if let Some(&(raw, s_start, s_end)) = raw_succ_entries.get(cur)
+                            && raw == want
+                        {
+                            targets.extend_from_slice(&all_succs[s_start as usize..s_end as usize]);
+                            cur += 1;
+                        }
+                    }
+                    offsets.push(targets.len() as u32);
+                    (
+                        min_iid,
+                        Box::new([]),
+                        offsets.into_boxed_slice(),
+                        targets.into_boxed_slice(),
+                    )
+                } else {
+                    let mut ids = Vec::with_capacity(n_insts);
+                    let mut offsets = Vec::with_capacity(n_insts + 1);
+                    let mut targets = Vec::with_capacity(all_succs.len());
+                    for &(raw, s_start, s_end) in &raw_succ_entries {
+                        ids.push(raw);
+                        offsets.push(targets.len() as u32);
+                        targets.extend_from_slice(&all_succs[s_start as usize..s_end as usize]);
+                    }
+                    offsets.push(targets.len() as u32);
+                    (
+                        0,
+                        ids.into_boxed_slice(),
+                        offsets.into_boxed_slice(),
+                        targets.into_boxed_slice(),
+                    )
+                }
+            };
+
         FuncSparseIndex {
             func_cid,
             func_csite,
@@ -606,6 +891,10 @@ impl<'m> TaintProblem<'m> {
             all_solver_callees: all_callees_vec.into_boxed_slice(),
             has_heap_non_call_op,
             has_heap_call_op,
+            succ_base_iid,
+            succ_inst_ids,
+            succ_offsets,
+            succ_targets,
         }
     }
 
@@ -755,28 +1044,52 @@ impl<'m> TaintProblem<'m> {
                         Some(FieldKey::Named(sym)) => TAG_HEAP_UNK_NAMED | u64::from(sym.raw()),
                     }),
                     HeapKey::Site { site, weak } => {
-                        let s_raw = u64::from(site.raw());
-                        if s_raw < (1 << 26) {
-                            Some(match tf.fields.elements().first() {
-                                None => TAG_HEAP1_EMPTY | s_raw,
-                                Some(FieldKey::AnyDynamic) => TAG_HEAP1_ANY_DYN | s_raw,
-                                Some(FieldKey::AnyIndex) => TAG_HEAP1_ANY_IDX | s_raw,
-                                Some(FieldKey::Named(sym)) => {
-                                    let tag = if weak {
-                                        TAG_HEAP1_NAMED_WEAK
-                                    } else {
-                                        TAG_HEAP1_NAMED_STRONG
-                                    };
-                                    tag | (s_raw << 32) | u64::from(sym.raw())
-                                }
-                            })
+                        let s_key: Option<u64> = if site == super::channel::ESCAPED_SITE_WILDCARD_ID
+                        {
+                            Some(0x00FF_FFFF)
+                        } else if let Some(owner) = super::channel::escaped_wildcard_owner(site) {
+                            (owner.raw() < 0x003F_FFFF)
+                                .then_some(u64::from(0x00C0_0000 | owner.raw()))
+                        } else if site.raw() < 0x00C0_0000 {
+                            Some(u64::from(site.raw()))
                         } else {
                             None
-                        }
+                        };
+                        s_key.map(|sk| match tf.fields.elements().first() {
+                            None => TAG_HEAP1_EMPTY | (sk << 32),
+                            Some(FieldKey::AnyDynamic) => TAG_HEAP1_ANY_DYN | (sk << 32),
+                            Some(FieldKey::AnyIndex) => TAG_HEAP1_ANY_IDX | (sk << 32),
+                            Some(FieldKey::Named(sym)) => {
+                                let tag = if weak {
+                                    TAG_HEAP1_NAMED_WEAK
+                                } else {
+                                    TAG_HEAP1_NAMED_STRONG
+                                };
+                                tag | (sk << 32) | u64::from(sym.raw())
+                            }
+                        })
                     }
                 }
             }
-            TaintBase::Local(_) => None,
+            TaintBase::Local(v) => {
+                if v.raw() >= 0x00FF_FFFF {
+                    return None;
+                }
+                let tag = if self.keep_param_field_to_exit(*v, tf) {
+                    TAG_LOCAL_PARAM_FIELD
+                } else {
+                    TAG_LOCAL_KILLABLE
+                };
+                let first_field_code = match tf.fields.elements().first() {
+                    None => Some(0xFFFF_FFFFu64),
+                    Some(FieldKey::AnyDynamic) => Some(0xFFFF_FFFEu64),
+                    Some(FieldKey::AnyIndex) => Some(0xFFFF_FFFDu64),
+                    Some(FieldKey::Named(sym)) => {
+                        (sym.raw() < 0xFFFF_FFFC).then_some(u64::from(sym.raw()))
+                    }
+                }?;
+                Some(tag | (u64::from(v.raw()) << 32) | first_field_code)
+            }
         }
     }
 
@@ -945,33 +1258,31 @@ impl<'m> TaintProblem<'m> {
         let ans = match &curr_inst.op {
             Op::LoadProp { name, .. } => {
                 tf.fields.is_empty()
-                    || self.cut_first(&tf.fields, FieldKey::Named(*name)).is_some()
+                    || self.can_cut_first(&tf.fields, FieldKey::Named(*name))
                     || self
                         .arkui
                         .bridged_peers_of(*name)
                         .iter()
-                        .any(|&p| self.cut_first(&tf.fields, FieldKey::Named(p)).is_some())
+                        .any(|&p| self.can_cut_first(&tf.fields, FieldKey::Named(p)))
             }
             Op::LoadPropIdx { .. } => {
-                tf.fields.is_empty() || self.cut_first(&tf.fields, FieldKey::AnyIndex).is_some()
+                tf.fields.is_empty() || self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
             }
             Op::LoadPropDyn { key, .. } => {
                 tf.fields.is_empty()
-                    || self
-                        .cut_first(&tf.fields, self.classify_dyn_prop_key_precise(*key))
-                        .is_some()
+                    || self.can_cut_first(&tf.fields, self.classify_dyn_prop_key_precise(*key))
             }
             Op::LoadPrivate { .. } => self
                 .private_fields
                 .syms_at(inst)
                 .iter()
-                .any(|&p| self.cut_first(&tf.fields, FieldKey::Named(p)).is_some()),
+                .any(|&p| self.can_cut_first(&tf.fields, FieldKey::Named(p))),
             Op::LoadSuper { key, .. } => {
                 let fk = match key {
                     SuperKey::Name(s) => FieldKey::Named(*s),
                     SuperKey::Dynamic(_) => FieldKey::AnyDynamic,
                 };
-                tf.fields.is_empty() || self.cut_first(&tf.fields, fk).is_some()
+                tf.fields.is_empty() || self.can_cut_first(&tf.fields, fk)
             }
             Op::GetIterator { .. }
             | Op::CreateObjectWithExcludedKeys { .. }
@@ -1011,15 +1322,19 @@ impl<'m> TaintProblem<'m> {
         let has_res = curr_inst.result.is_some();
         match &curr_inst.op {
             Op::LoadProp { object, name } => {
-                if !has_res || self.is_immutable_builtin_numeric_load(inst) {
+                if !has_res {
                     return false;
                 }
-                let cut_matches =
-                    self.cut_first(&tf.fields, FieldKey::Named(*name)).is_some()
-                        || self.arkui.bridged_peers_of(*name).iter().any(|&peer| {
-                            self.cut_first(&tf.fields, FieldKey::Named(peer)).is_some()
-                        });
-                if cut_matches && self.heap_may_reach(sites, *object, inst) {
+                let cut_matches = self.can_cut_first(&tf.fields, FieldKey::Named(*name))
+                    || self
+                        .arkui
+                        .bridged_peers_of(*name)
+                        .iter()
+                        .any(|&peer| self.can_cut_first(&tf.fields, FieldKey::Named(peer)));
+                if cut_matches
+                    && !self.is_immutable_builtin_numeric_load(inst)
+                    && self.heap_may_reach(sites, *object, inst)
+                {
                     return true;
                 }
                 if !sites.is_empty() && !self.arkui.readable_channel_props.is_empty() {
@@ -1027,13 +1342,14 @@ impl<'m> TaintProblem<'m> {
                         let b = self.func_sparse_index.borrow();
                         match b.get(func.index()).and_then(Option::as_deref) {
                             Some(fidx) => (fidx.func_cid, fidx.func_csite),
-                            None => return true,
+                            None => return !self.is_immutable_builtin_numeric_load(inst),
                         }
                     };
                     if let Some(syms) = self
                         .arkui
                         .readable_channel_props
                         .get(&(func_cid, func_csite, *name))
+                        && !self.is_immutable_builtin_numeric_load(inst)
                         && syms.iter().any(|&s| self.channel_fact_matches(s, tf))
                     {
                         return true;
@@ -1043,7 +1359,7 @@ impl<'m> TaintProblem<'m> {
             }
             Op::LoadPropIdx { object, .. } => {
                 has_res
-                    && ((self.cut_first(&tf.fields, FieldKey::AnyIndex).is_some()
+                    && ((self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
                         && self.heap_may_reach(sites, *object, inst))
                         || sites.site().is_some_and(|s| {
                             self.summary_container_reaches(s, *object, inst, false)
@@ -1054,8 +1370,7 @@ impl<'m> TaintProblem<'m> {
                     return false;
                 }
                 let fk = self.classify_dyn_prop_key_precise(*key);
-                (self.cut_first(&tf.fields, fk).is_some()
-                    && self.heap_may_reach(sites, *object, inst))
+                (self.can_cut_first(&tf.fields, fk) && self.heap_may_reach(sites, *object, inst))
                     || (matches!(fk, FieldKey::AnyIndex | FieldKey::AnyDynamic)
                         && sites.site().is_some_and(|s| {
                             self.summary_container_reaches(s, *object, inst, false)
@@ -1067,7 +1382,7 @@ impl<'m> TaintProblem<'m> {
                         .private_fields
                         .syms_at(inst)
                         .iter()
-                        .any(|&psym| self.cut_first(&tf.fields, FieldKey::Named(psym)).is_some())
+                        .any(|&psym| self.can_cut_first(&tf.fields, FieldKey::Named(psym)))
                     && self.heap_may_reach(sites, *obj, inst)
             }
             Op::LoadSuper { key, this_value } => {
@@ -1078,7 +1393,7 @@ impl<'m> TaintProblem<'m> {
                     SuperKey::Name(s) => FieldKey::Named(*s),
                     SuperKey::Dynamic(_) => FieldKey::AnyDynamic,
                 };
-                (self.cut_first(&tf.fields, fk).is_some()
+                (self.can_cut_first(&tf.fields, fk)
                     && self.heap_may_reach(sites, *this_value, inst))
                     || (matches!(fk, FieldKey::AnyDynamic)
                         && sites.site().is_some_and(|s| {
@@ -1158,10 +1473,7 @@ impl<'m> TaintProblem<'m> {
                 let Some(site) = sites.site() else {
                     return false;
                 };
-                if !has_res
-                    || self
-                        .cut_first(&tf.fields, FieldKey::Named(lex_slot_sym(*slot)))
-                        .is_none()
+                if !has_res || !self.can_cut_first(&tf.fields, FieldKey::Named(lex_slot_sym(*slot)))
                 {
                     return false;
                 }
@@ -1193,17 +1505,72 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
+    fn compute_arkui_call_mask(&self, call: InstId) -> u16 {
+        if self.arkui.declare_watch_at(call).is_some() {
+            return ARKUI_DECLARE_WATCH;
+        }
+        if self.arkui.render_closure_at(call).is_some()
+            || self.arkui.is_animate_to_call(call)
+            || self.arkui.lazy_pop_at(call).is_some()
+        {
+            return 0;
+        }
+        if self.arkui.foreach_update_at(call).is_some() {
+            return ARKUI_FOREACH_UPDATE;
+        }
+        if self.arkui.lazy_create_at(call).is_some() {
+            return ARKUI_LAZY_CREATE;
+        }
+        let mut mask = 0u16;
+        if self.arkui.sdk_super_ctor_this(call).is_some() {
+            mask |= ARKUI_SDK_SUPER_CTOR;
+        }
+        if self.arkui.local_storage_new_init_at(call).is_some() {
+            mask |= ARKUI_LOCAL_STORAGE_NEW_INIT;
+        }
+        if self.arkui.handle_get_sites_at(call).is_some() {
+            mask |= ARKUI_HANDLE_GET;
+        }
+        if self.arkui.handle_set_call(call).is_some() {
+            mask |= ARKUI_HANDLE_SET;
+        }
+        if self.arkui.wrapper_init_arg(call).is_some()
+            || self.arkui.get_raw_object_calls.contains_key(&call)
+            || self.arkui.wrapper_get_calls.contains_key(&call)
+        {
+            mask |= ARKUI_WRAPPER_INIT_OR_RAW_OR_GET;
+        }
+        if self.arkui.channel_read_calls.contains_key(&call) {
+            mask |= ARKUI_CHANNEL_READ;
+        }
+        if self.arkui.wrapper_get_calls.contains_key(&call) {
+            mask |= ARKUI_WRAPPER_GET;
+        }
+        if self.arkui.channel_write_calls.contains_key(&call) {
+            mask |= ARKUI_CHANNEL_WRITE;
+        }
+        if self.arkui.wrapper_set_call(call).is_some() {
+            mask |= ARKUI_WRAPPER_SET;
+        }
+        if self.arkui.param_sync_call(call).is_some() {
+            mask |= ARKUI_PARAM_SYNC;
+        }
+        mask
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "borrows pre-fetched instruction and sparse index context"
     )]
-    fn is_heap_call_direct_observer_with_flags(
+    fn is_heap_call_direct_observer_with_spec(
         &self,
         module: &Module,
         func: FuncId,
         inst: InstId,
         call_inst: &abcd_ir::Inst,
         flags: u8,
+        arkui_mask: u16,
+        spec: CallDirectObsSpec,
         sites: HeapKey,
         tf: &TaintFact,
     ) -> bool {
@@ -1226,100 +1593,48 @@ impl<'m> TaintProblem<'m> {
         }
 
         if (flags & CALL_ARKUI) != 0
-            && self.is_arkui_call_relevant_for_heap(module, func, inst, call_inst.result, sites, tf)
+            && arkui_mask != 0
+            && self.is_arkui_call_relevant_for_heap(
+                module,
+                func,
+                inst,
+                arkui_mask,
+                call_inst.result,
+                sites,
+                tf,
+            )
         {
             return true;
         }
 
         if let Some(site) = sites.site()
-            && (flags & (CALL_SUMMARY | CALL_GAP | CALL_SINK | CALL_VARIADIC)) != 0
+            && spec.has_direct_call_obs
         {
-            if (flags & CALL_SINK) != 0 {
+            if spec.check_callee && self.operand_matches_fact(*callee, tf, inst) {
+                return true;
+            }
+            if spec.check_base {
                 let base = call_base_value(module, call_inst);
-                if self.operand_matches_fact(*callee, tf, inst)
-                    || this.is_some_and(|t| self.operand_matches_fact(t, tf, inst))
+                if this.is_some_and(|t| self.operand_matches_fact(t, tf, inst))
                     || base.is_some_and(|b| {
                         self.operand_matches_fact(b, tf, inst)
                             || self.summary_container_reaches(
                                 site,
                                 b,
                                 inst,
-                                (flags & CALL_GAP) != 0,
+                                spec.check_base_container_may,
                             )
                     })
-                    || args.iter().any(|&a| self.operand_matches_fact(a, tf, inst))
                 {
                     return true;
                 }
-            } else if (flags & (CALL_SUMMARY | CALL_GAP)) != 0 {
-                let cls = self
-                    .site_class
-                    .borrow()
-                    .get(&inst)
-                    .cloned()
-                    .or_else(|| self.peek_site_class.borrow().get(&inst).cloned())
-                    .unwrap_or_else(|| {
-                        let c = self.compute_class(inst, true).0;
-                        self.peek_site_class.borrow_mut().insert(inst, c.clone());
-                        c
-                    });
-                if let SiteClass::Summary { name, .. } = cls
-                    && let Some(sum) = self.registry.peek(&name, args.len())
-                {
-                    use crate::summary::Endpoint;
-                    let uses_base = sum
-                        .flows
-                        .iter()
-                        .any(|fl| matches!(fl.from, Endpoint::Base | Endpoint::Field(_)))
-                        || sum
-                            .clears
-                            .iter()
-                            .any(|ep| matches!(ep, Endpoint::Base | Endpoint::Field(_)))
-                        || sum.callback.as_ref().is_some_and(|cb| {
-                            cb.enter
-                                .iter()
-                                .any(|fl| matches!(fl.from, Endpoint::Base | Endpoint::Field(_)))
-                        });
-                    if uses_base {
-                        let base = call_base_value(module, call_inst);
-                        if this.is_some_and(|t| self.operand_matches_fact(t, tf, inst))
-                            || base.is_some_and(|b| {
-                                self.operand_matches_fact(b, tf, inst)
-                                    || self.summary_container_reaches(
-                                        site,
-                                        b,
-                                        inst,
-                                        (flags & CALL_GAP) != 0,
-                                    )
-                            })
-                        {
-                            return true;
-                        }
-                    }
-                    for (idx, &a) in args.iter().enumerate() {
-                        let u = idx as u16;
-                        let uses_arg = (flags & CALL_VARIADIC) != 0
-                            || sum.flows.iter().any(|fl| {
-                                matches!(fl.from, Endpoint::Param(p) if p == u)
-                                    || matches!(fl.from, Endpoint::AnyParamFrom(s) if s <= u)
-                            })
-                            || sum.clears.iter().any(|ep| {
-                                matches!(ep, Endpoint::Param(p) if *p == u)
-                                    || matches!(ep, Endpoint::AnyParamFrom(s) if *s <= u)
-                            })
-                            || sum.callback.as_ref().is_some_and(|cb| {
-                                cb.enter.iter().any(|fl| {
-                                    matches!(fl.from, Endpoint::Param(p) if p == u)
-                                        || matches!(fl.from, Endpoint::AnyParamFrom(s) if s <= u)
-                                })
-                            });
-                        if uses_arg && self.operand_matches_fact(a, tf, inst) {
-                            return true;
-                        }
+            }
+            if spec.uses_any_arg(args.len()) {
+                for (idx, &a) in args.iter().enumerate() {
+                    if spec.uses_arg(idx) && self.operand_matches_fact(a, tf, inst) {
+                        return true;
                     }
                 }
-            } else if args.iter().any(|&a| self.operand_matches_fact(a, tf, inst)) {
-                return true;
             }
         }
 
@@ -1335,15 +1650,19 @@ impl<'m> TaintProblem<'m> {
         sites: HeapKey,
         tf: &TaintFact,
     ) -> bool {
-        let flags = {
+        let (flags, arkui_mask, spec) = {
             let b = self.func_sparse_index.borrow();
             let Some(Some(fidx)) = b.get(func.index()) else {
                 return true;
             };
-            fidx.call_info.get(&inst).map_or(0, |info| info.flags)
+            fidx.call_info
+                .get(&inst)
+                .map_or((0, 0, CallDirectObsSpec::NONE), |info| {
+                    (info.flags, info.arkui_mask, info.direct_obs)
+                })
         };
-        self.is_heap_call_direct_observer_with_flags(
-            module, func, inst, call_inst, flags, sites, tf,
+        self.is_heap_call_direct_observer_with_spec(
+            module, func, inst, call_inst, flags, arkui_mask, spec, sites, tf,
         )
     }
 
@@ -1361,18 +1680,18 @@ impl<'m> TaintProblem<'m> {
         fact_id: FactId,
         tf: &TaintFact,
     ) -> bool {
-        let (flags, cals_buf) = {
+        let (flags, arkui_mask, spec, cals_buf) = {
             let b = self.func_sparse_index.borrow();
             let Some(Some(fidx)) = b.get(func.index()) else {
                 return true;
             };
-            fidx.call_flags_and_callees(inst)
+            fidx.call_flags_spec_and_callees(inst)
         };
         if flags == 0 && cals_buf.as_slice().is_empty() {
             return false;
         }
-        if self.is_heap_call_direct_observer_with_flags(
-            module, func, inst, call_inst, flags, sites, tf,
+        if self.is_heap_call_direct_observer_with_spec(
+            module, func, inst, call_inst, flags, arkui_mask, spec, sites, tf,
         ) {
             return true;
         }
@@ -1382,51 +1701,62 @@ impl<'m> TaintProblem<'m> {
             .any(|&c| self.allow_state_into_callee_id(inst, c, fact_id, tf))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows pre-fetched call site and precomputed arkui_mask"
+    )]
     fn is_arkui_call_relevant_for_heap(
         &self,
         module: &Module,
         func: FuncId,
         call: InstId,
+        arkui_mask: u16,
         result: Option<ValueId>,
         sites: HeapKey,
         tf: &TaintFact,
     ) -> bool {
-        if let Some(dw) = self.arkui.declare_watch_at(call) {
+        if arkui_mask == 0 {
+            return false;
+        }
+        if (arkui_mask & ARKUI_DECLARE_WATCH) != 0
+            && let Some(dw) = self.arkui.declare_watch_at(call)
+        {
             return (!tf.fields.is_empty() && self.heap_may_reach(sites, dw.recv_this, call))
                 || self.operand_matches_fact(dw.prop_arg, tf, call);
         }
-        if self.arkui.render_closure_at(call).is_some()
-            || self.arkui.is_animate_to_call(call)
-            || self.arkui.lazy_pop_at(call).is_some()
+        if (arkui_mask & ARKUI_FOREACH_UPDATE) != 0
+            && let Some(fe) = self.arkui.foreach_update_at(call)
         {
-            return false;
-        }
-        if let Some(fe) = self.arkui.foreach_update_at(call) {
-            return (self.cut_first(&tf.fields, FieldKey::AnyIndex).is_some()
+            return (self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
                 && self.heap_may_reach(sites, fe.arr, call))
                 || sites
                     .site()
                     .is_some_and(|s| self.summary_container_reaches(s, fe.arr, call, true));
         }
-        if let Some(lf_create) = self.arkui.lazy_create_at(call) {
+        if (arkui_mask & ARKUI_LAZY_CREATE) != 0
+            && let Some(lf_create) = self.arkui.lazy_create_at(call)
+        {
             return !lf_create.unpaired_gen_funcs.is_empty()
                 && (sites.intersects(&lf_create.get_data_ret_sites)
                     || (lf_create.get_data_funcs.is_empty()
                         && self.operand_matches_fact(lf_create.data_source, tf, call)));
         }
-        if let Some(own_this) = self.arkui.sdk_super_ctor_this(call)
+        if (arkui_mask & ARKUI_SDK_SUPER_CTOR) != 0
             && result.is_some()
+            && let Some(own_this) = self.arkui.sdk_super_ctor_this(call)
             && self.operand_matches_fact(own_this, tf, call)
         {
             return true;
         }
-        if let Some(init_obj) = self.arkui.local_storage_new_init_at(call)
+        if (arkui_mask & ARKUI_LOCAL_STORAGE_NEW_INIT) != 0
+            && let Some(init_obj) = self.arkui.local_storage_new_init_at(call)
             && self.operand_matches_fact(init_obj, tf, call)
         {
             return true;
         }
-        if let Some(h_sites) = self.arkui.handle_get_sites_at(call)
+        if (arkui_mask & ARKUI_HANDLE_GET) != 0
             && result.is_some()
+            && let Some(h_sites) = self.arkui.handle_get_sites_at(call)
             && h_sites.iter().any(|&hs| {
                 sites.contains(hs)
                     || self
@@ -1437,29 +1767,33 @@ impl<'m> TaintProblem<'m> {
         {
             return true;
         }
-        if let Some((_, val_v)) = self.arkui.handle_set_call(call)
+        if (arkui_mask & ARKUI_HANDLE_SET) != 0
+            && let Some((_, val_v)) = self.arkui.handle_set_call(call)
             && self.operand_matches_fact(val_v, tf, call)
         {
             return true;
         }
-        if let Some(init_v) = self
-            .arkui
-            .wrapper_init_arg(call)
-            .or_else(|| self.arkui.get_raw_object_calls.get(&call).copied())
-            .or_else(|| self.arkui.wrapper_get_calls.get(&call).copied())
+        if (arkui_mask & ARKUI_WRAPPER_INIT_OR_RAW_OR_GET) != 0
             && result.is_some()
+            && let Some(init_v) = self
+                .arkui
+                .wrapper_init_arg(call)
+                .or_else(|| self.arkui.get_raw_object_calls.get(&call).copied())
+                .or_else(|| self.arkui.wrapper_get_calls.get(&call).copied())
             && self.operand_matches_fact(init_v, tf, call)
         {
             return true;
         }
-        if let Some(&rsym) = self.arkui.channel_read_calls.get(&call)
+        if (arkui_mask & ARKUI_CHANNEL_READ) != 0
             && result.is_some()
+            && let Some(&rsym) = self.arkui.channel_read_calls.get(&call)
             && self.channel_fact_matches(rsym, tf)
         {
             return true;
         }
-        if let Some(&recv_w) = self.arkui.wrapper_get_calls.get(&call)
+        if (arkui_mask & ARKUI_WRAPPER_GET) != 0
             && result.is_some()
+            && let Some(&recv_w) = self.arkui.wrapper_get_calls.get(&call)
         {
             if self
                 .arkui
@@ -1489,7 +1823,9 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        if let Some(writes) = self.arkui.channel_write_calls.get(&call) {
+        if (arkui_mask & ARKUI_CHANNEL_WRITE) != 0
+            && let Some(writes) = self.arkui.channel_write_calls.get(&call)
+        {
             for &(csym, val_v) in writes {
                 if self.operand_matches_fact(val_v, tf, call) {
                     return true;
@@ -1505,12 +1841,14 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        if let Some((_, val_v)) = self.arkui.wrapper_set_call(call)
+        if (arkui_mask & ARKUI_WRAPPER_SET) != 0
+            && let Some((_, val_v)) = self.arkui.wrapper_set_call(call)
             && self.operand_matches_fact(val_v, tf, call)
         {
             return true;
         }
-        if let Some(ps) = self.arkui.param_sync_call(call)
+        if (arkui_mask & ARKUI_PARAM_SYNC) != 0
+            && let Some(ps) = self.arkui.param_sync_call(call)
             && self.operand_matches_fact(ps.val, tf, call)
         {
             return true;
@@ -1525,9 +1863,12 @@ impl<'m> TaintProblem<'m> {
         inst: InstId,
         curr_inst: &abcd_ir::Inst,
         v: ValueId,
-        _tf: &TaintFact,
+        tf: &TaintFact,
     ) -> bool {
-        if v == UNCAUGHT_EXCEPTION_VALUE || (v.raw() & 0xFFFF_0000) == LAZY_BRIDGE_VAL_TAG {
+        if v == UNCAUGHT_EXCEPTION_VALUE
+            || (v.raw() & 0xFFFF_0000) == LAZY_BRIDGE_VAL_TAG
+            || curr_inst.result == Some(v)
+        {
             return true;
         }
         {
@@ -1539,71 +1880,155 @@ impl<'m> TaintProblem<'m> {
                 return true;
             }
         }
+        let non_synth_first_prop = match tf.fields.elements().first() {
+            Some(&FieldKey::Named(prop)) if !is_synthetic_slot_sym(prop) => Some(prop),
+            _ => None,
+        };
+        let pv = peel_movs_fast(module, v);
+        let mut bypassed_use = false;
         if curr_inst.op.has_operand(v) {
-            return true;
+            let can_skip = if let Some(prop) = non_synth_first_prop {
+                match &curr_inst.op {
+                    Op::LoadProp { name, .. } => {
+                        *name != prop
+                            && !is_synthetic_slot_sym(*name)
+                            && !self.arkui.bridged_peers_of(*name).contains(&prop)
+                    }
+                    Op::StoreProp { name, value, .. }
+                    | Op::StoreOwnPropName { name, value, .. } => {
+                        *name != prop
+                            && !is_synthetic_slot_sym(*name)
+                            && *value != v
+                            && peel_movs_fast(module, *value) != pv
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !can_skip {
+                return true;
+            }
+            bypassed_use = true;
+        } else {
+            curr_inst.op.for_each_operand(|op_v| {
+                if !bypassed_use && op_v != v && peel_movs_fast(module, op_v) == pv {
+                    bypassed_use = true;
+                }
+            });
+            let op_rel = match &curr_inst.op {
+                Op::Call {
+                    callee,
+                    this,
+                    args,
+                    kind,
+                } => {
+                    if peel_movs_fast(module, *callee) == pv
+                        || this.is_some_and(|t| peel_movs_fast(module, t) == pv)
+                        || call_base_value(module, curr_inst)
+                            .is_some_and(|b| b == v || peel_movs_fast(module, b) == pv)
+                        || args.iter().any(|&a| peel_movs_fast(module, a) == pv)
+                        || (*kind == CallKind::SuperForwardAllArgs
+                            && module.func(func).is_some_and(|fd| fd.params.contains(&v)))
+                    {
+                        true
+                    } else {
+                        self.arkui.is_modeled_arkui_call(inst)
+                            && self
+                                .is_arkui_call_relevant_for_non_operand_local(module, inst, v, pv)
+                    }
+                }
+                Op::LoadProp { object: obj, name } => {
+                    if self.is_immutable_builtin_numeric_load(inst) {
+                        false
+                    } else if let Some(prop) = non_synth_first_prop
+                        && *name != prop
+                        && !is_synthetic_slot_sym(*name)
+                        && !self.arkui.bridged_peers_of(*name).contains(&prop)
+                    {
+                        if self.local_alias_evidence(v, *obj, inst) {
+                            bypassed_use = true;
+                        }
+                        false
+                    } else {
+                        self.local_alias_evidence(v, *obj, inst)
+                    }
+                }
+                Op::LoadPropIdx { object: obj, .. }
+                | Op::LoadPropDyn { object: obj, .. }
+                | Op::LoadPrivate { obj, .. }
+                | Op::LoadSuper {
+                    this_value: obj, ..
+                }
+                | Op::ArraySpread { src: obj, .. }
+                | Op::CopyDataProps { src: obj, .. }
+                | Op::CreateObjectWithExcludedKeys { obj, .. } => {
+                    self.local_alias_evidence(v, *obj, inst)
+                }
+                Op::StoreProp { value, .. }
+                | Op::StoreOwnPropName { value, .. }
+                | Op::StorePropIdx { value, .. }
+                | Op::StoreOwnPropIdx { value, .. }
+                | Op::StorePropDyn { value, .. }
+                | Op::StoreOwnPropDyn { value, .. }
+                | Op::StoreGlobal { value, .. }
+                | Op::StoreGlobalRecord { value, .. }
+                | Op::TryStoreGlobal { value, .. }
+                | Op::StoreModuleVar { value, .. }
+                | Op::PutLexVar { value, .. }
+                | Op::Throw { value } => peel_movs_fast(module, *value) == pv,
+                Op::GetUnmappedArgs | Op::CopyRestArgs { .. } => {
+                    curr_inst.result.is_some()
+                        && module.func(func).is_some_and(|fd| fd.params.contains(&v))
+                }
+                Op::ResumeGenerator { .. } => {
+                    curr_inst.result.is_some()
+                        && (self.coroutine_idx.awaited_values(inst).contains(&v)
+                            || (self.coroutine_idx.is_pairing_incomplete(inst)
+                                && self.incomplete_coro_suspend_vals(func).contains(&v)))
+                }
+                _ => false,
+            };
+            if op_rel {
+                return true;
+            }
         }
-        match &curr_inst.op {
-            Op::Call {
-                callee,
-                this,
-                args,
-                kind,
-            } => {
-                let pv = peel_movs_fast(module, v);
-                if peel_movs_fast(module, *callee) == pv
-                    || this.is_some_and(|t| peel_movs_fast(module, t) == pv)
-                    || call_base_value(module, curr_inst)
-                        .is_some_and(|b| b == v || peel_movs_fast(module, b) == pv)
-                    || args.iter().any(|&a| peel_movs_fast(module, a) == pv)
+
+        if !self.keep_param_field_to_exit(v, tf) {
+            let mut small_succs = [InstId::new(0); 8];
+            let mut heap_succs: Vec<InstId> = Vec::new();
+            let succs_len = {
+                let b = self.func_sparse_index.borrow();
+                let Some(Some(fidx)) = b.get(func.index()) else {
+                    return true;
+                };
+                let s = fidx.succs_of(inst);
+                if s.len() >= 2 || (bypassed_use && !s.is_empty()) {
+                    if s.len() <= small_succs.len() {
+                        small_succs[..s.len()].copy_from_slice(s);
+                    } else {
+                        heap_succs.extend_from_slice(s);
+                    }
+                    s.len()
+                } else {
+                    0
+                }
+            };
+            if succs_len > 0 {
+                let slice = if succs_len <= small_succs.len() {
+                    &small_succs[..succs_len]
+                } else {
+                    heap_succs.as_slice()
+                };
+                if slice
+                    .iter()
+                    .any(|&succ| !self.should_retain_local_at(v, succ))
                 {
                     return true;
                 }
-                if *kind == CallKind::SuperForwardAllArgs
-                    && module.func(func).is_some_and(|fd| fd.params.contains(&v))
-                {
-                    return true;
-                }
-                self.arkui.is_modeled_arkui_call(inst)
             }
-            Op::LoadProp { object: obj, .. } => {
-                !self.is_immutable_builtin_numeric_load(inst)
-                    && self.local_alias_evidence(v, *obj, inst)
-            }
-            Op::LoadPropIdx { object: obj, .. }
-            | Op::LoadPropDyn { object: obj, .. }
-            | Op::LoadPrivate { obj, .. }
-            | Op::LoadSuper {
-                this_value: obj, ..
-            }
-            | Op::ArraySpread { src: obj, .. }
-            | Op::CopyDataProps { src: obj, .. }
-            | Op::CreateObjectWithExcludedKeys { obj, .. } => {
-                self.local_alias_evidence(v, *obj, inst)
-            }
-            Op::StoreProp { value, .. }
-            | Op::StoreOwnPropName { value, .. }
-            | Op::StorePropIdx { value, .. }
-            | Op::StoreOwnPropIdx { value, .. }
-            | Op::StorePropDyn { value, .. }
-            | Op::StoreOwnPropDyn { value, .. }
-            | Op::StoreGlobal { value, .. }
-            | Op::StoreGlobalRecord { value, .. }
-            | Op::TryStoreGlobal { value, .. }
-            | Op::StoreModuleVar { value, .. }
-            | Op::PutLexVar { value, .. }
-            | Op::Throw { value } => peel_movs_fast(module, v) == peel_movs_fast(module, *value),
-            Op::GetUnmappedArgs | Op::CopyRestArgs { .. } => {
-                curr_inst.result.is_some()
-                    && module.func(func).is_some_and(|fd| fd.params.contains(&v))
-            }
-            Op::ResumeGenerator { .. } => {
-                curr_inst.result.is_some()
-                    && (self.coroutine_idx.awaited_values(inst).contains(&v)
-                        || (self.coroutine_idx.is_pairing_incomplete(inst)
-                            && self.incomplete_coro_suspend_vals(func).contains(&v)))
-            }
-            _ => false,
         }
+        false
     }
 
     /// Post-solve reconciliation of `Op::Call` sites skipped by Sparse IFDS (`#99`):
@@ -1619,425 +2044,192 @@ impl<'m> TaintProblem<'m> {
         if !self.sparse_enabled_impl() {
             return;
         }
-        let zero = Fact::Zero;
-        let zero_id = result.id_of_fact(&zero);
-        let n_funcs = module.functions.len();
-        let mut nz_funcs = FuncBitSet::new(n_funcs);
-
-        for &(target_node, d2) in result.reached_node_facts() {
-            if Some(d2) == zero_id {
-                continue;
-            }
-            if matches!(
-                result.fact_by_id(d2),
-                Some(Fact::Taint(tf)) if tf.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE)
-            ) {
-                continue;
-            }
-            if let Some(inst) = module.inst(target_node)
-                && let Some(fid) = self.links.func_of_block(inst.block)
-                && Some(fid) != self.harness.fid
-            {
-                let _ = nz_funcs.set(fid.index());
-            }
-        }
-        for &(d2, origin) in result.global_origins() {
-            if Some(d2) == zero_id {
-                continue;
-            }
-            if let Some(inst) = module.inst(origin.publisher)
-                && let Some(fid) = self.links.func_of_block(inst.block)
-                && Some(fid) != self.harness.fid
-            {
-                let _ = nz_funcs.set(fid.index());
-            }
-        }
-        if nz_funcs.is_empty() {
-            return;
-        }
-
-        let gap_graph = GapCallGraph::new(self.callgraph, &self.gap_edges);
-        let mut cand_funcs = FuncBitSet::new(n_funcs);
-        let mut callee_funcs = FuncBitSet::new(n_funcs);
-        let mut uncounted_by_func: DetHashMap<FuncId, Vec<InstId>> = DetHashMap::default();
-        for fi in 0..n_funcs {
-            if !nz_funcs.get(fi) {
-                continue;
-            }
-            let fid = FuncId::new(fi as u32);
-            let Some(fd) = module.func(fid) else {
-                continue;
+        let mut marked_words = vec![0u64; module.insts.len().div_ceil(64)];
+        let mut any_marked = false;
+        let needs_reconcile = |call: InstId, call_inst: &abcd_ir::Inst| -> bool {
+            let Some(call_func) = self.links.func_of_block(call_inst.block) else {
+                return false;
             };
-            let mut ucalls: Vec<InstId> = Vec::new();
-            let mut ccalls: Vec<InstId> = Vec::new();
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else {
+            Some(call_func) != self.harness.fid
+                && (!self.counted.borrow().contains(&call)
+                    || (self.gap_call_sites.contains(&call)
+                        && !self.applied_seen.borrow().contains(&call)))
+                && self.call_has_ret_site(module, call_inst)
+        };
+        fn mark_call_bit(marked_words: &mut [u64], any_marked: &mut bool, call: InstId) {
+            let idx = call.index();
+            if let Some(w) = marked_words.get_mut(idx >> 6) {
+                *w |= 1u64 << (idx & 63);
+                *any_marked = true;
+            }
+        }
+
+        // Step 1: O(insts/64 + bypassed) direct scan of solver-tracked bypassed calls.
+        result.for_each_sparse_bypassed_call(|call| {
+            if let Some(inst) = module.inst(call)
+                && matches!(inst.op, Op::Call { .. })
+                && needs_reconcile(call, inst)
+            {
+                mark_call_bit(&mut marked_words, &mut any_marked, call);
+            }
+        });
+
+        // Step 2: Reconcile monotone `GlobalLane` publisher functions.
+        let zero_id = result.id_of_fact(&Fact::Zero);
+        let global_origins = result.global_origins();
+        if !global_origins.is_empty() {
+            let mut origins_by_func: DetHashMap<FuncId, Vec<(u32, GlobalOrigin)>> =
+                DetHashMap::default();
+            let mut pub_func_order: Vec<FuncId> = Vec::new();
+            for &(d2, origin) in global_origins {
+                if Some(d2) == zero_id {
                     continue;
-                };
-                for &iid in &bb.insts {
-                    let Some(inst) = module.inst(iid) else {
+                }
+                if let Some(inst) = module.inst(origin.publisher)
+                    && let Some(fid) = self.links.func_of_block(inst.block)
+                    && Some(fid) != self.harness.fid
+                {
+                    let list = origins_by_func.entry(fid).or_insert_with(|| {
+                        pub_func_order.push(fid);
+                        Vec::new()
+                    });
+                    list.push((d2, origin));
+                }
+            }
+            if !pub_func_order.is_empty() {
+                pub_func_order.sort_unstable();
+                let mut pending_outside_funcs = FuncBitSet::new(module.functions.len());
+                for &fid in &pub_func_order {
+                    let _ = pending_outside_funcs.set(fid.index());
+                }
+                let mut reader_scan_cache: Option<DetHashMap<(FuncId, u32), Vec<InstId>>> = None;
+
+                for fid in pub_func_order {
+                    let Some(fd) = module.func(fid) else {
                         continue;
                     };
-                    if matches!(inst.op, Op::Call { .. }) {
-                        let is_counted = self.counted.borrow().contains(&iid);
-                        if is_counted {
-                            ccalls.push(iid);
+                    let mut rem_calls: Vec<InstId> = Vec::new();
+                    for &b in &fd.blocks {
+                        let Some(bb) = module.block(b) else {
+                            continue;
+                        };
+                        for &iid in &bb.insts {
+                            let idx = iid.index();
+                            let already = marked_words
+                                .get(idx >> 6)
+                                .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0);
+                            if !already
+                                && let Some(inst) = module.inst(iid)
+                                && matches!(inst.op, Op::Call { .. })
+                                && needs_reconcile(iid, inst)
+                            {
+                                rem_calls.push(iid);
+                            }
                         }
-                        let needs_reconcile = !is_counted
-                            || (self.gap_call_sites.contains(&iid)
-                                && !self.applied_seen.borrow().contains(&iid));
-                        if needs_reconcile && self.call_has_ret_site(module, inst) {
-                            ucalls.push(iid);
-                        }
                     }
-                }
-            }
-            if !ucalls.is_empty() {
-                let _ = cand_funcs.set(fi);
-                uncounted_by_func.insert(fid, ucalls);
-                for c in ccalls {
-                    for &callee in gap_graph.callees_of_call_at(c) {
-                        let _ = callee_funcs.set(callee.index());
-                    }
-                }
-            }
-        }
-        if uncounted_by_func.is_empty() {
-            return;
-        }
-
-        let mut facts_by_func: DetHashMap<FuncId, Vec<(InstId, u32)>> = DetHashMap::default();
-        let mut d2_at_inst: DetHashMap<InstId, Vec<u32>> = DetHashMap::default();
-        for &(target_node, d2) in result.reached_node_facts() {
-            let Some(inst) = module.inst(target_node) else {
-                continue;
-            };
-            let Some(fid) = self.links.func_of_block(inst.block) else {
-                continue;
-            };
-            let in_cand = cand_funcs.get(fid.index());
-            let in_callee_exit = callee_funcs.get(fid.index())
-                && Some(d2) != zero_id
-                && matches!(
-                    inst.op,
-                    Op::Return { .. } | Op::Throw { .. } | Op::Call { .. }
-                );
-            if in_cand || in_callee_exit {
-                d2_at_inst.entry(target_node).or_default().push(d2);
-            }
-            if in_cand && Some(d2) != zero_id {
-                facts_by_func
-                    .entry(fid)
-                    .or_default()
-                    .push((target_node, d2));
-            }
-        }
-        for &(d2, origin) in result.global_origins() {
-            if Some(d2) == zero_id {
-                continue;
-            }
-            let Some(inst) = module.inst(origin.publisher) else {
-                continue;
-            };
-            let Some(fid) = self.links.func_of_block(inst.block) else {
-                continue;
-            };
-            if cand_funcs.get(fid.index()) {
-                let d_list = d2_at_inst.entry(origin.publisher).or_default();
-                if !d_list.contains(&d2) {
-                    d_list.push(d2);
-                }
-                facts_by_func
-                    .entry(fid)
-                    .or_default()
-                    .push((origin.publisher, d2));
-            }
-        }
-
-        let mut replay_buf: Vec<Fact> = Vec::new();
-
-        for fi in 0..n_funcs {
-            if !cand_funcs.get(fi) {
-                continue;
-            }
-            let fid = FuncId::new(fi as u32);
-            let Some(mut rem_calls) = uncounted_by_func.remove(&fid) else {
-                continue;
-            };
-            let Some(f_facts) = facts_by_func.get(&fid) else {
-                continue;
-            };
-            let Some(cfg) = self.build_local_func_bypass_cfg(module, fid) else {
-                continue;
-            };
-            let Some(sp) = cfg.sp else {
-                continue;
-            };
-
-            // Fast path: any `CLASS_EXITS_ONLY` state fact entering at `sp` traverses
-            // every instruction reachable from `sp` in `cfg` without kills.
-            let has_exits_only_at_sp = f_facts.iter().any(|&(node, d2)| {
-                node == sp
-                    && result.fact_by_id(d2).is_some_and(|f| {
-                        self.sparse_fact_class_impl(module, fid, FactId(d2), f)
-                            == Some(CLASS_EXITS_ONLY)
-                    })
-            });
-            if has_exits_only_at_sp {
-                let reached = cfg.forward_bfs_from(&[sp], None);
-                for &c in &reached {
-                    if rem_calls.contains(&c)
-                        && let Some(c_inst) = module.inst(c)
-                    {
-                        self.record_skipped_call_classification(module, c, c_inst);
-                    }
-                }
-                rem_calls.retain(|c| !reached.contains(c));
-                if rem_calls.is_empty() {
-                    continue;
-                }
-            }
-
-            let mut seen_facts: DetHashSet<u32> = DetHashSet::default();
-            for &(_, d_out) in f_facts {
-                if rem_calls.is_empty() || !seen_facts.insert(d_out) {
-                    continue;
-                }
-                let Some(fact_out) = result.fact_by_id(d_out) else {
-                    continue;
-                };
-                if matches!(
-                    fact_out,
-                    Fact::Taint(tf) if tf.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE)
-                ) {
-                    continue;
-                }
-
-                // Monotone `GlobalLane` state facts bypass intraprocedural CFG vertices:
-                // if published in `fid`, reconcile forward from the publisher's successors;
-                // if seeded at a reader in `fid` from an external publisher, reconcile from `sp`.
-                if let Some(origin) = result.global_fact_origin(d_out) {
-                    let pub_fid = module
-                        .inst(origin.publisher)
-                        .and_then(|i| self.links.func_of_block(i.block));
-                    if pub_fid != Some(fid) {
+                    if rem_calls.is_empty() {
                         continue;
                     }
-                    let starts: Vec<InstId> = if origin.is_initial_seed {
-                        vec![sp]
-                    } else {
+                    let Some(cfg) = self.build_local_func_bypass_cfg(module, fid) else {
+                        continue;
+                    };
+                    let Some(sp) = cfg.sp else {
+                        continue;
+                    };
+                    let Some(f_origins) = origins_by_func.get(&fid) else {
+                        continue;
+                    };
+                    if f_origins.iter().any(|&(_, orig)| orig.is_initial_seed) {
+                        for c in cfg.forward_bfs_from(&[sp]) {
+                            if rem_calls.contains(&c) {
+                                mark_call_bit(&mut marked_words, &mut any_marked, c);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut all_succs: Vec<InstId> = Vec::new();
+                    for &(_, orig) in f_origins {
+                        if let Some(s_list) = cfg.succs.get(&orig.publisher) {
+                            for &s in s_list {
+                                if !all_succs.contains(&s) {
+                                    all_succs.push(s);
+                                }
+                            }
+                        }
+                    }
+                    if !all_succs.is_empty() {
+                        let union_reach = cfg.forward_bfs_from(&all_succs);
+                        for &c in &union_reach {
+                            if rem_calls.contains(&c) {
+                                mark_call_bit(&mut marked_words, &mut any_marked, c);
+                            }
+                        }
+                        rem_calls.retain(|c| !union_reach.contains(c));
+                    }
+                    if rem_calls.is_empty() {
+                        continue;
+                    }
+                    let readers_map = reader_scan_cache.get_or_insert_with(|| {
+                        let mut map: DetHashMap<(FuncId, u32), Vec<InstId>> = DetHashMap::default();
+                        for &(target_node, d2) in result.reached_node_facts() {
+                            if Some(d2) == zero_id || result.global_fact_origin(d2).is_none() {
+                                continue;
+                            }
+                            if let Some(inst) = module.inst(target_node)
+                                && let Some(rf) = self.links.func_of_block(inst.block)
+                                && pending_outside_funcs.get(rf.index())
+                            {
+                                map.entry((rf, d2)).or_default().push(target_node);
+                            }
+                        }
+                        map
+                    });
+                    let mut any_outside = false;
+                    for &(d_out, orig) in f_origins {
+                        let Some(r_nodes) = readers_map.get(&(fid, d_out)) else {
+                            continue;
+                        };
                         let succs = cfg
                             .succs
-                            .get(&origin.publisher)
+                            .get(&orig.publisher)
                             .map_or(&[][..], Vec::as_slice);
-                        let pub_reach = cfg.forward_bfs_from(succs, None);
-                        let has_outside_reader = f_facts.iter().any(|&(node, d2)| {
-                            d2 == d_out && node != origin.publisher && !pub_reach.contains(&node)
-                        });
-                        if has_outside_reader {
-                            vec![sp]
-                        } else {
-                            succs.to_vec()
-                        }
-                    };
-                    if !starts.is_empty() {
-                        let reached = cfg.forward_bfs_from(&starts, None);
-                        for &c in &reached {
-                            if rem_calls.contains(&c)
-                                && let Some(c_inst) = module.inst(c)
-                            {
-                                self.record_skipped_call_classification(module, c, c_inst);
-                            }
-                        }
-                        rem_calls.retain(|c| !reached.contains(c));
-                    }
-                    continue;
-                }
-
-                // 1. Collect all destinations `dst` in `fid` holding `d_out` and walk
-                //    backward strictly through `!is_sparse_relevant(*, fact_out)` nodes.
-                let mut dst_set: DetHashSet<InstId> = DetHashSet::default();
-                let mut irrel_cone: DetHashSet<InstId> = DetHashSet::default();
-                let mut back_q: VecDeque<InstId> = VecDeque::new();
-                let out_local = match fact_out {
-                    Fact::Taint(tf) if tf.local_base() != Some(UNCAUGHT_EXCEPTION_VALUE) => {
-                        tf.local_base()
-                    }
-                    _ => None,
-                };
-                for &(node, d2) in f_facts {
-                    if d2 == d_out && dst_set.insert(node) {
-                        back_q.push_back(node);
-                    }
-                }
-                while let Some(v) = back_q.pop_front() {
-                    for &p in cfg.preds_of(v) {
-                        if out_local.is_some() && module.inst(p).and_then(|i| i.result) == out_local
+                        let pub_reach = cfg.forward_bfs_from(succs);
+                        if r_nodes
+                            .iter()
+                            .any(|&n| n != orig.publisher && !pub_reach.contains(&n))
                         {
-                            continue;
-                        }
-                        if !irrel_cone.contains(&p)
-                            && !self.is_sparse_relevant_impl(
-                                module,
-                                fid,
-                                p,
-                                FactId(d_out),
-                                fact_out,
-                            )
-                        {
-                            irrel_cone.insert(p);
-                            back_q.push_back(p);
-                        }
-                    }
-                }
-
-                // Skip immediately with zero flow-function evaluations if no uncounted
-                // call lies inside `irrel_cone`.
-                if !rem_calls.iter().any(|c| irrel_cone.contains(c)) {
-                    continue;
-                }
-
-                // 2. Confirm actual origins feeding `irrel_cone ∪ dst_set`.
-                let mut origins: Vec<InstId> = Vec::new();
-                if irrel_cone.contains(&sp)
-                    && d2_at_inst.get(&sp).is_some_and(|ds| ds.contains(&d_out))
-                {
-                    origins.push(sp);
-                }
-                let allow_zero_mint = self.direct_zero_sources.get(fid.index());
-                let mut cand_nodes: Vec<InstId> =
-                    irrel_cone.iter().chain(dst_set.iter()).copied().collect();
-                cand_nodes.sort_unstable();
-                cand_nodes.dedup();
-
-                for v in cand_nodes {
-                    if origins.contains(&v) {
-                        continue;
-                    }
-                    let mut confirmed = false;
-                    for &p in cfg.preds_of(v) {
-                        let p_is_call =
-                            matches!(module.inst(p).map(|i| &i.op), Some(Op::Call { .. }));
-                        let p_d2s = d2_at_inst.get(&p).map_or(&[][..], Vec::as_slice);
-                        // If `p` is an uncounted skipped call, `p`'s `call_to_return_flow` only
-                        // passed facts through (handled by forward BFS inside `irrel_cone`);
-                        // still check `return_flow` below in case `p` defined a local via Phase-2
-                        // unbalanced return.
-                        if !p_is_call || self.counted.borrow().contains(&p) {
-                            for &d_in in p_d2s {
-                                if Some(d_in) == zero_id && !allow_zero_mint {
-                                    continue;
-                                }
-                                if d_in == d_out && irrel_cone.contains(&p) && p != sp {
-                                    continue;
-                                }
-                                let Some(f_in) = result.fact_by_id(d_in) else {
-                                    continue;
-                                };
-                                replay_buf.clear();
-                                if p_is_call {
-                                    self.call_to_return_flow(module, p, v, f_in, &mut replay_buf);
-                                } else {
-                                    self.normal_flow(module, p, v, f_in, &mut replay_buf);
-                                }
-                                if replay_buf.contains(fact_out) {
-                                    confirmed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if confirmed {
-                            break;
-                        }
-                        if p_is_call {
-                            for &callee in gap_graph.callees_of_call_at(p) {
-                                let Some(cfd) = module.func(callee) else {
-                                    continue;
-                                };
-                                for &cb in &cfd.blocks {
-                                    let Some(cbb) = module.block(cb) else {
-                                        continue;
-                                    };
-                                    for &ciid in &cbb.insts {
-                                        let Some(cinst) = module.inst(ciid) else {
-                                            continue;
-                                        };
-                                        if !matches!(
-                                            cinst.op,
-                                            Op::Return { .. } | Op::Throw { .. } | Op::Call { .. }
-                                        ) {
-                                            continue;
-                                        }
-                                        for &d_exit in
-                                            d2_at_inst.get(&ciid).map_or(&[][..], Vec::as_slice)
-                                        {
-                                            if Some(d_exit) == zero_id {
-                                                continue;
-                                            }
-                                            let mut call_has_src = false;
-                                            result.for_each_anchor_at(ciid, d_exit, |e_src| {
-                                                if !call_has_src
-                                                    && (Some(e_src) == zero_id
-                                                        || p_d2s.contains(&e_src))
-                                                {
-                                                    call_has_src = true;
-                                                }
-                                            });
-                                            if !call_has_src {
-                                                continue;
-                                            }
-                                            let Some(f_exit) = result.fact_by_id(d_exit) else {
-                                                continue;
-                                            };
-                                            replay_buf.clear();
-                                            self.return_flow(
-                                                module,
-                                                Some(p),
-                                                callee,
-                                                ciid,
-                                                Some(v),
-                                                f_exit,
-                                                &mut replay_buf,
-                                            );
-                                            if replay_buf.contains(fact_out) {
-                                                confirmed = true;
-                                                break;
-                                            }
-                                        }
-                                        if confirmed {
-                                            break;
-                                        }
-                                    }
-                                    if confirmed {
-                                        break;
-                                    }
-                                }
-                                if confirmed {
-                                    break;
-                                }
-                            }
-                        }
-                        if confirmed {
+                            any_outside = true;
                             break;
                         }
                     }
-                    if confirmed && irrel_cone.contains(&v) {
-                        origins.push(v);
+                    if any_outside {
+                        for c in cfg.forward_bfs_from(&[sp]) {
+                            if rem_calls.contains(&c) {
+                                mark_call_bit(&mut marked_words, &mut any_marked, c);
+                            }
+                        }
                     }
                 }
+            }
+        }
 
-                if origins.is_empty() {
-                    continue;
+        if !any_marked {
+            return;
+        }
+        // Step 3: Commit in strictly ascending `InstId` order (`N20`).
+        for (wi, &word) in marked_words.iter().enumerate() {
+            let mut m = word;
+            if m == 0 {
+                continue;
+            }
+            let base = (wi as u32) << 6;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                let call = InstId::new(base | tz);
+                if let Some(call_inst) = module.inst(call) {
+                    self.record_skipped_call_classification(module, call, call_inst);
                 }
-                let reached = cfg.forward_bfs_from(&origins, Some(&irrel_cone));
-                for &c in &reached {
-                    if rem_calls.contains(&c)
-                        && let Some(c_inst) = module.inst(c)
-                    {
-                        self.record_skipped_call_classification(module, c, c_inst);
-                    }
-                }
-                rem_calls.retain(|c| !reached.contains(c));
             }
         }
     }
@@ -2104,15 +2296,10 @@ impl<'m> TaintProblem<'m> {
             }
         }
         let mut succs: DetHashMap<InstId, Vec<InstId>> = DetHashMap::default();
-        let mut preds: DetHashMap<InstId, Vec<InstId>> = DetHashMap::default();
         let mut add_edge = |u: InstId, v: InstId| {
             let s = succs.entry(u).or_default();
             if !s.contains(&v) {
                 s.push(v);
-            }
-            let p = preds.entry(v).or_default();
-            if !p.contains(&u) {
-                p.push(u);
             }
         };
 
@@ -2154,32 +2341,22 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        Some(LocalFuncBypassCfg { sp, succs, preds })
+        Some(LocalFuncBypassCfg { sp, succs })
     }
 }
 
 struct LocalFuncBypassCfg {
     sp: Option<InstId>,
     succs: DetHashMap<InstId, Vec<InstId>>,
-    preds: DetHashMap<InstId, Vec<InstId>>,
 }
 
 impl LocalFuncBypassCfg {
-    #[inline]
-    fn preds_of(&self, v: InstId) -> &[InstId] {
-        self.preds.get(&v).map_or(&[], Vec::as_slice)
-    }
-
-    fn forward_bfs_from(
-        &self,
-        starts: &[InstId],
-        allowed: Option<&DetHashSet<InstId>>,
-    ) -> Vec<InstId> {
+    fn forward_bfs_from(&self, starts: &[InstId]) -> Vec<InstId> {
         let mut visited: DetHashSet<InstId> = DetHashSet::default();
         let mut q: VecDeque<InstId> = VecDeque::new();
         let mut order: Vec<InstId> = Vec::new();
         for &s in starts {
-            if allowed.is_none_or(|a| a.contains(&s)) && visited.insert(s) {
+            if visited.insert(s) {
                 q.push_back(s);
             }
         }
@@ -2187,7 +2364,7 @@ impl LocalFuncBypassCfg {
             order.push(u);
             if let Some(s_list) = self.succs.get(&u) {
                 for &nx in s_list {
-                    if allowed.is_none_or(|a| a.contains(&nx)) && visited.insert(nx) {
+                    if visited.insert(nx) {
                         q.push_back(nx);
                     }
                 }

@@ -11,15 +11,14 @@ use abcd_ir::{BlockId, FuncId, InstId, Module, Op};
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet, WordAcc};
 
-use super::factored::{FactoredGraph, UncVId, VId};
+use super::factored::{CompactU32Set, FactoredGraph, FuncAnchorTable, UncVId, VId};
 use super::global_lane::GlobalLane;
 use super::sparse::SparseJumpCache;
 use super::summaries::{
     CACHE_EXIT_COALESCED_RET, CACHE_EXIT_COALESCED_UNC, CallSiteId, ExitVId, SummaryTable,
 };
 use super::{
-    CallGraphOracle, FactId, FlowSink, IfdsConfig, IfdsProblem, IfdsResult, NO_ANCHOR,
-    ZERO_ANCHOR_ID,
+    CallGraphOracle, FactId, FlowSink, IfdsConfig, IfdsProblem, IfdsResult, ZERO_ANCHOR_ID,
 };
 
 const FLAG_IS_CALL: u8 = 1 << 0;
@@ -278,6 +277,11 @@ impl FuncSupergraph {
     }
 
     #[inline]
+    pub(super) fn slot_is_call(&self, slot: usize) -> bool {
+        (self.flags[slot] & FLAG_IS_CALL) != 0
+    }
+
+    #[inline]
     pub(super) fn succs_of_slot(&self, slot: usize) -> &[InstId] {
         let start = self.succ_offsets[slot] as usize;
         let end = self.succ_offsets[slot + 1] as usize;
@@ -447,56 +451,6 @@ impl<'m, 'b> Supergraph<'m, 'b> {
     }
 }
 
-/// Insertion-ordered compact set of interned IDs (`u32`), avoiding heap
-/// `HashSet` allocation until membership exceeds 8 elements.
-#[derive(Clone, Debug, Default)]
-pub(super) struct CompactU32Set {
-    items: Vec<u32>,
-    overflow: Option<DetHashSet<u32>>,
-}
-
-impl CompactU32Set {
-    pub(super) fn insert(&mut self, item: u32) -> bool {
-        if let Some(set) = &mut self.overflow {
-            if !set.insert(item) {
-                return false;
-            }
-            self.items.push(item);
-            return true;
-        }
-        if self.items.contains(&item) {
-            return false;
-        }
-        self.items.push(item);
-        if self.items.len() > 8 {
-            self.overflow = Some(self.items.iter().copied().collect());
-        }
-        true
-    }
-
-    #[inline]
-    pub(super) fn items(&self) -> &[u32] {
-        &self.items
-    }
-
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.items.clear();
-        if let Some(set) = &mut self.overflow {
-            set.clear();
-        }
-    }
-}
-
 /// Anchor-independent (`d1`/`d3`/`d4`-invariant) sparse-resolved caller return
 /// `VId`s and uncaught `UncVId`s per `(call_site, callee, cache_exit, d_exit)` (`#99`).
 struct CachedReturnSite {
@@ -526,12 +480,10 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     config: IfdsConfig,
     graph: Supergraph<'m, 'b>,
     facts: Vec<P::Fact>,
-    fact_ids: HashMap<P::Fact, u32>,
+    fact_ids: DetHashMap<P::Fact, u32>,
     zero_id: u32,
-    /// Dense `AnchorId` → interned `fact_id` (`AnchorId(0)` is always `zero_id`; `#99`).
-    anchor_to_fact: Vec<u32>,
-    /// Interned `fact_id` → dense `AnchorId` (`NO_ANCHOR` until used as an anchor; `#99`).
-    fact_to_anchor: Vec<u32>,
+    /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero_id`; `#99`).
+    anchors: FuncAnchorTable,
     /// Factored `(InstId, FactId)` intraprocedural graph (`#99`).
     fg: FactoredGraph,
     /// Factored interprocedural exit summaries (`ExitVId`) and `(call_site, callee)`
@@ -555,8 +507,10 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     /// Deterministic FIFO queue of `(func, exit_inst, d2)` triples awaiting Phase-2
     /// unbalanced return propagation (`#99`).
     pending_unbalanced_exits: VecDeque<(FuncId, InstId, u32)>,
-    /// Lookup-only deduplication set for `pending_unbalanced_exits` (`#99`).
+    /// Lookup-only one-time deduplication set for normal `enqueue_unbalanced_exit` (`#99`).
     enqueued_unbalanced_exits: DetHashSet<(FuncId, InstId, u32)>,
+    /// Lookup-only membership set of items currently sitting in `pending_unbalanced_exits` (`#99`).
+    queued_unbalanced_exits: DetHashSet<(FuncId, InstId, u32)>,
     /// Reusable zero-copy transfer sink avoiding per-edge heap allocations.
     scratch_sink: FlowSink<P::Fact>,
     /// Reusable interned target-ID scratch buffer for leaf flow evaluations (`#84.3a`).
@@ -565,6 +519,8 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     scratch_call_ids: Vec<u32>,
     /// Reusable `(CallSiteId, d3_aid)` scratch buffer for `expand_call_vertex` (`#99`).
     scratch_call_regs: Vec<(CallSiteId, u32)>,
+    /// Reusable leaf target deduplication set (`seen_d3` / `seen_d5` / `seen_d6`; `#99`).
+    scratch_seen: CompactU32Set,
     /// Reusable `VId` scratch set for `eval_return_site`.
     scratch_ret_vids: CompactU32Set,
     /// Reusable `UncVId` scratch set for `eval_return_site`.
@@ -589,6 +545,10 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     scratch_replay_ev_seen: Vec<u64>,
     /// Reusable `(Fact, scope_key)` scratch buffer for `publish_global` projections (`#99`).
     scratch_global_projs: Vec<(P::Fact, u32)>,
+    /// Reusable reopened-function scratch buffer for `take_reopened_unbalanced_funcs` (`#99`).
+    scratch_reopened_funcs: Vec<FuncId>,
+    /// Reusable `(rep_exit, d_exit)` scratch buffer for `zero_settled_exits_of` (`#99`).
+    scratch_reopened_exits: Vec<(InstId, u32)>,
     /// Executed dispatch steps (`#99`).
     steps_taken: usize,
     /// `true` iff `config.step_budget` stopped tabulation with pending work (`#99`).
@@ -607,14 +567,11 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         config: IfdsConfig,
         graph: Supergraph<'m, 'b>,
         facts: Vec<P::Fact>,
-        fact_ids: HashMap<P::Fact, u32>,
+        fact_ids: DetHashMap<P::Fact, u32>,
         zero_id: u32,
     ) -> Self {
         let num_funcs = module.functions.len();
         let coalesce_unc = problem.coalesce_uncaught_call_exits();
-        let mut fact_to_anchor = vec![NO_ANCHOR; facts.len()];
-        fact_to_anchor[zero_id as usize] = ZERO_ANCHOR_ID;
-        let anchor_to_fact = vec![zero_id];
         Self {
             module,
             problem,
@@ -624,8 +581,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             facts,
             fact_ids,
             zero_id,
-            anchor_to_fact,
-            fact_to_anchor,
+            anchors: FuncAnchorTable::new(num_funcs, zero_id),
             fg: FactoredGraph::new(),
             summaries: SummaryTable::new(num_funcs, zero_id, coalesce_unc),
             sparse: SparseJumpCache::new(problem.sparse_enabled()),
@@ -643,10 +599,12 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             seeded_or_unbalanced: vec![false; num_funcs],
             pending_unbalanced_exits: VecDeque::new(),
             enqueued_unbalanced_exits: DetHashSet::default(),
+            queued_unbalanced_exits: DetHashSet::default(),
             scratch_sink: FlowSink::new(),
             scratch_ids: Vec::new(),
             scratch_call_ids: Vec::new(),
             scratch_call_regs: Vec::new(),
+            scratch_seen: CompactU32Set::default(),
             scratch_ret_vids: CompactU32Set::default(),
             scratch_unc_vids: CompactU32Set::default(),
             scratch_v_delta: DeltaScratch::new(),
@@ -659,6 +617,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             scratch_replay_evs: Vec::new(),
             scratch_replay_ev_seen: Vec::new(),
             scratch_global_projs: Vec::new(),
+            scratch_reopened_funcs: Vec::new(),
+            scratch_reopened_exits: Vec::new(),
             steps_taken: 0,
             capped: false,
         }
@@ -699,9 +659,49 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         ) {
             return;
         }
-        if self.enqueued_unbalanced_exits.insert((func, exit, d2)) {
-            self.pending_unbalanced_exits.push_back((func, exit, d2));
+        let key = (func, exit, d2);
+        if self.enqueued_unbalanced_exits.insert(key) {
+            self.queued_unbalanced_exits.insert(key);
+            self.pending_unbalanced_exits.push_back(key);
         }
+    }
+
+    fn drain_reopened_unbalanced_funcs(&mut self) {
+        if !self.config.follow_returns_past_seeds {
+            return;
+        }
+        let mut reopened = std::mem::take(&mut self.scratch_reopened_funcs);
+        reopened.clear();
+        self.problem.take_reopened_unbalanced_funcs(&mut reopened);
+        if reopened.is_empty() {
+            self.scratch_reopened_funcs = reopened;
+            return;
+        }
+        let mut zero_exits = std::mem::take(&mut self.scratch_reopened_exits);
+        for &f in &reopened {
+            if let Some(flag) = self.seeded_or_unbalanced.get_mut(f.index()) {
+                *flag = true;
+            }
+            self.summaries.zero_settled_exits_of(f, &mut zero_exits);
+            for &(rep_exit, d_exit) in &zero_exits {
+                if !self.problem.can_unbalanced_exit_return(
+                    self.module,
+                    f,
+                    rep_exit,
+                    FactId(d_exit),
+                    &self.facts[d_exit as usize],
+                ) {
+                    continue;
+                }
+                let key = (f, rep_exit, d_exit);
+                self.enqueued_unbalanced_exits.insert(key);
+                if self.queued_unbalanced_exits.insert(key) {
+                    self.pending_unbalanced_exits.push_back(key);
+                }
+            }
+        }
+        self.scratch_reopened_exits = zero_exits;
+        self.scratch_reopened_funcs = reopened;
     }
 
     fn intern_fact(&mut self, fact: P::Fact) -> u32 {
@@ -711,7 +711,6 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let id = self.facts.len() as u32;
         self.fact_ids.insert(fact.clone(), id);
         self.facts.push(fact);
-        self.fact_to_anchor.push(NO_ANCHOR);
         if self.global_lane.is_enabled() && id != self.zero_id {
             let is_glob = self
                 .problem
@@ -754,8 +753,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &self.facts[fact_id as usize],
             &mut projs,
         );
+        let mut last_proj: Option<(P::Fact, u32)> = None;
         for (pf, p_scope) in projs.drain(..) {
-            let pid = self.intern_fact(pf);
+            let pid = if let Some((ref prev_pf, prev_id)) = last_proj
+                && *prev_pf == pf
+            {
+                prev_id
+            } else {
+                let id = self.intern_fact(pf.clone());
+                last_proj = Some((pf, id));
+                id
+            };
             if self.is_global_channel(pid) {
                 self.global_lane.publish_with_scope(
                     pid,
@@ -804,42 +812,23 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         }
     }
 
-    #[inline]
-    fn intern_anchor(&mut self, fact_id: u32) -> u32 {
-        let slot = &mut self.fact_to_anchor[fact_id as usize];
-        if *slot != NO_ANCHOR {
-            return *slot;
-        }
-        let aid = self.anchor_to_fact.len() as u32;
-        self.anchor_to_fact.push(fact_id);
-        *slot = aid;
-        aid
-    }
-
-    #[inline]
-    fn lookup_anchor(&self, fact_id: u32) -> Option<u32> {
-        let aid = *self.fact_to_anchor.get(fact_id as usize)?;
-        (aid != NO_ANCHOR).then_some(aid)
-    }
-
     /// Resolve `(target_node, target_fact)` via `SparseJumpCache` (when enabled
-    /// and `target_fact != zero_id`) and add target `VId`s to `src_vid`'s `out_edges`.
+    /// and `target_fact != zero_id`) and push target `VId`s to `fg`'s active `scratch_out`.
     #[inline]
     fn add_sparse_out_edges(
         &mut self,
-        src_vid: VId,
         func: Option<FuncId>,
         target_node: InstId,
         target_fact: u32,
     ) {
         if !self.sparse.is_enabled() || target_fact == self.zero_id {
             let dst_vid = self.fg.intern_vid(target_node, target_fact);
-            self.fg.add_out_edge(src_vid, dst_vid);
+            self.fg.push_out_edge(dst_vid);
             return;
         }
         let Some(f) = func.or_else(|| self.graph.func_of(target_node)) else {
             let dst_vid = self.fg.intern_vid(target_node, target_fact);
-            self.fg.add_out_edge(src_vid, dst_vid);
+            self.fg.push_out_edge(dst_vid);
             return;
         };
         let span = self.sparse.resolve_at(
@@ -854,7 +843,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         for idx in 0..span.len() {
             let dst = self.sparse.target_at(span, target_node, idx);
             let dst_vid = self.fg.intern_vid(dst, target_fact);
-            self.fg.add_out_edge(src_vid, dst_vid);
+            self.fg.push_out_edge(dst_vid);
         }
     }
 
@@ -1103,9 +1092,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 break;
             }
 
-            // Phase 2: pop one pending `Zero`-anchored unbalanced exit and loop
-            // back to Phase 1 so any balanced helper calls triggered in callers
-            // run to fixed point (`#99`).
+            // Phase 2: drain any newly reopened unbalanced functions, then pop one
+            // pending `Zero`-anchored unbalanced exit and loop back to Phase 1 so
+            // any balanced helper calls triggered in callers run to fixed point (`#99`).
+            self.drain_reopened_unbalanced_funcs();
             if self.pending_unbalanced_exits.is_empty() {
                 break;
             }
@@ -1113,6 +1103,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 break;
             }
             if let Some(unbal) = self.pending_unbalanced_exits.pop_front() {
+                self.queued_unbalanced_exits.remove(&unbal);
                 self.process_unbalanced_exit(unbal);
                 if self.capped {
                     break;
@@ -1121,16 +1112,22 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         }
 
         let (node_facts, node_anchors, mut total_path_edges) = self.fg.into_settled();
+        let node_funcs: Box<[u32]> = node_facts
+            .iter()
+            .map(|&(inst, _)| self.graph.func_of(inst).map_or(u32::MAX, FuncId::raw))
+            .collect();
         let settled_global = self.global_lane.into_settled(&node_facts);
         total_path_edges += settled_global.unreached_count;
+        let sparse_bypassed_calls = self.sparse.into_bypassed_calls();
         IfdsResult {
             facts: self.facts,
             fact_ids: self.fact_ids,
-            anchor_to_fact: self.anchor_to_fact.into_boxed_slice(),
-            fact_to_anchor: self.fact_to_anchor.into_boxed_slice(),
+            anchors: self.anchors,
+            node_funcs,
             node_facts,
             node_anchors,
             total_path_edges,
+            sparse_bypassed_calls,
             global_origins: settled_global.origins,
             global_origin_lookup: settled_global.lookup,
             node_csr: OnceLock::new(),
@@ -1190,6 +1187,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
     /// Execute the anchor-independent outgoing-edge expansion of `vid` (`VId(n, d2)`)
     /// at most once across the entire solve (`#99`).
     fn expand_vertex_once(&mut self, vid: VId) -> u8 {
+        self.fg.begin_out_edges();
         let (n, d2) = self.fg.node_of(vid);
         let (flags, succ_len) = self.graph.classify_node(n);
         if self.sparse.is_enabled()
@@ -1218,23 +1216,25 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             for idx in 0..span.len() {
                 let dst = self.sparse.target_at(span, n, idx);
                 let dst_vid = self.fg.intern_vid(dst, d2);
-                self.fg.add_out_edge(vid, dst_vid);
+                self.fg.push_out_edge(dst_vid);
             }
+            self.fg.finish_out_edges(vid);
             self.fg.mark_expanded(vid);
             return flags;
         }
         if (flags & FLAG_IS_CALL) != 0 {
             self.expand_call_vertex(vid, n, d2);
         } else if succ_len > 0 {
-            self.expand_normal_vertex(vid, n, d2, succ_len);
+            self.expand_normal_vertex(n, d2, succ_len);
         }
+        self.fg.finish_out_edges(vid);
         self.fg.mark_expanded(vid);
         flags
     }
 
     /// Normal flow over intraprocedural successors (including exceptional edges),
     /// evaluated once per `VId(n, d2)`.
-    fn expand_normal_vertex(&mut self, vid: VId, n: InstId, d2: u32, succ_len: usize) {
+    fn expand_normal_vertex(&mut self, n: InstId, d2: u32, succ_len: usize) {
         let func = self
             .sparse
             .is_enabled()
@@ -1251,7 +1251,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         self.publish_global(t, n, d2, false);
                     }
                 } else {
-                    self.add_sparse_out_edges(vid, func, succ, t);
+                    self.add_sparse_out_edges(func, succ, t);
                 }
             }
             self.scratch_ids = targets;
@@ -1332,7 +1332,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                             out,
                         );
                     });
-                let mut seen_d5 = CompactU32Set::default();
+                let mut seen_d5 = std::mem::take(&mut self.scratch_seen);
+                seen_d5.clear();
                 for &d5 in &d5s {
                     if !seen_d5.insert(d5) {
                         continue;
@@ -1376,6 +1377,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         }
                     }
                 }
+                self.scratch_seen = seen_d5;
                 self.scratch_ids = d5s;
             }
         }
@@ -1743,7 +1745,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     continue;
                 }
                 let mut opt_sid = None;
-                let mut seen_d3 = CompactU32Set::default();
+                let mut seen_d3 = std::mem::take(&mut self.scratch_seen);
+                seen_d3.clear();
                 for &d3 in &d3s {
                     if !seen_d3.insert(d3) {
                         continue;
@@ -1763,7 +1766,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                             skip_all_non_ret,
                         )
                     });
-                    let d3_aid = self.intern_anchor(d3);
+                    let d3_aid = self.anchors.intern(Some(callee), d3);
                     let is_id = d2 == d3;
                     let (sub_ret, sub_non_ret) = if is_id {
                         self.problem.classify_identity_ctr_subsumption(
@@ -1781,6 +1784,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         .register_call_d3(sid, d3_aid, vid, is_id, sub_ret, sub_non_ret);
                     regs.push((sid, d3_aid));
                 }
+                self.scratch_seen = seen_d3;
                 self.scratch_call_ids = d3s;
             }
         }
@@ -1795,7 +1799,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             let d6s = self.compute_targets(d2, |p, m, src_id, src, out| {
                 p.call_to_return_flow_out(m, n, ret_site, src_id, src, out);
             });
-            let mut seen_d6 = CompactU32Set::default();
+            let mut seen_d6 = std::mem::take(&mut self.scratch_seen);
+            seen_d6.clear();
             for &d6 in &d6s {
                 if !seen_d6.insert(d6) {
                     continue;
@@ -1805,9 +1810,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         self.publish_global(d6, n, d2, false);
                     }
                 } else {
-                    self.add_sparse_out_edges(vid, sparse_caller_func, ret_site, d6);
+                    self.add_sparse_out_edges(sparse_caller_func, ret_site, d6);
                 }
             }
+            self.scratch_seen = seen_d6;
             self.scratch_ids = d6s;
         }
     }
@@ -1849,7 +1855,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let is_ret_exit = en.is_ret_exit;
 
         // Inspect the single optional identity bit `d3 == d_exit` (`d_call == d3 == d_exit`).
-        let opt_d_exit_aid = self.lookup_anchor(d_exit);
+        let opt_d_exit_aid = self.anchors.lookup(Some(callee), d_exit);
         let d_exit_in_inter =
             opt_d_exit_aid.is_some_and(|aid| cand_d3s.contains(aid) && filter_set.contains(aid));
         let mut exclude_id_cv = false;

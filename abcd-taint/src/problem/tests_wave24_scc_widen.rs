@@ -629,14 +629,14 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
 
     let v_cond = get_global(&mut m, b_main, s_loop_cond);
     let fn_trans = load_prop(&mut m, b_main, album_vals[0], s_trans_param);
-    for i in 0..2 {
-        let args = vec![album_vals[i], album_vals[0], v_dyn_info, v_cond];
+    for (i, &av) in album_vals.iter().enumerate().take(2) {
+        let args = vec![av, album_vals[0], v_dyn_info, v_cond];
         let _ = call_dyn(&mut m, b_main, fn_trans, Some(album_vals[0]), args, false);
-        call_m0(&mut m, b_main, album_vals[i], s_init_seed, vec![v_undef]);
+        call_m0(&mut m, b_main, av, s_init_seed, vec![v_undef]);
         call_m0(
             &mut m,
             b_main,
-            album_vals[i],
+            av,
             s_set_count,
             vec![album_vals[(i + 1) % 2]],
         );
@@ -891,9 +891,9 @@ fn cross_prop_dyn_map_and_new_ctor_return_cycle_widens_first_hop() {
     let v_back = load_prop(&mut m, b_main, v_holder, s_albums);
     let _ = store_prop(&mut m, b_main, pa_vals[0], s_count, v_back);
     let _ = store_prop(&mut m, b_main, pa_vals[0], s_count, pa_vals[0]);
-    for i in 0..2 {
+    for (i, &pv) in pa_vals.iter().enumerate().take(2) {
         let peer = vec![pa_vals[(i + 1) % 2]];
-        call_m0(&mut m, b_main, pa_vals[i], s_set_count, peer);
+        call_m0(&mut m, b_main, pv, s_set_count, peer);
     }
     for &pv in &pa_vals {
         call_m0(&mut m, b_main, pv, s_update_size, vec![pa_vals[0]]);
@@ -989,9 +989,9 @@ fn oo_backpointer_cycle_does_not_pollute_album_count_scc() {
     let _ = store_prop(&mut m, b_main, a_vals[0], s_owner, v_view_inst);
 
     let _ = store_prop(&mut m, b_main, a_vals[0], s_count, a_vals[0]);
-    for i in 0..2 {
+    for (i, &av) in a_vals.iter().enumerate().take(2) {
         let peer = vec![a_vals[(i + 1) % 2]];
-        call_m0(&mut m, b_main, a_vals[i], s_set_count, peer);
+        call_m0(&mut m, b_main, av, s_set_count, peer);
     }
     for &av in &a_vals {
         call_m0(&mut m, b_main, av, s_update_size, vec![a_vals[0]]);

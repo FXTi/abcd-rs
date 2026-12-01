@@ -63,7 +63,6 @@ mod summaries;
 
 pub use self::global_lane::GlobalOrigin;
 
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::OnceLock;
 
@@ -71,14 +70,10 @@ use abcd_ir::{FuncId, InstId, Module};
 
 use crate::dataflow::pta::HybridBitSet;
 
-use factored::{EdgeCsr, NodeCsr};
+use factored::{EdgeCsr, FuncAnchorTable, NodeCsr};
 use solver::{DetHashMap, Supergraph, TabulationState};
 
-/// Sentinel in `fact_to_anchor` marking an interned fact that was never used as
-/// a procedure-entry anchor (`Zero` or callee entry `d3`; `#99`).
-pub(super) const NO_ANCHOR: u32 = u32::MAX;
-
-/// Dense `AnchorId` always assigned to [`IfdsProblem::zero`] (`fact_id == 0`; `#99`).
+/// Local `AnchorId` always assigned to [`IfdsProblem::zero`] (`fact_id == 0`; `#99`).
 pub(super) const ZERO_ANCHOR_ID: u32 = 0;
 
 /// The call-graph seam the solver consumes (`design/analysis.md`:
@@ -709,6 +704,10 @@ pub trait IfdsProblem {
     ) -> bool {
         true
     }
+
+    /// Drain functions whose Phase-2 unbalanced-return admission widened after
+    /// earlier exits were already processed (`#99`). Defaults to no-op.
+    fn take_reopened_unbalanced_funcs(&self, _out: &mut Vec<FuncId>) {}
 }
 
 /// Solver configuration.
@@ -744,18 +743,20 @@ pub struct PathEdge<D> {
 pub struct IfdsResult<D> {
     /// Interned fact ID → client fact.
     facts: Vec<D>,
-    /// Client fact → interned fact ID.
-    fact_ids: HashMap<D, u32>,
-    /// Dense `AnchorId` → interned `fact_id` (`AnchorId(0)` is always `zero`; `#99`).
-    anchor_to_fact: Box<[u32]>,
-    /// Interned `fact_id` → dense `AnchorId` (`NO_ANCHOR` when never used as an anchor; `#99`).
-    fact_to_anchor: Box<[u32]>,
+    /// Client fact → interned fact ID (lookup-only deterministic integer mixer; `N20`).
+    fact_ids: DetHashMap<D, u32>,
+    /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero`; `#99`).
+    anchors: FuncAnchorTable,
+    /// Owning `FuncId::raw()` (`u32::MAX` if `None`) per entry in `node_facts` (`#99`).
+    node_funcs: Box<[u32]>,
     /// Reached `(target_node, target_fact_id)` vertices in deterministic first-arrival order (`#99`).
     node_facts: Vec<(InstId, u32)>,
-    /// Merged `d1` dense `AnchorId` bitsets per entry in `node_facts` (`v_anchors ∪ unc_anchors`; `#99`).
+    /// Merged `d1` local `AnchorId` bitsets per entry in `node_facts` (`v_anchors ∪ unc_anchors`; `#99`).
     node_anchors: Vec<HybridBitSet>,
     /// Precomputed total number of `(source_id, target_node, target_id)` path edges (`#99`).
     total_path_edges: usize,
+    /// Packed `InstId::index()` bitset of `Op::Call` nodes bypassed by sparse jumps (`#99`).
+    sparse_bypassed_calls: Box<[u64]>,
     /// First-publication provenance of monotone global channel facts in publication order (`#99`).
     global_origins: Box<[(u32, GlobalOrigin)]>,
     /// Lookup-only `fact_id -> GlobalOrigin` index (`#99`).
@@ -795,11 +796,12 @@ impl<D: Clone> Clone for IfdsResult<D> {
         Self {
             facts: self.facts.clone(),
             fact_ids: self.fact_ids.clone(),
-            anchor_to_fact: self.anchor_to_fact.clone(),
-            fact_to_anchor: self.fact_to_anchor.clone(),
+            anchors: self.anchors.clone(),
+            node_funcs: self.node_funcs.clone(),
             node_facts: self.node_facts.clone(),
             node_anchors: self.node_anchors.clone(),
             total_path_edges: self.total_path_edges,
+            sparse_bypassed_calls: self.sparse_bypassed_calls.clone(),
             global_origins: self.global_origins.clone(),
             global_origin_lookup: self.global_origin_lookup.clone(),
             node_csr,
@@ -819,28 +821,41 @@ impl<D> IfdsResult<D> {
             .get_or_init(|| NodeCsr::build(&self.node_facts))
     }
 
+    #[inline(always)]
+    fn raw_func_opt(raw: u32) -> Option<FuncId> {
+        (raw != u32::MAX).then_some(FuncId::new(raw))
+    }
+
     #[inline]
     fn ensure_ordered_edges(&self) -> &[(u32, InstId, u32)] {
         self.ordered_edges.get_or_init(|| {
             let mut edges = Vec::with_capacity(self.total_path_edges);
             if self.global_origins.is_empty() {
-                for (&(inst, dst_id), anchors) in
-                    self.node_facts.iter().zip(self.node_anchors.iter())
+                for (idx, (&(inst, dst_id), anchors)) in self
+                    .node_facts
+                    .iter()
+                    .zip(self.node_anchors.iter())
+                    .enumerate()
                 {
+                    let func = Self::raw_func_opt(self.node_funcs[idx]);
                     for aid in anchors.iter() {
-                        edges.push((self.anchor_to_fact[aid as usize], inst, dst_id));
+                        edges.push((self.anchors.fact_of(func, aid), inst, dst_id));
                     }
                 }
             } else {
                 let mut seen_in_node_facts = vec![false; self.facts.len()];
-                for (&(inst, dst_id), anchors) in
-                    self.node_facts.iter().zip(self.node_anchors.iter())
+                for (idx, (&(inst, dst_id), anchors)) in self
+                    .node_facts
+                    .iter()
+                    .zip(self.node_anchors.iter())
+                    .enumerate()
                 {
                     if let Some(slot) = seen_in_node_facts.get_mut(dst_id as usize) {
                         *slot = true;
                     }
+                    let func = Self::raw_func_opt(self.node_funcs[idx]);
                     for aid in anchors.iter() {
-                        edges.push((self.anchor_to_fact[aid as usize], inst, dst_id));
+                        edges.push((self.anchors.fact_of(func, aid), inst, dst_id));
                     }
                 }
                 for &(fact_id, origin) in self.global_origins.iter() {
@@ -911,33 +926,125 @@ impl<D> IfdsResult<D> {
     }
 
     /// Whether `(source_fact_id, node, target_fact_id)` was reached during
-    /// tabulation, queried directly over factored anchor bitsets without
+    /// tabulation, queried in `O(log K)` over factored anchor bitsets without
     /// materializing `raw_path_edges` (`#99`).
     #[must_use]
     pub fn has_anchor_at(&self, node: InstId, target_fact_id: u32, source_fact_id: u32) -> bool {
-        let Some(&aid) = self.fact_to_anchor.get(source_fact_id as usize) else {
-            return false;
-        };
-        if aid == NO_ANCHOR {
+        if (source_fact_id as usize) >= self.facts.len() {
             return false;
         }
-        for &ni in self.ensure_node_csr().indices_at(node) {
-            if self.node_facts[ni as usize].1 == target_fact_id {
-                return self.node_anchors[ni as usize].contains(aid);
+        let sidxs = self.ensure_node_csr().sorted_indices_at(node);
+        let Some(&first_ni) = sidxs.first() else {
+            return false;
+        };
+        let func = Self::raw_func_opt(self.node_funcs[first_ni as usize]);
+        let Some(aid) = self.anchors.lookup(func, source_fact_id) else {
+            return false;
+        };
+        let pos = sidxs.partition_point(|&ni| self.node_facts[ni as usize].1 < target_fact_id);
+        for &ni in &sidxs[pos..] {
+            let idx = ni as usize;
+            if self.node_facts[idx].1 != target_fact_id {
+                break;
+            }
+            if self.node_anchors[idx].contains(aid) {
+                return true;
             }
         }
         false
     }
 
     /// Visit every `source_fact_id` (`d1` anchor) reaching `(node, target_fact_id)`
-    /// in deterministic ascending anchor order without materializing `raw_path_edges` (`#99`).
+    /// in `O(log K + A)` deterministic ascending anchor order without materializing
+    /// `raw_path_edges` (`#99`).
     pub fn for_each_anchor_at(&self, node: InstId, target_fact_id: u32, mut f: impl FnMut(u32)) {
-        for &ni in self.ensure_node_csr().indices_at(node) {
-            if self.node_facts[ni as usize].1 == target_fact_id {
-                for aid in self.node_anchors[ni as usize].iter() {
-                    f(self.anchor_to_fact[aid as usize]);
-                }
-                return;
+        let sidxs = self.ensure_node_csr().sorted_indices_at(node);
+        if sidxs.is_empty() {
+            return;
+        }
+        let pos = sidxs.partition_point(|&ni| self.node_facts[ni as usize].1 < target_fact_id);
+        for &ni in &sidxs[pos..] {
+            let idx = ni as usize;
+            if self.node_facts[idx].1 != target_fact_id {
+                break;
+            }
+            let func = Self::raw_func_opt(self.node_funcs[idx]);
+            for aid in self.node_anchors[idx].iter() {
+                f(self.anchors.fact_of(func, aid));
+            }
+        }
+    }
+
+    /// Whether at least one reached fact at `node` carries `source_fact_id` as a
+    /// `d1` procedure-entry anchor, checked in a single pass with one `O(1)` local
+    /// anchor lookup (`#99`).
+    #[must_use]
+    pub fn has_any_fact_with_anchor_at(&self, node: InstId, source_fact_id: u32) -> bool {
+        if (source_fact_id as usize) >= self.facts.len() {
+            return false;
+        }
+        let nidxs = self.ensure_node_csr().indices_at(node);
+        let Some(&first_ni) = nidxs.first() else {
+            return false;
+        };
+        let func = Self::raw_func_opt(self.node_funcs[first_ni as usize]);
+        let Some(aid) = self.anchors.lookup(func, source_fact_id) else {
+            return false;
+        };
+        nidxs
+            .iter()
+            .any(|&ni| self.node_anchors[ni as usize].contains(aid))
+    }
+
+    /// Visit every `target_fact_id` reached at `node` under `d1` anchor
+    /// `source_fact_id`, in deterministic first-arrival order (`N20`, `#99`).
+    pub fn for_each_fact_with_anchor_at(
+        &self,
+        node: InstId,
+        source_fact_id: u32,
+        mut f: impl FnMut(u32),
+    ) {
+        if (source_fact_id as usize) >= self.facts.len() {
+            return;
+        }
+        let nidxs = self.ensure_node_csr().indices_at(node);
+        let Some(&first_ni) = nidxs.first() else {
+            return;
+        };
+        let func = Self::raw_func_opt(self.node_funcs[first_ni as usize]);
+        let Some(aid) = self.anchors.lookup(func, source_fact_id) else {
+            return;
+        };
+        for &ni in nidxs {
+            let idx = ni as usize;
+            if self.node_anchors[idx].contains(aid) {
+                f(self.node_facts[idx].1);
+            }
+        }
+    }
+
+    /// Raw `64`-bit word bitset (`InstId::index()`) of `Op::Call` instructions
+    /// bypassed by sparse intraprocedural jumps for at least one non-zero fact (`#99`).
+    #[must_use]
+    #[inline]
+    pub fn sparse_bypassed_call_words(&self) -> &[u64] {
+        &self.sparse_bypassed_calls
+    }
+
+    /// Visit every `Op::Call` [`InstId`] bypassed by sparse intraprocedural
+    /// jumps in strictly ascending [`InstId`] order (`#99`, `N20`).
+    #[inline]
+    pub fn for_each_sparse_bypassed_call(&self, mut f: impl FnMut(InstId)) {
+        for (wi, &word) in self.sparse_bypassed_calls.iter().enumerate() {
+            let mut m = word;
+            if m == 0 {
+                continue;
+            }
+            let base = (wi as u32) << 6;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                f(InstId::new(base | tz));
             }
         }
     }
@@ -1031,17 +1138,18 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
         out
     }
 
-    /// Whether `fact` was propagated to `node` (zero included), queried without
-    /// materializing `raw_path_edges` (`#99`).
+    /// Whether `fact` was propagated to `node` (zero included), queried in
+    /// `O(log K)` without materializing `raw_path_edges` (`#99`).
     #[must_use]
     pub fn is_reached(&self, node: InstId, fact: &D) -> bool {
         let Some(&id) = self.fact_ids.get(fact) else {
             return false;
         };
-        self.ensure_node_csr()
-            .indices_at(node)
-            .iter()
-            .any(|&ni| self.node_facts[ni as usize].1 == id)
+        let sidxs = self.ensure_node_csr().sorted_indices_at(node);
+        let pos = sidxs.partition_point(|&ni| self.node_facts[ni as usize].1 < id);
+        sidxs
+            .get(pos)
+            .is_some_and(|&ni| self.node_facts[ni as usize].1 == id)
     }
 
     /// Every propagated path edge.
@@ -1070,7 +1178,7 @@ pub struct IfdsSolver<'m, 'p, P: IfdsProblem, C: CallGraphOracle> {
     /// Interned facts table (`u32` id → `P::Fact`).
     facts: Vec<P::Fact>,
     /// Reverse interning map (`P::Fact` → `u32` id; lookup-only).
-    fact_ids: HashMap<P::Fact, u32>,
+    fact_ids: DetHashMap<P::Fact, u32>,
     /// Interned ID of `problem.zero()` (always `0`).
     zero_id: u32,
 }
@@ -1081,7 +1189,7 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
     pub fn new(module: &'m Module, problem: &'p P, callgraph: &'p C, config: IfdsConfig) -> Self {
         let zero = problem.zero();
         let mut facts = Vec::new();
-        let mut fact_ids = HashMap::new();
+        let mut fact_ids = DetHashMap::default();
         facts.push(zero.clone());
         fact_ids.insert(zero, 0);
         IfdsSolver {
@@ -1145,3 +1253,5 @@ mod sparse_tests;
 mod tests;
 #[cfg(test)]
 mod two_phase_tests;
+#[cfg(test)]
+mod wave42_tests;

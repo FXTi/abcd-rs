@@ -1668,10 +1668,8 @@ impl<'m> Pta<'m> {
                     Obj::Unknown => {
                         self.register_deferred(src_ptr, Handler::TaintEscape);
                     }
-                    Obj::GlobalThis => {
-                        if self.demand_base_ctx {
-                            self.register_deferred(src_ptr, Handler::ActivateEscaped);
-                        }
+                    Obj::GlobalThis if self.demand_base_ctx => {
+                        self.register_deferred(src_ptr, Handler::ActivateEscaped);
                     }
                     _ => {}
                 },

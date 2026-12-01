@@ -1312,19 +1312,18 @@ fn compute_externally_invocable(
                     }
                 });
             }
-            Ptr::ModuleVar(cid, slot) => {
+            Ptr::ModuleVar(cid, slot)
                 if !seal_internal_esm_exports
                     || links.is_module_slot_dynamically_imported(ModuleSlotRef {
                         class_id: cid,
                         slot,
-                    })
-                {
-                    pts.for_each_obj_id(pid, |o| {
-                        if escaped_objs.insert(o) {
-                            obj_queue.push_back(o);
-                        }
-                    });
-                }
+                    }) =>
+            {
+                pts.for_each_obj_id(pid, |o| {
+                    if escaped_objs.insert(o) {
+                        obj_queue.push_back(o);
+                    }
+                });
             }
             _ => {}
         }
@@ -1705,8 +1704,8 @@ fn compute_externally_invocable(
                             &mut escaped_objs,
                             &mut obj_queue,
                         );
-                        for ri in 0..2 {
-                            for &fp in &storage_field_ptrs[ch.idx()][ri] {
+                        for bucket in &storage_field_ptrs[ch.idx()] {
+                            for &fp in bucket {
                                 enqueue_ptr(fp, pts, &mut escaped_objs, &mut obj_queue);
                             }
                         }

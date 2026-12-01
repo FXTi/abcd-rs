@@ -217,45 +217,49 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             // ── Lexical environment slots (`R10`) ────────────────────
             Op::GetLexVar { level, slot, .. } => {
-                if let TaintBase::LexVar(eid, f_slot) = fact.base
-                    && f_slot == *slot
-                    && let Some(result) = curr_inst.result
+                if let Some(result) = curr_inst.result
+                    && self.can_emit_any_local_at(result, Some(succ))
                 {
-                    let ids = self.static_lex_env.env_ids_at(curr);
-                    if eid == LEX_ENV_WILDCARD_ID
-                        || ids.is_empty()
-                        || ids.iter().any(|&id| normalize_lex_env_id(id) == eid)
+                    if let TaintBase::LexVar(eid, f_slot) = fact.base
+                        && f_slot == *slot
+                        && self.can_emit_local_fields(result, &fact.fields)
                     {
-                        out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
-                    }
-                }
-                if let Some(env) = self.oracle.borrow().lex_env_at(curr, *level)
-                    && let TaintBase::Heap(hk) = fact.base
-                {
-                    let hits = if !env.has_unknown && !env.sites.is_empty() {
-                        hk.intersects(&env.sites)
-                    } else {
-                        let static_sites = self.static_lex_env.explicit_sites_at(curr);
-                        if !static_sites.is_empty() {
-                            hk.site().is_some_and(|s| static_sites.contains(&s))
-                        } else {
-                            let curr_cid = self.links.inst_class(module, curr);
-                            let curr_fid = self.links.inst_func(module, curr);
-                            hk.site().is_some_and(|s| {
-                                curr_fid.is_none_or(|f| self.func_may_hold_env_site(f, s))
-                                    && (!self.links.has_multi_record_esm()
-                                        || self.links.inst_class(module, s) == curr_cid)
-                            })
+                        let ids = self.static_lex_env.env_ids_at(curr);
+                        if eid == LEX_ENV_WILDCARD_ID
+                            || ids.is_empty()
+                            || ids.iter().any(|&id| normalize_lex_env_id(id) == eid)
+                        {
+                            out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
                         }
-                    };
-                    if hits
-                        && let Some(rest) =
-                            self.cut_first(&fact.fields, FieldKey::Named(lex_slot_sym(*slot)))
-                        && let Some(result) = curr_inst.result
+                    }
+                    if let TaintBase::Heap(hk) = fact.base
+                        && let Some(env) = self.oracle.borrow().lex_env_at(curr, *level)
                     {
-                        out.emit(Fact::of(
-                            fact.with_fields(rest).rebased(TaintBase::Local(result)),
-                        ));
+                        let hits = if !env.has_unknown && !env.sites.is_empty() {
+                            hk.intersects(&env.sites)
+                        } else {
+                            let static_sites = self.static_lex_env.explicit_sites_at(curr);
+                            if !static_sites.is_empty() {
+                                hk.site().is_some_and(|s| static_sites.contains(&s))
+                            } else {
+                                let curr_cid = self.links.inst_class(module, curr);
+                                let curr_fid = self.links.inst_func(module, curr);
+                                hk.site().is_some_and(|s| {
+                                    curr_fid.is_none_or(|f| self.func_may_hold_env_site(f, s))
+                                        && (!self.links.has_multi_record_esm()
+                                            || self.links.inst_class(module, s) == curr_cid)
+                                })
+                            }
+                        };
+                        if hits
+                            && let Some(rest) =
+                                self.cut_first(&fact.fields, FieldKey::Named(lex_slot_sym(*slot)))
+                            && self.can_emit_local_fields(result, &rest)
+                        {
+                            out.emit(Fact::of(
+                                fact.with_fields(rest).rebased(TaintBase::Local(result)),
+                            ));
+                        }
                     }
                 }
                 self.pass_through_at_sink(source, succ, out);
@@ -273,12 +277,41 @@ impl IfdsProblem for TaintProblem<'_> {
                         });
                     match keyed_env {
                         Some(sites) => {
-                            let mut chain = FieldChain::new()
-                                .pushed(FieldKey::Named(lex_slot_sym(*slot)), self.cap());
-                            for &k in fact.fields.elements() {
-                                chain = chain.pushed(k, self.cap());
+                            let emit_sites = if !self.in_path_replay
+                                && !fact.fields.is_empty()
+                                && let TaintBase::Heap(hk) = fact.base
+                                && let Some(u) = hk.site()
+                                && !matches!(
+                                    fact.fields.elements()[0],
+                                    FieldKey::Named(sym) if is_synthetic_slot_sym(sym)
+                                )
+                                && self.fresh_result_site(*value).is_none()
+                                && {
+                                    let cs = self.closed_param_sites(*value);
+                                    self.oracle.borrow().rung2_lex_put_subsumed(
+                                        u,
+                                        *value,
+                                        cs.as_ref(),
+                                    )
+                                } {
+                                let mut kept = AllocSiteSet::new();
+                                for s in sites.iter() {
+                                    if s != u && !self.is_lex_slot_rung2_clean(s, *slot) {
+                                        kept.insert(s);
+                                    }
+                                }
+                                kept
+                            } else {
+                                sites
+                            };
+                            if !emit_sites.is_empty() {
+                                let mut chain = FieldChain::new()
+                                    .pushed(FieldKey::Named(lex_slot_sym(*slot)), self.cap());
+                                for &k in fact.fields.elements() {
+                                    chain = chain.pushed(k, self.cap());
+                                }
+                                self.emit_heap_sites(&emit_sites, false, &chain, out);
                             }
-                            self.emit_heap_sites(&sites, false, &chain, out);
                         }
                         None => {
                             if matches!(*self.oracle.borrow(), crate::oracle::Oracle::Rung2(..)) {
@@ -338,9 +371,11 @@ impl IfdsProblem for TaintProblem<'_> {
             // ── Loads (access-path cut + namespace/globalThis/private lookup) ─
             Op::LoadProp { object, name } => {
                 if !self.is_immutable_builtin_numeric_load(curr) {
-                    self.load_rule(fact, *object, FieldKey::Named(*name), curr, out);
-                    self.apply_arkui_load_prop(fact, *object, *name, curr, out);
-                    if let Some(result) = curr_inst.result {
+                    self.load_rule(fact, *object, FieldKey::Named(*name), curr, Some(succ), out);
+                    self.apply_arkui_load_prop(fact, *object, *name, curr, Some(succ), out);
+                    if let Some(result) = curr_inst.result
+                        && self.can_emit_local_result(result, &fact.fields, Some(succ))
+                    {
                         if fact.base == TaintBase::Global(*name)
                             && is_global_object(module, *object)
                         {
@@ -375,10 +410,11 @@ impl IfdsProblem for TaintProblem<'_> {
                 self.pass_through_at_sink(source, succ, out);
             }
             Op::LoadPropIdx { object, .. } => {
-                self.load_rule(fact, *object, FieldKey::AnyIndex, curr, out);
+                self.load_rule(fact, *object, FieldKey::AnyIndex, curr, Some(succ), out);
                 if let Some(result) = curr_inst.result
                     && matches!(fact.base, TaintBase::Global(_))
                     && is_global_object(module, *object)
+                    && self.can_emit_local_result(result, &fact.fields, Some(succ))
                 {
                     out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
                 }
@@ -386,10 +422,11 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             Op::LoadPropDyn { object, key } => {
                 let fk = self.classify_dyn_prop_key_precise(*key);
-                self.load_rule(fact, *object, fk, curr, out);
+                self.load_rule(fact, *object, fk, curr, Some(succ), out);
                 if let Some(result) = curr_inst.result
                     && matches!(fact.base, TaintBase::Global(_))
                     && is_global_object(module, *object)
+                    && self.can_emit_local_result(result, &fact.fields, Some(succ))
                 {
                     let matched_global = match fk {
                         FieldKey::Named(k_sym) => fact.base == TaintBase::Global(k_sym),
@@ -403,7 +440,7 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             Op::LoadPrivate { obj, .. } => {
                 for &priv_sym in self.private_fields.syms_at(curr) {
-                    self.load_rule(fact, *obj, FieldKey::Named(priv_sym), curr, out);
+                    self.load_rule(fact, *obj, FieldKey::Named(priv_sym), curr, Some(succ), out);
                 }
                 self.pass_through_at_sink(source, succ, out);
             }
@@ -412,7 +449,7 @@ impl IfdsProblem for TaintProblem<'_> {
                     SuperKey::Name(s) => FieldKey::Named(*s),
                     SuperKey::Dynamic(_) => FieldKey::AnyDynamic,
                 };
-                self.load_rule(fact, *this_value, fk, curr, out);
+                self.load_rule(fact, *this_value, fk, curr, Some(succ), out);
                 self.pass_through_at_sink(source, succ, out);
             }
             // ── Stores (heap re-keying + concrete-singleton strong kills) ─
@@ -944,7 +981,19 @@ impl IfdsProblem for TaintProblem<'_> {
                                 for (i, &a) in args.iter().enumerate() {
                                     if a == *v {
                                         if let Some(&p) = fd.params.get(formal_base + i) {
-                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                                            let allow_param_prop =
+                                                match fact.fields.elements().first() {
+                                                    Some(&FieldKey::Named(prop)) => self
+                                                        .can_callee_touch_param_prop(
+                                                            prop, callee, i,
+                                                        ),
+                                                    _ => true,
+                                                };
+                                            if allow_param_prop {
+                                                out.emit(Fact::of(
+                                                    fact.rebased(TaintBase::Local(p)),
+                                                ));
+                                            }
                                         }
                                         self.emit_excess_variadic_arg(callee, i, &fact.fields, out);
                                     }
@@ -992,9 +1041,22 @@ impl IfdsProblem for TaintProblem<'_> {
                                                 if cp == *v {
                                                     if let Some(&p) = fd.params.get(formal_base + i)
                                                     {
-                                                        out.emit(Fact::of(
-                                                            fact.rebased(TaintBase::Local(p)),
-                                                        ));
+                                                        let allow_param_prop = match fact
+                                                            .fields
+                                                            .elements()
+                                                            .first()
+                                                        {
+                                                            Some(&FieldKey::Named(prop)) => self
+                                                                .can_callee_touch_param_prop(
+                                                                    prop, callee, i,
+                                                                ),
+                                                            _ => true,
+                                                        };
+                                                        if allow_param_prop {
+                                                            out.emit(Fact::of(
+                                                                fact.rebased(TaintBase::Local(p)),
+                                                            ));
+                                                        }
                                                     }
                                                     self.emit_excess_variadic_arg(
                                                         callee,
@@ -1268,7 +1330,15 @@ impl IfdsProblem for TaintProblem<'_> {
                         }));
                     }
                 } else {
+                    let allow_param_side_effect = self.in_path_replay
+                        || match fact.fields.elements().first() {
+                            Some(&FieldKey::Named(prop)) if !is_synthetic_slot_sym(prop) => {
+                                self.can_callee_emit_named_param_prop(prop, callee)
+                            }
+                            _ => true,
+                        };
                     if !fact.fields.is_empty()
+                        && allow_param_side_effect
                         && let Op::Call {
                             this, args, kind, ..
                         } = &call_inst.op
@@ -1559,8 +1629,7 @@ impl IfdsProblem for TaintProblem<'_> {
                     // Only defer a field-bearing caller `Local(v).[Named(prop), ...]`
                     // to the callee body when `return_site` is a normal continuation,
                     // `v` is bound to a mapped formal/this slot of every resolved
-                    // returning callee, every resolved callee can touch `prop` on `this`,
-                    // and at least one resolved callee may write `prop`.
+                    // returning callee, and every resolved callee can touch and write `prop`.
                     let defer_to_callee = if !is_handler_site
                         && !self.arkui.has_custom_call_flow(call)
                         && !self.arkui.is_specialized_thin_storage_call(call)
@@ -1576,7 +1645,7 @@ impl IfdsProblem for TaintProblem<'_> {
                             && callees
                                 .iter()
                                 .all(|&c| self.can_callee_touch_this_prop(prop, c))
-                            && callees.iter().any(|&c| self.can_callee_write_prop(prop, c))
+                            && callees.iter().all(|&c| self.can_callee_write_prop(prop, c))
                     } else {
                         false
                     };
@@ -1877,6 +1946,12 @@ impl IfdsProblem for TaintProblem<'_> {
         self.can_global_fact_derive_callee_entry_impl(module, call_site, fact_id, fact)
     }
 
+    fn take_reopened_unbalanced_funcs(&self, out: &mut Vec<FuncId>) {
+        if let Some(idx) = self.channel_observer_index.borrow().as_ref() {
+            idx.drain_reopened_unbalanced(out);
+        }
+    }
+
     fn is_identity_uncaught_subsumed_by_ctr(
         &self,
         module: &Module,
@@ -1942,7 +2017,15 @@ impl IfdsProblem for TaintProblem<'_> {
                     *value == Some(v)
                         || (!fact.fields.is_empty()
                             && (self.ctor_this_of(callee) == Some(v)
-                                || module.func(callee).is_some_and(|fd| fd.params.contains(&v))))
+                                || (module.func(callee).is_some_and(|fd| fd.params.contains(&v))
+                                    && fact.fields.elements().first().is_none_or(|fk| {
+                                        !matches!(
+                                            fk,
+                                            FieldKey::Named(prop)
+                                                if !is_synthetic_slot_sym(*prop)
+                                                    && !self.can_callee_emit_named_param_prop(*prop, callee)
+                                        )
+                                    }))))
                 }
                 Op::Throw { value } => v == *value || self.operand_matches_fact(*value, fact, exit),
                 Op::Call { .. } => v == UNCAUGHT_EXCEPTION_VALUE,

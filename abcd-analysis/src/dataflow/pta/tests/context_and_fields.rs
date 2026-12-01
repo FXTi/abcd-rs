@@ -605,11 +605,11 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
         Some(InstId::new(1)),
         Some(InstId::new(u32::MAX - 2)),
     ];
-    for i in 0..opts.len() {
-        for j in 0..opts.len() {
-            let pa = opts[i].map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
-            let pb = opts[j].map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
-            assert_eq!(opts[i].cmp(&opts[j]), pa.cmp(&pb));
+    for &oa in &opts {
+        for &ob in &opts {
+            let pa = oa.map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
+            let pb = ob.map_or(PackedCtx::NONE, |id| PackedCtx::some(id).unwrap());
+            assert_eq!(oa.cmp(&ob), pa.cmp(&pb));
             assert!(pa < PackedCtx::COLLAPSED);
         }
     }

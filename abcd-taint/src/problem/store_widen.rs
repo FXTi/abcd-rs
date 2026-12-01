@@ -70,7 +70,56 @@ impl<'m> TaintProblem<'m> {
                     let Some(inst) = self.module.inst(iid) else {
                         continue;
                     };
-                    let (object, value) = match &inst.op {
+                    let push_obj_val_store =
+                        |stores: &mut Vec<CandidateStore>,
+                         object: abcd_ir::ValueId,
+                         value: abcd_ir::ValueId| {
+                            if self.fresh_result_site(value).is_some() {
+                                return;
+                            }
+                            let (pta_val, scanned_obj) = {
+                                let oracle = self.oracle.borrow();
+                                let val_s = oracle
+                                    .rung2_scanned_concrete_sites(value)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| oracle.known_sites_at(value, iid));
+                                let obj_s = oracle
+                                    .rung2_scanned_concrete_sites(object)
+                                    .filter(|s| !s.is_empty());
+                                (val_s, obj_s)
+                            };
+                            if pta_val.is_empty() {
+                                return;
+                            }
+                            let target_sites = if self.new_ctor_this_param(object, iid).is_some() {
+                                let callers = self.callgraph.callers_of(fid);
+                                let ctor_sites = AllocSiteSet::from_iter(callers.iter().copied());
+                                if !ctor_sites.is_empty()
+                                    && scanned_obj
+                                        .as_ref()
+                                        .is_none_or(|po| ctor_sites.iter().all(|s| po.contains(s)))
+                                {
+                                    ctor_sites
+                                } else {
+                                    self.oracle.borrow().known_sites_at(object, iid)
+                                }
+                            } else {
+                                let oracle = self.oracle.borrow();
+                                oracle
+                                    .rung2_precise_sites(object, iid)
+                                    .unwrap_or_else(|| oracle.known_sites_at(object, iid))
+                            };
+                            if target_sites.is_empty() {
+                                return;
+                            }
+                            stores.push(CandidateStore {
+                                iid,
+                                pta_val,
+                                target_sites,
+                            });
+                        };
+
+                    match &inst.op {
                         Op::StoreProp {
                             object,
                             name,
@@ -82,65 +131,90 @@ impl<'m> TaintProblem<'m> {
                             value,
                             ..
                         } => {
-                            if is_synthetic_slot_sym(*name) {
-                                continue;
+                            if !is_synthetic_slot_sym(*name) {
+                                push_obj_val_store(&mut stores, *object, *value);
                             }
-                            (*object, *value)
                         }
                         Op::StorePropDyn { object, key, value }
                         | Op::StoreOwnPropDyn {
                             object, key, value, ..
                         } => {
-                            if const_string_sym(self.module, *key)
+                            if !const_string_sym(self.module, *key)
                                 .is_some_and(is_synthetic_slot_sym)
                             {
-                                continue;
+                                push_obj_val_store(&mut stores, *object, *value);
                             }
-                            (*object, *value)
                         }
                         Op::StorePropIdx { object, value, .. }
-                        | Op::StoreOwnPropIdx { object, value, .. } => (*object, *value),
-                        _ => continue,
-                    };
-                    if self.fresh_result_site(value).is_some() {
-                        continue;
-                    }
-                    let (Some(pta_val), Some(pta_obj)) = ({
-                        let oracle = self.oracle.borrow();
-                        (
-                            oracle.rung2_scanned_concrete_sites(value),
-                            oracle.rung2_scanned_concrete_sites(object),
-                        )
-                    }) else {
-                        continue;
-                    };
-                    if pta_val.is_empty() || pta_obj.is_empty() {
-                        continue;
-                    }
-                    let target_sites = if self.new_ctor_this_param(object, iid).is_some() {
-                        let callers = self.callgraph.callers_of(fid);
-                        let ctor_sites = AllocSiteSet::from_iter(callers.iter().copied());
-                        if !ctor_sites.is_empty() && ctor_sites.iter().all(|s| pta_obj.contains(s))
-                        {
-                            ctor_sites
-                        } else {
-                            self.oracle.borrow().known_sites_at(object, iid)
+                        | Op::StoreOwnPropIdx { object, value, .. } => {
+                            push_obj_val_store(&mut stores, *object, *value);
                         }
-                    } else {
-                        let oracle = self.oracle.borrow();
-                        oracle
-                            .rung2_precise_sites(object, iid)
-                            .unwrap_or_else(|| oracle.known_sites_at(object, iid))
-                    };
-                    if target_sites.is_empty() || !target_sites.iter().all(|s| pta_obj.contains(s))
-                    {
-                        continue;
+                        Op::PutLexVar { level, value, .. } => {
+                            if self.fresh_result_site(*value).is_none() {
+                                let pta_val = {
+                                    let oracle = self.oracle.borrow();
+                                    oracle
+                                        .rung2_scanned_concrete_sites(*value)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| oracle.known_sites_at(*value, iid))
+                                };
+                                if !pta_val.is_empty() {
+                                    let target_sites = self
+                                        .oracle
+                                        .borrow()
+                                        .lex_env_at(iid, *level)
+                                        .and_then(|env| {
+                                            (!env.has_unknown && !env.sites.is_empty())
+                                                .then_some(env.sites)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            AllocSiteSet::from_iter(
+                                                self.static_lex_env
+                                                    .explicit_sites_at(iid)
+                                                    .iter()
+                                                    .copied(),
+                                            )
+                                        });
+                                    if !target_sites.is_empty() {
+                                        stores.push(CandidateStore {
+                                            iid,
+                                            pta_val,
+                                            target_sites,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Op::Call { .. } => {
+                            if let Some(init_v) = self
+                                .arkui
+                                .wrapper_init_arg(iid)
+                                .or_else(|| self.arkui.synched_two_way_init_of(iid))
+                                && self.fresh_result_site(init_v).is_none()
+                            {
+                                let pta_val = {
+                                    let oracle = self.oracle.borrow();
+                                    oracle
+                                        .rung2_scanned_concrete_sites(init_v)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| oracle.known_sites_at(init_v, iid))
+                                };
+                                if !pta_val.is_empty() {
+                                    let mut target_sites = AllocSiteSet::new();
+                                    target_sites.insert(iid);
+                                    stores.push(CandidateStore {
+                                        iid,
+                                        pta_val,
+                                        target_sites,
+                                    });
+                                }
+                            }
+                            if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                push_obj_val_store(&mut stores, ps.recv_this, ps.val);
+                            }
+                        }
+                        _ => {}
                     }
-                    stores.push(CandidateStore {
-                        iid,
-                        pta_val,
-                        target_sites,
-                    });
                 }
             }
         }
@@ -275,6 +349,9 @@ impl<'m> TaintProblem<'m> {
                 .filter_map(|t| site_cyclic_comp.get(&t).copied())
                 .collect();
             if !comps.is_empty() {
+                if let Some(existing) = store_target_comps.get(&st.iid) {
+                    comps.extend_from_slice(existing);
+                }
                 comps.sort_unstable();
                 comps.dedup();
                 store_target_comps.insert(st.iid, comps.into_boxed_slice());

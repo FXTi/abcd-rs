@@ -1482,10 +1482,8 @@ fn wave26_sandwich_all_ca_short_circuit_and_id_vid_lookup() {
                 .inst(return_site)
                 .is_some_and(|i| i.block == self.root_catch_block);
             match *source {
-                W26Fact::Zero | W26Fact::Anchor(_) => {
-                    if !is_catch {
-                        out.pass_through();
-                    }
+                W26Fact::Zero | W26Fact::Anchor(_) if !is_catch => {
+                    out.pass_through();
                 }
                 W26Fact::State(80) => out.pass_through(),
                 _ => {}

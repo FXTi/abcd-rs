@@ -2,8 +2,10 @@
 //! `EdgeKey` BFS path reconstruction (`#78`, `#99`).
 //!
 //! Consumes [`IfdsResult::reached_node_facts`], [`IfdsResult::has_anchor_at`],
-//! and [`IfdsResult::for_each_anchor_at`] directly without ever materializing
-//! flat `(source_id, target_node, target_id)` path-edge triples or `EdgeCsr`.
+//! [`IfdsResult::for_each_anchor_at`], [`IfdsResult::has_any_fact_with_anchor_at`],
+//! and [`IfdsResult::for_each_fact_with_anchor_at`] directly without ever
+//! materializing flat `(source_id, target_node, target_id)` path-edge triples
+//! or `EdgeCsr`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -367,13 +369,19 @@ pub(super) fn reconstruct_path(
 
     let mut visited: HashSet<EdgeKey> = HashSet::new();
     let mut parent: HashMap<EdgeKey, EdgeKey> = HashMap::new();
+    let mut zero_queue: VecDeque<EdgeKey> = VecDeque::new();
     let mut queue: VecDeque<EdgeKey> = VecDeque::new();
     let mut replay_buf: Vec<Fact> = Vec::new();
-    queue.push_back(start_edge);
+    let mut peeled_ops: Vec<abcd_ir::ValueId> = Vec::new();
+    if Some(start_edge.0) == zero_id {
+        zero_queue.push_back(start_edge);
+    } else {
+        queue.push_back(start_edge);
+    }
     visited.insert(start_edge);
     let mut seed_edge: Option<(EdgeKey, FuncId)> = None;
 
-    'bfs: while let Some(edge) = queue.pop_front() {
+    'bfs: while let Some(edge) = zero_queue.pop_front().or_else(|| queue.pop_front()) {
         let (src_id, n, dst_id) = edge;
         // Terminal: a seed edge (Zero, sp, non-zero fact), unless `dst_id` arrived at `sp`
         // via a non-seed `GlobalLane` publication.
@@ -389,34 +397,59 @@ pub(super) fn reconstruct_path(
             }
             continue; // the zero self-loop root: do not expand
         }
-        if parent.len() > 4096 {
+        let max_parent = if Some(src_id) == zero_id { 8192 } else { 4096 };
+        if parent.len() > max_parent {
             break; // cap: report the partial path
         }
         let mut preds: Vec<EdgeKey> = Vec::new();
         if src_id == dst_id && Some(src_id) != zero_id && index.func_of_sp.contains_key(&n) {
             // Callee-anchor self-loop: call edges into this function,
-            // restricted to caller facts on the call's operands, matching
-            // non-local state facts, or caller facts mapped by `call_flow`
-            // (e.g. `Heap` containers entering `CallbackGap` closures).
+            // restricted to identical state/pass-through facts (`p_dst == src_id`)
+            // or caller facts mapped to `sp_fact` by `call_flow`.
             let func = index.func_of_sp[&n];
             let sp_fact = result.fact_by_id(dst_id);
             for call in callgraph.callers_of(func) {
                 let Some(call_inst) = module.inst(*call) else {
                     continue;
                 };
+                let call_base = crate::names::call_base_value(module, call_inst);
+                let skip_unrelated_locals = !matches!(
+                    call_inst.op,
+                    Op::Call {
+                        kind: abcd_ir::CallKind::SuperForwardAllArgs,
+                        ..
+                    }
+                ) && !problem.is_modeled_arkui_call(*call);
+                peeled_ops.clear();
+                if skip_unrelated_locals {
+                    if let Some(bv) = call_base {
+                        peeled_ops.push(crate::names::peel_movs_fast(module, bv));
+                    }
+                    call_inst.op.for_each_operand(|ov| {
+                        peeled_ops.push(crate::names::peel_movs_fast(module, ov));
+                    });
+                }
                 for &p_dst in index.reached_facts_at(*call) {
-                    let via_call_flow = Some(p_dst) != zero_id
-                        && sp_fact.is_some_and(|df| {
-                            result.fact_by_id(p_dst).is_some_and(|pf| {
-                                replay_buf.clear();
-                                problem.call_flow(module, *call, func, pf, &mut replay_buf);
-                                replay_buf.contains(df)
-                            })
-                        });
-                    if p_dst == src_id
-                        || fact_local_base(p_dst).is_some_and(|v| call_inst.op.has_operand(v))
-                        || via_call_flow
-                    {
+                    let matches_call = p_dst == src_id
+                        || (Some(p_dst) != zero_id
+                            && sp_fact.is_some_and(|df| {
+                                result.fact_by_id(p_dst).is_some_and(|pf| {
+                                    if skip_unrelated_locals
+                                        && let Fact::Taint(ptf) = pf
+                                        && let crate::fact::TaintBase::Local(lv) = ptf.base
+                                        && !call_inst.op.has_operand(lv)
+                                        && call_base != Some(lv)
+                                        && !peeled_ops
+                                            .contains(&crate::names::peel_movs_fast(module, lv))
+                                    {
+                                        return false;
+                                    }
+                                    replay_buf.clear();
+                                    problem.call_flow(module, *call, func, pf, &mut replay_buf);
+                                    replay_buf.contains(df)
+                                })
+                            }));
+                    if matches_call {
                         result.for_each_anchor_at(*call, p_dst, |p_src| {
                             preds.push((p_src, *call, p_dst));
                         });
@@ -525,8 +558,8 @@ pub(super) fn reconstruct_path(
                 );
             }
         }
-        for pred_edge in preds {
-            if pred_edge != edge && visited.insert(pred_edge) {
+        for &pred_edge in &preds {
+            if Some(pred_edge.0) == zero_id && pred_edge != edge && visited.insert(pred_edge) {
                 parent.insert(pred_edge, edge);
                 let (_, p_node, p_dst) = pred_edge;
                 if Some(dst_id) != zero_id && Some(p_dst) == zero_id {
@@ -536,10 +569,29 @@ pub(super) fn reconstruct_path(
                     ));
                     break 'bfs;
                 }
-                queue.push_back(pred_edge);
+                zero_queue.push_back(pred_edge);
             }
         }
-        if queue.len() > 8192 {
+        for pred_edge in preds {
+            if Some(pred_edge.0) != zero_id && pred_edge != edge {
+                if parent.len() > 4096 || queue.len() > 8192 {
+                    break;
+                }
+                if visited.insert(pred_edge) {
+                    parent.insert(pred_edge, edge);
+                    let (_, p_node, p_dst) = pred_edge;
+                    if Some(dst_id) != zero_id && Some(p_dst) == zero_id {
+                        seed_edge = Some((
+                            pred_edge,
+                            index.func_of_inst(module, p_node).unwrap_or(FuncId::new(0)),
+                        ));
+                        break 'bfs;
+                    }
+                    queue.push_back(pred_edge);
+                }
+            }
+        }
+        if zero_queue.len() > 8192 || (zero_queue.is_empty() && queue.len() > 8192) {
             break;
         }
     }
@@ -715,10 +767,7 @@ fn has_sparse_intraproc_arrival(
                 return true;
             }
             if can_inst_mint_fact(module, index, p, u, dst_fact)
-                && index
-                    .reached_facts_at(p)
-                    .iter()
-                    .any(|&pd| result.has_anchor_at(p, pd, src_id))
+                && result.has_any_fact_with_anchor_at(p, src_id)
             {
                 return true;
             }
@@ -778,12 +827,7 @@ fn collect_sparse_intraproc_or_return_preds(
             }
             // When `src_id != zero_id`, the call `c` must be reachable under the same
             // procedure-entry anchor `src_id` (either directly at `c` or upstream in `func(c)`).
-            if Some(src_id) != zero_id
-                && !index
-                    .reached_facts_at(*c)
-                    .iter()
-                    .any(|&pd| result.has_anchor_at(*c, pd, src_id))
-            {
+            if Some(src_id) != zero_id && !result.has_any_fact_with_anchor_at(*c, src_id) {
                 continue;
             }
             let mut exit_preds: Vec<EdgeKey> = Vec::new();
@@ -872,15 +916,13 @@ fn collect_sparse_intraproc_or_return_preds(
                 exact_preds.push((src_id, p, src_id));
                 continue;
             }
-            for &p_dst in index.reached_facts_at(p) {
-                if result.has_anchor_at(p, p_dst, src_id) {
-                    if Some(p_dst) != zero_id {
-                        mint_preds.push((src_id, p, p_dst));
-                    } else {
-                        zero_preds.push((src_id, p, p_dst));
-                    }
+            result.for_each_fact_with_anchor_at(p, src_id, |p_dst| {
+                if Some(p_dst) != zero_id {
+                    mint_preds.push((src_id, p, p_dst));
+                } else {
+                    zero_preds.push((src_id, p, p_dst));
                 }
-            }
+            });
         }
     }
     if let Some(calls) = index.calls_at_return_site.get(&n) {
@@ -892,15 +934,13 @@ fn collect_sparse_intraproc_or_return_preds(
                     exact_preds.push((src_id, c, src_id));
                     continue;
                 }
-                for &p_dst in index.reached_facts_at(c) {
-                    if result.has_anchor_at(c, p_dst, src_id) {
-                        if Some(p_dst) != zero_id {
-                            mint_preds.push((src_id, c, p_dst));
-                        } else {
-                            zero_preds.push((src_id, c, p_dst));
-                        }
+                result.for_each_fact_with_anchor_at(c, src_id, |p_dst| {
+                    if Some(p_dst) != zero_id {
+                        mint_preds.push((src_id, c, p_dst));
+                    } else {
+                        zero_preds.push((src_id, c, p_dst));
                     }
-                }
+                });
             }
         }
     }
@@ -956,11 +996,11 @@ fn collect_sparse_intraproc_or_return_preds(
                     exact_preds.push((src_id, p, src_id));
                     continue;
                 }
-                for &p_dst in index.reached_facts_at(p) {
-                    if result.has_anchor_at(p, p_dst, src_id) && Some(p_dst) != zero_id {
+                result.for_each_fact_with_anchor_at(p, src_id, |p_dst| {
+                    if Some(p_dst) != zero_id {
                         mint_preds.push((src_id, p, p_dst));
                     }
-                }
+                });
             }
         }
         if !exact_preds.is_empty() {

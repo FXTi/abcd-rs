@@ -551,17 +551,16 @@ impl<'m> Pta<'m> {
                 Ptr::Global(_) | Ptr::GlobalDynamic | Ptr::UnknownLexVar(_, _, _) => {
                     self.graph.push_pts_objs_id(pid, &mut mod_escapes);
                 }
-                Ptr::ModuleVar(cid, slot) => {
+                Ptr::ModuleVar(cid, slot)
                     if !self.seal_internal_esm_exports
                         || self
                             .links
                             .is_module_slot_dynamically_imported(ModuleSlotRef {
                                 class_id: cid,
                                 slot,
-                            })
-                    {
-                        self.graph.push_pts_objs_id(pid, &mut mod_escapes);
-                    }
+                            }) =>
+                {
+                    self.graph.push_pts_objs_id(pid, &mut mod_escapes);
                 }
                 _ => {}
             }

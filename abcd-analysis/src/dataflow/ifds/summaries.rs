@@ -9,8 +9,8 @@ use hashbrown::HashTable;
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
 
-use super::factored::{FactoredGraph, VId};
-use super::solver::{CompactU32Set, DetHashMap};
+use super::factored::{CompactU32Set, FactoredGraph, VId};
+use super::solver::DetHashMap;
 use super::{FactId, IfdsProblem, ZERO_ANCHOR_ID};
 
 const DEAD_EXIT_RAW: u32 = u32::MAX;
@@ -313,6 +313,19 @@ impl SummaryTable {
     #[inline]
     pub(super) fn func_exits(&self, func: FuncId) -> &[ExitVId] {
         self.func_exits.get(func.index()).map_or(&[], Vec::as_slice)
+    }
+
+    /// Append `(rep_exit, d_exit)` for every settled exit summary of `func`
+    /// whose `e_settled` contains `ZERO_ANCHOR_ID`, in deterministic `func_exits`
+    /// creation order (`#99`, `N20`).
+    pub(super) fn zero_settled_exits_of(&self, func: FuncId, out: &mut Vec<(InstId, u32)>) {
+        out.clear();
+        for &ev in self.func_exits(func) {
+            if self.e_settled[ev.index()].contains(ZERO_ANCHOR_ID) {
+                let en = self.exits[ev.index()];
+                out.push((en.rep_exit, en.d_exit));
+            }
+        }
     }
 
     #[inline]

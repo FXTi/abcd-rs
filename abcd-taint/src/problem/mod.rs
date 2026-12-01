@@ -39,6 +39,7 @@ mod arkui_storage_wrappers;
 mod arkui_view;
 mod channel;
 mod channel_index;
+mod channel_subsumption;
 mod classify;
 mod cones;
 mod cones_prop;
@@ -79,6 +80,18 @@ mod tests_wave23_convergence;
 mod tests_wave24_scc_widen;
 #[cfg(test)]
 mod tests_wave27_channel;
+#[cfg(test)]
+mod tests_wave41_local_sparse;
+#[cfg(test)]
+mod tests_wave42_convergence;
+#[cfg(test)]
+mod tests_wave43_channel_postings;
+#[cfg(test)]
+mod tests_wave45_subsumption;
+#[cfg(test)]
+mod tests_wave46_convergence;
+#[cfg(test)]
+mod tests_wave47_convergence;
 mod transfer;
 mod uncaught;
 
@@ -246,8 +259,8 @@ pub struct TaintProblem<'m> {
     value_keep_flag: RefCell<Vec<u8>>,
     /// Per-function lazy index of property loads with non-empty `site_info_at(object).sites`.
     func_alias_loads: RefCell<Vec<Option<Box<FuncAliasLoads>>>>,
-    /// Cached `(func_idx, matching_load_indices)` for locals with `value_keep_flag == 2`.
-    value_alias_loads: RefCell<HashMap<ValueId, ValueAliasLoads>>,
+    /// Cached `(func_idx, block_max_pos, word_masks)` for locals with `value_keep_flag == 2`.
+    value_alias_loads: RefCell<DetHashMap<ValueId, ValueAliasLoads>>,
     oracle: RefCell<Oracle<'m>>,
     /// Compact `Op::Throw` operand site cache retained when `oracle` is dropped before path replay.
     throw_replay_sites: HashMap<(InstId, ValueId), AllocSiteSet>,
@@ -329,21 +342,21 @@ pub struct TaintProblem<'m> {
     module_slot_users: RefCell<Option<ModuleSlotUsers>>,
     /// Lazily memoized `(src_cid, src_slot) -> FuncBitSet` of functions that can
     /// transitively reach a module-variable reader of `(src_cid, src_slot)`.
-    module_var_readers: RefCell<HashMap<(ClassId, u32), FuncBitSet>>,
+    module_var_readers: RefCell<DetHashMap<(ClassId, u32), FuncBitSet>>,
     /// One-time lazy index of functions reading named or dynamic globals (`#78`).
     global_reader_index: RefCell<Option<GlobalReaderIndex>>,
     /// Lazily memoized `sym -> FuncBitSet` of functions that can transitively
     /// reach a global reader of `sym`.
-    global_readers: RefCell<HashMap<Sym, FuncBitSet>>,
+    global_readers: RefCell<DetHashMap<Sym, FuncBitSet>>,
     /// One-time lazy heap-site dereference index across all rungs (`0`/`1`/`2`),
     /// with precomputed `O(1)` `unknown_deref_cone` and `imprecise_lex_cone`.
     heap_site_index: RefCell<Option<HeapSiteIndex>>,
     /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone of `HeapSiteIndex::by_site`.
-    heap_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
+    heap_site_cone: RefCell<DetHashMap<InstId, FuncBitSet>>,
     /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone of `HeapSiteIndex::sink_or_sum_by_site`.
-    sink_or_sum_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
+    sink_or_sum_site_cone: RefCell<DetHashMap<InstId, FuncBitSet>>,
     /// Lazily memoized `site_iid -> FuncBitSet` backward caller cone stopping at `inst_func(site)`.
-    outside_site_cone: RefCell<HashMap<InstId, FuncBitSet>>,
+    outside_site_cone: RefCell<DetHashMap<InstId, FuncBitSet>>,
     /// One-time lazy `Op::GetLexVar` reader index over `active_funcs` (`#99`).
     lex_env_reader_index: RefCell<Option<LexEnvReaderIndex>>,
     /// Memoized transitive lexical-descendant bitsets per `owner: FuncId` (`#99`).
@@ -359,15 +372,16 @@ pub struct TaintProblem<'m> {
     /// One-time lazy index of functions touching named/dynamic properties.
     prop_touch_index: RefCell<Option<PropTouchIndex>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of `prop_touch_index`.
-    prop_touch_cone: RefCell<HashMap<Sym, FuncBitSet>>,
+    prop_touch_cone: RefCell<DetHashMap<Sym, FuncBitSet>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of property readers.
-    prop_read_cone: RefCell<HashMap<Sym, FuncBitSet>>,
+    prop_read_cone: RefCell<DetHashMap<Sym, FuncBitSet>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of unknown-receiver named readers.
-    prop_unknown_cone: RefCell<HashMap<Sym, FuncBitSet>>,
+    prop_unknown_cone: RefCell<DetHashMap<Sym, FuncBitSet>>,
     /// Lazily memoized `prop_sym -> FuncBitSet` backward caller cone of named property writers.
-    prop_write_cone: RefCell<HashMap<Sym, FuncBitSet>>,
-    /// One-time lazy `FuncId::index() -> bool` bitset of callees whose `this` may return or escape.
-    this_ret_or_esc: RefCell<Option<FuncBitSet>>,
+    prop_write_cone: RefCell<DetHashMap<Sym, FuncBitSet>>,
+    /// One-time lazy `FuncId::index() -> u16` bitmask of `this` (bit `0`) and positional
+    /// formals `0..15` (bits `1..16`) that may return or escape (`#98`, `#99`).
+    param_ret_or_esc: RefCell<Option<Box<[u16]>>>,
     /// One-time lazy `(to_json_sites, object_proto_has_to_json)` cache for `JSON.stringify`.
     to_json_hazard: RefCell<Option<(HashSet<InstId>, bool)>>,
     /// Lazily memoized `caller_fid -> (backward_caller_ancestors, reaches_harness)`.
@@ -646,7 +660,7 @@ impl<'m> TaintProblem<'m> {
         let mut alias_loads_init = Vec::with_capacity(module.functions.len());
         alias_loads_init.resize_with(module.functions.len(), || None);
         let func_alias_loads = RefCell::new(alias_loads_init);
-        let value_alias_loads = RefCell::new(HashMap::new());
+        let value_alias_loads = RefCell::new(DetHashMap::default());
         let mut sparse_index_init = Vec::with_capacity(module.functions.len());
         sparse_index_init.resize_with(module.functions.len(), || None);
         let func_sparse_index = RefCell::new(sparse_index_init);
@@ -707,13 +721,13 @@ impl<'m> TaintProblem<'m> {
             rev_gap_callers: HashMap::new(),
             rev_gap_call_insts: HashMap::new(),
             module_slot_users: RefCell::new(None),
-            module_var_readers: RefCell::new(HashMap::new()),
+            module_var_readers: RefCell::new(DetHashMap::default()),
             global_reader_index: RefCell::new(None),
-            global_readers: RefCell::new(HashMap::new()),
+            global_readers: RefCell::new(DetHashMap::default()),
             heap_site_index: RefCell::new(None),
-            heap_site_cone: RefCell::new(HashMap::new()),
-            sink_or_sum_site_cone: RefCell::new(HashMap::new()),
-            outside_site_cone: RefCell::new(HashMap::new()),
+            heap_site_cone: RefCell::new(DetHashMap::default()),
+            sink_or_sum_site_cone: RefCell::new(DetHashMap::default()),
+            outside_site_cone: RefCell::new(DetHashMap::default()),
             lex_env_reader_index: RefCell::new(None),
             lex_descendants_memo: RefCell::new(HashMap::new()),
             owner_local_env_scope_memo: RefCell::new(HashMap::new()),
@@ -721,11 +735,11 @@ impl<'m> TaintProblem<'m> {
             harness_heap_escape: RefCell::new(None),
             lex_var_readers: RefCell::new(None),
             prop_touch_index: RefCell::new(None),
-            prop_touch_cone: RefCell::new(HashMap::new()),
-            prop_read_cone: RefCell::new(HashMap::new()),
-            prop_unknown_cone: RefCell::new(HashMap::new()),
-            prop_write_cone: RefCell::new(HashMap::new()),
-            this_ret_or_esc: RefCell::new(None),
+            prop_touch_cone: RefCell::new(DetHashMap::default()),
+            prop_read_cone: RefCell::new(DetHashMap::default()),
+            prop_unknown_cone: RefCell::new(DetHashMap::default()),
+            prop_write_cone: RefCell::new(DetHashMap::default()),
+            param_ret_or_esc: RefCell::new(None),
             to_json_hazard: RefCell::new(None),
             caller_ancestors: RefCell::new(HashMap::new()),
             caller_obs_memo: RefCell::new(DetHashMap::default()),
@@ -789,6 +803,7 @@ impl<'m> TaintProblem<'m> {
         problem.gap_unresolved = unresolved;
         problem.direct_zero_sources = problem.compute_direct_zero_sources();
         problem.specialize_thin_arkui_storage_wrappers();
+        problem.finalize_arkui_tables();
         {
             let mut nh_memo = problem.non_heap_val_memo.borrow_mut();
             nh_memo.0.fill(0);
@@ -819,6 +834,11 @@ impl<'m> TaintProblem<'m> {
     #[inline]
     pub(crate) fn is_sink_call_site(&self, call: InstId) -> bool {
         self.sink_call_sites.get(call.index())
+    }
+
+    #[inline]
+    pub(crate) fn is_modeled_arkui_call(&self, call: InstId) -> bool {
+        self.arkui.is_modeled_arkui_call(call)
     }
 
     /// Release heavy points-to tables, liveness arrays, and cone caches prior to
@@ -925,15 +945,15 @@ impl<'m> TaintProblem<'m> {
         *self.non_heap_val_memo.borrow_mut() = (Vec::new(), Vec::new());
         *self.excl_summary_memo.borrow_mut() = Vec::new();
         *self.func_alias_loads.borrow_mut() = Vec::new();
-        *self.value_alias_loads.borrow_mut() = HashMap::new();
+        *self.value_alias_loads.borrow_mut() = DetHashMap::default();
         *self.module_slot_users.borrow_mut() = None;
-        *self.module_var_readers.borrow_mut() = HashMap::new();
+        *self.module_var_readers.borrow_mut() = DetHashMap::default();
         *self.global_reader_index.borrow_mut() = None;
-        *self.global_readers.borrow_mut() = HashMap::new();
+        *self.global_readers.borrow_mut() = DetHashMap::default();
         *self.heap_site_index.borrow_mut() = None;
-        *self.heap_site_cone.borrow_mut() = HashMap::new();
-        *self.sink_or_sum_site_cone.borrow_mut() = HashMap::new();
-        *self.outside_site_cone.borrow_mut() = HashMap::new();
+        *self.heap_site_cone.borrow_mut() = DetHashMap::default();
+        *self.sink_or_sum_site_cone.borrow_mut() = DetHashMap::default();
+        *self.outside_site_cone.borrow_mut() = DetHashMap::default();
         *self.lex_env_reader_index.borrow_mut() = None;
         *self.lex_descendants_memo.borrow_mut() = HashMap::new();
         *self.owner_local_env_scope_memo.borrow_mut() = HashMap::new();
@@ -941,11 +961,11 @@ impl<'m> TaintProblem<'m> {
         *self.harness_heap_escape.borrow_mut() = None;
         *self.lex_var_readers.borrow_mut() = None;
         *self.prop_touch_index.borrow_mut() = None;
-        *self.prop_touch_cone.borrow_mut() = HashMap::new();
-        *self.prop_read_cone.borrow_mut() = HashMap::new();
-        *self.prop_unknown_cone.borrow_mut() = HashMap::new();
-        *self.prop_write_cone.borrow_mut() = HashMap::new();
-        *self.this_ret_or_esc.borrow_mut() = None;
+        *self.prop_touch_cone.borrow_mut() = DetHashMap::default();
+        *self.prop_read_cone.borrow_mut() = DetHashMap::default();
+        *self.prop_unknown_cone.borrow_mut() = DetHashMap::default();
+        *self.prop_write_cone.borrow_mut() = DetHashMap::default();
+        *self.param_ret_or_esc.borrow_mut() = None;
         *self.to_json_hazard.borrow_mut() = None;
         *self.caller_ancestors.borrow_mut() = HashMap::new();
         *self.caller_obs_memo.borrow_mut() = DetHashMap::default();

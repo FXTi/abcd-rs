@@ -537,11 +537,9 @@ pub(super) fn build_const_string_carriers(
                             init_fn_ext_pubs.entry(fid).or_default().push((b, ord_u32));
                         }
                     }
-                    Op::Call { .. } => {
-                        if !pure_non_ext_calls.contains(&iid) {
-                            seen_closure_or_call = true;
-                            call_counter += 1;
-                        }
+                    Op::Call { .. } if !pure_non_ext_calls.contains(&iid) => {
+                        seen_closure_or_call = true;
+                        call_counter += 1;
                     }
                     _ => {}
                 }
