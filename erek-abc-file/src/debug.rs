@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use erek_abc_file_sys as sys;
+use crate::vendor_enums as sys;
 
 use crate::error::Error;
 use crate::file::{AbcReader, RawMethod, read_sleb128_i32, read_uleb128};

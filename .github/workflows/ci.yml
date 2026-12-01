@@ -44,7 +44,7 @@ jobs:
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
-          if git diff --name-only "$BASE...HEAD" | grep -qE '^(vendor/|erek-abc-(isa|file)(-sys)?/|erek-cli/|bindings/|Cargo\.toml|\.github/workflows/ci\.yml)'; then
+          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|erek-abc-(isa|file)/|erek-cli/|bindings/|scripts/|Cargo\.toml|\.github/workflows/ci\.yml)'; then
             echo "deep_gates=true" >> "$GITHUB_OUTPUT"
           else
             echo "deep_gates=false" >> "$GITHUB_OUTPUT"
@@ -52,13 +52,18 @@ jobs:
       - uses: ./.github/actions/setup-workspace
         with:
           components: rustfmt, clippy
-          ruby-version: '3.4'
       - uses: Swatinem/rust-cache@v2
         with:
+          workspaces: |
+            .
+            oracles/abc-cpp
           shared-key: lint-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path oracles/abc-cpp/Cargo.toml --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo check --workspace --all-targets --no-default-features --locked
+      - run: cargo clippy --manifest-path oracles/abc-cpp/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Build docs with -D warnings
         run: cargo doc --workspace --no-deps --locked
         env:
@@ -88,7 +93,9 @@ jobs:
           shared-key: release-readiness
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify MSRV 1.88 workspace check
-        run: cargo +1.88 check --workspace --locked
+        run: |
+          cargo +1.88 check --workspace --locked
+          cargo +1.88 check --workspace --no-default-features --locked
       - name: Verify crates.io packaging on publishable crates
         run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc-isa -p erek-ir -p erek
       - name: Lint & build bindings/erek-py abi3 wheel + Python smoke
@@ -154,11 +161,20 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          workspaces: |
+            .
+            oracles/abc-cpp
           shared-key: build-${{ matrix.label }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test (native)
         if: matrix.target == ''
         run: cargo test --workspace --locked
+      - name: cargo test (--no-default-features zero-C/C++ workspace)
+        if: matrix.label == 'ubuntu-22.04-x64'
+        run: cargo test --workspace --no-default-features --locked
+      - name: cargo test (oracles/abc-cpp C++17 differential suite)
+        if: matrix.label == 'ubuntu-22.04-x64'
+        run: cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
       - name: cargo test (i686-linux)
         if: matrix.target == 'i686-unknown-linux-gnu'
         run: cargo test --workspace --locked --target i686-unknown-linux-gnu
@@ -205,8 +221,8 @@ jobs:
       - if: matrix.kind == 'arm32'
         run: >-
           cargo test --locked --target armv7-unknown-linux-gnueabihf
-          -p erek-workspace -p erek -p erek-abc-isa-sys -p erek-abc-isa
-          -p erek-abc-file-sys -p erek-abc-file -p erek-pkg -p erek-ir -p erek-cli
+          -p erek-workspace -p erek -p erek-abc-isa
+          -p erek-abc-file -p erek-pkg -p erek-ir -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
@@ -386,7 +402,6 @@ jobs:
       matrix:
         lane: [front, middle, decompile-cli]
     env:
-      CXX: clang++-23
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
       EREK_SKIP_DOUBLE_DECOMPILE: "1"
     steps:
@@ -395,14 +410,6 @@ jobs:
         with:
           components: llvm-tools-preview
           corpus-mode: both
-      - name: Install clang-23 (LLVM version parity with rustc's bundled LLVM)
-        shell: bash
-        run: |
-          set -euo pipefail
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 23
-          clang++-23 --version
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: "Collect coverage (front: pkg + isa + file + lift + lower)"
         if: matrix.lane == 'front'
@@ -410,12 +417,12 @@ jobs:
           set -euo pipefail
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --release --locked \
-            -p erek-pkg -p erek-abc-isa-sys -p erek-abc-isa \
-            -p erek-abc-file-sys -p erek-abc-file -p erek-abc-lift -p erek-abc-lower \
+            -p erek-pkg -p erek-abc-isa \
+            -p erek-abc-file -p erek-abc-lift -p erek-abc-lower \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \
-            --test file-sys-file --test file-isa --test hap-file \
+            --test file-isa --test hap-file \
             --test file-lift --test lift-lower --test merge-abc \
             -- --include-ignored --test-threads=1 \
             --skip pandasm_asm \
@@ -435,7 +442,8 @@ jobs:
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \
-            --test zero_recursion_gate --test lift-analysis --test lift-taint \
+            --test zero_recursion_gate --test zero_cpp_workspace_gate \
+            --test lift-analysis --test lift-taint \
             -- --include-ignored
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info
       - name: "Collect coverage (decompile-cli: decompile + cli + facade)"
@@ -508,8 +516,8 @@ jobs:
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
             export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes -C link-arg=-fsanitize=undefined -C link-arg=-Wl,--allow-multiple-definition"
           fi
-          cargo test --locked -p erek-abc-isa-sys -p erek-abc-isa -p erek-abc-file-sys -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-workspace --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
           cargo test --locked -p erek-workspace --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
           cargo test --locked -p erek-workspace --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
           cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
@@ -538,6 +546,6 @@ jobs:
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           export RUSTFLAGS="-Zsanitizer=thread"
-          cargo test --locked -p erek-abc-isa-sys -p erek-abc-isa -p erek-abc-file-sys -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-workspace --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
           cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv

@@ -30,7 +30,6 @@
 use erek_abc_file::{
     AccessFlags, Builder, CodeEntity, EntityRef, Error, LiteralValue, Type, Version, decode, encode,
 };
-use erek_abc_file_sys as sys;
 use erek_abc_isa::{Bytecode, EntityId, EntityKind, Imm};
 
 /// File::Header layout (unchanged since 3.1): magic(8) checksum(4)
@@ -72,32 +71,51 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Read a method's final (post-relocation) code bytes through the sys layer,
-/// the same walk the archaeology probe uses.
-fn method_code(data: &[u8], method_offset: u32) -> Vec<u8> {
-    // SAFETY: `data` outlives `f`; all handles are checked for null and closed
-    // in reverse open order.
-    unsafe {
-        let f = sys::abc_file_open(data.as_ptr(), data.len());
-        assert!(!f.is_null(), "abc_file_open failed");
-        let mr = sys::abc_method_open(f, method_offset);
-        assert!(!mr.is_null(), "abc_method_open failed");
-        let code_off = sys::abc_method_code_off(mr);
-        sys::abc_method_close(mr);
-        assert_ne!(code_off, u32::MAX, "method has no code item");
-        let cr = sys::abc_code_open(f, code_off);
-        assert!(!cr.is_null(), "abc_code_open failed");
-        let ptr = sys::abc_code_instructions(cr);
-        let len = sys::abc_code_code_size(cr) as usize;
-        let bytes = if ptr.is_null() || len == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(ptr, len).to_vec()
-        };
-        sys::abc_code_close(cr);
-        sys::abc_file_close(f);
-        bytes
+fn read_uleb(data: &[u8], pos: usize) -> (u32, usize) {
+    let mut value = 0u32;
+    let mut shift = 0;
+    let mut i = pos;
+    loop {
+        let b = data[i];
+        value |= u32::from(b & 0x7f) << shift;
+        i += 1;
+        if b & 0x80 == 0 {
+            return (value, i - pos);
+        }
+        shift += 7;
     }
+}
+
+/// Read a method's final (post-relocation) code bytes directly from its
+/// inline `MethodItem` (`CODE = 0x01` tag) and `CodeItem` payload.
+fn method_code(data: &[u8], method_offset: u32) -> Vec<u8> {
+    let m_off = method_offset as usize;
+    // [u16 class_idx][u16 proto_idx][u32 name_off][uleb access_flags]
+    let (_, flags_len) = read_uleb(data, m_off + 8);
+    let mut pos = m_off + 8 + flags_len;
+    let code_off = loop {
+        let tag = data[pos];
+        assert_ne!(tag, 0, "method has no CODE tag");
+        match tag {
+            0x01 => {
+                break u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap());
+            }
+            0x02 => pos += 2, // SOURCE_LANG: u8
+            0x03..=0x09 => pos += 5,
+            other => panic!("unexpected method tag {other:#x} at {pos:#x}"),
+        }
+    };
+    assert_ne!(code_off, u32::MAX, "method has no code item");
+    let mut cpos = code_off as usize;
+    let (_, l0) = read_uleb(data, cpos); // num_vregs
+    cpos += l0;
+    let (_, l1) = read_uleb(data, cpos); // num_args
+    cpos += l1;
+    let (code_size, l2) = read_uleb(data, cpos); // code_size
+    cpos += l2;
+    let (_, l3) = read_uleb(data, cpos); // tries_size
+    cpos += l3;
+    data[cpos..cpos + code_size as usize].to_vec()
 }
 
 /// Find the unique occurrence of `needle` in `haystack`.

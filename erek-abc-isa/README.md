@@ -4,10 +4,10 @@ Safe Rust API for the ArkCompiler bytecode instruction set (`0.0.0.2` legacy and
 
 ## Purpose & Layering Contract
 
-`erek-abc-isa` is the 100% pure Safe Rust instruction-set crate at the base of the workspace (`Cargo.toml` depends only on `bitflags` and `thiserror` at runtime; [`erek-abc-isa-sys`](../erek-abc-isa-sys/README.md) is linked solely in `[dev-dependencies]` for C++ differential oracle tests):
+`erek-abc-isa` is the 100% pure Safe Rust instruction-set crate at the base of the workspace (`Cargo.toml` depends only on `bitflags` and `thiserror`, with zero C/C++ build or link dependencies across both runtime and `[dev-dependencies]`; C++ differential oracle suites are isolated in `oracles/abc-cpp/`):
 
-- Enforces `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across the entire crate — `decode`, `decode_legacy`, `decode_for`, `encode`, `relocate_entity_id`, `Version`, and all `Bytecode` queries compile and run with zero `unsafe` blocks and zero C++ FFI dependencies.
-- Owns the pre-generated `Bytecode` model (`src/generated/{bytecode.rs, legacy_table.rs, version_table.rs}` emitted offline via `python3 scripts/vendor-gen.py codegen`) and validates 100% parity against the vendored C++ implementation in differential integration tests.
+- Enforces `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across the entire crate — `decode`, `decode_legacy`, `decode_for`, `encode`, `relocate_entity_id`, `Version`, and all `Bytecode` queries and tests compile and run with zero `unsafe` blocks and zero C++ FFI dependencies.
+- Owns the pre-generated `Bytecode` model (`src/generated/{bytecode.rs, legacy_table.rs, version_table.rs}` emitted offline via `python3 scripts/vendor-gen.py codegen`), validated for 100% parity against the vendored C++ implementation via the isolated `oracles/abc-cpp/` differential oracle suite.
 - Implements mechanical instruction encoding and decoding only: `.abc` container layout and constant-pool offset resolution belong to `erek-abc-file`, while semantic opcode selection and SSA lifting/lowering belong to `erek-abc-lift` and `erek-abc-lower`.
 
 ## Architecture / Module Map
@@ -20,13 +20,13 @@ Safe Rust API for the ArkCompiler bytecode instruction set (`0.0.0.2` legacy and
 | `src/legacy.rs` | `decode_legacy` | Pure-Rust translator for pre-2022-08-18 OpenHarmony 3.0/3.1 format `0.0.0.2` bytecode (`0xff`-prefixed ECMAScript opcodes, direct 32-bit string offsets, synthesized `Imm(0)` IC slots) into `Bytecode` |
 | `src/emitter.rs` | `encode`, `EncodeError` | Pure-Rust deterministic encoder (`N20`): pre-packs narrowest non-jump formats and relaxes all 17 jump mnemonics via an `O(N + P * J log N)` Fenwick tree (`imm8` -> `imm16` -> `imm32` or inverted-branch + `jmp.32` trampoline, appending a trailing `nop` pad when a widened conditional trampoline is the final instruction) |
 | `src/relocation.rs` | `relocate_entity_id`, `RelocationError` | Pure-Rust zero-allocation in-place entity-ID slot patcher via `modern_entity_id_slot`, paired with `Bytecode::entity_operands_inline()` and `Bytecode::operands_inline()` |
-| `src/version.rs` | `Version` | Pure-Rust 4-byte `.abc` format version queries over generated `version_table.rs`: `current()` (`24.0.0.0`), `min_supported()`, `for_api()`, `for_api_sub()`, `is_in_supported_range()`, `is_blocked()`, and `incompatible_versions()` |
+| `src/version.rs` | `Version` | Pure-Rust 4-byte `.abc` format version queries over generated `version_table.rs`: `current()` (`24.0.0.0`), `min_supported()`, `default_sub_api()`, `for_api()`, `for_api_sub()`, `api_for_version()`, `is_in_supported_range()`, `is_blocked()`, and `incompatible_versions()` |
 
 ## Key Invariants
 
 - **Deterministic Fenwick branch relaxation (`N20`, #43)**: `encode` uses zero `HashMap`/`HashSet` state and zero call-stack recursion, supporting `> 32 KiB` forward and backward branches across all 17 jump mnemonics while always preserving `offsets.len() == instructions.len()`.
 - **Instruction-indexed `Label` round-trip symmetry**: `decode`, `decode_legacy`, and `encode` represent jump targets as `Label(u32)` instruction indices rather than raw byte offsets (`DecodeError::InvalidJumpTarget` / `EncodeError::LabelOutOfBounds` on invalid targets).
-- **C++ differential oracle parity (Decision D1)**: Integration tests exhaustively verify pure-Rust `decode`, `relocate_entity_id`, classification bitmasks, and format selection across all `0..=0xFFFF` opcodes and operand width boundaries against the vendored C++ `isa_bridge` / `BytecodeEmitter`.
+- **C++ differential oracle parity (Decision D1)**: Isolated oracle tests in `oracles/abc-cpp/` (`./scripts/test-local.sh oracle`) exhaustively verify pure-Rust `decode`, `relocate_entity_id`, `Version`, classification bitmasks, and format selection across all `0..=0xFFFF` opcodes and operand width boundaries against the vendored C++ implementation.
 - **No silent truncation or partial mutation**: `encode` rejects out-of-width operands with `EncodeError::OperandOutOfRange`, `relocate_entity_id` checks width before writing in place, and malformed inputs always return typed `Result` errors without panicking.
 
 Design references: [`../design/isa.md`](../design/isa.md), [`../design/isa-compat.md`](../design/isa-compat.md), [`../design/vendor-sync.md`](../design/vendor-sync.md), and [`../design/decisions.md`](../design/decisions.md).
@@ -62,11 +62,12 @@ assert!(Version::new(12, 0, 6, 0).is_in_supported_range());
 
 ## Verification
 
-Run local unit, integration, differential oracle, lint, and documentation checks without Docker:
+Run pure-Rust unit, integration, lint, documentation, and isolated C++ differential oracle checks without Docker:
 
 ```sh
 ./scripts/test-local.sh crate erek-abc-isa
 cargo test -p erek-abc-isa
 cargo clippy -p erek-abc-isa --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p erek-abc-isa --no-deps
+./scripts/test-local.sh oracle
 ```

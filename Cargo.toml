@@ -16,9 +16,7 @@ workspace = true
 resolver = "3"
 members = [
     "erek",
-    "erek-abc-isa-sys",
     "erek-abc-isa",
-    "erek-abc-file-sys",
     "erek-abc-file",
     "erek-ir",
     "erek-abc-lift",
@@ -32,6 +30,7 @@ members = [
 ]
 exclude = [
     "bindings/erek-py",
+    "oracles/abc-cpp",
 ]
 
 [workspace.package]
@@ -62,7 +61,6 @@ libm = { version = "0.2", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 
 erek-abc-isa = { version = "0.1.0-alpha.1", path = "erek-abc-isa" }
-erek-abc-file-sys = { path = "erek-abc-file-sys" }
 erek-abc-file = { path = "erek-abc-file" }
 erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
 erek-abc-lift = { path = "erek-abc-lift" }
@@ -81,7 +79,6 @@ erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
 # corpus-manifest parsing in tests/file-isa, matching erek-abc-file's dev-dep).
 [dev-dependencies]
 erek-abc-isa = { workspace = true }
-erek-abc-file-sys = { workspace = true }
 erek-abc-file = { workspace = true }
 erek-ir = { workspace = true }
 erek-abc-lift = { workspace = true }

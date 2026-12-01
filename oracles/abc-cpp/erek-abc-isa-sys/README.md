@@ -1,6 +1,6 @@
 # erek-abc-isa-sys
 
-Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode ISA (`24.0.0.0`). Production workspace crates depend solely on pure-Rust [`erek-abc-isa`](../erek-abc-isa/README.md); `erek-abc-isa-sys` is linked only as a `[dev-dependencies]` differential verification oracle in `erek-abc-isa` integration tests.
+Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode ISA (`24.0.0.0`), housed inside the excluded [`oracles/abc-cpp/`](../Cargo.toml) nested workspace (`ADR-25`, `#108`). Production workspace crates depend solely on pure-Rust [`erek-abc-isa`](../../../erek-abc-isa/README.md); `erek-abc-isa-sys` is linked exclusively by [`abc-cpp-oracle`](../abc-cpp-oracle/README.md) for C++ differential verification.
 
 ## Purpose & Layering Contract
 
@@ -28,7 +28,7 @@ Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode IS
 - **Pre-validated opcodes, null guards, zero FFI abort or unwind**: Under `-DNDEBUG`, upstream `Inst::GetFormat()` reaches `UNREACHABLE()` (`std::abort()`) on unassigned opcodes. Every opcode-derived entry point pre-validates via `isa_opcode_is_valid`, checks nullable pointers before dereference, uses `new (std::nothrow)` for allocation, and wraps C++ execution in `try/catch (...)` to return sentinel codes (`0`, `0xFF`, `ISA_EMIT_*`, `ISA_BUILD_*`) instead of aborting or unwinding across `extern "C"`.
 - **Storage-width checking before emission**: `isa_emitter_emit` range-checks every scalar operand against its encoded signed/unsigned bit width before calling `BytecodeEmitter`, returning `ISA_EMIT_OPERAND_OUT_OF_RANGE` rather than silently truncating.
 
-Design references: [`../design/isa.md`](../design/isa.md), [`../design/isa-compat.md`](../design/isa-compat.md), [`../design/vendor-sync.md`](../design/vendor-sync.md), and [`../design/decisions.md`](../design/decisions.md).
+Design references: [`design/isa.md`](../../../design/isa.md), [`design/isa-compat.md`](../../../design/isa-compat.md), [`design/vendor-sync.md`](../../../design/vendor-sync.md), and [`design/decisions.md`](../../../design/decisions.md).
 
 ## Quick Start
 
@@ -45,13 +45,11 @@ unsafe {
 
 ## Verification
 
-Run local unit, integration, lint, and documentation checks without Docker:
+Run local unit, integration, lint, and codegen checks without Docker:
 
 ```sh
-./scripts/test-local.sh crate erek-abc-isa-sys
-cargo test -p erek-abc-isa-sys -p erek-abc-isa
-cargo clippy -p erek-abc-isa-sys -p erek-abc-isa --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p erek-abc-isa-sys -p erek-abc-isa --no-deps
+./scripts/test-local.sh oracle
+python3 scripts/vendor-gen.py verify
 ```
 
-After editing `bridge/isa_bridge.h` or `templates/*.erb`, regenerate and verify offline bindings via `python3 scripts/vendor-gen.py codegen && python3 scripts/vendor-gen.py verify`.
+After editing `bridge/isa_bridge.h`, regenerate and verify offline bindings via `python3 scripts/vendor-gen.py codegen && python3 scripts/vendor-gen.py verify`.

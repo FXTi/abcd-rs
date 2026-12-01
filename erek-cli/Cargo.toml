@@ -13,6 +13,10 @@ name = "erek"
 path = "src/main.rs"
 doc = false
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 clap.workspace = true
 serde.workspace = true
@@ -30,10 +34,13 @@ rayon.workspace = true
 toml.workspace = true
 
 # Final-binary global allocator (design/cli.md §4, design/decisions.md ADR-12):
-# mimalloc across all target platforms. Libraries never set a global allocator;
-# only this binary does.
+# mimalloc across all target platforms (enabled by default; optional so
+# `--no-default-features` builds with the system allocator and zero C/C++
+# toolchain dependencies). Libraries never set a global allocator; only this
+# binary does.
 [dependencies.mimalloc]
 workspace = true
+optional = true
 
 [dev-dependencies]
 # Synthetic-fixture construction for tests (zero binary fixtures rule).

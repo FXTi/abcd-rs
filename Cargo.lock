@@ -171,7 +171,6 @@ name = "erek-abc-file"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
- "erek-abc-file-sys",
  "erek-abc-isa",
  "hashbrown",
  "serde_json",
@@ -179,26 +178,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "erek-abc-file-sys"
-version = "0.1.0-alpha.1"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "erek-abc-isa"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
- "erek-abc-isa-sys",
  "thiserror",
-]
-
-[[package]]
-name = "erek-abc-isa-sys"
-version = "0.1.0-alpha.1"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -314,7 +298,6 @@ name = "erek-workspace"
 version = "0.0.0"
 dependencies = [
  "erek-abc-file",
- "erek-abc-file-sys",
  "erek-abc-isa",
  "erek-abc-lift",
  "erek-abc-lower",

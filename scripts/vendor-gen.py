@@ -6,15 +6,16 @@ Subcommands:
            commit (or `--from-local` checkout), write `vendor/UPSTREAM.toml`
            with a full per-file SHA-256 manifest, and run `codegen`.
   codegen  Regenerate all pre-generated C++ headers and Rust FFI/ISA bindings
-           under `vendor/generated/`, `erek-abc-isa-sys/`, and `erek-abc-file-sys/`.
+           under `vendor/generated/`, `erek-abc-isa/`, `erek-abc-file/`, and
+           `oracles/abc-cpp/`.
   verify   Verify in CI that (1) every file in `vendor/arkcompiler_runtime_core/`
            matches `vendor/UPSTREAM.toml` with zero local edits or stray files,
            and (2) every committed generated file is byte-identical to a fresh
            `codegen` run.
 
 Ordinary `cargo build` / `cargo test` runs NEVER invoke this script, Ruby, or
-bindgen — they compile pure C++ + Rust directly from the committed snapshot and
-generated sources.
+bindgen — the default workspace compiles pure Rust directly from committed
+generated sources, while `oracles/abc-cpp/` compiles the isolated C++17 oracle.
 """
 
 from __future__ import annotations
@@ -30,7 +31,8 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+import panda_codegen
+from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_ROOT / "vendor"
@@ -38,10 +40,12 @@ SNAPSHOT_DIR = VENDOR_DIR / "arkcompiler_runtime_core"
 UPSTREAM_TOML = VENDOR_DIR / "UPSTREAM.toml"
 VENDOR_GEN_DIR = VENDOR_DIR / "generated"
 
-ISA_SYS_DIR = REPO_ROOT / "erek-abc-isa-sys"
+ABC_CPP_ORACLE_ROOT = REPO_ROOT / "oracles" / "abc-cpp"
+ISA_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-isa-sys"
 ISA_DIR = REPO_ROOT / "erek-abc-isa"
-FILE_SYS_DIR = REPO_ROOT / "erek-abc-file-sys"
+FILE_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-file-sys"
 FILE_DIR = REPO_ROOT / "erek-abc-file"
+ORACLE_CRATE_DIR = ABC_CPP_ORACLE_ROOT / "abc-cpp-oracle"
 
 DEFAULT_REPO = "https://github.com/openharmony/arkcompiler_runtime_core.git"
 SUBTREES: Tuple[str, ...] = (
@@ -241,38 +245,8 @@ def verify_snapshot() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Ruby ERB code generation (from isa.yaml / types.yaml)
+# Step 1: Rustfmt helper (YAML/ISA codegen runs in pure Python via panda_codegen)
 # ---------------------------------------------------------------------------
-
-
-def run_ruby_gen(
-    gen_rb: pathlib.Path,
-    data: pathlib.Path,
-    requires: Sequence[pathlib.Path],
-    template: pathlib.Path,
-    output: pathlib.Path,
-) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    req_arg = ",".join(str(r) for r in requires)
-    cmd = [
-        "ruby",
-        "-rostruct",
-        str(gen_rb),
-        "-t",
-        str(template),
-        "-d",
-        str(data),
-        "-r",
-        req_arg,
-        "-o",
-        str(output),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        fail(
-            f"Ruby codegen failed for {template.name} (exit {res.returncode}):\n"
-            f"{res.stderr}"
-        )
 
 
 def run_rustfmt(path: pathlib.Path) -> None:
@@ -1457,6 +1431,7 @@ class CodegenTargets:
     isa_src_gen: pathlib.Path
     isa_test_gen: pathlib.Path
     file_sys_src_gen: pathlib.Path
+    file_src_gen: pathlib.Path
     file_pandasm_gen: pathlib.Path
 
 
@@ -1466,8 +1441,9 @@ def default_targets() -> CodegenTargets:
         isa_bridge_gen=ISA_SYS_DIR / "bridge" / "generated",
         isa_sys_src_gen=ISA_SYS_DIR / "src" / "generated",
         isa_src_gen=ISA_DIR / "src" / "generated",
-        isa_test_gen=ISA_DIR / "tests" / "integration" / "generated",
+        isa_test_gen=ORACLE_CRATE_DIR / "tests" / "generated",
         file_sys_src_gen=FILE_SYS_DIR / "src" / "generated",
+        file_src_gen=FILE_DIR / "src" / "generated",
         file_pandasm_gen=FILE_DIR / "src" / "pandasm" / "generated",
     )
 
@@ -1475,6 +1451,7 @@ def default_targets() -> CodegenTargets:
 def run_codegen_into(targets: CodegenTargets) -> None:
     if not SNAPSHOT_DIR.is_dir():
         fail(f"missing {SNAPSHOT_DIR} — run `sync` first")
+    panda_codegen.verify_ported_template_hashes(SNAPSHOT_DIR)
 
     for d in (
         targets.vendor_gen,
@@ -1483,61 +1460,49 @@ def run_codegen_into(targets: CodegenTargets) -> None:
         targets.isa_src_gen,
         targets.isa_test_gen,
         targets.file_sys_src_gen,
+        targets.file_src_gen,
         targets.file_pandasm_gen,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
-    gen_rb = SNAPSHOT_DIR / "isa" / "gen.rb"
     isa_yaml = SNAPSHOT_DIR / "isa" / "isa.yaml"
-    isapi = SNAPSHOT_DIR / "isa" / "isapi.rb"
     pf_dir = SNAPSHOT_DIR / "libpandafile"
-    pf_isapi = pf_dir / "pandafile_isapi.rb"
-    pf_tpl = pf_dir / "templates"
-    isa_sys_tpl = ISA_SYS_DIR / "templates"
-    isa_tpl = ISA_DIR / "templates"
+
+    isa_raw = panda_codegen.parse_simple_yaml(isa_yaml)
+    types_raw = panda_codegen.parse_simple_yaml(pf_dir / "types.yaml")
+    isa_model = panda_codegen.PandaIsaModel(isa_raw)
 
     # 1. Shared vendor C++ headers (used by isa-sys and/or file-sys)
-    run_ruby_gen(
-        gen_rb,
-        isa_yaml,
-        [SNAPSHOT_DIR / "templates" / "plugin_options.rb"],
-        pf_tpl / "source_lang_enum.h.erb",
-        targets.vendor_gen / "source_lang_enum.h",
+    (targets.vendor_gen / "source_lang_enum.h").write_text(
+        panda_codegen.gen_source_lang_enum_h(isa_raw), encoding="utf-8"
     )
-    run_ruby_gen(
-        gen_rb,
-        pf_dir / "types.yaml",
-        [pf_dir / "types.rb"],
-        pf_tpl / "type.h.erb",
-        targets.vendor_gen / "type.h",
+    (targets.vendor_gen / "type.h").write_text(
+        panda_codegen.gen_type_h(types_raw), encoding="utf-8"
     )
-    for erb_name, out_name in [
-        ("file_format_version.h.erb", "file_format_version.h"),
-        ("bytecode_instruction_enum_gen.h.erb", "bytecode_instruction_enum_gen.h"),
-        ("bytecode_instruction-inl_gen.h.erb", "bytecode_instruction-inl_gen.h"),
-        ("bytecode_emitter_def_gen.h.erb", "bytecode_emitter_def_gen.h"),
-        ("bytecode_emitter_gen.h.erb", "bytecode_emitter_gen.h"),
-    ]:
-        run_ruby_gen(
-            gen_rb,
-            isa_yaml,
-            [isapi, pf_isapi],
-            pf_tpl / erb_name,
-            targets.vendor_gen / out_name,
-        )
+    (targets.vendor_gen / "file_format_version.h").write_text(
+        panda_codegen.gen_file_format_version_h(isa_model), encoding="utf-8"
+    )
+    (targets.vendor_gen / "bytecode_instruction_enum_gen.h").write_text(
+        panda_codegen.gen_bytecode_instruction_enum_gen_h(isa_model), encoding="utf-8"
+    )
+    (targets.vendor_gen / "bytecode_instruction-inl_gen.h").write_text(
+        panda_codegen.gen_bytecode_instruction_inl_gen_h(isa_model), encoding="utf-8"
+    )
+    (targets.vendor_gen / "bytecode_emitter_def_gen.h").write_text(
+        panda_codegen.gen_bytecode_emitter_def_gen_h(isa_model), encoding="utf-8"
+    )
+    (targets.vendor_gen / "bytecode_emitter_gen.h").write_text(
+        panda_codegen.gen_bytecode_emitter_gen_h(isa_model), encoding="utf-8"
+    )
 
     # 2. erek-abc-isa-sys generated C++ & raw FFI Rust bindings
-    for erb_name, out_name in [
-        ("isa_bridge_emit_dispatch.h.erb", "isa_bridge_emit_dispatch.h"),
-        ("isa_bridge_valid_opcode.h.erb", "isa_bridge_valid_opcode.h"),
-    ]:
-        run_ruby_gen(
-            gen_rb,
-            isa_yaml,
-            [isapi, pf_isapi],
-            isa_sys_tpl / erb_name,
-            targets.isa_bridge_gen / out_name,
-        )
+    (targets.isa_bridge_gen / "isa_bridge_emit_dispatch.h").write_text(
+        panda_codegen.gen_isa_bridge_emit_dispatch_h(isa_model), encoding="utf-8"
+    )
+    (targets.isa_bridge_gen / "isa_bridge_valid_opcode.h").write_text(
+        panda_codegen.gen_isa_bridge_valid_opcode_h(isa_model),
+        encoding="utf-8",
+    )
 
     isa_bindings_rs = targets.isa_sys_src_gen / "bindings.rs"
     isa_bindings_rs.write_text(
@@ -1551,13 +1516,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
 
     # 3. Pure-Rust erek-abc-isa generated tables + dev-only oracle helper + pandasm insn_ctor
     bytecode_rs = targets.isa_src_gen / "bytecode.rs"
-    run_ruby_gen(
-        gen_rb,
-        isa_yaml,
-        [isapi, pf_isapi],
-        isa_tpl / "bytecode.rs.erb",
-        bytecode_rs,
-    )
+    bytecode_rs.write_text(panda_codegen.gen_bytecode_rs(isa_model), encoding="utf-8")
     run_rustfmt(bytecode_rs)
 
     version_table_rs = targets.isa_src_gen / "version_table.rs"
@@ -1572,23 +1531,13 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     run_rustfmt(legacy_table_rs)
 
     oracle_decode_rs = targets.isa_test_gen / "oracle_decode.rs"
-    run_ruby_gen(
-        gen_rb,
-        isa_yaml,
-        [isapi, pf_isapi],
-        isa_sys_tpl / "isa_oracle_decode.rs.erb",
-        oracle_decode_rs,
+    oracle_decode_rs.write_text(
+        panda_codegen.gen_isa_oracle_decode_rs(isa_model), encoding="utf-8"
     )
     run_rustfmt(oracle_decode_rs)
 
     insn_ctor_rs = targets.file_pandasm_gen / "insn_ctor.rs"
-    run_ruby_gen(
-        gen_rb,
-        isa_yaml,
-        [isapi, pf_isapi],
-        isa_tpl / "insn_ctor.rs.erb",
-        insn_ctor_rs,
-    )
+    insn_ctor_rs.write_text(panda_codegen.gen_insn_ctor_rs(isa_model), encoding="utf-8")
     run_rustfmt(insn_ctor_rs)
 
     # 4. erek-abc-file-sys generated Rust & C++ static_assert checks
@@ -1610,6 +1559,10 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     enum_bindings_rs = targets.file_sys_src_gen / "enum_bindings.rs"
     enum_bindings_rs.write_text(enum_rs_text, encoding="utf-8")
     run_rustfmt(enum_bindings_rs)
+
+    file_vendor_enums_rs = targets.file_src_gen / "vendor_enums.rs"
+    file_vendor_enums_rs.write_text(enum_rs_text, encoding="utf-8")
+    run_rustfmt(file_vendor_enums_rs)
 
     if bridge_enum_checks:
         enum_cpp_checks += "\n// Bridge C enum checks\n" + "\n".join(bridge_enum_checks) + "\n"
@@ -1770,17 +1723,19 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             isa_src_gen=root / "isa_src_gen",
             isa_test_gen=root / "isa_test_gen",
             file_sys_src_gen=root / "file_sys_src_gen",
+            file_src_gen=root / "file_src_gen",
             file_pandasm_gen=root / "file_pandasm_gen",
         )
         run_codegen_into(fresh)
         errs: List[str] = []
         for want_d, got_d, lbl in [
             (fresh.vendor_gen, committed.vendor_gen, "vendor/generated"),
-            (fresh.isa_bridge_gen, committed.isa_bridge_gen, "erek-abc-isa-sys/bridge/generated"),
-            (fresh.isa_sys_src_gen, committed.isa_sys_src_gen, "erek-abc-isa-sys/src/generated"),
+            (fresh.isa_bridge_gen, committed.isa_bridge_gen, "oracles/abc-cpp/erek-abc-isa-sys/bridge/generated"),
+            (fresh.isa_sys_src_gen, committed.isa_sys_src_gen, "oracles/abc-cpp/erek-abc-isa-sys/src/generated"),
             (fresh.isa_src_gen, committed.isa_src_gen, "erek-abc-isa/src/generated"),
-            (fresh.isa_test_gen, committed.isa_test_gen, "erek-abc-isa/tests/integration/generated"),
-            (fresh.file_sys_src_gen, committed.file_sys_src_gen, "erek-abc-file-sys/src/generated"),
+            (fresh.isa_test_gen, committed.isa_test_gen, "oracles/abc-cpp/abc-cpp-oracle/tests/generated"),
+            (fresh.file_sys_src_gen, committed.file_sys_src_gen, "oracles/abc-cpp/erek-abc-file-sys/src/generated"),
+            (fresh.file_src_gen, committed.file_src_gen, "erek-abc-file/src/generated"),
             (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc-file/src/pandasm/generated"),
         ]:
             errs.extend(compare_dirs(want_d, got_d, lbl))

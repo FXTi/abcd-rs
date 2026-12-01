@@ -1,5 +1,5 @@
 name: Setup erek workspace
-description: Install Rust toolchain (and optional Ruby / corpus fixtures) after checkout.
+description: Install Rust toolchain (and optional corpus fixtures) after checkout.
 inputs:
   toolchain:
     description: "'stable' or 'nightly'"
@@ -11,10 +11,6 @@ inputs:
     default: ""
   targets:
     description: Optional rustup target triples
-    required: false
-    default: ""
-  ruby-version:
-    description: Optional Ruby version to install (only needed for vendor-gen.py)
     required: false
     default: ""
   corpus-mode:
@@ -44,11 +40,6 @@ runs:
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
-
-    - if: inputs.ruby-version != ''
-      uses: ruby/setup-ruby@v1
-      with:
-        ruby-version: ${{ inputs.ruby-version }}
 
     - if: inputs.corpus-mode != ''
       uses: ./.github/actions/export-corpus

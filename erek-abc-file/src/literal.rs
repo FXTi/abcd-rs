@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use erek_abc_file_sys as sys;
+use crate::vendor_enums as sys;
 
 use crate::Error;
 use crate::file::{AbcReader, StringItemCache, read_u8, read_u16_le, read_u32_le, read_u64_le};

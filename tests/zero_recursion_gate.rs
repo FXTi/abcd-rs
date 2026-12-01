@@ -28,9 +28,7 @@ use std::path::{Path, PathBuf};
 
 const CRATES: &[&str] = &[
     "erek",
-    "erek-abc-isa-sys",
     "erek-abc-isa",
-    "erek-abc-file-sys",
     "erek-abc-file",
     "erek-pkg",
     "erek-ir",
@@ -41,6 +39,9 @@ const CRATES: &[&str] = &[
     "erek-taint",
     "erek-decompile",
     "erek-cli",
+    "oracles/abc-cpp/erek-abc-isa-sys",
+    "oracles/abc-cpp/erek-abc-file-sys",
+    "oracles/abc-cpp/abc-cpp-oracle",
 ];
 
 const RECURSIVE_DERIVE_TRAITS: &[&str] = &[
@@ -1730,6 +1731,14 @@ fn check_python_scripts(scripts_dir: &Path, errors: &mut Vec<String>) {
             while k < cb.len() {
                 if is_ident_start(cb[k]) {
                     let prev_dot = k > 0 && cb[k - 1] == b'.';
+                    let self_or_cls_receiver = prev_dot
+                        && ((k >= 5
+                            && &cb[k - 5..k - 1] == b"self"
+                            && (k == 5 || (!is_ident_continue(cb[k - 6]) && cb[k - 6] != b'.')))
+                            || (k >= 4
+                                && &cb[k - 4..k - 1] == b"cls"
+                                && (k == 4
+                                    || (!is_ident_continue(cb[k - 5]) && cb[k - 5] != b'.'))));
                     let start = k;
                     k += 1;
                     while k < cb.len() && is_ident_continue(cb[k]) {
@@ -1740,8 +1749,8 @@ fn check_python_scripts(scripts_dir: &Path, errors: &mut Vec<String>) {
                     while p < cb.len() && cb[p].is_ascii_whitespace() {
                         p += 1;
                     }
-                    if p < cb.len() && cb[p] == b'(' && !prev_dot {
-                        if ident == "eval" || ident == "exec" {
+                    if p < cb.len() && cb[p] == b'(' && (!prev_dot || self_or_cls_receiver) {
+                        if !prev_dot && (ident == "eval" || ident == "exec") {
                             errors.push(format!(
                                 "[scripts] forbidden `{ident}(...)` in {}:{}",
                                 file.display(),
@@ -1807,6 +1816,12 @@ fn workspace_enforces_unconditional_recursion_lint() {
         root_toml.contains("unconditional_recursion = \"deny\""),
         "root Cargo.toml must set `unconditional_recursion = \"deny\"` under [workspace.lints.rust]"
     );
+    let oracle_toml = fs::read_to_string(root.join("oracles/abc-cpp/Cargo.toml"))
+        .expect("read oracles/abc-cpp/Cargo.toml");
+    assert!(
+        oracle_toml.contains("unconditional_recursion = \"deny\""),
+        "oracles/abc-cpp/Cargo.toml must set `unconditional_recursion = \"deny\"` under [workspace.lints.rust]"
+    );
     for &krate in CRATES {
         let manifest = fs::read_to_string(root.join(krate).join("Cargo.toml"))
             .unwrap_or_else(|e| panic!("read {krate}/Cargo.toml: {e}"));
@@ -1822,7 +1837,7 @@ fn zero_recursion_across_all_rust_crates_cpp_bridges_and_python_scripts() {
     let root = workspace_root();
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. All 13 Rust member crates (`src/**/*.rs`, skipping `generated/` and `#[cfg(test)]`).
+    // 1. All 15 Rust member & oracle crates (`src/**/*.rs`, skipping `generated/` and `#[cfg(test)]`).
     for &krate in CRATES {
         let src_dir = root.join(krate).join("src");
         let files = collect_files_iteratively(&src_dir, true, &["rs"]);
@@ -1839,15 +1854,23 @@ fn zero_recursion_across_all_rust_crates_cpp_bridges_and_python_scripts() {
         &mut errors,
     );
 
-    // 3. Hand-written C/C++ bridges & shims (`erek-*-sys/bridge` and `vendor/shim`).
+    // 3. Hand-written C/C++ bridges & shims (`oracles/abc-cpp/*/bridge` and `vendor/shim`).
     check_cpp_directory(
-        "erek-abc-isa-sys/bridge",
-        &root.join("erek-abc-isa-sys").join("bridge"),
+        "oracles/abc-cpp/erek-abc-isa-sys/bridge",
+        &root
+            .join("oracles")
+            .join("abc-cpp")
+            .join("erek-abc-isa-sys")
+            .join("bridge"),
         &mut errors,
     );
     check_cpp_directory(
-        "erek-abc-file-sys/bridge",
-        &root.join("erek-abc-file-sys").join("bridge"),
+        "oracles/abc-cpp/erek-abc-file-sys/bridge",
+        &root
+            .join("oracles")
+            .join("abc-cpp")
+            .join("erek-abc-file-sys")
+            .join("bridge"),
         &mut errors,
     );
     check_cpp_directory(

@@ -1,6 +1,6 @@
 # Project-Wide Engineering & Architectural Standards
 
-This document establishes the binding architectural, algorithmic, safety, and testing standards across all 13 crates of `erek`. Every pull request, issue implementation, and automated agent change must comply with these rules.
+This document establishes the binding architectural, algorithmic, safety, and testing standards across all workspace and oracle crates of `erek`. Every pull request, issue implementation, and automated agent change must comply with these rules.
 
 ---
 
@@ -26,7 +26,7 @@ This document establishes the binding architectural, algorithmic, safety, and te
 ## 2. Layering & Library Purity
 
 1. **Strict One-Way Dependency Ring**:
-   - `erek-abc-isa` has **zero** internal workspace runtime dependencies (`#![forbid(unsafe_code)]`; `erek-abc-isa-sys` is linked solely under `[dev-dependencies]` for C++ differential oracle tests).
+   - `erek-abc-isa`, `erek-abc-file`, and `erek-pkg` run in **100% Safe Rust (`#![forbid(unsafe_code)]`)** with zero C/C++ dependencies (`erek-abc-isa` and `erek-pkg` have zero workspace dependencies; `erek-abc-file` depends solely on `erek-abc-isa`, enforced by `tests/zero_cpp_workspace_gate.rs`; C++17 differential oracles live in the excluded `oracles/abc-cpp/` nested workspace).
    - `erek-ir` has **zero** internal workspace dependencies and **zero** container/ISA concepts (no file byte offsets, no ULEB/register width encodings, no raw pool indices), owning canonical CFG traversal (`block_succs`, `inst_succs`, `compute_rpo`, `ExceptionHandlerMap`) and Semi-NCA `DomTree`.
    - `erek-opt` and `erek-analysis` depend **only** on `erek-ir` in `[dependencies]`; `erek-abc-lower` depends **only** on `erek-ir`, `erek-abc-file`, and `erek-abc-isa` (never `erek-analysis`).
    - `erek-taint` and `erek-decompile` depend **only** on `erek-ir` and `erek-analysis` in `[dependencies]` (decompiler region/try structuring lives in `erek-decompile::structure::regions`).
@@ -48,7 +48,7 @@ This document establishes the binding architectural, algorithmic, safety, and te
 
 1. **Absolute Workspace-Wide Ban on Recursion**:
    - Real-world obfuscated/bundled `.abc` files and `test262` fixtures exceed 500+ levels of CFG, expression, literal-array, annotation, and try/catch nesting; thread stacks on Windows, musl, and worker pools can be as small as 256 KiB–1 MiB.
-   - **Rule**: Zero direct call-stack recursion, zero mutual function-call cycles, and zero compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on recursive types are permitted anywhere in `erek` (`erek-*/src/**/*.rs`, `erek-*-sys/bridge/**`, `vendor/shim/**`, and `scripts/*.py`).
+   - **Rule**: Zero direct call-stack recursion, zero mutual function-call cycles, and zero compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on recursive types are permitted anywhere in `erek` (`erek*/src/**/*.rs`, `oracles/abc-cpp/**`, `vendor/shim/**`, and `scripts/*.py`).
    - Use explicit heap-allocated workstacks (`Vec<Frame>`) paired with visited/active cycle guards, enforced statically by `[workspace.lints.rust] unconditional_recursion = "deny"` and `tests/zero_recursion_gate.rs` (iterative Tarjan SCC over intra-crate call and type-containment graphs), plus `256 KiB` small-stack regression tests (`std::thread::Builder::new().stack_size(256 * 1024)`).
 2. **Linear / Near-Linear Scaling**:
    - Commercial `--merge-abc` bundles exceed `20+ MB`, `58,000+` functions, and `94,000+` symbols.
@@ -86,7 +86,7 @@ This document establishes the binding architectural, algorithmic, safety, and te
 
 1. **Immutable Upstream Snapshot**:
    - `vendor/arkcompiler_runtime_core/` pins an exact upstream release (`vendor/UPSTREAM.toml`) verified by per-file SHA-256 in Tier-1 CI (`python3 scripts/vendor-gen.py verify`).
-   - Rust FFI declarations (`ffi_bindings.rs`), ISA tables, and the `109` C++17 `static_assert` enum checks (`file_bridge_enum_checks.h`) are generated deterministically by `scripts/vendor-gen.py codegen`—zero `bindgen`/`libclang` and zero build-time Ruby.
+   - Rust FFI declarations (`bindings.rs`), ISA tables, vendor enum constants, and the `109` C++17 `static_assert` enum checks (`file_bridge_enum_checks.h`) are generated deterministically in pure Python by `scripts/vendor-gen.py codegen` + `scripts/panda_codegen.py`—zero `bindgen`/`libclang` and zero Ruby anywhere.
 2. **C99 Exception & Bounds Firewall**:
    - Every `extern "C"` entrypoint in `erek-abc-file-sys` (and allocating/STL entrypoints in `erek-abc-isa-sys`, while pure `noexcept` lookup queries validate opcodes directly) catches all C++ exceptions (`SUPPORT_KNOWN_EXCEPTION` + `LogVoidify::operator&` throw conversion in `vendor/shim/utils/logger.h`, never throwing from a destructor, plus silent `ABORT_AND_UNREACHABLE`/`CHECK` shims) before crossing into Rust.
    - Header table spans (`file_size`, `foreign`, `classes`, `lnps`, `literalarrays`, `indexes`) and 4-byte index-table alignments are validated in 64-bit arithmetic before constructing `panda_file::File`.

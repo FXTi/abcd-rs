@@ -223,48 +223,43 @@ fn set_legacy_version(data: &mut [u8]) {
     data[CHECKSUM_OFF..CHECKSUM_OFF + 4].copy_from_slice(&checksum.to_le_bytes());
 }
 
-/// Read a method's final (post-relocation) code bytes through the sys
-/// layer (same walk as legacy_decode.rs / decode_rare_arms.rs).
+/// Read a method's final (post-relocation) code bytes directly from its
+/// inline `MethodItem` (`CODE = 0x01` tag) and `CodeItem` payload.
 fn method_code(data: &[u8], method_offset: u32) -> Vec<u8> {
-    // SAFETY: `data` outlives `f`; all handles are checked for null and closed
-    // in reverse open order.
-    unsafe {
-        let f = erek_abc_file_sys::abc_file_open(data.as_ptr(), data.len());
-        assert!(!f.is_null(), "abc_file_open failed");
-        let mr = erek_abc_file_sys::abc_method_open(f, method_offset);
-        assert!(!mr.is_null(), "abc_method_open failed");
-        let code_off = erek_abc_file_sys::abc_method_code_off(mr);
-        erek_abc_file_sys::abc_method_close(mr);
-        assert_ne!(code_off, u32::MAX, "method has no code item");
-        let cr = erek_abc_file_sys::abc_code_open(f, code_off);
-        assert!(!cr.is_null(), "abc_code_open failed");
-        let ptr = erek_abc_file_sys::abc_code_instructions(cr);
-        let len = erek_abc_file_sys::abc_code_code_size(cr) as usize;
-        let bytes = if ptr.is_null() || len == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(ptr, len).to_vec()
-        };
-        erek_abc_file_sys::abc_code_close(cr);
-        erek_abc_file_sys::abc_file_close(f);
-        bytes
-    }
+    let (_, _, val_pos) = walk_method_tags(data, method_offset as usize)
+        .into_iter()
+        .find(|(tag, _, _)| *tag == 0x01)
+        .expect("method has no CODE tag");
+    let code_off = header_field(data, val_pos);
+    assert_ne!(code_off, u32::MAX, "method has no code item");
+    let mut pos = code_off as usize;
+    let (_, l0) = read_uleb(data, pos); // num_vregs
+    pos += l0;
+    let (_, l1) = read_uleb(data, pos); // num_args
+    pos += l1;
+    let (code_size, l2) = read_uleb(data, pos); // code_size
+    pos += l2;
+    let (_, l3) = read_uleb(data, pos); // tries_size
+    pos += l3;
+    data[pos..pos + code_size as usize].to_vec()
 }
 
-/// A method's proto item offset, learned through the sys layer.
+/// A method's `ProtoItem` file offset, resolved directly from its `u16 proto_idx`
+/// at `method_offset + 2` through the single index region's `proto_idx_off` table.
 fn method_proto_offset(data: &[u8], method_offset: u32) -> u32 {
-    // SAFETY: `data` outlives `f`; handles are checked for null and closed.
-    unsafe {
-        let f = erek_abc_file_sys::abc_file_open(data.as_ptr(), data.len());
-        assert!(!f.is_null(), "abc_file_open failed");
-        let mr = erek_abc_file_sys::abc_method_open(f, method_offset);
-        assert!(!mr.is_null(), "abc_method_open failed");
-        let proto = erek_abc_file_sys::abc_method_get_proto_id(mr);
-        erek_abc_file_sys::abc_method_close(mr);
-        erek_abc_file_sys::abc_file_close(f);
-        assert_ne!(proto, u32::MAX, "method has no proto");
-        proto
-    }
+    let m_off = method_offset as usize;
+    let proto_idx = u16::from_le_bytes(data[m_off + 2..m_off + 4].try_into().unwrap());
+    assert_ne!(proto_idx, u16::MAX, "method has no proto");
+    let ih = index_header_off(data);
+    let proto_idx_size = header_field(data, ih + 32);
+    assert!(
+        u32::from(proto_idx) < proto_idx_size,
+        "proto_idx {proto_idx} out of bounds ({proto_idx_size})"
+    );
+    let proto_table_off = header_field(data, ih + 36) as usize;
+    let proto = header_field(data, proto_table_off + usize::from(proto_idx) * 4);
+    assert_ne!(proto, u32::MAX, "proto entry is absent");
+    proto
 }
 
 // ---------------------------------------------------------------------------

@@ -182,3 +182,19 @@ fn blocked_version_range_interaction() {
         let _in_range = v.is_in_supported_range();
     }
 }
+
+#[test]
+fn default_sub_api_and_reverse_api_lookup() {
+    assert_eq!(Version::default_sub_api(), "beta1");
+    assert_eq!(
+        Version::new(24, 0, 0, 0).api_for_version(),
+        Some((0, "beta1"))
+    );
+    assert_eq!(
+        Version::new(12, 0, 2, 0).api_for_version(),
+        Some((12, "beta1"))
+    );
+    assert_eq!(Version::new(12, 0, 6, 0).api_for_version(), Some((12, "")));
+    assert_eq!(Version::new(0, 0, 0, 2).api_for_version(), None);
+    assert_eq!(Version::new(0, 1, 0, 7).api_for_version(), None);
+}

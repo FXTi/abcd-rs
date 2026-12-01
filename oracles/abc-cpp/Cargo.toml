@@ -1,0 +1,26 @@
+# Isolated C++17 differential-oracle nested workspace (#108, ADR-25).
+#
+# Excluded from the root EREK Cargo workspace so default `cargo build/test --workspace`
+# compiles in 100% pure Rust with zero C/C++ compiler dependency. Exercised locally
+# via `./scripts/test-local.sh oracle` and in CI sanitizer/lint lanes.
+[workspace]
+resolver = "3"
+members = [
+    "erek-abc-isa-sys",
+    "erek-abc-file-sys",
+    "abc-cpp-oracle",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+version = "0.1.0-alpha.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"

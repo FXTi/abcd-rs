@@ -7,3 +7,12 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+# Enforce the shared 32 GiB cgroup v2 ceiling (`erek.slice`, `MemoryMax=32G`,
+# `MemorySwapMax=0`) automatically on every Linux host-native `cargo test` /
+# `cargo run` binary (no-op passthrough when `CI=true` / `GITHUB_ACTIONS=true`).
+[target.x86_64-unknown-linux-gnu]
+runner = "./scripts/run-capped.sh"
+
+[target.aarch64-unknown-linux-gnu]
+runner = "./scripts/run-capped.sh"

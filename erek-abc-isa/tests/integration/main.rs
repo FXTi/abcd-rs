@@ -1,4 +1,6 @@
-//! Consolidated integration test suite for `erek-abc-isa`.
+//! Consolidated pure-Rust integration test suite for `erek-abc-isa`.
+
+#![forbid(unsafe_code)]
 
 mod common;
 

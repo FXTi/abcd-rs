@@ -129,11 +129,6 @@ jobs:
         with:
           components: rustfmt
 
-      - uses: ruby/setup-ruby@v1
-        if: steps.tag.outputs.drift == 'true' && steps.dup.outputs.skip == 'false'
-        with:
-          ruby-version: '3.4'
-
       - name: Sync vendor snapshot and regenerate bindings
         id: repin
         if: steps.tag.outputs.drift == 'true' && steps.dup.outputs.skip == 'false'
@@ -158,11 +153,11 @@ jobs:
             exit 1
           fi
           echo "codegen_rc=$codegen_rc" >> "$GITHUB_OUTPUT"
-          git add vendor/ erek-abc-isa-sys/ erek-abc-isa/ erek-abc-file-sys/ erek-abc-file/
+          git add vendor/ oracles/abc-cpp/ erek-abc-isa/ erek-abc-file/
           {
             echo '### Drift summary (`vendor/` + pre-generated bindings)'
             echo '```'
-            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated erek-abc-isa-sys erek-abc-isa erek-abc-file-sys erek-abc-file
+            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated oracles/abc-cpp erek-abc-isa erek-abc-file
             echo '```'
           } > drift-summary.md
           git commit -m "chore(vendor): sync arkcompiler_runtime_core to ${{ steps.tag.outputs.latest }}
@@ -179,7 +174,15 @@ jobs:
         run: |
           set +e
           cargo build --workspace --locked > build.log 2>&1; build_rc=$?
+          if [ "$build_rc" -eq 0 ]; then
+            cargo build --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked >> build.log 2>&1
+            build_rc=$?
+          fi
           cargo test --workspace --locked > test.log 2>&1; test_rc=$?
+          if [ "$test_rc" -eq 0 ]; then
+            cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked >> test.log 2>&1
+            test_rc=$?
+          fi
           echo "build_rc=$build_rc" >> "$GITHUB_OUTPUT"
           echo "test_rc=$test_rc" >> "$GITHUB_OUTPUT"
           echo "build: exit $build_rc — test: exit $test_rc"

@@ -1,12 +1,9 @@
 //! Semantic [`File`] → `.abc` byte re-encoder and [`Builder`] module root.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
-#[allow(
-    unsafe_code,
-    reason = "Builder wraps the C99 erek-abc-file-sys writer FFI"
-)]
 mod builder;
+mod container;
 
 pub use builder::{
     AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, AnnotationHandle, Builder,
@@ -15,16 +12,15 @@ pub use builder::{
     ParamHandle, ProtoHandle, StringHandle,
 };
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ffi::CString;
-
-use erek_abc_file_sys as sys;
 
 use crate::annotation::AnnotationValue;
 use crate::error::Error;
 use crate::literal::LiteralTag;
 use crate::model::*;
-use crate::types::{FunctionKind, Type};
+use crate::types::{AnnotationValueType, FunctionKind, Type};
+use crate::vendor_enums as sys;
 use crate::{StringId, StringPool};
 
 /// Configuration options for [`encode_with_options`].
@@ -132,12 +128,15 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
     b.set_file_version(file.version)?;
     let pool = &file.strings;
 
-    let rcstr = |id: StringId| -> Result<CString, Error> {
+    let rmutf8 = |id: StringId| -> Result<Cow<'_, [u8]>, Error> {
         let bytes = pool.to_mutf8_bytes(id).ok_or_else(|| Error::Malformed {
             field: "string_id",
             context: format!("dangling StringId {id:?} in file"),
         })?;
-        Builder::mutf8_cstr(&bytes)
+        match bytes {
+            Cow::Borrowed(slice) => Builder::normalize_mutf8_raw(slice),
+            Cow::Owned(vec) => Ok(Cow::Owned(Builder::normalize_mutf8_raw(&vec)?.into_owned())),
+        }
     };
 
     // Dense `StringId::index() -> Option<StringHandle>` table (zero hashing).
@@ -154,7 +153,7 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
     // First pass: foreign classes
     for (&desc, cls) in &file.classes {
         if cls.is_external {
-            let h = b.add_foreign_class_cstr(&rcstr(desc)?);
+            let h = b.add_foreign_class_bytes(&rmutf8(desc)?);
             class_handles.insert(desc, h);
         }
     }
@@ -164,7 +163,7 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
             let h = if pool.as_str(desc) == Some("L_GLOBAL;") {
                 b.add_global_class()
             } else {
-                b.add_class_cstr(&rcstr(desc)?)
+                b.add_class_bytes(&rmutf8(desc)?)
             };
             class_handles.insert(desc, h);
         }
@@ -182,7 +181,8 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
             field: "string_id",
             context: format!("dangling StringId {desc:?} for class descriptor"),
         })?;
-        let h = b.add_foreign_class_cstr(&Builder::mutf8_cstr(&bytes)?);
+        let norm = Builder::normalize_mutf8_raw(&bytes)?;
+        let h = b.add_foreign_class_bytes(&norm);
         map.insert(desc, h);
         Ok(h)
     };
@@ -218,7 +218,7 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
 
         // --- Methods ---
         for method in &cls.methods {
-            let method_name_cstr = rcstr(method.name)?;
+            let method_name_bytes = rmutf8(method.name)?;
             let ret_type = method.return_type.unwrap_or(Type::Void);
             let ret_class = if let Type::Reference(d) = ret_type {
                 Some(resolve_class_id(&mut b, &mut class_handles, pool, d)?)
@@ -240,7 +240,7 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
             let proto = b.create_proto_ex(&ret_type, ret_class, &method.arg_types, &arg_classes);
 
             let method_h = if method.is_external {
-                b.add_foreign_method_cstr(cls_h, &method_name_cstr, proto, method.access_flags)
+                b.add_foreign_method_bytes(cls_h, &method_name_bytes, proto, method.access_flags)
             } else {
                 let (code_bytes, byte_offsets, method_entity_ops) =
                     if let Some(ref body) = method.body {
@@ -272,9 +272,9 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
                     .is_some_and(|b| !b.try_blocks.is_empty());
 
                 let inline_code = if has_try_blocks { &[][..] } else { &code_bytes };
-                let m_h = b.class_add_method_cstr(
+                let m_h = b.class_add_method_bytes(
                     cls_h,
-                    &method_name_cstr,
+                    &method_name_bytes,
                     proto,
                     method.access_flags,
                     inline_code,
@@ -403,15 +403,21 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
 
         // --- Fields ---
         for field in &cls.fields {
-            let field_name_cstr = rcstr(field.name)?;
+            let field_name_bytes = rmutf8(field.name)?;
             let ty = field.field_type;
             let field_h = if field.is_external {
-                b.add_foreign_field_cstr(cls_h, &field_name_cstr, ty)
+                b.add_foreign_field_bytes(cls_h, &field_name_bytes, ty)
             } else if let Type::Reference(d) = ty {
                 let ref_cls = resolve_class_id(&mut b, &mut class_handles, pool, d)?;
-                b.class_add_field_ex_cstr(cls_h, &field_name_cstr, ty, ref_cls, field.access_flags)
+                b.class_add_field_ex_bytes(
+                    cls_h,
+                    &field_name_bytes,
+                    ty,
+                    ref_cls,
+                    field.access_flags,
+                )
             } else {
-                b.class_add_field_cstr(cls_h, &field_name_cstr, ty, field.access_flags)
+                b.class_add_field_bytes(cls_h, &field_name_bytes, ty, field.access_flags)
             };
 
             entities.insert_field(field, field_h);
@@ -982,7 +988,7 @@ fn encode_single_annotation(
     ctx: &mut AnnotationEncodeCtx<'_>,
     ann: &Annotation,
 ) -> Result<AnnotationHandle, Error> {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
 
     let root_cls = resolve_class_for_ann(b, ctx.class_handles, ctx.pool, ann.class_descriptor)?;
     let mut stack = vec![AnnEncodeFrame {
@@ -1150,7 +1156,7 @@ fn annotation_scalar_value_to_raw(
     b: &mut Builder,
     ctx: &mut AnnotationEncodeCtx<'_>,
 ) -> Result<(u8, AnnotationElemValue), Error> {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
 
     let unresolved = |kind: &str, name: StringId, offset: u32| {
         Error::CodeRelocation(format!(
@@ -1240,7 +1246,7 @@ fn annotation_scalar_value_to_raw(
 }
 
 fn is_entity_array_tag(tag: u8) -> bool {
-    use sys::AnnotationValueType as AVT;
+    use AnnotationValueType as AVT;
     matches!(
         AVT::try_from(tag),
         Ok(AVT::ArrayString
@@ -1361,7 +1367,8 @@ fn resolve_class_for_ann(
         field: "string_id",
         context: format!("dangling StringId {desc:?} for annotation class descriptor"),
     })?;
-    let h = b.add_foreign_class_cstr(&Builder::mutf8_cstr(&bytes)?);
+    let norm = Builder::normalize_mutf8_raw(&bytes)?;
+    let h = b.add_foreign_class_bytes(&norm);
     class_handles.insert(desc, h);
     Ok(h)
 }

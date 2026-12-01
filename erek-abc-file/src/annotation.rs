@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use erek_abc_file_sys as sys;
+use crate::vendor_enums as sys;
 
 use crate::model::Annotation;
 

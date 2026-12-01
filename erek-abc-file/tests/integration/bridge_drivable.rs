@@ -8,9 +8,8 @@
 
 use erek_abc_file::{
     AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, CatchBlockDef,
-    CodeEntity, Error, MethodHandleType, SourceLang, Type, decode, file_type,
+    CodeEntity, Error, FileType, MethodHandleType, SourceLang, Type, decode, file_type,
 };
-use erek_abc_file_sys::FileType;
 
 /// Build a file whose global class carries one method with inline code and
 /// returns the builder handles needed by the try-block tests.

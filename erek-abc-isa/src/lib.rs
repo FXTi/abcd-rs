@@ -1,9 +1,8 @@
 //! Pure Safe Rust API for the ArkCompiler bytecode instruction set.
 //!
 //! This crate operates in 100% safe, FFI-free Rust (`#![forbid(unsafe_code)]`)
-//! with zero production C/C++ build or link dependencies; the vendored C++
-//! implementation in `erek-abc-isa-sys` is linked solely under `[dev-dependencies]`
-//! as an exhaustive differential test oracle.
+//! with zero C/C++ build or link dependencies across both library and test
+//! targets; C++ differential oracle suites are isolated in `oracles/abc-cpp/`.
 //!
 //! Core capabilities:
 //!

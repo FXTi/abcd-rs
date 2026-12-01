@@ -127,7 +127,7 @@ fn read_class_and_method() {
 fn file_type_detection() {
     let data = build_minimal();
     let file = decode(&data).expect("should decode");
-    assert_eq!(file.file_type, erek_abc_file_sys::FileType::Dynamic);
+    assert_eq!(file.file_type, erek_abc_file::FileType::Dynamic);
 }
 
 #[test]
