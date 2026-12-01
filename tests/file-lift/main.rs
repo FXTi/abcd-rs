@@ -4,23 +4,23 @@
 //! `runtime.status` is `recorded`):
 //!
 //! (a) the v0.2 lift succeeds on every fixture;
-//! (b) `abcd_ir::verify_module` reports ZERO errors on the result.
+//! (b) `erek_ir::verify_module` reports ZERO errors on the result.
 //!
 //! History: parity against the v0.1 crate was proven at v2-P1/v2-P2c
 //! (2787 fixtures / 12,996 functions / 1,434,154 canonical tokens /
 //! 0 mismatches — pre-test262 corpus). The v0.1-vs-v0.2 canonical
 //! comparator
 //! (`tests/common/compare.rs`) was retired together with the v0.1 crate
-//! at v2-P4 (the swap: abcd-ir becomes abcd-ir, v0.1 deleted; git
+//! at v2-P4 (the swap: erek-ir becomes erek-ir, v0.1 deleted; git
 //! history is the archive). This harness keeps the corpus lift+verify
 //! gates without any v0.1 dependency.
 //!
 //! Requires the exported GHCR corpus (`exports/corpus`, or
-//! `$ABCD_CORPUS_ROOT`) and python3 (the manifest is parsed with its
+//! `$EREK_CORPUS_ROOT`) and python3 (the manifest is parsed with its
 //! standard JSON library — the established corpus pattern, no JSON
 //! whitespace/key-order assumptions).
 //!
-//! Migrated from `abcd-lift/tests/corpus_lift_verify.rs` to the root
+//! Migrated from `erek-abc-lift/tests/corpus_lift_verify.rs` to the root
 //! package's cross-crate integration layout (file → lift data flow); the
 //! root package's manifest dir IS the repo root, so the corpus path
 //! resolves without the crate-local `..`.
@@ -28,11 +28,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use abcd_file::decode;
+use erek_abc_file::decode;
 use rayon::prelude::*;
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("ABCD_CORPUS_ROOT")
+    std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
 }
@@ -79,7 +79,7 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
 ///
 /// History note: the 57 sendable-class fixtures whose class buffers
 /// reference unregistered nested literal arrays were a REGISTERED-PENDING
-/// set until v2-P1a (6d1fcd0) fixed the abcd-file nested-literal-array
+/// set until v2-P1a (6d1fcd0) fixed the erek-abc-file nested-literal-array
 /// decode — since then ZERO pending is the gate: every fixture lifts and
 /// every failure class is a hard gate failure.
 /// One fixture's lift+verify outcome, with the exact eprintln lines the
@@ -112,15 +112,15 @@ fn exported_corpus_lifts_and_verifies_v2() {
         .map(|(relative, _version, _profile, _kind)| {
             let data = std::fs::read(root.join(relative)).expect("fixture");
             let file = decode(&data).unwrap_or_else(|e| panic!("decode {relative}: {e}"));
-            let module = match abcd_lift::lift_file(&file) {
+            let module = match erek_abc_lift::lift_file(&file) {
                 Ok(m) => m,
-                Err(abcd_lift::LiftError::LiteralArrayOutOfRange(idx)) => {
+                Err(erek_abc_lift::LiftError::LiteralArrayOutOfRange(idx)) => {
                     return Outcome::Pending(format!("{idx:#x}"));
                 }
                 Err(e) => return Outcome::LiftFailure(format!("{e}")),
             };
             let functions = module.functions.len();
-            let report = abcd_ir::verify_module(&module);
+            let report = erek_ir::verify_module(&module);
             Outcome::Lifted {
                 functions,
                 verify_errors: report

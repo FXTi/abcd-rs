@@ -1,7 +1,7 @@
 //! Shared helpers for the root package's cross-crate integration suites
 //! (`tests/<flow>/`), adapted from the crate-local `tests/common/mod.rs`
-//! files of abcd-analysis / abcd-taint / abcd-decompile (the abcd-lower
-//! and abcd-opt commons serve only in-crate L1 tests and stay put).
+//! files of erek-analysis / erek-taint / erek-decompile (the erek-abc-lower
+//! and erek-opt commons serve only in-crate L1 tests and stay put).
 //!
 //! - Corpus harness (`corpus_root` / `manifest_paths` /
 //!   `runtime_passed_paths` / `lift_fixture`): the exported GHCR corpus +
@@ -10,12 +10,12 @@
 //!   package's `CARGO_MANIFEST_DIR` IS the repo root, the crate-local
 //!   `../exports/corpus` fallback resolves here as `exports/corpus`.
 //! - The dominator-agreement reference (`verify_reference_dom_sets` /
-//!   `check_function`): a VERBATIM port of `abcd-ir/src/verify.rs`'s
+//!   `check_function`): a VERBATIM port of `erek-ir/src/verify.rs`'s
 //!   private iterative dominator computation (`verify_dominance`, the N45
-//!   check), from abcd-analysis's common. `abcd-ir` cannot depend on
-//!   `abcd-analysis` (one-way layering), so the pin between the two
+//!   check), from erek-analysis's common. `erek-ir` cannot depend on
+//!   `erek-analysis` (one-way layering), so the pin between the two
 //!   implementations lives here.
-//! - Hand-built IR module scaffolding: the abcd-taint and abcd-decompile
+//! - Hand-built IR module scaffolding: the erek-taint and erek-decompile
 //!   commons each carry a scaffolding set that LOOKS similar but diverges
 //!   semantically (`add_param`'s arity; `add`'s operand order — the
 //!   decompile one encodes the N36 acc/vreg swap), so they are kept as
@@ -35,13 +35,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use abcd_analysis::control::Dominators;
-use abcd_ir::{BlockId, EdgeKind, FuncId, Module};
+use erek_analysis::control::Dominators;
+use erek_ir::{BlockId, EdgeKind, FuncId, Module};
 
-/// The corpus root: `$ABCD_CORPUS_ROOT` or `exports/corpus` (the root
+/// The corpus root: `$EREK_CORPUS_ROOT` or `exports/corpus` (the root
 /// package's manifest dir is the repo root).
 pub fn corpus_root() -> PathBuf {
-    std::env::var_os("ABCD_CORPUS_ROOT")
+    std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
 }
@@ -153,11 +153,11 @@ for path in sorted(paths):
 /// Decode + lift one corpus fixture to a module.
 pub fn lift_fixture(root: &Path, relative: &str) -> Module {
     let data = std::fs::read(root.join(relative)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
-    abcd_lift::lift_file(&file).expect("lift fixture")
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    erek_abc_lift::lift_file(&file).expect("lift fixture")
 }
 
-/// Verbatim port of abcd-ir/src/verify.rs's iterative dominator sets over
+/// Verbatim port of erek-ir/src/verify.rs's iterative dominator sets over
 /// the Normal-edge CFG (stored predecessors). Returns, per
 /// `func.blocks` index, that block's dominator set as block indices.
 pub fn verify_reference_dom_sets(module: &Module, func_id: FuncId) -> Vec<HashSet<usize>> {
@@ -220,7 +220,7 @@ pub fn verify_reference_dom_sets(module: &Module, func_id: FuncId) -> Vec<HashSe
 }
 
 /// Check one function: the dominance agreement contract (also documented
-/// in `abcd_analysis::control`'s module docs) — over all blocks BOTH
+/// in `erek_analysis::control`'s module docs) — over all blocks BOTH
 /// implementations consider Normal-reachable (reachable from the entry in
 /// `Dominators`' tree AND containing the entry in the verifier's
 /// `dom[b]`), the two compute the same dominator SETS.
@@ -237,7 +237,7 @@ pub fn verify_reference_dom_sets(module: &Module, func_id: FuncId) -> Vec<HashSe
 ///    so the verifier treats the block as unreachable; the CHK tree
 ///    computes dominators on the reachable subgraph (the graph-theoretic
 ///    answer). The divergence always weakens the verifier's check, never
-///    strengthens it, and `abcd-ir` is frozen for this task — so the
+///    strengthens it, and `erek-ir` is frozen for this task — so the
 ///    contract is the intersection domain.
 ///
 /// Returns `(blocks compared, blocks skipped by divergence, blocks total)`.
@@ -276,7 +276,7 @@ pub fn check_function(module: &Module, func_id: FuncId, ctx: &str) -> (usize, us
     // The agreement domain: blocks reachable from the entry over the
     // Normal relation (BFS). For these, the verifier's `dom[i]` contains
     // the entry and equals the tree-derived dominator set.
-    let reachable = abcd_analysis::control::reachable_blocks(module, func_id, &succ_of);
+    let reachable = erek_analysis::control::reachable_blocks(module, func_id, &succ_of);
 
     let mut compared = 0usize;
     let mut skipped = 0usize;

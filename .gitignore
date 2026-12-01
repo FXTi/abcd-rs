@@ -25,3 +25,5 @@ __pycache__/
 .tmp-bin/
 .dsh-bin/
 .vscode/
+/bindings/erek-py/Cargo.lock
+/bindings/erek-py/target

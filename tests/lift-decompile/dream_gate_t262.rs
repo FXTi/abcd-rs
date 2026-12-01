@@ -31,7 +31,7 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture dream_gate_t262
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture dream_gate_t262
 //! python3 scripts/dream-gate.py --gate-dir target/dream-gate-t262 \
 //!   --index target/dream-gate-t262/index.jsonl \
 //!   --recorded --recorded-stderr error-name \
@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::emit::{EmitOptions, decompile_module};
 use rayon::prelude::*;
 
 /// The gate root inside `target/` (never committed).
@@ -172,8 +172,8 @@ fn generate() -> usize {
                 ..EmitOptions::default()
             };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let file = abcd_file::decode(&data).expect("decode fixture");
-                let module = abcd_lift::lift_file(&file).expect("lift fixture");
+                let file = erek_abc_file::decode(&data).expect("decode fixture");
+                let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
                 let d1 = decompile_module(&module, &opts);
                 if check_determinism {
                     let d2 = decompile_module(&module, &opts);

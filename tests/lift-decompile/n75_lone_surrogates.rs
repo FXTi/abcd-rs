@@ -1,23 +1,23 @@
-//! N75 / #30: lone-surrogate and BMP PUA string fidelity in `abcd-decompile`.
+//! N75 / #30: lone-surrogate and BMP PUA string fidelity in `erek-decompile`.
 //!
-//! `abcd-file::StringPool` and `abcd-ir::SymbolTable` store lone-surrogate
+//! `erek-abc-file::StringPool` and `erek-ir::SymbolTable` store lone-surrogate
 //! MUTF-8 strings in a dedicated byte-keyed bucket (`as_str() == None`,
 //! `utf16_units()` / `raw_mutf8()` exact) rather than mangling UTF-8 string
-//! keys with `U+E000` sentinels. `abcd-decompile` converts lone-surrogate
-//! symbols to [`abcd_decompile::expr::Lit::Utf16`] (and escapes lone surrogates
+//! keys with `U+E000` sentinels. `erek-decompile` converts lone-surrogate
+//! symbols to [`erek_decompile::expr::Lit::Utf16`] (and escapes lone surrogates
 //! in `AllocRegExp` patterns and module specifiers as `\uXXXX`), while genuine
 //! BMP Private Use Area strings (`U+E000..=U+F8FF`) pass through untouched.
 //!
 //! Corpus-fixture tests (`#[ignore]`d like `golden_yield_star.rs`); run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture n75_lone_surrogates
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture n75_lone_surrogates
 //! ```
 
 use crate::common;
 
-use abcd_decompile::consts::{render_mutf8_string, render_pool_string, render_sym_string};
-use abcd_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::consts::{render_mutf8_string, render_pool_string, render_sym_string};
+use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// The three dream-gate rows this task delists.
 const ROWS: [&str; 3] = [
@@ -31,8 +31,8 @@ const ROWS: [&str; 3] = [
 fn decompile(abc: &str) -> String {
     let root = common::corpus_root();
     let data = std::fs::read(root.join(abc)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
-    let module = abcd_lift::lift_file(&file).expect("lift fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
     let opts = EmitOptions {
         call_entry: true,
         ..EmitOptions::default()
@@ -78,7 +78,7 @@ fn n75_render_mutf8_string_units() {
 /// sentinel mangling (#30).
 #[test]
 fn n75_render_pool_string_lookup() {
-    let mut module = abcd_ir::module::Module::new();
+    let mut module = erek_ir::module::Module::new();
     let sym_lo = module.sym.intern_raw_mutf8(&[0xED, 0xBC, 0x86]);
     let sym_hi = module.sym.intern_raw_mutf8(&[0xED, 0xA0, 0xB4]);
     let sym_pua = module.sym.intern("\u{FFFD}\u{FFFD}\u{FFFD}\u{E000}edbc86");

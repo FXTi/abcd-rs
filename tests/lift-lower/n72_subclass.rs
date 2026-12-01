@@ -16,7 +16,7 @@
 //!
 //! The v0.2 lift keeps a dedicated IR kind (`CallKind::SuperForwardAllArgs`,
 //! translate.rs `Bytecode::CallruntimeSupercallforwardallargs` arm — N58),
-//! but the lower's arm (abcd-lower/src/isel.rs `CallKind::SuperForwardAllArgs`)
+//! but the lower's arm (erek-abc-lower/src/isel.rs `CallKind::SuperForwardAllArgs`)
 //! used to emit `supercallthisrange ic, argc=1, window=[func]` — the super
 //! constructor was Construct'ed with ONE argument, the function object
 //! itself:
@@ -43,14 +43,14 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture n72_subclass
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture n72_subclass
 //! ```
 
 use std::path::PathBuf;
 
-use abcd_ir::{CallKind, FuncId, Op};
-use abcd_isa::Bytecode;
-use abcd_lower::{LowerOptions, lower_function_with_options};
+use erek_abc_isa::Bytecode;
+use erek_abc_lower::{LowerOptions, lower_function_with_options};
+use erek_ir::{CallKind, FuncId, Op};
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
 
@@ -67,7 +67,7 @@ const N72_SUBCLASS_FIXTURES: [&str; 4] = [
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn n72_supercallforwardallargs_preserved_by_rewrite() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 

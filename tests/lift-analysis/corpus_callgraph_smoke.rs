@@ -1,9 +1,9 @@
 //! Corpus check for base `CallGraph` + Rung-2 `pta::analyze` completeness and
 //! N20 determinism.
 
-use abcd_analysis::callgraph::{CallGraph, CallTargets, ResolutionHistogram};
-use abcd_analysis::dataflow::pta::{PtaConfig, PtaStats};
-use abcd_ir::Module;
+use erek_analysis::callgraph::{CallGraph, CallTargets, ResolutionHistogram};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaStats};
+use erek_ir::Module;
 
 #[derive(Default)]
 pub(crate) struct FixtureStats {
@@ -51,7 +51,7 @@ pub(crate) fn check_fixture(module: &Module, relative: &str) -> FixtureStats {
     for (fi, f) in module.functions.iter().enumerate() {
         for &b in &f.blocks {
             for &iid in &module.blocks[b.index()].insts {
-                if matches!(module.insts[iid.index()].op, abcd_ir::Op::Call { .. }) {
+                if matches!(module.insts[iid.index()].op, erek_ir::Op::Call { .. }) {
                     let edge = g1.edge_at(iid).unwrap_or_else(|| {
                         panic!("call site {iid} in function {fi} of {relative} has no edge")
                     });
@@ -75,8 +75,8 @@ pub(crate) fn check_fixture(module: &Module, relative: &str) -> FixtureStats {
     out.histogram.resolved_mixed += h.resolved_mixed;
     out.histogram.unknown += h.unknown;
 
-    let out1 = abcd_analysis::dataflow::pta::analyze(module, &g1, &PtaConfig::default());
-    let out2 = abcd_analysis::dataflow::pta::analyze(module, &g1, &PtaConfig::default());
+    let out1 = erek_analysis::dataflow::pta::analyze(module, &g1, &PtaConfig::default());
+    let out2 = erek_analysis::dataflow::pta::analyze(module, &g1, &PtaConfig::default());
     assert_eq!(
         out1.graph(),
         out2.graph(),

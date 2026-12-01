@@ -1,0 +1,26 @@
+[package]
+name = "erek-py"
+description = "Python (PyO3 abi3) bindings for EREK"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/erek-rs/erek"
+publish = false
+
+[workspace]
+
+[lib]
+name = "erek"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+erek = { path = "../../erek" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"

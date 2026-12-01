@@ -21,11 +21,11 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture dream_gate
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture dream_gate
 //! python3 scripts/dream-gate.py --jobs 8
 //! ```
 //!
-//! Migrated from `abcd-decompile/tests/dream_gate.rs` to the root
+//! Migrated from `erek-decompile/tests/dream_gate.rs` to the root
 //! package's `tests/lift-decompile/` target; the root package's manifest
 //! dir IS the repo root, so `target/dream-gate` and
 //! `scripts/dream-gate.py` resolve without the crate-local `..`.
@@ -35,7 +35,7 @@ use crate::common;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::emit::{EmitOptions, decompile_module};
 use rayon::prelude::*;
 
 /// The gate root inside `target/` (never committed).
@@ -143,8 +143,8 @@ fn generate() -> usize {
         .par_iter()
         .map(|(abc, case, version, profile, _status)| {
             let data = std::fs::read(root.join(abc)).expect("read fixture");
-            let file = abcd_file::decode(&data).expect("decode fixture");
-            let module = abcd_lift::lift_file(&file).expect("lift fixture");
+            let file = erek_abc_file::decode(&data).expect("decode fixture");
+            let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
 
             let opts = EmitOptions {
                 call_entry: true,

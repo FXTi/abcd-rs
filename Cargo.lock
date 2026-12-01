@@ -3,169 +3,6 @@
 version = 4
 
 [[package]]
-name = "abcd-analysis"
-version = "0.1.0"
-dependencies = [
- "abcd-file",
- "abcd-ir",
- "abcd-lift",
- "hashbrown",
-]
-
-[[package]]
-name = "abcd-cli"
-version = "0.1.0"
-dependencies = [
- "abcd-analysis",
- "abcd-decompile",
- "abcd-file",
- "abcd-hap",
- "abcd-ir",
- "abcd-isa",
- "abcd-lift",
- "abcd-lower",
- "abcd-opt",
- "abcd-taint",
- "clap",
- "mimalloc",
- "rayon",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "abcd-decompile"
-version = "0.1.0"
-dependencies = [
- "abcd-analysis",
- "abcd-file",
- "abcd-ir",
- "abcd-isa",
- "abcd-lift",
- "rayon",
-]
-
-[[package]]
-name = "abcd-file"
-version = "0.1.0"
-dependencies = [
- "abcd-file-sys",
- "abcd-isa",
- "bitflags",
- "hashbrown",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-file-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "abcd-hap"
-version = "0.1.0"
-dependencies = [
- "abcd-file",
- "miniz_oxide",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-ir"
-version = "0.1.0"
-dependencies = [
- "hashbrown",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-isa"
-version = "0.1.0"
-dependencies = [
- "abcd-isa-sys",
- "bitflags",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-isa-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "abcd-lift"
-version = "0.1.0"
-dependencies = [
- "abcd-file",
- "abcd-ir",
- "abcd-isa",
- "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-lower"
-version = "0.1.0"
-dependencies = [
- "abcd-file",
- "abcd-ir",
- "abcd-isa",
- "abcd-lift",
- "abcd-opt",
- "hashbrown",
- "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "abcd-opt"
-version = "0.1.0"
-dependencies = [
- "abcd-file",
- "abcd-ir",
- "abcd-isa",
- "abcd-lift",
- "abcd-lower",
- "libm",
-]
-
-[[package]]
-name = "abcd-rs"
-version = "0.0.0"
-dependencies = [
- "abcd-analysis",
- "abcd-decompile",
- "abcd-file",
- "abcd-file-sys",
- "abcd-hap",
- "abcd-ir",
- "abcd-isa",
- "abcd-lift",
- "abcd-lower",
- "abcd-opt",
- "abcd-taint",
- "rayon",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "abcd-taint"
-version = "0.1.0"
-dependencies = [
- "abcd-analysis",
- "abcd-file",
- "abcd-ir",
- "abcd-lift",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -319,6 +156,178 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "erek"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-isa",
+ "erek-ir",
+ "erek-pkg",
+]
+
+[[package]]
+name = "erek-abc-file"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bitflags",
+ "erek-abc-file-sys",
+ "erek-abc-isa",
+ "hashbrown",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-abc-file-sys"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "erek-abc-isa"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bitflags",
+ "erek-abc-isa-sys",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-abc-isa-sys"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "erek-abc-lift"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-ir",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-abc-lower"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-ir",
+ "erek-opt",
+ "hashbrown",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-analysis"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-lift",
+ "erek-ir",
+ "hashbrown",
+]
+
+[[package]]
+name = "erek-cli"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "clap",
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-abc-lower",
+ "erek-analysis",
+ "erek-decompile",
+ "erek-ir",
+ "erek-opt",
+ "erek-pkg",
+ "erek-taint",
+ "mimalloc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "erek-decompile"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-analysis",
+ "erek-ir",
+ "rayon",
+]
+
+[[package]]
+name = "erek-ir"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "hashbrown",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-opt"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-abc-lower",
+ "erek-ir",
+ "libm",
+]
+
+[[package]]
+name = "erek-pkg"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "miniz_oxide",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-taint"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-lift",
+ "erek-analysis",
+ "erek-ir",
+]
+
+[[package]]
+name = "erek-workspace"
+version = "0.0.0"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-file-sys",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-abc-lower",
+ "erek-analysis",
+ "erek-decompile",
+ "erek-ir",
+ "erek-opt",
+ "erek-pkg",
+ "erek-taint",
+ "rayon",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "find-msvc-tools"

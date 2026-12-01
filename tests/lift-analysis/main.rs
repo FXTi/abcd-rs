@@ -2,8 +2,8 @@
 //!
 //! Reads, decodes, and lifts each of the 5,517 corpus fixtures ONCE in a
 //! single parallel pass (`rayon`), driving all three static-analysis gates on
-//! the lifted [`abcd_ir::Module`]:
-//! 1. `corpus_dom_agreement`: `Dominators` agreement with `abcd_ir::verify`;
+//! the lifted [`erek_ir::Module`]:
+//! 1. `corpus_dom_agreement`: `Dominators` agreement with `erek_ir::verify`;
 //! 2. `corpus_regions`: pattern-independent region structuring totality,
 //!    determinism, and `TryRegion` containment;
 //! 3. `corpus_callgraph_smoke`: base `CallGraph` + Rung-2 `pta::analyze`
@@ -16,7 +16,7 @@ mod corpus_callgraph_smoke;
 mod corpus_dom_agreement;
 mod corpus_regions;
 
-use abcd_lift::lift_file;
+use erek_abc_lift::lift_file;
 use rayon::prelude::*;
 
 #[test]
@@ -34,7 +34,7 @@ fn corpus_analysis_gates() {
         .par_iter()
         .map(|relative| {
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = abcd_file::decode(&data).expect("decode fixture");
+            let file = erek_abc_file::decode(&data).expect("decode fixture");
             let module = lift_file(&file).expect("lift fixture");
 
             let dom = corpus_dom_agreement::check_fixture(&module, relative);

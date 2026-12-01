@@ -41,13 +41,13 @@
 //! The expected strings are STABLE emission forms — reviewed,
 //! hand-written expectations, not snapshots.
 //!
-//! Moved from `abcd-decompile/tests/` to the root package's
+//! Moved from `erek-decompile/tests/` to the root package's
 //! `tests/lift-decompile/` target at c-P3 (the fixtures moved into the
 //! corpus export, so the suite became corpus-dependent and
 //! `#[ignore]`d); every expected string is unchanged.
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_lift::lift_file;
+use erek_abc_lift::lift_file;
+use erek_decompile::emit::{EmitOptions, decompile_module};
 use std::path::PathBuf;
 
 /// The fixture path inside the exported corpus (c-P3: the standalone
@@ -68,7 +68,7 @@ fn fixture(name: &str) -> PathBuf {
 /// Decompile one fixture and strip the two-line header comment.
 fn decompiled(name: &str) -> String {
     let data = std::fs::read(fixture(name)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
     let module = lift_file(&file).expect("lift fixture");
     let d = decompile_module(&module, &EmitOptions::default());
     let mut lines: Vec<&str> = d.text.lines().collect();

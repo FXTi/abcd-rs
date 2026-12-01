@@ -12,9 +12,9 @@
 //!    on every heap-owning recursive type SCC so compiler drop glue never
 //!    recurses on stack depth.
 //! 3. Zero direct (`f -> f`) or mutual (`f -> g -> ... -> f`) intra-crate
-//!    function/method call cycles in non-test Rust code (`abcd-*/src/**/*.rs`,
+//!    function/method call cycles in non-test Rust code (`erek-*/src/**/*.rs`,
 //!    excluding `generated/` and `#[cfg(test)]` items).
-//! 4. Zero direct or mutual C/C++ call cycles in `abcd-*-sys/bridge/**` and
+//! 4. Zero direct or mutual C/C++ call cycles in `erek-*-sys/bridge/**` and
 //!    `vendor/shim/**` (excluding `generated/`).
 //! 5. Zero direct or mutual `def` call cycles (and zero `eval`/`exec`) in
 //!    `scripts/*.py`.
@@ -27,19 +27,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const CRATES: &[&str] = &[
-    "abcd-isa-sys",
-    "abcd-isa",
-    "abcd-file-sys",
-    "abcd-file",
-    "abcd-hap",
-    "abcd-ir",
-    "abcd-lift",
-    "abcd-opt",
-    "abcd-lower",
-    "abcd-analysis",
-    "abcd-taint",
-    "abcd-decompile",
-    "abcd-cli",
+    "erek",
+    "erek-abc-isa-sys",
+    "erek-abc-isa",
+    "erek-abc-file-sys",
+    "erek-abc-file",
+    "erek-pkg",
+    "erek-ir",
+    "erek-abc-lift",
+    "erek-opt",
+    "erek-abc-lower",
+    "erek-analysis",
+    "erek-taint",
+    "erek-decompile",
+    "erek-cli",
 ];
 
 const RECURSIVE_DERIVE_TRAITS: &[&str] = &[
@@ -1838,15 +1839,15 @@ fn zero_recursion_across_all_rust_crates_cpp_bridges_and_python_scripts() {
         &mut errors,
     );
 
-    // 3. Hand-written C/C++ bridges & shims (`abcd-*-sys/bridge` and `vendor/shim`).
+    // 3. Hand-written C/C++ bridges & shims (`erek-*-sys/bridge` and `vendor/shim`).
     check_cpp_directory(
-        "abcd-isa-sys/bridge",
-        &root.join("abcd-isa-sys").join("bridge"),
+        "erek-abc-isa-sys/bridge",
+        &root.join("erek-abc-isa-sys").join("bridge"),
         &mut errors,
     );
     check_cpp_directory(
-        "abcd-file-sys/bridge",
-        &root.join("abcd-file-sys").join("bridge"),
+        "erek-abc-file-sys/bridge",
+        &root.join("erek-abc-file-sys").join("bridge"),
         &mut errors,
     );
     check_cpp_directory(

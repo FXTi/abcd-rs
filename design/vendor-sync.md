@@ -1,6 +1,6 @@
 # Vendor Snapshot & Codegen Maintenance (`vendor/`)
 
-`abcd-rs` embeds a minimal, test-stripped snapshot of upstream `arkcompiler_runtime_core` (`libpandafile`, `libpandabase`, `isa/isa.yaml`, and Ruby `.erb` ISA templates) under `vendor/` so `cargo build` requires only a standard C++17 compiler (`cc::Build`)—with **zero Git submodules, zero `bindgen`/`libclang`, and zero build-time Ruby**.
+`erek` embeds a minimal, test-stripped snapshot of upstream `arkcompiler_runtime_core` (`libpandafile`, `libpandabase`, `isa/isa.yaml`, and Ruby `.erb` ISA templates) under `vendor/` so `cargo build` requires only a standard C++17 compiler (`cc::Build`)—with **zero Git submodules, zero `bindgen`/`libclang`, and zero build-time Ruby**.
 
 ---
 
@@ -12,9 +12,9 @@
 | `vendor/arkcompiler_runtime_core/` | Read-only upstream C++/YAML/ERB snapshot (`281` files); **never hand-edit** |
 | `vendor/shim/` | Minimal cross-platform C++ shims (`platform_compat.h`, `utils/logger.h` silent sink + `FATAL` exception throw, `utils/span.h` release-checked `Span<T>`, `securec.h` hardened `memcpy_s`) |
 | `vendor/generated/` | Pre-generated upstream C++ ISA/version headers + `file_bridge_enum_checks.h` (`109` C++17 `static_assert`s) |
-| `abcd-isa-sys/bridge/generated/`, `abcd-isa-sys/src/generated/` | Pre-generated C++ emitter dispatch/validity tables and raw C99 `isa_*` FFI declarations |
-| `abcd-isa/src/generated/`, `abcd-isa/tests/integration/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), `.abc` version table (`version_table.rs`), and C++ differential oracle decoder (`oracle_decode.rs`) |
-| `abcd-file-sys/src/generated/`, `abcd-file/src/pandasm/generated/` | Pre-generated C99 `abc_*` FFI declarations, upstream enum/flag constants, and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
+| `erek-abc-isa-sys/bridge/generated/`, `erek-abc-isa-sys/src/generated/` | Pre-generated C++ emitter dispatch/validity tables and raw C99 `isa_*` FFI declarations |
+| `erek-abc-isa/src/generated/`, `erek-abc-isa/tests/integration/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), `.abc` version table (`version_table.rs`), and C++ differential oracle decoder (`oracle_decode.rs`) |
+| `erek-abc-file-sys/src/generated/`, `erek-abc-file/src/pandasm/generated/` | Pre-generated C99 `abc_*` FFI declarations, upstream enum/flag constants, and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
 | `scripts/vendor-gen.py` | Zero-recursion offline maintenance tool (`sync`, `codegen`, `verify`) |
 
 ---
@@ -22,7 +22,7 @@
 ## 2. Standard Maintenance Workflows
 
 ### Modifying `isa_bridge.h` or `file_bridge.h`
-Whenever a C99 signature, struct, or enum in `abcd-isa-sys/bridge/isa_bridge.h` or `abcd-file-sys/bridge/file_bridge.h` changes:
+Whenever a C99 signature, struct, or enum in `erek-abc-isa-sys/bridge/isa_bridge.h` or `erek-abc-file-sys/bridge/file_bridge.h` changes:
 
 ```sh
 python3 scripts/vendor-gen.py codegen
@@ -41,5 +41,5 @@ python3 scripts/vendor-gen.py verify
    ```
 2. Compile and run `./scripts/test-local.sh all`:
    - Any upstream C++ enum discriminant or `AccessFlags` bit shift fails at compile time via `vendor/generated/file_bridge_enum_checks.h`.
-   - Any new `isa.yaml` opcode surfaces as a compile-time non-exhaustive `Bytecode` match in `abcd-isa` / `abcd-lift`—audit its runtime semantics in `arkcompiler_ets_runtime` before mapping it into `abcd-ir` (`ADR-06`, `ADR-07`).
+   - Any new `isa.yaml` opcode surfaces as a compile-time non-exhaustive `Bytecode` match in `erek-abc-isa` / `erek-abc-lift`—audit its runtime semantics in `arkcompiler_ets_runtime` before mapping it into `erek-ir` (`ADR-06`, `ADR-07`).
 3. Push and verify all `26` CI jobs (including cross-OS, 32-bit, ASan, `pandasm` byte-identity, and VM oracles).

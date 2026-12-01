@@ -30,15 +30,15 @@
 //! All five outputs are `node --check`-ed. When node is absent the
 //! behavior assertions skip (reported); the checks always run.
 //!
-//! Migrated from `abcd-decompile/tests/yield_star_node.rs` to the root
+//! Migrated from `erek-decompile/tests/yield_star_node.rs` to the root
 //! package's `tests/lift-decompile/` target; the root package's manifest
 //! dir IS the repo root, so the fixture path resolves without the
 //! crate-local `..`. Since c-P3 the fixtures are corpus-exported (test
 //! data zero-in-repo), so the suite is corpus-dependent and
 //! `#[ignore]`d.
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_lift::lift_file;
+use erek_abc_lift::lift_file;
+use erek_decompile::emit::{EmitOptions, decompile_module};
 use std::path::PathBuf;
 
 /// The fixture path inside the exported corpus (c-P3: the standalone
@@ -59,7 +59,7 @@ fn fixture(name: &str) -> PathBuf {
 /// syntactically inert under node).
 fn decompiled(name: &str) -> String {
     let data = std::fs::read(fixture(name)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
     let module = lift_file(&file).expect("lift fixture");
     decompile_module(&module, &EmitOptions::default()).text
 }
@@ -96,7 +96,7 @@ fn yield_star_node_sync_entries() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     for (fixture, want) in [
         ("delegate-gen.abc", "1,2,inner-done\n"),
@@ -136,7 +136,7 @@ fn yield_star_node_async_driver() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     let body = format!(
         "const print = console.log;\n{}\nfunc_main_0();\n\
@@ -166,7 +166,7 @@ fn yield_star_node_async_driver_rejection_probe() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     let body = format!(
         "const print = console.log;\n{}\n\
@@ -202,7 +202,7 @@ fn yield_star_node_throw_driver() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     // The module entry must run (it defines `outer`) but its own
     // print goes to a no-op shim — the evidence is the hand-written
@@ -245,7 +245,7 @@ fn yield_star_node_throw_main_correct() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     let body = format!(
         "const print = console.log;\n{}\nfunc_main_0();\n",
@@ -274,7 +274,7 @@ fn yield_star_node_bail_loud_fallback() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     let body = format!(
         "const print = console.log;\n{}\nfunc_main_0();\n",
@@ -298,7 +298,7 @@ fn yield_star_node_check_all() {
         eprintln!("NODE-CHECK node not found on this host — skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp15-node");
+    let dir = std::env::temp_dir().join("erek-dp15-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     for fixture in [
         "delegate-gen.abc",

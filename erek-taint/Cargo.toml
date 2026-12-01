@@ -1,0 +1,25 @@
+[package]
+name = "erek-taint"
+description = "Interprocedural IFDS taint analysis on the SSA IR: access-path facts, summaries, callback gaps, prototype resolution"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+readme = "README.md"
+
+# Crate-graph invariant (design/analysis.md): taint analysis consumes
+# ONLY `erek-ir` (the IR) and `erek-analysis` (the IFDS solver, heap
+# model, call graph). It never depends on the format/pipeline crates
+# erek-abc-file/erek-abc-isa/erek-abc-lift/erek-abc-lower/erek-opt in the LIBRARY — the
+# corpus smoke test under tests/ pulls `erek-abc-file`/`erek-abc-lift` as
+# DEV-dependencies only (they drive decode → lift to obtain real modules).
+[dependencies]
+erek-ir = { workspace = true }
+erek-analysis = { workspace = true }
+
+[dev-dependencies]
+erek-abc-file = { workspace = true }
+erek-abc-lift = { workspace = true }
+
+[lints]
+workspace = true

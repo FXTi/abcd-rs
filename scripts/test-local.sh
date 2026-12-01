@@ -24,16 +24,16 @@ mode="${1:-fast}"
 
 run_fast() {
     echo "==> [L1] Workspace unit & synthetic integration tests (zero external fixtures)"
-    ABCD_CORPUS_ROOT="/nonexistent/abcd-l1-hermetic" \
-    ABCD_WILD_CORPUS_ROOT="/nonexistent/abcd-l1-hermetic" \
+    EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_WILD_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test --workspace
 }
 
 run_crate() {
     local pkg="${1:?usage: scripts/test-local.sh crate <crate-name>}"
     echo "==> [Crate] ${pkg}: unit + integration + clippy"
-    ABCD_CORPUS_ROOT="/nonexistent/abcd-l1-hermetic" \
-    ABCD_WILD_CORPUS_ROOT="/nonexistent/abcd-l1-hermetic" \
+    EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_WILD_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test -p "${pkg}" --lib --tests
     cargo clippy -p "${pkg}" --no-deps --all-targets -- -D warnings
 }
@@ -44,8 +44,8 @@ run_corpus() {
         exit 1
     fi
     echo "==> [L2] Offline corpus + wild .hap + Node gates (--release, zero Docker/OrbStack)"
-    cargo test -p abcd-decompile --test integration --release -- --ignored
-    cargo test -p abcd-rs \
+    cargo test -p erek-decompile --test integration --release -- --ignored
+    cargo test -p erek-workspace \
         --test file-isa \
         --test hap-file \
         --test file-lift \
@@ -54,17 +54,17 @@ run_corpus() {
         --release -- --ignored
 
     # Commercial --merge-abc bundle rewrite gate (runs against local modules.abc when present; skips Docker oracle)
-    cargo test -p abcd-rs --test merge-abc --release -- --ignored \
+    cargo test -p erek-workspace --test merge-abc --release -- --ignored \
         --skip merge_abc_docker_oracle
 
     # Offline rewrite + opt + inline determinism + N53 sendable class (skipping Docker VM compare tests)
-    cargo test -p abcd-rs --test lift-lower --release -- --ignored \
+    cargo test -p erek-workspace --test lift-lower --release -- --ignored \
         --skip test262_vm \
         --skip n72_args_array \
         --skip n73_segv
 
     # Offline Stage A/B/C decompile + core-25 wild ledger + --split-modules/--arkui + test262 generate + Node checks
-    cargo test -p abcd-rs --test lift-decompile --release -- --ignored \
+    cargo test -p erek-workspace --test lift-decompile --release -- --ignored \
         --skip dream_gate_oracle \
         --skip dream_gate_t262_oracle \
         --skip wild_gate_full \

@@ -1,20 +1,20 @@
-//! v0.2 port of `abcd-ir/tests/regalloc_pressure.rs`: the wide-register
+//! v0.2 port of `erek-ir/tests/regalloc_pressure.rs`: the wide-register
 //! corpus fixture must lower without nontermination.
 //!
-//! Migrated from `abcd-lower/tests/regalloc_pressure.rs` to the root
+//! Migrated from `erek-abc-lower/tests/regalloc_pressure.rs` to the root
 //! package's `tests/lift-lower/` target; the root package's manifest dir
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
 
-use abcd_file::decode;
-use abcd_ir::{FuncId, verify_module};
-use abcd_lift::lift_file;
-use abcd_lower::lower_function;
+use erek_abc_file::decode;
+use erek_abc_lift::lift_file;
+use erek_abc_lower::lower_function;
+use erek_ir::{FuncId, verify_module};
 
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn wide_register_fixture_lowers_without_nontermination() {
-    let path = std::env::var_os("ABCD_CORPUS_ROOT")
+    let path = std::env::var_os("EREK_CORPUS_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
         .join("9.0.0.0/upstream/bytecode/ts/ic/ic-slot-16-overflow/baseline/input.abc");

@@ -21,16 +21,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use abcd_file::{
+use erek_abc_file::{
     AccessFlags, CatchBlock, Class, ColumnEntry, EntityRef, File, FileType, FunctionKind,
     LineEntry, LiteralArray, LiteralArrayIdx, LiteralValue, LocalVarInfo, Method, MethodBody,
     MethodDebugInfo, MethodIdx, SourceLang, StringPool, TryBlock, Type, Version, decode, encode,
 };
-use abcd_ir::verify_module;
-use abcd_isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
-use abcd_lift::lift_file;
-use abcd_lower::{LowerOptions, rewrite_file};
-use abcd_opt::optimize_module;
+use erek_abc_isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
+use erek_abc_lift::lift_file;
+use erek_abc_lower::{LowerOptions, rewrite_file};
+use erek_ir::verify_module;
+use erek_opt::optimize_module;
 
 const V12: Version = Version::new(12, 0, 6, 0);
 
@@ -91,7 +91,7 @@ fn build_test_file(
             num_vregs: 0,
             num_args: 3,
             code: vec![Bytecode::Returnundefined].into(),
-            entities: abcd_file::MethodEntities::new(),
+            entities: erek_abc_file::MethodEntities::new(),
             try_blocks: Vec::new(),
             ic_size: None,
         }),
@@ -909,22 +909,22 @@ fn r3_definefieldbyvalue_preserves_key_obj_operand_order() {
         let mut saw_store = false;
         for &bb in &f0.blocks {
             for &iid in &relifted.blocks[bb.index()].insts {
-                if let abcd_ir::Op::StoreOwnPropDyn {
+                if let erek_ir::Op::StoreOwnPropDyn {
                     object,
                     key,
-                    kind: abcd_ir::OwnStoreKind::ClassField,
+                    kind: erek_ir::OwnStoreKind::ClassField,
                     ..
                 } = &relifted.insts[iid.index()].op
                 {
                     saw_store = true;
-                    let abcd_ir::ValueDef::Inst(obj_def) = relifted.values[object.index()].def
+                    let erek_ir::ValueDef::Inst(obj_def) = relifted.values[object.index()].def
                     else {
                         panic!("opt={opt}: expected object to come from AllocArray");
                     };
                     assert!(
                         matches!(
                             relifted.insts[obj_def.index()].op,
-                            abcd_ir::Op::AllocArray { .. }
+                            erek_ir::Op::AllocArray { .. }
                         ),
                         "opt={opt}: object must remain AllocArray (not swapped with key): {:?}",
                         relifted.insts[obj_def.index()].op
@@ -932,7 +932,7 @@ fn r3_definefieldbyvalue_preserves_key_obj_operand_order() {
                     assert!(
                         matches!(
                             relifted.values[key.index()].def,
-                            abcd_ir::ValueDef::Param(2)
+                            erek_ir::ValueDef::Param(2)
                         ),
                         "opt={opt}: key must remain Param(2), got {:?}",
                         relifted.values[key.index()].def

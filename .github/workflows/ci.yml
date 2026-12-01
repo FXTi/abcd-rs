@@ -91,7 +91,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-workspace
       # Upstream C++ sources and pre-generated Rust/C++ bindings live in
-      # vendor/ and abcd-*-sys/*/generated/ (verified by vendor-verify);
+      # vendor/ and erek-*-sys/*/generated/ (verified by vendor-verify);
       # build.rs compiles pure C++17 via cc with no Ruby or bindgen needed.
       # NOTE: No actions/cache here on purpose. Do NOT add it back.
       - run: cargo build --workspace --bins
@@ -148,7 +148,7 @@ jobs:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
           CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
-      - run: cargo test --target armv7-unknown-linux-gnueabihf -p abcd-rs -p abcd-isa-sys -p abcd-isa -p abcd-file-sys -p abcd-file -p abcd-hap -p abcd-ir -p abcd-cli
+      - run: cargo test --target armv7-unknown-linux-gnueabihf -p erek-workspace -p erek-abc-isa-sys -p erek-abc-isa -p erek-abc-file-sys -p erek-abc-file -p erek-pkg -p erek-ir -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
@@ -176,7 +176,7 @@ jobs:
         with:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test file-isa --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test file-isa --release -- --ignored --nocapture
 
   hap-file:
     name: hap-file (wild OHOS hap container + decode gates)
@@ -189,7 +189,7 @@ jobs:
         with:
           corpus-mode: wild
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test hap-file --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test hap-file --release -- --ignored --nocapture
 
   wild-gate:
     name: wild-gate (core-25 wild recompile + split/arkui + fallback ledger)
@@ -202,7 +202,7 @@ jobs:
         with:
           corpus-mode: wild
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture wild_gate --skip wild_gate_offline
+      - run: cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture wild_gate --skip wild_gate_offline
 
   file-lift:
     name: file-lift (corpus lift+verify, 5517 incl. test262)
@@ -215,7 +215,7 @@ jobs:
         with:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test file-lift --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test file-lift --release -- --ignored --nocapture
 
   lift-lower:
     name: lift-lower (rewrite + --merge-abc e2e + VM oracle ×3 variants)
@@ -229,11 +229,11 @@ jobs:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
       - name: --merge-abc multi-module end-to-end oracle (12.0.6.0 .. 24.0.0.0)
-        run: cargo test -p abcd-rs --test merge-abc --release -- --ignored --nocapture
+        run: cargo test -p erek-workspace --test merge-abc --release -- --ignored --nocapture
       - name: Corpus rewrite suites
-        run: cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture --skip test262_vm
+        run: cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture --skip test262_vm
         env:
-          ABCD_LOWERED_DIR: ${{ github.workspace }}/target/lowered-out
+          EREK_LOWERED_DIR: ${{ github.workspace }}/target/lowered-out
       - name: VM oracle compare (v2lift / v2opt / v2inline)
         shell: bash
         run: |
@@ -259,7 +259,7 @@ jobs:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
       - name: test262 rewrite suite
-        run: cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture test262_vm
+        run: cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture test262_vm
       - name: test262 VM oracle compare (v2lift)
         shell: bash
         run: |
@@ -284,7 +284,7 @@ jobs:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
       - name: test262 dream gate (generate + recompile + recorded compare)
-        run: cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture dream_gate_t262_oracle
+        run: cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture dream_gate_t262_oracle
       - name: Upload the test262 dream-gate report
         if: always()
         uses: actions/upload-artifact@v7
@@ -305,7 +305,7 @@ jobs:
         with:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test lift-analysis --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test lift-analysis --release -- --ignored --nocapture
 
   lift-taint:
     name: lift-taint (probe ladder + corpus smoke)
@@ -318,7 +318,7 @@ jobs:
         with:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-rs --test lift-taint --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test lift-taint --release -- --ignored --nocapture
 
   lift-decompile:
     name: lift-decompile (stage A/B gates + dream gate + node evidence)
@@ -331,8 +331,8 @@ jobs:
         with:
           corpus-mode: corpus
           corpus-image: ${{ env.ARK_TEST_IMAGE }}
-      - run: cargo test -p abcd-decompile --test integration --release -- --ignored --nocapture
-      - run: cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture --test-threads=1 --skip dream_gate_generate --skip dream_gate_t262 --skip wild_gate
+      - run: cargo test -p erek-decompile --test integration --release -- --ignored --nocapture
+      - run: cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture --test-threads=1 --skip dream_gate_generate --skip dream_gate_t262 --skip wild_gate
       - name: Upload the dream-gate report
         if: always()
         uses: actions/upload-artifact@v7
@@ -437,11 +437,11 @@ jobs:
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
             export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes -C link-arg=-fsanitize=undefined -C link-arg=-Wl,--allow-multiple-definition"
           fi
-          cargo test -p abcd-isa-sys -p abcd-isa -p abcd-file-sys -p abcd-file -p abcd-hap --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test -p abcd-rs --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test -p abcd-rs --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
-          cargo test -p abcd-rs --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
-          cargo test -p abcd-rs --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
+          cargo test -p erek-abc-isa-sys -p erek-abc-isa -p erek-abc-file-sys -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test -p erek-workspace --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test -p erek-workspace --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
+          cargo test -p erek-workspace --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
+          cargo test -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
 
   tsan:
     name: TSan (nightly, FFI/codec + corpus read/write)
@@ -468,8 +468,8 @@ jobs:
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           export RUSTFLAGS="-Zsanitizer=thread"
-          cargo test -p abcd-isa-sys -p abcd-isa -p abcd-file-sys -p abcd-file -p abcd-hap --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test -p abcd-rs --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test -p abcd-rs --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
-          cargo test -p abcd-rs --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
-          cargo test -p abcd-rs --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
+          cargo test -p erek-abc-isa-sys -p erek-abc-isa -p erek-abc-file-sys -p erek-abc-file -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test -p erek-workspace --test file-sys-file --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test -p erek-workspace --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
+          cargo test -p erek-workspace --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
+          cargo test -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv

@@ -1,0 +1,32 @@
+[package]
+name = "erek-abc-lower"
+description = "IR → ArkCompiler bytecode lowering (erek_ir::Module → erek_abc_file::MethodBody)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+readme = "README.md"
+
+# Crate-graph invariant (design/ir.md §1, §5): layering is lift =
+# decode→IR, opt = IR→IR, lower = IR→file. The lower pipeline is the ONLY
+# IR consumer allowed to see the format layer. The LIBRARY may depend on
+# `erek-ir` (the IR, including shared CFG/DomTree/ExceptionHandlerMap
+# infrastructure), `erek-abc-file` + `erek-abc-isa` (the container end), and NOTHING
+# else from this workspace — in particular never on `erek-analysis`,
+# `erek-abc-lift` (the forward direction), or `erek-opt`. Integration tests under
+# `tests/` pull `erek-abc-lift` / `erek-opt` as dev-dependencies only to verify
+# end-to-end round-trips.
+[dependencies]
+erek-ir = { workspace = true }
+erek-abc-file = { workspace = true }
+erek-abc-isa = { workspace = true }
+hashbrown = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erek-abc-lift = { workspace = true }
+erek-opt = { workspace = true }
+
+[lints]
+workspace = true

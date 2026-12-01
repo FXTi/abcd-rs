@@ -1,14 +1,14 @@
 # SSA Intermediate Representation & Lift / Opt / Lower Pipeline
 
-This document specifies the `abcd-ir` semantic SSA representation and the three crates that produce, transform, and lower it (`abcd-lift`, `abcd-opt`, `abcd-lower`).
+This document specifies the `erek-ir` semantic SSA representation and the three crates that produce, transform, and lower it (`erek-abc-lift`, `erek-opt`, `erek-abc-lower`).
 
 ---
 
-## 1. Core Architectural Boundary (`abcd-ir`)
+## 1. Core Architectural Boundary (`erek-ir`)
 
-`abcd-ir` has **zero** internal workspace dependencies and **zero** container/ISA leaks:
+`erek-ir` has **zero** internal workspace dependencies and **zero** container/ISA leaks:
 - No `.abc` byte offsets, entity pool indices, ULEB128 widths, or register-width opcode variants (`ADR-01`).
-- Arena-indexed newtypes (`FuncId`, `BlockId`, `InstId`, `ValueId`, `ConstId`, `ClassId`, `Sym`) backed by contiguous `Vec` tables on [`abcd_ir::Module`], keeping IDs `Copy` (`u32`), hashable, and deterministic (`N20`).
+- Arena-indexed newtypes (`FuncId`, `BlockId`, `InstId`, `ValueId`, `ConstId`, `ClassId`, `Sym`) backed by contiguous `Vec` tables on [`erek_ir::Module`], keeping IDs `Copy` (`u32`), hashable, and deterministic (`N20`).
 
 ### Module & Arena Layout
 
@@ -31,19 +31,19 @@ This document specifies the `abcd-ir` semantic SSA representation and the three 
    - All consumers inspect and mutate instructions through single-point visitors and queries: `Op::for_each_operand`, `Op::for_each_operand_mut`, `Op::for_each_const_id`, `Op::for_each_func_id`, `Op::for_each_sym`, `Op::effects`, `Op::effects_in`, `Op::has_result`, `Op::is_terminator`, `Op::arity`, and canonical coroutine/async settlement helpers (`ResumeMode`, `CoroutinePayloadKind`, `AsyncSettlement`, `Op::{coroutine_object, coroutine_payload, coroutine_transfer, async_settlement}`; `ADR-02`, `ADR-24`).
 2. **Two-Tier First-Class Effects (`src/effects.rs`, `ADR-02`, `ADR-16`)**:
    - `Op::effects(&self)` provides a sound untyped baseline over-approximation (`reads`, `writes` over `MemClasses`, `allocs`, `may_throw`, `may_call`): only unconditionally pure JS ops (`UnOp::{LogicalNot, IsTrue, IsFalse, JumpEqz, JumpNez, TypeOf, Void}`, `CmpOp::{StrictEq, StrictNotEq}`) return `Effects::PURE` without type knowledge, while coercing arithmetic/relational/`in`/`instanceof` ops report `HEAP` (+ `PROTOTYPE`) / `may_throw` / `UnknownCallee`.
-   - `Op::effects_in(&self, module: &Module)` refines dynamic `UnaryOp`, `BinaryOp`, and `Compare` back to `Effects::PURE` when operand `Value::ty` or `ConstPool` definitions prove coercion-free primitive types, and `Effects::is_removable_if_unused()` drives `abcd-opt::Adce`.
+   - `Op::effects_in(&self, module: &Module)` refines dynamic `UnaryOp`, `BinaryOp`, and `Compare` back to `Effects::PURE` when operand `Value::ty` or `ConstPool` definitions prove coercion-free primitive types, and `Effects::is_removable_if_unused()` drives `erek-opt::Adce`.
 3. **Type Lattice (`src/ty.rs`) & Frame-Slot Calling Convention (`src/frame.rs`)**:
    - `Ty` bridges dynamic ECMAScript (`Ty::Any`, `DynPrim`) and statically typed ArkTS (`StaticTy` primitives, `Reference(ClassId)`, `Ty::Union(Box<[Ty]>)` with iterative `O(1)`-stack `Clone`/`Drop`/`Eq`/`Hash`/`Debug`).
-   - `abcd_ir::frame` defines parameter slot layout (`ADR-05`): dynamic ECMAScript functions prepend `[func][new.target][this]` (`H = 3` default, or the subset encoded in `L_ESCallTypeAnnotation;`), while static ArkTS methods (`SourceLang::ArkTs` / static ABI) carry `H = 0` implicit JS slots.
+   - `erek_ir::frame` defines parameter slot layout (`ADR-05`): dynamic ECMAScript functions prepend `[func][new.target][this]` (`H = 3` default, or the subset encoded in `L_ESCallTypeAnnotation;`), while static ArkTS methods (`SourceLang::ArkTs` / static ABI) carry `H = 0` implicit JS slots.
 4. **Shared Linear-Memory Dominator Infrastructure & Verifier (`src/cfg.rs`, `src/verify.rs`, `ADR-04`, `ADR-17`, `ADR-22`, `ADR-24`)**:
-   - `abcd_ir::cfg::DomTree` computes iterative Reverse Post-Order (RPO) + **Georgiadis–Tarjan–Werneck Semi-NCA** `idom: Vec<u32>` (`O((V + E) log V)` worst-case time, `O(B)` memory) + iterative Euler `(tin, tout)` intervals (`O(1)` dominance & depth queries) over both Normal and Exception-Augmented CFGs, alongside dense `ExceptionHandlerMap` (exposing both lexical `handlers_of` / `augmented_succs` for lowering/decompilation and throwing-only `throwing_handlers_of` / `block_may_throw` / `augmented_succs_throwing` for dataflow/optimization) and inline `block_succs` / `inst_succs` / `normal_succs_inline`.
+   - `erek_ir::cfg::DomTree` computes iterative Reverse Post-Order (RPO) + **Georgiadis–Tarjan–Werneck Semi-NCA** `idom: Vec<u32>` (`O((V + E) log V)` worst-case time, `O(B)` memory) + iterative Euler `(tin, tout)` intervals (`O(1)` dominance & depth queries) over both Normal and Exception-Augmented CFGs, alongside dense `ExceptionHandlerMap` (exposing both lexical `handlers_of` / `augmented_succs` for lowering/decompilation and throwing-only `throwing_handlers_of` / `block_may_throw` / `augmented_succs_throwing` for dataflow/optimization) and inline `block_succs` / `inst_succs` / `normal_succs_inline`.
    - `verify_module` checks arena/symbol/entity bounds, iterative 3-color `ConstPool` acyclicity (`ConstCycle`), `Inst.result` ↔ `Op::has_result()` agreement, disjoint cross-function ownership, `CallKind` arity invariants, `TryRegion` ↔ throwing `EdgeKind::Exceptional` consistency (`X1`–`X4`), and **`O(1)` pre-throw / post-normal-exit augmented SSA dominance** (`R2-D1`, `ADR-04`, `ADR-24`).
 
 ---
 
-## 3. Lifting (`abcd-lift`: `File → Module`)
+## 3. Lifting (`erek-abc-lift`: `File → Module`)
 
-1. **Two-Pass Entity Reservation & Bit-Identical Parallel Lifting (`#84`, `ADR-23`)**: Pre-reserves `ClassId` and `FuncId` slots plus `ClassData` headers (`D3`) and `sid_to_sym` (`#72`) before translating method bodies across Rayon workers (`LiftOptions { retain_tail_capacity, parallel }`), replaying per-method global symbol/class/constant/literal-array events sequentially via `abcd_ir::remap::FragmentRemapper` to produce a `100%` `modules_structurally_eq` `Module`.
+1. **Two-Pass Entity Reservation & Bit-Identical Parallel Lifting (`#84`, `ADR-23`)**: Pre-reserves `ClassId` and `FuncId` slots plus `ClassData` headers (`D3`) and `sid_to_sym` (`#72`) before translating method bodies across Rayon workers (`LiftOptions { retain_tail_capacity, parallel }`), replaying per-method global symbol/class/constant/literal-array events sequentially via `erek_ir::remap::FragmentRemapper` to produce a `100%` `modules_structurally_eq` `Module`.
 2. **CFG, Exact Try Boundaries & Pre-Throw Block Splitting (`R2-D1`)**: Splits decoded `Bytecode` streams at jump/fallthrough leaders, exact `[try_start, try_end)` boundaries, catch-handler entries, and before any register write (`sta` / `mov`) following a throwing bytecode inside a protected `try` range. If bytecode offset `0` has incoming jump or catch edges, `lift_method` synthesizes a pure zero-predecessor `pre_entry` trampoline so `blocks[0]` satisfies the entry invariant without disturbing standard functions.
 3. **Braun SSA & Throwing-Only Exceptional Seeding (`ADR-24`)**:
    - Retains full lexical `[try_start, try_end)` `TryRegion.protected` coverage while wiring `EdgeKind::Exceptional` predecessor edges strictly from protected blocks containing throwing instructions (plus post-translation pruning of pure `Phi`/`Mov`/branch blocks).
@@ -52,19 +52,19 @@ This document specifies the `abcd-ir` semantic SSA representation and the three 
 
 ---
 
-## 4. SSA Optimization (`abcd-opt`: `Module → Module`)
+## 4. SSA Optimization (`erek-opt`: `Module → Module`)
 
-`optimize_func` runs a fixed multi-pass pipeline (`Peephole → Sccp → Adce → CfgSimplify → CopyProp`, followed by `Peephole → Adce → CfgSimplify → CopyProp`), plus opt-in intra-module inlining (`inline::inline_module`, never run before `abcd-decompile`):
+`optimize_func` runs a fixed multi-pass pipeline (`Peephole → Sccp → Adce → CfgSimplify → CopyProp`, followed by `Peephole → Adce → CfgSimplify → CopyProp`), plus opt-in intra-module inlining (`inline::inline_module`, never run before `erek-decompile`):
 
 - **`Peephole` & `Sccp`**: Honor vendor `vreg OP acc` evaluation order (`N36`), `-0.0` bit preservation (`N37`, including `to_bits()` lattice meet in `Sccp`), canonical `0x7ff8_0000_0000_0000` `NaN` bit patterns across x86 and ARM (`#60`), pure-Rust FDLIBM `libm::pow`-backed ECMA-262 `ecma_pow` (`ADR-19`), nullish non-coercion (`N38`/`N41`), IEEE-754 `===` (`N40`), and modular `ToInt32`/`ToUint32` wrapping (`N42`). `Sccp` traverses exception-augmented CFG edges and forces multi-input catch-handler phis and `ExceptionParam`s to `Bottom` (`ADR-04`).
 - **`Adce` & `CfgSimplify`**: Marks live roots from `Op::effects_in(module).is_removable_if_unused()`, sweeps dead `frame_init_consts` and dead `DebugData` instruction rows, and contracts single-edge block chains in `O(B + I)` via union-find + `ExceptionHandlerMap` (`ADR-19`).
-- **`inline`**: Pre-validates call sites (rejecting block-terminal calls, cross-class module ops, super calls, and concurrent-into-plain calls before mutating caller CFG, `N82`), snapshots pre-call handler-phi values prior to return-value replacement, binds `[func][new.target][this]` + formals via `abcd_ir::frame`, and splices callee blocks while preserving enclosing caller `TryRegion` protection.
+- **`inline`**: Pre-validates call sites (rejecting block-terminal calls, cross-class module ops, super calls, and concurrent-into-plain calls before mutating caller CFG, `N82`), snapshots pre-call handler-phi values prior to return-value replacement, binds `[func][new.target][this]` + formals via `erek_ir::frame`, and splices callee blocks while preserving enclosing caller `TryRegion` protection.
 
 ---
 
-## 5. Lowering (`abcd-lower`: `Module → File`)
+## 5. Lowering (`erek-abc-lower`: `Module → File`)
 
-`abcd-lower` supports both in-place container rewriting (`rewrite_file`) and standalone synthesis (`lower_module`):
+`erek-abc-lower` supports both in-place container rewriting (`rewrite_file`) and standalone synthesis (`lower_module`):
 
 1. **Fusion Pre-Pass (`src/fusion.rs`)**: Suppresses single-use expansion intermediates (`DefineFunc`→`AllocClosure`, adjacent constant index loads, global-load defaults) before register coloring.
 2. **Dominance-Tree SSA Coloring & CSSA Out-of-SSA (`src/regalloc.rs`, `src/copy_resolve.rs`, `ADR-22`)**:
@@ -73,4 +73,4 @@ This document specifies the `abcd-ir` semantic SSA representation and the three 
    - Schedules parallel phi copies with cycle-breaking temporaries on Normal edges (splitting critical edges via trampolines) while enforcing **zero copies on exception edges** (`N21`).
 3. **Instruction Selection, Layout, Debug Replay & Compaction (`src/isel.rs`, `src/layout.rs`, `src/method_body.rs`)**:
    - Emits narrow and `wide.*` instructions using `AccContent` caching, unfused `cmp + jnez`/`jeqz` branches (`ADR-07`), and fallthrough `jmp` elision to the immediately-following RPO block (`ADR-19`).
-   - Assigns 8-bit IC slots before 16-bit slots (`N71`), stores `MethodBody::ic_size` so `abcd-file::encode` synchronizes `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo` line/column tables from lowered instruction PCs (`ADR-18`), and compacts module-wide `u32` `Sym`/`FuncId`/`ConstId` references into typed per-method `u16` `EntityRef` slots (`ADR-10`, `ADR-18`).
+   - Assigns 8-bit IC slots before 16-bit slots (`N71`), stores `MethodBody::ic_size` so `erek-abc-file::encode` synchronizes `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo` line/column tables from lowered instruction PCs (`ADR-18`), and compacts module-wide `u32` `Sym`/`FuncId`/`ConstId` references into typed per-method `u16` `EntityRef` slots (`ADR-10`, `ADR-18`).

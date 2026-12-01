@@ -3,7 +3,7 @@
 
 Pipeline (design/decompile.md §7 d-P4):
 
-1. `cargo test -p abcd-rs --test lift-decompile --release -- --ignored`
+1. `cargo test -p erek-workspace --test lift-decompile --release -- --ignored`
    has already decompiled every selected corpus fixture to
    `<gate-dir>/src/<abc-path>.js` (+ `decompile-manifest.jsonl` with
    module flags and hard-7 fallback presence).
@@ -37,7 +37,7 @@ import sys
 IMAGE = os.environ.get("ARK_TEST_IMAGE", "ghcr.io/fxti/arkcompiler-test:latest")
 REPO = Path(__file__).resolve().parent.parent
 GATE = Path(
-    os.environ.get("ABCD_DREAM_GATE_DIR", REPO / "target" / "dream-gate")
+    os.environ.get("EREK_DREAM_GATE_DIR", REPO / "target" / "dream-gate")
 )
 MANIFEST = REPO / "exports" / "corpus" / "index.jsonl"
 
@@ -199,7 +199,7 @@ def main():
         type=Path,
         default=None,
         help="dream-gate root with src/ + decompile-manifest.jsonl "
-        "(default: $ABCD_DREAM_GATE_DIR or target/dream-gate)",
+        "(default: $EREK_DREAM_GATE_DIR or target/dream-gate)",
     )
     ap.add_argument(
         "--index",

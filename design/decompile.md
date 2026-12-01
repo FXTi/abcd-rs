@@ -1,13 +1,13 @@
-# Decompiler Architecture (`abcd-decompile`)
+# Decompiler Architecture (`erek-decompile`)
 
-`abcd-decompile` translates [`abcd-ir::Module`](ir.md) into readable, syntactically valid JavaScript / TypeScript (and optional OpenHarmony ArkUI `@Component struct` source), verified end-to-end by recompiling emitted source with `es2abc` and comparing runtime behavior on `ark_js_vm`.
+`erek-decompile` translates [`erek-ir::Module`](ir.md) into readable, syntactically valid JavaScript / TypeScript (and optional OpenHarmony ArkUI `@Component struct` source), verified end-to-end by recompiling emitted source with `es2abc` and comparing runtime behavior on `ark_js_vm`.
 
 ---
 
 ## 1. Architectural Rules
 
-- **Pure IR + Analysis Consumer**: Depends **only** on `abcd-ir` and `abcd-analysis` in `[dependencies]`.
-- **Pipeline Ordering Rule**: Never run `abcd_opt::inline::inline_module` before `abcd-decompile`—inlining erases function boundaries.
+- **Pure IR + Analysis Consumer**: Depends **only** on `erek-ir` and `erek-analysis` in `[dependencies]`.
+- **Pipeline Ordering Rule**: Never run `erek_opt::inline::inline_module` before `erek-decompile`—inlining erases function boundaries.
 - **Fallback Honesty**: Silent miscompilation is forbidden. Any IR operation or state-machine shape that cannot be proven equivalent to surface syntax emits an explicit `Expr::Fallback` / `Stmt::Fallback` node, increments `DecompileStats`, and is enforced by two-way self-cleaning corpus ledgers.
 - **Zero Recursion & Bit-Exact Determinism**: Every region walk, AST fold, scope pass, and expression/statement printer uses explicit heap workstacks (`256 KiB` stack-safe) and produces deterministic output (`N20`).
 
@@ -18,7 +18,7 @@
 ### Stage A — Expression & Name Recovery (`src/recover.rs`, `src/names.rs`, `src/consts.rs`)
 1. **SSA Def-Use Inlining & Coercion-Order Monotonicity**: Single-use expressions inline into their same-block consumer across [`UseDefChains`](analysis.md) only when intervening instructions are absorbed or pure under [`Op::effects_in(module)`](ir.md) and effectful/mutable-reading operands preserve left-to-right JS evaluation order (`N36`). Unconditional runtime throw ops (`ThrowConstAssignment`, `ThrowNotExists`, `ThrowPatternNonCoercible`, and provably-hole TDZ guards) materialize as executable `throw new TypeError/ReferenceError(...)` statements rather than elided comments.
 2. **Out-of-SSA Phi Wiring & Pre-Throw Flushing**: Parallel `Op::Phi` assignments on CFG edges are scheduled in `O(k)` via reader-count worklists so inlined expressions read pre-edge values before clobbering target slots, breaking permutation cycles with `PhiDecl` temporaries and flushing exception-edge phis prior to each block's first potentially throwing statement (`ADR-04`).
-3. **Vendor Operand, Frame-Slot & Constant Fidelity**: Swaps `left`/`right` operands to match ArkCompiler's `vreg OP acc` evaluation order (`N36`), derives parameter roles via [`abcd_ir::frame::FrameSlots`](ir.md) (`ADR-05`, honoring `L_ESCallTypeAnnotation;` and `Dialect::StaticArkTS` `H = 0/1`), formats `f64` bit-exactly (`-0.0` preserved, negative literals parenthesized in primary/exponentiation positions), escapes NUL before digits as `\x00` and unpaired MUTF-8 surrogates as `\uXXXX` (`N75`), bounds shared-literal DAG expansion, and recovers raw/cooked template quasi arrays.
+3. **Vendor Operand, Frame-Slot & Constant Fidelity**: Swaps `left`/`right` operands to match ArkCompiler's `vreg OP acc` evaluation order (`N36`), derives parameter roles via [`erek_ir::frame::FrameSlots`](ir.md) (`ADR-05`, honoring `L_ESCallTypeAnnotation;` and `Dialect::StaticArkTS` `H = 0/1`), formats `f64` bit-exactly (`-0.0` preserved, negative literals parenthesized in primary/exponentiation positions), escapes NUL before digits as `\x00` and unpaired MUTF-8 surrogates as `\uXXXX` (`N75`), bounds shared-literal DAG expansion, and recovers raw/cooked template quasi arrays.
 4. **Evidence-Only Name Resolution (`src/names.rs`, `src/legalize.rs`)**:
    - Propagates `NewLexEnvWithName` / `ClassData::scope_names` / debug local names transitively across `Arc`-shared parent closure frames and reserves globals/lexical bindings before minting `O(1)`-suffixed synthetic temporaries.
    - Isolates per-record `EsModule` external, namespace, and local export slot spaces in both single-file and `--split-modules` emission (including side-effect-only `import "./dep";` requests).

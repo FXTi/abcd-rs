@@ -1,5 +1,5 @@
 //! Opt-in corpus gate for Stage A expression recovery (`design/decompile.md`):
-//! run [`abcd_decompile::recover_func`] + the debug dump over every function
+//! run [`erek_decompile::recover_func`] + the debug dump over every function
 //! of every NON-test262 corpus fixture (2832 rows).
 //!
 //! Assertions:
@@ -21,10 +21,10 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture corpus_stage_a
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture corpus_stage_a
 //! ```
 //!
-//! Migrated from `abcd-decompile/tests/corpus_stage_a.rs` to the root
+//! Migrated from `erek-decompile/tests/corpus_stage_a.rs` to the root
 //! package's `tests/lift-decompile/` target; the shared helpers moved to
 //! the root package's `tests/common/`.
 
@@ -32,11 +32,11 @@ use crate::common;
 
 use std::collections::BTreeMap;
 
-use abcd_decompile::dump::dump_module;
-use abcd_decompile::fitness::Fitness;
-use abcd_decompile::recover::{OpStat, Outcome, recover_func};
-use abcd_ir::FuncId;
-use abcd_lift::lift_file;
+use erek_abc_lift::lift_file;
+use erek_decompile::dump::dump_module;
+use erek_decompile::fitness::Fitness;
+use erek_decompile::recover::{OpStat, Outcome, recover_func};
+use erek_ir::FuncId;
 use rayon::prelude::*;
 
 /// Ops whose fallback outcome is DOCUMENTED (the §5 hard 7 + the
@@ -77,7 +77,7 @@ fn corpus_stage_a_gate() {
         .par_iter()
         .map(|relative| {
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = abcd_file::decode(&data).expect("decode fixture");
+            let file = erek_abc_file::decode(&data).expect("decode fixture");
             let module = lift_file(&file).expect("lift fixture");
 
             // Determinism: two independent dumps are byte-identical.

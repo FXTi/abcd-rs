@@ -1,7 +1,7 @@
-# abcd-rs
+# EREK
 
-[![CI](https://github.com/FXTi/abcd-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/FXTi/abcd-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/github/FXTi/abcd-rs/graph/badge.svg)](https://codecov.io/github/FXTi/abcd-rs)
+[![CI](https://github.com/erek-rs/erek/actions/workflows/ci.yml/badge.svg)](https://github.com/erek-rs/erek/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/github/erek-rs/erek/graph/badge.svg)](https://codecov.io/github/erek-rs/erek)
 
 A high-performance Rust toolkit for inspecting, disassembling, assembling, optimizing, rewriting, statically analyzing, and decompiling OpenHarmony / HarmonyOS NEXT ArkCompiler (`.abc`) bytecode and application packages (`.hap`, `.hsp`, `.app`, `.hqf`).
 
@@ -9,14 +9,14 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 
 ## Features
 
-- **Container & `.abc` Codec (`abcd-hap`, `abcd-file`, `abcd-isa`)**:
+- **Container & `.abc` Codec (`erek-pkg`, `erek-abc-file`, `erek-abc-isa`)**:
   - 100% pure Safe Rust readers (`#![forbid(unsafe_code)]`) for `.hap`/`.hsp`/`.app`/`.hqf` packages and `.abc` containers (`60B` dynamic `0.0.0.2`/`0.0.0.3`/`9.0.0.0`–`24.0.0.0` + `64B`/`72B` static `0.0.0.5`/`0.0.0.6`/`0.1.0.7`), with zero-copy `Arc<[u8]>` `MethodCode::Span`, `DecodeMode::{Strict, Forensic}`, relocated `encode`, and C++ differential reader oracles.
-  - Byte-identical `.pa` disassembler (`abcd dis`, `5,517/5,517` vs. upstream `ark_disasm`) and semantic `.pa` assembler (`abcd asm`).
-- **Format-Independent `94`-Op SSA IR & Rewriter (`abcd-ir`, `abcd-lift`, `abcd-opt`, `abcd-lower`)**:
+  - Byte-identical `.pa` disassembler (`erek dis`, `5,517/5,517` vs. upstream `ark_disasm`) and semantic `.pa` assembler (`erek asm`).
+- **Format-Independent `94`-Op SSA IR & Rewriter (`erek-ir`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool`, bit-identical parallel Braun SSA lifting, `Effects`-driven optimization (`Peephole`, `SCCP`, `ADCE` + `CfgSimplify`, `CopyProp`, intra-module `inline`), Hack–Grund–Goos dominance-tree SSA coloring + Boissinot CSSA coalescing, streaming batched `rewrite_file_owned`, and per-method `u16` entity compaction.
-- **Interprocedural Static & Taint Analysis (`abcd-analysis`, `abcd-taint`)**:
+- **Interprocedural Static & Taint Analysis (`erek-analysis`, `erek-taint`)**:
   - Iterative Semi-NCA dominators, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`) with sparse `Rung2Tables` and on-the-fly call-graph co-evolution, zero-clone `PreparedModule` + steady-state `while (*)` Stage/FA/ArkUI lifecycle synthesis, and curated `@ohos.*` / `@kit.*` security rules.
-- **JS / TS & ArkUI Decompiler (`abcd-decompile`)**:
+- **JS / TS & ArkUI Decompiler (`erek-decompile`)**:
   - Three-stage expression, control-flow, and state-machine (`function*`, `async`, `async*`, `yield*`, `for await..of`) recovery (`1,149/1,149` corpus dream gate, `2,680/2,685` `test262` dream gate) with deduplicated instruction-weight batching, `--split-modules` multi-file bundle recovery, and `--arkui` `@Component struct` reconstruction.
 
 ---
@@ -25,19 +25,20 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 
 | Crate | Description |
 | :--- | :--- |
-| [`abcd-isa-sys`](abcd-isa-sys/README.md) | Vendored C++17 `BytecodeInst` / `BytecodeEmitter` C99 differential-oracle FFI bridge |
-| [`abcd-isa`](abcd-isa/README.md) | Pure-Rust `Bytecode` enum, modern & legacy `0.0.0.2` decoders, Fenwick encoder, relocation, and `Version` |
-| [`abcd-file-sys`](abcd-file-sys/README.md) | Exception-guarded C99 FFI bridge over vendored `libpandafile` (`AbcBuilder` writer + differential reader oracle) |
-| [`abcd-file`](abcd-file/README.md) | Pure-Rust zero-copy `.abc` reader (`Strict`/`Forensic`), `encode`, flat-arena `StringPool`, and `pandasm` `.pa` layer |
-| [`abcd-hap`](abcd-hap/README.md) | Pure-Rust `.hap` / `.hsp` / `.app` / `.hqf` container & manifest reader |
-| [`abcd-ir`](abcd-ir/README.md) | Format-independent `94`-op SSA IR, Semi-NCA `DomTree`, `Effects`, `Ty`, `FrameSlots`, and verifier |
-| [`abcd-lift`](abcd-lift/README.md) | `abcd_file::File` → `abcd_ir::Module` lifter |
-| [`abcd-opt`](abcd-opt/README.md) | SSA optimization passes (`Peephole`, `SCCP`, `ADCE`, `CopyProp`, `inline`) |
-| [`abcd-lower`](abcd-lower/README.md) | `abcd_ir::Module` → `abcd_file::File` dominance-tree CSSA register allocator & bytecode lowerer |
-| [`abcd-analysis`](abcd-analysis/README.md) | IFDS solver, Rung `0`–`2` alias/PTA, call graph, class hierarchy, and OHOS module/lifecycle linker |
-| [`abcd-taint`](abcd-taint/README.md) | Access-path IFDS taint analyzer, callback-gap summaries, and OpenHarmony (`ohos`) preset |
-| [`abcd-decompile`](abcd-decompile/README.md) | Bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `--split-modules`, `--arkui`) |
-| [`abcd-cli`](abcd-cli/README.md) | Unified `abcd` command-line binary |
+| [`erek`](erek/README.md) | Top-level Rust facade re-exporting `pkg`, `abc_isa`, `ir`, and wire-magic payload classification |
+| [`erek-abc-isa-sys`](erek-abc-isa-sys/README.md) | Vendored C++17 `BytecodeInst` / `BytecodeEmitter` C99 differential-oracle FFI bridge |
+| [`erek-abc-isa`](erek-abc-isa/README.md) | Pure-Rust `Bytecode` enum, modern & legacy `0.0.0.2` decoders, Fenwick encoder, relocation, and `Version` |
+| [`erek-abc-file-sys`](erek-abc-file-sys/README.md) | Exception-guarded C99 FFI bridge over vendored `libpandafile` (`AbcBuilder` writer + differential reader oracle) |
+| [`erek-abc-file`](erek-abc-file/README.md) | Pure-Rust zero-copy `.abc` reader (`Strict`/`Forensic`), `encode`, flat-arena `StringPool`, and `pandasm` `.pa` layer |
+| [`erek-pkg`](erek-pkg/README.md) | Pure-Rust `.hap` / `.hsp` / `.app` / `.hqf` container & manifest reader |
+| [`erek-ir`](erek-ir/README.md) | Format-independent `94`-op SSA IR, Semi-NCA `DomTree`, `Effects`, `Ty`, `FrameSlots`, and verifier |
+| [`erek-abc-lift`](erek-abc-lift/README.md) | `erek_abc_file::File` → `erek_ir::Module` lifter |
+| [`erek-opt`](erek-opt/README.md) | SSA optimization passes (`Peephole`, `SCCP`, `ADCE`, `CopyProp`, `inline`) |
+| [`erek-abc-lower`](erek-abc-lower/README.md) | `erek_ir::Module` → `erek_abc_file::File` dominance-tree CSSA register allocator & bytecode lowerer |
+| [`erek-analysis`](erek-analysis/README.md) | IFDS solver, Rung `0`–`2` alias/PTA, call graph, class hierarchy, and OHOS module/lifecycle linker |
+| [`erek-taint`](erek-taint/README.md) | Access-path IFDS taint analyzer, callback-gap summaries, and OpenHarmony (`ohos`) preset |
+| [`erek-decompile`](erek-decompile/README.md) | Bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `--split-modules`, `--arkui`) |
+| [`erek-cli`](erek-cli/README.md) | Unified `erek` command-line binary |
 
 ---
 
@@ -46,20 +47,20 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 Requires a stable Rust toolchain (`1.88+`, Edition 2024) and a standard host C++17 compiler (`clang++`, `g++`, or MSVC)—no Git submodules, Ruby, `bindgen`, or `libclang` are needed at build time.
 
 ```sh
-cargo build --release -p abcd-cli
+cargo build --release -p erek-cli
 
 # Inspect or disassemble an .abc file or .hap/.app package directly
-./target/release/abcd info app.hap
-./target/release/abcd dis app.hap --module entry -o entry.pa
+./target/release/erek info app.hap
+./target/release/erek dis app.hap --module entry -o entry.pa
 
 # Decompile a merged bundle into a source tree with ArkUI @Component sugar
-./target/release/abcd decompile app.hap --split-modules --arkui -o out_src/
+./target/release/erek decompile app.hap --split-modules --arkui -o out_src/
 
 # Run cross-module OpenHarmony taint analysis
-./target/release/abcd taint app.hap --all --link-modules --preset ohos --json
+./target/release/erek taint app.hap --all --link-modules --preset ohos --json
 
 # Optimize and rewrite bytecode with post-encode verification
-./target/release/abcd rewrite input.abc --opt --check -o optimized.abc
+./target/release/erek rewrite input.abc --opt --check -o optimized.abc
 ```
 
 ---

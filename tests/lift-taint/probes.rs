@@ -14,15 +14,15 @@
 //! Every probe seeds `func_main_0`'s params and sinks `print`, matching
 //! the corpus smoke configuration so the numbers are comparable.
 //!
-//! Migrated from `abcd-taint/tests/probes.rs` to the root package's
+//! Migrated from `erek-taint/tests/probes.rs` to the root package's
 //! `tests/lift-taint/` target; the IR scaffolding moved to the root
 //! package's `tests/common/taint_scaffold.rs`, and — the root package's
 //! manifest dir IS the repo root — the compiled suite's corpus
 //! resolution lost the crate-local `..`.
 
 use crate::common::taint_scaffold::*;
-use abcd_ir::{BlockId, CallKind, Edge, EdgeKind, Module, Op};
-use abcd_taint::{SinkSpec, SourceSpec, TaintConfig};
+use erek_ir::{BlockId, CallKind, Edge, EdgeKind, Module, Op};
+use erek_taint::{SinkSpec, SourceSpec, TaintConfig};
 
 /// Probe counts: true/false positives and false negatives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ fn probe_config() -> TaintConfig {
 /// plus the exact set of expected hit marker lines (W4: hit IDENTITY, not
 /// just the count — a wrong-sink hit with the right count must fail).
 fn evaluate(module: &Module, family: &str, expected: Counts, expected_lines: &[u32]) {
-    let report = abcd_taint::run_taint(module, &probe_config());
+    let report = erek_taint::run_taint(module, &probe_config());
     let actual = Counts {
         tp: report.hits.len(),
         fp: 0, // each probe's clean sink checks below count these
@@ -83,9 +83,9 @@ fn evaluate(module: &Module, family: &str, expected: Counts, expected_lines: &[u
 fn print_call_at(
     m: &mut Module,
     b: BlockId,
-    value: abcd_ir::ValueId,
+    value: erek_ir::ValueId,
     line: u32,
-) -> abcd_ir::InstId {
+) -> erek_ir::InstId {
     let print = try_get_global(m, b, "print");
     push_inst_loc(
         m,
@@ -96,7 +96,7 @@ fn print_call_at(
             args: vec![value],
             kind: CallKind::Dynamic,
         },
-        Some(abcd_ir::Loc {
+        Some(erek_ir::Loc {
             line,
             column: Some(1),
         }),
@@ -175,7 +175,7 @@ fn probe_heap_store_load_same_alloc_site() {
     print_call_at(&mut m, entry, y, 21); // clean — a hit here is an FP
     emit_void(&mut m, entry, Op::Return { value: None });
 
-    let report = abcd_taint::run_taint(&m, &probe_config());
+    let report = erek_taint::run_taint(&m, &probe_config());
     let lines: Vec<u32> = report
         .hits
         .iter()
@@ -322,7 +322,7 @@ fn probe_interprocedural_call_return() {
     add_param(&mut m, f, 0);
     let p = add_param(&mut m, f, 1);
     let h = {
-        let c = m.consts.push(abcd_ir::Const::method_ref(helper));
+        let c = m.consts.push(erek_ir::Const::method_ref(helper));
         emit(&mut m, entry, Op::LoadConst(c))
     };
     let r = emit(
@@ -338,7 +338,7 @@ fn probe_interprocedural_call_return() {
     print_call_at(&mut m, entry, r, 40);
     emit_void(&mut m, entry, Op::Return { value: None });
 
-    let report = abcd_taint::run_taint(&m, &probe_config());
+    let report = erek_taint::run_taint(&m, &probe_config());
     eprintln!(
         "PROBE interprocedural-call-return tp={} fp=0 fn=0",
         report.hits.len()
@@ -387,7 +387,7 @@ fn probe_exception_only_path() {
     link(&mut m, entry, after);
     add_try(&mut m, f, vec![thrower], handler, exc);
 
-    let report = abcd_taint::run_taint(&m, &probe_config());
+    let report = erek_taint::run_taint(&m, &probe_config());
     let lines: Vec<u32> = report
         .hits
         .iter()
@@ -429,16 +429,16 @@ fn probe_exception_only_path() {
 // updated deliberately. That is what makes this the ladder TRIGGER.
 //
 // The suite runs at the default alias rung (1 — the on-demand engine,
-// t-P2). ABCD_TAINT_RUNG=0 selects the rung-0 oracle for A/B evidence
+// t-P2). EREK_TAINT_RUNG=0 selects the rung-0 oracle for A/B evidence
 // (against rung-1 annotations it fails loudly — by design).
 //
 // Run:
-//   cargo test -p abcd-rs --test lift-taint --release -- \
+//   cargo test -p erek-workspace --test lift-taint --release -- \
 //       --ignored --nocapture probe_suite_compiled
 // ────────────────────────────────────────────────────────────────────
 
 mod compiled {
-    use abcd_taint::{SinkSpec, SourceSpec, TaintConfig, TaintReport};
+    use erek_taint::{SinkSpec, SourceSpec, TaintConfig, TaintReport};
     use std::path::{Path, PathBuf};
 
     /// One sink expectation from annotations.json.
@@ -469,7 +469,7 @@ mod compiled {
 
     /// Parse annotations.json with python3's stdlib JSON (the same
     /// pattern as common::runtime_passed_paths — keeps dev-deps at
-    /// abcd-file/abcd-lift only). Emits a TSV the arms below parse:
+    /// erek-abc-file/erek-abc-lift only). Emits a TSV the arms below parse:
     ///   CONFIG \t source \t sink
     ///   PROBE  \t id \t family
     ///   SINK   \t id \t line \t expect \t closes_at_rung
@@ -552,11 +552,11 @@ for p in a["probes"]:
                 name: sink.to_owned(),
             }],
             builtin_summaries: true,
-            // A/B/C switch: ABCD_TAINT_RUNG=0/1/2 selects the oracle
+            // A/B/C switch: EREK_TAINT_RUNG=0/1/2 selects the oracle
             // rung (the annotations encode the CURRENT rung's
             // expectations — rung 2 — so lower rungs fail loudly; that
             // IS the A/B/C evidence of what each rung bought).
-            alias_rung: match std::env::var("ABCD_TAINT_RUNG").as_deref() {
+            alias_rung: match std::env::var("EREK_TAINT_RUNG").as_deref() {
                 Ok("0") => 0,
                 Ok("1") => 1,
                 _ => 2,
@@ -608,9 +608,9 @@ for p in a["probes"]:
                     .join("input.abc"),
             )
             .unwrap_or_else(|e| panic!("{}: read compiled probe: {e}", probe.id));
-            let file = abcd_file::decode(&data).expect("decode probe");
-            let module = abcd_lift::lift_file(&file).expect("lift probe");
-            let report = abcd_taint::run_taint(&module, &config);
+            let file = erek_abc_file::decode(&data).expect("decode probe");
+            let module = erek_abc_lift::lift_file(&file).expect("lift probe");
+            let report = erek_taint::run_taint(&module, &config);
             let hits = hit_lines(&report);
 
             let mut tp = 0usize;

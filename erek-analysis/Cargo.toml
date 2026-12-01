@@ -1,0 +1,25 @@
+[package]
+name = "erek-analysis"
+description = "Analysis infrastructure on the SSA IR: dominators, region trees, IFDS solver, rungs 0–2 PTA, call graph"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+readme = "README.md"
+
+# Crate-graph invariant (design/ir.md, design/analysis.md):
+# analysis infra is strictly format-independent and never depends on erek-abc-file /
+# erek-abc-isa / erek-abc-lift / erek-abc-lower / erek-opt. The LIBRARY consumes only
+# `erek-ir` (plus `hashbrown` for compact index-only hash tables); integration
+# tests under `tests/` pull `erek-abc-file` and `erek-abc-lift` as DEV-dependencies only
+# to drive decode -> lift on real bytecode modules.
+[dependencies]
+erek-ir = { workspace = true }
+hashbrown = { workspace = true }
+
+[dev-dependencies]
+erek-abc-file = { workspace = true }
+erek-abc-lift = { workspace = true }
+
+[lints]
+workspace = true

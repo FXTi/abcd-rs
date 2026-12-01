@@ -1,0 +1,43 @@
+[package]
+name = "erek-cli"
+description = "Command-line interface for the erek ArkCompiler bytecode toolkit (extract / info / dis / asm / decompile / rewrite / analyze / taint)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "erek"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+erek-abc-file.workspace = true
+erek-pkg.workspace = true
+erek-ir.workspace = true
+erek-abc-lift.workspace = true
+erek-opt.workspace = true
+erek-abc-lower.workspace = true
+erek-analysis.workspace = true
+erek-taint.workspace = true
+erek-decompile.workspace = true
+rayon.workspace = true
+toml.workspace = true
+
+# Final-binary global allocator (design/cli.md §4, design/decisions.md ADR-12):
+# mimalloc across all target platforms. Libraries never set a global allocator;
+# only this binary does.
+[dependencies.mimalloc]
+workspace = true
+
+[dev-dependencies]
+# Synthetic-fixture construction for tests (zero binary fixtures rule).
+erek-abc-isa.workspace = true
+
+[lints]
+workspace = true

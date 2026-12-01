@@ -2,23 +2,23 @@
 //! manifest row with `runtime.status == "passed"` (1149 fixtures) plus
 //! the three runtime-not-applicable N73 `call_this_range_with_name`
 //! fixtures (the rewrite is their only gate; 1152 candidates),
-//! decode → `abcd_lift::lift_file` (v0.2 lift) → ir2 verify → lower →
-//! encode, writing the result to `$ABCD_LOWERED_DIR/<variant>/` for the
+//! decode → `erek_abc_lift::lift_file` (v0.2 lift) → ir2 verify → lower →
+//! encode, writing the result to `$EREK_LOWERED_DIR/<variant>/` for the
 //! black-box VM oracle (`scripts/compare-rewritten-corpus.py`).
 //!
 //! Two variants are produced per fixture (mirroring the v0.1 driver's
 //! `lift`/`opt` pair):
 //!
-//! - `v2lift`: decode → lift → verify → `abcd_lower::lower_function` +
-//!   `to_method_body` every function → splice → `abcd_file::encode` —
+//! - `v2lift`: decode → lift → verify → `erek_abc_lower::lower_function` +
+//!   `to_method_body` every function → splice → `erek_abc_file::encode` —
 //!   also the byte-identity faithfulness baseline against the v0.1
 //!   pipeline's `lift` tree.
-//! - `v2opt`: decode → lift → verify → `abcd_opt::optimize_module` →
+//! - `v2opt`: decode → lift → verify → `erek_opt::optimize_module` →
 //!   RE-VERIFY (post-optimize; N27/N28 hygiene gate) → lower → encode —
 //!   the byte-identity comparison target for the v0.1 pipeline's `opt`
 //!   tree.
 //! - `v2inline` (v2-P3b, D2): decode → lift → verify →
-//!   `abcd_opt::inline::inline_module` (OPT-IN — never part of
+//!   `erek_opt::inline::inline_module` (OPT-IN — never part of
 //!   `optimize_module`, so the v2lift/v2opt gates are untouched) →
 //!   RE-VERIFY → lower → encode. Byte output WILL differ from v2lift
 //!   (that is the point); the gate is the VM oracle (inlining must not
@@ -27,13 +27,13 @@
 //!   histogram) are printed at the end as `INLINE-STATS`/`INLINE-SKIP`
 //!   lines. The v2inline determinism double-run (re-run the whole rewrite
 //!   per fixture from a fresh front-end, assert byte-identical encodes)
-//!   is ON by default (W6, q-P2); `ABCD_INLINE_DETERMINISM=0` opts out.
+//!   is ON by default (W6, q-P2); `EREK_INLINE_DETERMINISM=0` opts out.
 //!
 //! ## Gate 2 (v2opt vs v0.1 opt byte-identity) — ACCEPTED form
 //!
 //! Maintainer ruling (2026-09-21, v2-P3): the accepted divergence set is
 //! **1149/1149 minus the 53 N62 files minus 90 v2-P3 files**, all
-//! attributed (mechanisms documented in `abcd-opt/src/lib.rs`):
+//! attributed (mechanisms documented in `erek-opt/src/lib.rs`):
 //!
 //! - **P3-M1 (72 files)**: v0.1's fold engines re-materialize a folded
 //!   NaN/+∞ as `LiteralNumber` → isel `fldai`; v0.2's pooled
@@ -73,12 +73,12 @@
 //! category → count histogram is printed per variant.
 //!
 //! Selection: by default ALL passed rows are processed. Setting
-//! `ABCD_LOWERED_CASE` to a comma-separated case list (e.g.
-//! `ABCD_LOWERED_CASE=local/arithmetic`) restricts the run to those
+//! `EREK_LOWERED_CASE` to a comma-separated case list (e.g.
+//! `EREK_LOWERED_CASE=local/arithmetic`) restricts the run to those
 //! cases.
 //!
-//! Fresh output tree per run: a full run (no `ABCD_LOWERED_CASE`) wipes
-//! `$ABCD_LOWERED_DIR/{v2lift,v2opt}` entirely; a filtered run deletes
+//! Fresh output tree per run: a full run (no `EREK_LOWERED_CASE`) wipes
+//! `$EREK_LOWERED_DIR/{v2lift,v2opt}` entirely; a filtered run deletes
 //! only the selected fixtures' target files, so stale files from an
 //! earlier run never survive a fixture that now skips.
 //!
@@ -88,13 +88,13 @@
 //! Run:
 //!
 //! ```text
-//! ABCD_LOWERED_DIR=/tmp/abcd-lowered-full \
-//!   cargo test -p abcd-rs --test lift-lower -- --ignored --nocapture corpus_lower_oracle
+//! EREK_LOWERED_DIR=/tmp/erek-lowered-full \
+//!   cargo test -p erek-workspace --test lift-lower -- --ignored --nocapture corpus_lower_oracle
 //! python3 scripts/compare-rewritten-corpus.py \
-//!   exports/corpus/index.jsonl /tmp/abcd-lowered-full/v2opt --allow-missing
+//!   exports/corpus/index.jsonl /tmp/erek-lowered-full/v2opt --allow-missing
 //! ```
 //!
-//! Migrated from `abcd-lower/tests/corpus_lower_oracle.rs` to the root
+//! Migrated from `erek-abc-lower/tests/corpus_lower_oracle.rs` to the root
 //! package's `tests/lift-lower/` target; the root package's manifest dir
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
@@ -103,10 +103,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use abcd_ir::verify_module;
-use abcd_lower::LowerOptions;
-use abcd_opt::inline::{InlinePolicy, InlineReport, inline_module};
-use abcd_opt::optimize_module;
+use erek_abc_lower::LowerOptions;
+use erek_ir::verify_module;
+use erek_opt::inline::{InlinePolicy, InlineReport, inline_module};
+use erek_opt::optimize_module;
 use rayon::prelude::*;
 
 // Shared front-end + rewrite pipeline (verbatim extraction; the test262
@@ -119,14 +119,14 @@ const VARIANTS: [&str; 3] = ["v2lift", "v2opt", "v2inline"];
 #[test]
 #[ignore = "requires exported GHCR corpus and docker"]
 fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
     // Selection: every row with runtime.status == "passed" plus the three
     // N73 call_this_range_with_name rows (not-applicable; see the embedded
     // query), optionally restricted to the comma-separated cases in
-    // ABCD_LOWERED_CASE.
+    // EREK_LOWERED_CASE.
     // Paths are sorted so reports are deterministic. (Same python3 JSON
     // pattern as the v0.1 driver.)
     let output = Command::new("python3")
@@ -134,7 +134,7 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
         .arg(
             r#"
 import json, os, sys
-cases = set(filter(None, (c.strip() for c in os.environ.get("ABCD_LOWERED_CASE", "").split(","))))
+cases = set(filter(None, (c.strip() for c in os.environ.get("EREK_LOWERED_CASE", "").split(","))))
 # N73: the three call_this_range_with_name fixtures are runtime
 # not-applicable (their accepted withname->plain fold changes the error
 # text, so the VM behavior oracle can never gate them), but the rewrite
@@ -165,14 +165,14 @@ for path in sorted(paths):
     );
     let paths = String::from_utf8(output.stdout).expect("UTF-8 fixture paths");
 
-    let case_filter = std::env::var("ABCD_LOWERED_CASE").unwrap_or_default();
+    let case_filter = std::env::var("EREK_LOWERED_CASE").unwrap_or_default();
     let full_run = case_filter.trim().is_empty();
 
     // Fresh output tree per run: stale files from an earlier run must not
     // survive a fixture that now skips (the oracle script would otherwise
     // compare outdated bytes). A full run wipes both variant trees; a
     // filtered run deletes only the selected fixtures' target files.
-    let out_root = std::env::var_os("ABCD_LOWERED_DIR").map(PathBuf::from);
+    let out_root = std::env::var_os("EREK_LOWERED_DIR").map(PathBuf::from);
     if let Some(dir) = &out_root {
         if full_run {
             for variant in VARIANTS {
@@ -193,7 +193,7 @@ for path in sorted(paths):
         }
     }
 
-    let determinism = std::env::var("ABCD_INLINE_DETERMINISM").as_deref() != Ok("0")
+    let determinism = std::env::var("EREK_INLINE_DETERMINISM").as_deref() != Ok("0")
         && std::env::var_os("CARGO_LLVM_COV").is_none();
 
     /// One fixture's full three-variant outcome: the exact report lines

@@ -11,7 +11,7 @@
 //!    (design §4.2.4), which ran unconditionally inline and clobbered
 //!    the result (`SwitchTest(1)` returned NaN). The analysis now
 //!    decomposes them into a tail-arm-first `Alternates`
-//!    (`abcd_decompile::structure::regions` shared-tail structuring),
+//!    (`erek_decompile::structure::regions` shared-tail structuring),
 //!    and the sequence-run fold accepts an arm that DIVERGES via a
 //!    terminator action (the arm's `break L$…` into the tail label) —
 //!    previously it bailed and the leaf emitter silently dropped the
@@ -52,20 +52,20 @@
 //! Corpus-fixture tests (`#[ignore]`d like `n74_w4.rs`); run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture n76_structurer
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture n76_structurer
 //! ```
 
 use crate::common;
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// Decompile one corpus fixture (twice — determinism is part of the
 /// contract) and return the text.
 fn decompile(abc: &str) -> String {
     let root = common::corpus_root();
     let data = std::fs::read(root.join(abc)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
-    let module = abcd_lift::lift_file(&file).expect("lift fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
     let opts = EmitOptions {
         call_entry: true,
         ..EmitOptions::default()
@@ -222,7 +222,7 @@ fn try_cuts_do_while_catch_continue() {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        let dir = std::env::temp_dir().join("abcd-n76-a9t5");
+        let dir = std::env::temp_dir().join("erek-n76-a9t5");
         std::fs::create_dir_all(&dir).expect("tempdir");
         let file = dir.join("a9t5.js");
         std::fs::write(&file, &text).expect("write");

@@ -17,20 +17,20 @@
 //! Corpus-fixture tests (`#[ignore]`d like `n74_for_in.rs`); run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture n74_residuals
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture n74_residuals
 //! ```
 
 use crate::common;
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// Decompile one corpus fixture (twice — determinism is part of the
 /// contract) and return the text.
 fn decompile(abc: &str) -> String {
     let root = common::corpus_root();
     let data = std::fs::read(root.join(abc)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
-    let module = abcd_lift::lift_file(&file).expect("lift fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
     let opts = EmitOptions {
         call_entry: true,
         ..EmitOptions::default()

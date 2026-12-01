@@ -4,13 +4,13 @@
 //! `moduleRequestPhaseIdx`, `scopeNames`, and `jsonFileContent`) across all
 //! four tool pipelines:
 //!
-//! 1. `abcd_file::decode → encode` container round-trip;
-//! 2. `abcd_file::pandasm::{emit_file, parse_file_with_version} → encode`
+//! 1. `erek_abc_file::decode → encode` container round-trip;
+//! 2. `erek_abc_file::pandasm::{emit_file, parse_file_with_version} → encode`
 //!    disassembly/assembly round-trip;
-//! 3. `abcd_lift::lift_file → verify_module → [abcd_opt::optimize_module] →
-//!    abcd_lower::{lower_function_with_options, to_method_body} → encode`
+//! 3. `erek_abc_lift::lift_file → verify_module → [erek_opt::optimize_module] →
+//!    erek_abc_lower::{lower_function_with_options, to_method_body} → encode`
 //!    full SSA rewrite (both `v2lift` and `v2opt`);
-//! 4. `abcd_decompile::emit::decompile_module` JS emission & syntax check.
+//! 4. `erek_decompile::emit::decompile_module` JS emission & syntax check.
 //!
 //! Part 1 (`synthetic_merge_abc_*`) runs unconditionally on every OS/arch lane
 //! in `cargo test` with zero external tools.
@@ -22,20 +22,20 @@
 
 use std::process::Command;
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_decompile::split::{SplitFileKind, decompile_module_split};
-use abcd_file::{
+use erek_abc_file::{
     AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CatchBlock, FieldValue,
     File, FunctionKind as FileFunctionKind, JSON_FILE_CONTENT_FIELD, LiteralArray, LiteralArrayIdx,
     LiteralValue, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, Method, MethodBody,
     ModuleRecordDef, SCOPE_NAMES_FIELD, SourceLang, TryBlock, Type, Version, decode, encode,
     pandasm,
 };
-use abcd_ir::{Op, verify_module};
-use abcd_isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_isa, insn};
-use abcd_lift::lift_file;
-use abcd_lower::{LowerOptions, lower_module_bodies};
-use abcd_opt::optimize_module;
+use erek_abc_isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_isa, insn};
+use erek_abc_lift::lift_file;
+use erek_abc_lower::{LowerOptions, lower_module_bodies};
+use erek_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::split::{SplitFileKind, decompile_module_split};
+use erek_ir::{Op, verify_module};
+use erek_opt::optimize_module;
 
 /// Supported `--merge-abc` versions (12.0.6.0 header literal table, 13.0.1.0
 /// and 24.0.0.0 index/field-referenced literal collection).
@@ -673,7 +673,7 @@ print(json.dumps(out))
         assert_eq!(baseline[ver].as_str(), Some("merge-ok:42\n"));
     }
 
-    // Step 2: Run all 4 abcd-rs pipelines per version on the host and stage
+    // Step 2: Run all 4 erek pipelines per version on the host and stage
     // candidate .abc files (`id`, `v2lift`, `v2opt`) for VM verification.
     let has_node = Command::new("node").arg("--version").output().is_ok();
     for ver in MERGE_VERSIONS {
@@ -849,7 +849,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
     let s_typeof = file.strings.get_or_intern("_TypeOfInstruction");
     file.classes.insert(
         s_estype,
-        abcd_file::Class {
+        erek_abc_file::Class {
             descriptor: s_estype,
             name: s_estype,
             access_flags: AccessFlags::PUBLIC,
@@ -918,7 +918,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                 Bytecode::Return,                   // [10]
             ]
             .into(),
-            entities: abcd_file::MethodEntities::new(),
+            entities: erek_abc_file::MethodEntities::new(),
             try_blocks: Vec::new(),
             ic_size: Some(2),
         }),
@@ -947,7 +947,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                 Bytecode::Return,         // [5]
             ]
             .into(),
-            entities: abcd_file::MethodEntities::new(),
+            entities: erek_abc_file::MethodEntities::new(),
             try_blocks: vec![TryBlock {
                 start: 2,
                 len: 2,
@@ -982,7 +982,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
 
     file.classes.insert(
         s_send_desc,
-        abcd_file::Class {
+        erek_abc_file::Class {
             descriptor: s_send_desc,
             name: s_send_desc,
             access_flags: AccessFlags::PUBLIC,
@@ -1005,7 +1005,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                         num_vregs: 0,
                         num_args: 3,
                         code: vec![Bytecode::Lda(Reg(2)), Bytecode::Return].into(),
-                        entities: abcd_file::MethodEntities::new(),
+                        entities: erek_abc_file::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1026,7 +1026,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                         num_vregs: 0,
                         num_args: 3,
                         code: vec![Bytecode::Ldai(Imm(7)), Bytecode::Return].into(),
-                        entities: abcd_file::MethodEntities::new(),
+                        entities: erek_abc_file::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1059,7 +1059,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                             Bytecode::Return,
                         ]
                         .into(),
-                        entities: abcd_file::MethodEntities::new(),
+                        entities: erek_abc_file::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1083,7 +1083,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
         .expect("sendable getter method index") as u32;
     file.literal_arrays[class_la_idx as usize].values = vec![
         LiteralValue::String(s_get_val),
-        LiteralValue::Getter(abcd_file::MethodIdx(get_val_idx)),
+        LiteralValue::Getter(erek_abc_file::MethodIdx(get_val_idx)),
         LiteralValue::MethodAffiliate(0),
         LiteralValue::Integer(1),
         LiteralValue::LiteralArray(LiteralArrayIdx(field_la_idx)),
@@ -1092,14 +1092,14 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
         .body
         .as_mut()
         .unwrap()
-        .entities = abcd_file::MethodEntities::from_iter([
+        .entities = erek_abc_file::MethodEntities::from_iter([
         (
             (EntityKind::MethodId, 0),
-            abcd_file::EntityRef::Method(abcd_file::MethodIdx(send_ctor_idx)),
+            erek_abc_file::EntityRef::Method(erek_abc_file::MethodIdx(send_ctor_idx)),
         ),
         (
             (EntityKind::LiteralarrayId, 1),
-            abcd_file::EntityRef::LiteralArray(LiteralArrayIdx(class_la_idx)),
+            erek_abc_file::EntityRef::LiteralArray(LiteralArrayIdx(class_la_idx)),
         ),
     ]);
 

@@ -1,5 +1,5 @@
 //! N71 regression pins: the 24 test262 fixtures that failed the v2lift
-//! rewrite at `abcd_file::encode` with `operand out of range for the
+//! rewrite at `erek_abc_file::encode` with `operand out of range for the
 //! instruction encoding`.
 //!
 //! Root cause (vendor-verified, supersedes the initial ">256 vregs in
@@ -20,19 +20,19 @@
 //! shift-operator fixtures).
 //!
 //! The lower now mirrors `ReArrangeIc` (see `rearrange_ic_slots` in
-//! abcd-lower/src/isel.rs). Every fixture below must lift + lower +
+//! erek-abc-lower/src/isel.rs). Every fixture below must lift + lower +
 //! encode successfully — at HEAD before the fix all 24 failed with the
 //! encode error (the `test262_vm` suite wrote 2661/2685 candidates).
 //!
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture n71
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture n71
 //! ```
 
 use std::path::PathBuf;
 
-use abcd_lower::LowerOptions;
+use erek_abc_lower::LowerOptions;
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
 
@@ -68,7 +68,7 @@ const N71_FIXTURES: [&str; 24] = [
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn n71_eight_bit_ic_slot_overflow_fixtures_rewrite() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 

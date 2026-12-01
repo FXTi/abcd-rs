@@ -1,22 +1,22 @@
-# Static Analysis & Taint Engine (`abcd-analysis`, `abcd-taint`)
+# Static Analysis & Taint Engine (`erek-analysis`, `erek-taint`)
 
-This document specifies the format-independent static analysis library (`abcd-analysis`) and the interprocedural taint analyzer (`abcd-taint`) built on top of [`abcd-ir`](ir.md).
+This document specifies the format-independent static analysis library (`erek-analysis`) and the interprocedural taint analyzer (`erek-taint`) built on top of [`erek-ir`](ir.md).
 
 ---
 
 ## 1. Layering & Architectural Principles
 
-- **Pure IR Consumers**: `abcd-analysis` depends **only** on `abcd-ir`; `abcd-taint` depends **only** on `abcd-ir` and `abcd-analysis`.
+- **Pure IR Consumers**: `erek-analysis` depends **only** on `erek-ir`; `erek-taint` depends **only** on `erek-ir` and `erek-analysis`.
 - **Iterative Stack Safety & Determinism**: Every graph, dominator, region, alias, PTA, and module-link traversal uses explicit heap workstacks with cycle guards (zero input-depth call-stack recursion) and deterministic ordering (`N20`).
 - **Soundness Floor**: Whenever dynamic features, recursion-depth caps, or step budgets prevent exact resolution, queries degrade loudly to conservative sound approximations (`Rung0` local def-chains, `CallTargets::UnknownCallees`, or over-approximate taint retention)—never silent drops.
 
 ---
 
-## 2. `abcd-analysis` Infrastructure
+## 2. `erek-analysis` Infrastructure
 
 ### 2.1 Control-Flow, Coroutine Index & Dominators (`src/control/`)
-- **CFG Relations & `CoroutineIndex`**: Re-exports canonical Normal-only (`block_succs`), structural exception-augmented (`augmented_succs` / `augmented_succs_with_map`), and throwing-only exception-augmented (`augmented_succs_throwing`) successor queries and deterministic iterative RPO (`compute_rpo`) from `abcd_ir::cfg`, plus linear-time `CoroutineIndex` (`ResumeSiteInfo`, `SuspendGenerator`/`AwaitUncaught` → `ResumeGenerator` pairing, and `ResumeMode::Throw == 1` branch-polarity synthetic-rethrow classification; `#100`).
-- **Dominators & Post-Dominators (`dom.rs`)**: Delegates forward normal-CFG dominance to `abcd_ir::cfg::{DomTree, IndexedDom}` (`O((V + E) log V)` Georgiadis Semi-NCA + Euler `tin`/`tout` intervals for `O(1)` queries, with lazy `BitSet` materialization) and models catch-protected `Return` / uncaught `Throw` exit blocks in `PostDominators::augmented`.
+- **CFG Relations & `CoroutineIndex`**: Re-exports canonical Normal-only (`block_succs`), structural exception-augmented (`augmented_succs` / `augmented_succs_with_map`), and throwing-only exception-augmented (`augmented_succs_throwing`) successor queries and deterministic iterative RPO (`compute_rpo`) from `erek_ir::cfg`, plus linear-time `CoroutineIndex` (`ResumeSiteInfo`, `SuspendGenerator`/`AwaitUncaught` → `ResumeGenerator` pairing, and `ResumeMode::Throw == 1` branch-polarity synthetic-rethrow classification; `#100`).
+- **Dominators & Post-Dominators (`dom.rs`)**: Delegates forward normal-CFG dominance to `erek_ir::cfg::{DomTree, IndexedDom}` (`O((V + E) log V)` Georgiadis Semi-NCA + Euler `tin`/`tout` intervals for `O(1)` queries, with lazy `BitSet` materialization) and models catch-protected `Return` / uncaught `Throw` exit blocks in `PostDominators::augmented`.
 
 ### 2.2 Dataflow, Lexical Scopes & IFDS Tabulation (`src/dataflow/`)
 - **Def-Use Chains & Static Lexical Scopes (`usedef.rs`, `lex_env.rs`, `callable.rs`)**: Edge-aware per-function SSA `UseDefChains`, whole-module `StaticLexEnvIndex` (`NewLexEnv` / `ImplicitFunc` scope-chain tracking across closures and private fields), and shared `ParamBinding` / `FuncBitSet` / `classify_dyn_prop_key` helpers.
@@ -30,7 +30,7 @@ This document specifies the format-independent static analysis library (`abcd-an
 | :--- | :--- | :--- |
 | **Rung 0** | `dataflow::heap::Rung0AliasOracle` | Allocation-site keying (`InstId` of `AllocObject`/`AllocArray`/`AllocClosure`/`AllocRegExp`) + cycle-guarded local SSA def-chains (`peel_movs`); strong update iff single proven site with no intervening `Phi` on concrete named properties. |
 | **Rung 0.5** | `callgraph::{ClassHierarchyIndex, ArkUiPropertyIndex, ClosedDispatchIndex}` | Linear-time class/prototype hierarchy, ArkUI `ViewPU`/`View`/`ViewV2` reactive wrapper & prototype `ReactiveAccessorBridge` modeling (`@State`/`@Prop`/`@Link`/`@ObjectLink`/`@Provide`/`@Consume`/`@StorageLink`/`@LocalStorageLink`/`@Watch`/`@Track`/`@Observed`), and whole-module `ClosedDispatchIndex` + post-deflation fixed-point verification (`CallGraph::refine_with_closed_dispatch`; `#97`). |
-| **Rung 1** | `dataflow::alias::Rung1AliasOracle` | Demand-driven memoized backward `points_to(base, at)` queries (including implicit `CallKind::New` instance sites) with a balanced-parentheses call-site context stack across [`abcd_ir::frame`](ir.md) bindings (depth cap `8`, falling back to Rung 0 on cuts). |
+| **Rung 1** | `dataflow::alias::Rung1AliasOracle` | Demand-driven memoized backward `points_to(base, at)` queries (including implicit `CallKind::New` instance sites) with a balanced-parentheses call-site context stack across [`erek_ir::frame`](ir.md) bindings (depth cap `8`, falling back to Rung 0 on cuts). |
 | **Rung 2** | `dataflow::pta::{Rung2AliasOracle, PtaSession}` | Adaptive `k=1`/`0-CFA` context-sensitive Andersen subset PTA (`PackedCtx::COLLAPSED` above `context_collapse_threshold` with retroactive caller replay, `HybridBitSet` + `WordAcc` bitset propagation, duplicate-free worklist delivery, keyed `DefineClass`/`DefineSendableClass`/`New` site identity, closed-caller `is_func_externally_invocable`, cached `ClosedDispatchIndex` & zero-alloc `value_has_local_phi`, correlated `CopyProps` & constant `StorePropDyn` normalization, `ArkUiStorageCanary` & `ThisStorePropFilter` policy hooks, **on-the-fly call-graph co-evolution**, and resumable `PtaSession` expansion; `#97`, `#98`). |
 
 ### 2.4 Call Graph, Cross-Module Linker & OHOS Lifecycle (`callgraph`, `module_link`, `ohos_lifecycle`)
@@ -40,9 +40,9 @@ This document specifies the format-independent static analysis library (`abcd-an
 
 ---
 
-## 3. `abcd-taint` Application Engine
+## 3. `erek-taint` Application Engine
 
-`abcd-taint` instantiates `IfdsProblem` over `Fact = Zero | Taint(TaintFact)` where `TaintFact { base, fields }` pairs a `k`-capped `FieldChain` (default `k = 5`) with five bases:
+`erek-taint` instantiates `IfdsProblem` over `Fact = Zero | Taint(TaintFact)` where `TaintFact { base, fields }` pairs a `k`-capped `FieldChain` (default `k = 5`) with five bases:
 1. `Local(ValueId)` — function-local SSA value;
 2. `Heap(HeapKey)` — distributive single-site (`HeapKey::Site { site, weak }`) or wildcard (`HeapKey::Unknown`) abstract heap locations resolved via the active alias rung (default `alias_rung = 2`);
 3. `Global(Sym)` — global bindings (monotone weak updates across scripts);

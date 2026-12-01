@@ -850,7 +850,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         Op::GetLexVar {
             level: 0,
             slot: 0,
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     let c1 = load_prop(&mut m, bclk1, cap_this1, "webCtrl");
@@ -903,7 +903,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         brn1,
         Op::NewLexEnv {
             num_vars: 1,
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     emit_void(
@@ -913,7 +913,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
             level: 0,
             slot: 0,
             value: prn1[2],
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     let obs_fn1 = load_prop(&mut m, brn1, prn1[2], "observeComponentCreation2");
@@ -968,7 +968,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         Op::GetLexVar {
             level: 0,
             slot: 0,
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     let c2 = load_prop(&mut m, bclk2, cap_this2, "webCtrl");
@@ -993,7 +993,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         brn2,
         Op::NewLexEnv {
             num_vars: 1,
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     emit_void(
@@ -1003,7 +1003,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
             level: 0,
             slot: 0,
             value: prn2[2],
-            kind: abcd_ir::LexEnvKind::Plain,
+            kind: erek_ir::LexEnvKind::Plain,
         },
     );
     let btn2 = try_global(&mut m, brn2, "Button");

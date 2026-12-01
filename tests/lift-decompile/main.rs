@@ -1,6 +1,6 @@
 //! lift → decompile integration suites, migrated from
-//! `abcd-decompile/tests/` (the crate-local golden tests on hand-built
-//! IR stay in `abcd-decompile/tests/`; `golden_yield_star.rs` moved
+//! `erek-decompile/tests/` (the crate-local golden tests on hand-built
+//! IR stay in `erek-decompile/tests/`; `golden_yield_star.rs` moved
 //! here at c-P3 because its fixtures now live in the corpus export,
 //! not in the repo).
 //!
@@ -11,13 +11,13 @@
 //! selected by its module path, e.g.:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture dream_gate
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture dream_gate
 //! ```
 //!
 //! The shared corpus helpers live in the root package's
 //! `tests/common/`; the hand-built IR scaffolding the node-evidence
 //! suites use is `tests/common/decompile_scaffold.rs` (verbatim from
-//! abcd-decompile's crate-local common).
+//! erek-decompile's crate-local common).
 
 #[path = "../common/mod.rs"]
 mod common;

@@ -3,7 +3,7 @@
 //! rewrite into a file that SIGSEGVs the VM (`ark_js_vm` exit -11) at the
 //! LAST of its three 128-argument `wide.callthisrange` sites.
 //!
-//! Root cause (fixed in `abcd-file::encode`): the lower's dense per-method
+//! Root cause (fixed in `erek-abc-file::encode`): the lower's dense per-method
 //! IC-slot assignment can consume MORE slots than the source bytecode did —
 //! here +6, because three `wide.callthisrangewithname` (no IC operand)
 //! fold to narrow `callthisrange` (a two-slot IC each). The method's
@@ -31,14 +31,14 @@
 //! withname→plain fold (the name operand is dropped; documented, not part
 //! of N73).
 //!
-//! When `ABCD_LOWERED_DIR` is set the rewrites are also written into
-//! `$ABCD_LOWERED_DIR/{v2lift,v2opt}/` (the corpus_lower_oracle candidate
+//! When `EREK_LOWERED_DIR` is set the rewrites are also written into
+//! `$EREK_LOWERED_DIR/{v2lift,v2opt}/` (the corpus_lower_oracle candidate
 //! tree — the fixtures' not-applicable runtime status keeps them out of
 //! the VM comparison itself).
 
 use std::path::Path;
 
-use abcd_isa::{BytecodeFlags, Operand};
+use erek_abc_isa::{BytecodeFlags, Operand};
 
 use super::rewrite_pipeline::{front_end, rewrite_fixture};
 
@@ -55,7 +55,7 @@ const FIXTURES: [&str; 3] = [
 /// `two_slot` instructions occupy two consecutive slots. The 0xFF
 /// degraded no-IC sentinel never exceeds a sane annotation, so it needs
 /// no special-casing here.
-fn max_ic_slot_end(body: &abcd_file::MethodBody) -> u32 {
+fn max_ic_slot_end(body: &erek_abc_file::MethodBody) -> u32 {
     let mut max_end = 0u32;
     for bc in body.bytecodes().iter() {
         if !bc.has_flag(BytecodeFlags::IC_SLOT) && !bc.has_flag(BytecodeFlags::JIT_IC_SLOT) {
@@ -74,7 +74,10 @@ fn max_ic_slot_end(body: &abcd_file::MethodBody) -> u32 {
 }
 
 /// The method's `_ESSlotNumberAnnotation`/`SlotNumber` value, if present.
-fn slot_number_annotation(file: &abcd_file::File, method: &abcd_file::Method) -> Option<u32> {
+fn slot_number_annotation(
+    file: &erek_abc_file::File,
+    method: &erek_abc_file::Method,
+) -> Option<u32> {
     method
         .annotations
         .compile_time
@@ -88,7 +91,7 @@ fn slot_number_annotation(file: &abcd_file::File, method: &abcd_file::Method) ->
         .flat_map(|ann| &ann.elements)
         .filter(|e| file.strings.resolve(e.name) == Some("SlotNumber"))
         .find_map(|e| match e.value {
-            abcd_file::AnnotationValue::U32(v) => Some(v),
+            erek_abc_file::AnnotationValue::U32(v) => Some(v),
             _ => None,
         })
 }
@@ -97,7 +100,7 @@ fn slot_number_annotation(file: &abcd_file::File, method: &abcd_file::Method) ->
 /// IC-slot immediates lie below the method's SlotNumber annotation (the
 /// VM's ProfileTypeInfo array size).
 fn assert_ic_slots_covered(encoded: &[u8], context: &str) {
-    let file = abcd_file::decode(encoded).expect("re-decode rewritten output");
+    let file = erek_abc_file::decode(encoded).expect("re-decode rewritten output");
     for class in file.classes.values() {
         for method in &class.methods {
             let Some(body) = &method.body else { continue };
@@ -120,11 +123,11 @@ fn assert_ic_slots_covered(encoded: &[u8], context: &str) {
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn n73_call_this_range_with_name_rewrites_with_synced_ic_slots() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
-    let out_root = std::env::var_os("ABCD_LOWERED_DIR").map(std::path::PathBuf::from);
+    let out_root = std::env::var_os("EREK_LOWERED_DIR").map(std::path::PathBuf::from);
 
     for relative in FIXTURES {
         let path = root.join(relative);
@@ -150,17 +153,18 @@ fn n73_call_this_range_with_name_rewrites_with_synced_ic_slots() {
         // v2opt (the optimizer deletes the last use of a frame-initial
         // constant; same LowerOptions split as the corpus oracle).
         let mut optimized = module.clone();
-        abcd_opt::optimize_module(&mut optimized);
-        let report = abcd_ir::verify_module(&optimized);
+        erek_opt::optimize_module(&mut optimized);
+        let report = erek_ir::verify_module(&optimized);
         assert!(
             report.is_ok(),
             "{relative}: post-optimize verify: {:?}",
             report.errors
         );
-        let (encoded, _) = rewrite_fixture(&optimized, &file, abcd_lower::LowerOptions::default())
-            .unwrap_or_else(|(cat, reason)| {
-                panic!("{relative}: v2opt rewrite failed: {cat} | {reason}")
-            });
+        let (encoded, _) =
+            rewrite_fixture(&optimized, &file, erek_abc_lower::LowerOptions::default())
+                .unwrap_or_else(|(cat, reason)| {
+                    panic!("{relative}: v2opt rewrite failed: {cat} | {reason}")
+                });
         assert_ic_slots_covered(&encoded, &format!("{relative} v2opt"));
         if let Some(dir) = &out_root {
             let target = dir.join("v2opt").join(relative);

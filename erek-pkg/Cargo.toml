@@ -1,0 +1,23 @@
+[package]
+name = "erek-pkg"
+description = "In-memory, unpack-only reader for OpenHarmony HAP/HSP/APP/HQF containers (restricted ZIP dialect)"
+edition = "2024"
+rust-version = "1.88"
+version = "0.1.0-alpha.1"
+license = "Apache-2.0"
+repository = "https://github.com/erek-rs/erek"
+readme = "README.md"
+keywords = ["harmonyos", "openharmony", "hap", "zip", "abc"]
+categories = ["parser-implementations"]
+
+[dependencies]
+thiserror = "2"
+miniz_oxide = "0.9"
+
+[dev-dependencies]
+miniz_oxide = "0.9"
+# End-to-end container → decode test helpers (corpus gate in root tests/hap-file).
+erek-abc-file = { path = "../erek-abc-file" }
+
+[lints]
+workspace = true

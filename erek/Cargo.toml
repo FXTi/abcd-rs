@@ -1,0 +1,19 @@
+[package]
+name = "erek"
+description = "EREK (ECMAScript Reverse Engineering Kit) — unified bytecode lifting, SSA IR, static taint analysis, and decompilation"
+edition = "2024"
+rust-version = "1.88"
+version = "0.1.0-alpha.1"
+license = "Apache-2.0"
+repository = "https://github.com/erek-rs/erek"
+readme = "README.md"
+keywords = ["bytecode", "decompiler", "static-analysis", "taint", "ecmascript"]
+categories = ["compilers", "parser-implementations", "development-tools"]
+
+[dependencies]
+erek-pkg = { version = "0.1.0-alpha.1", path = "../erek-pkg" }
+erek-abc-isa = { version = "0.1.0-alpha.1", path = "../erek-abc-isa" }
+erek-ir = { version = "0.1.0-alpha.1", path = "../erek-ir" }
+
+[lints]
+workspace = true

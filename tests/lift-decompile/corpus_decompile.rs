@@ -23,10 +23,10 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture corpus_decompile
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture corpus_decompile
 //! ```
 //!
-//! Migrated from `abcd-decompile/tests/corpus_decompile.rs` to the root
+//! Migrated from `erek-decompile/tests/corpus_decompile.rs` to the root
 //! package's `tests/lift-decompile/` target; the shared helpers moved to
 //! the root package's `tests/common/`.
 
@@ -34,16 +34,16 @@ use crate::common;
 
 use std::collections::BTreeMap;
 
-use abcd_analysis::dataflow::UseDefChains;
-use abcd_decompile::emit::{DecompileStats, EmitOptions, consumed_functions, decompile_module};
-use abcd_ir::{FuncId, Op};
+use erek_analysis::dataflow::UseDefChains;
+use erek_decompile::emit::{DecompileStats, EmitOptions, consumed_functions, decompile_module};
+use erek_ir::{FuncId, Op};
 use rayon::prelude::*;
 
 /// Functions legitimately NOT emitted: their defining
 /// `DefineFunc`/`DefineClass` op is dead — its result has no users, or
 /// only `Mov`/`AllocClosure` passthrough users that are themselves
 /// dead (dead-code elimination, not a drop).
-fn dead_dropped_functions(module: &abcd_ir::Module) -> usize {
+fn dead_dropped_functions(module: &erek_ir::Module) -> usize {
     let mut dead = std::collections::BTreeSet::new();
     for fi in 0..module.functions.len() {
         let func = FuncId::new(fi as u32);
@@ -53,7 +53,7 @@ fn dead_dropped_functions(module: &abcd_ir::Module) -> usize {
         };
         // A value is dead when every transitive user (through
         // Mov/AllocClosure passthroughs) is itself dead.
-        let value_dead = |chains: &UseDefChains, v: abcd_ir::ValueId| -> bool {
+        let value_dead = |chains: &UseDefChains, v: erek_ir::ValueId| -> bool {
             let mut stack = vec![v];
             let mut seen = std::collections::BTreeSet::new();
             while let Some(x) = stack.pop() {
@@ -103,7 +103,7 @@ fn dead_dropped_functions(module: &abcd_ir::Module) -> usize {
     }
     dead.len()
 }
-use abcd_lift::lift_file;
+use erek_abc_lift::lift_file;
 
 /// The node --check sample size (first N fixtures, manifest order).
 const NODE_SAMPLE: usize = 40;
@@ -224,7 +224,7 @@ fn corpus_decompile_gate() {
         .enumerate()
         .map(|(i, relative)| {
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = abcd_file::decode(&data).expect("decode fixture");
+            let file = erek_abc_file::decode(&data).expect("decode fixture");
             let module = lift_file(&file).expect("lift fixture");
 
             // Determinism: two independent runs are byte-identical (skipped
@@ -398,7 +398,7 @@ fn corpus_decompile_gate() {
         {
             let node_path = "node";
             eprintln!("NODE-CHECK using spawn-probed `node`");
-            let dir = std::env::temp_dir().join("abcd-dp3-nodecheck");
+            let dir = std::env::temp_dir().join("erek-dp3-nodecheck");
             std::fs::create_dir_all(&dir).expect("tempdir");
             let mut ok = 0usize;
             let mut bad: Vec<String> = Vec::new();

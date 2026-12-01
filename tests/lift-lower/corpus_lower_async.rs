@@ -21,17 +21,17 @@
 //! gate for the rest of the corpus is `corpus_lower_oracle` (1149-set
 //! pre/post diff EMPTY under N68).
 //!
-//! Setting `ABCD_ASYNC_OUT=<dir>` switches to write-out mode (the tree
+//! Setting `EREK_ASYNC_OUT=<dir>` switches to write-out mode (the tree
 //! mirrors the corpus layout for `diff -r`) — the pre/post evidence
 //! vehicle.
 //!
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture corpus_lower_async
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture corpus_lower_async
 //! ```
 //!
-//! Migrated from `abcd-lower/tests/corpus_lower_async.rs` to the root
+//! Migrated from `erek-abc-lower/tests/corpus_lower_async.rs` to the root
 //! package's `tests/lift-lower/` target; the root package's manifest dir
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
@@ -39,15 +39,15 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use abcd_ir::{FuncId, verify_module};
-use abcd_lift::lift_file;
-use abcd_lower::{lower_function, to_method_body};
+use erek_abc_lift::lift_file;
+use erek_abc_lower::{lower_function, to_method_body};
+use erek_ir::{FuncId, verify_module};
 use rayon::prelude::*;
 
 /// Decode → lift → verify → lower → encode one fixture.
 fn rewrite(root: &std::path::Path, relative: &str) -> Vec<u8> {
     let data = std::fs::read(root.join(relative)).expect("read fixture");
-    let file = abcd_file::decode(&data).expect("decode fixture");
+    let file = erek_abc_file::decode(&data).expect("decode fixture");
     let module = lift_file(&file).expect("lift fixture");
     let report = verify_module(&module);
     assert!(report.is_ok(), "verify {relative}: {:?}", report.errors);
@@ -77,13 +77,13 @@ fn rewrite(root: &std::path::Path, relative: &str) -> Vec<u8> {
         }
     }
     assert!(cursor.next().is_none());
-    abcd_file::encode(&rebuilt).expect("encode fixture")
+    erek_abc_file::encode(&rebuilt).expect("encode fixture")
 }
 
 #[test]
 #[ignore = "requires exported GHCR corpus and python3"]
 fn async_fixtures_lower_and_deterministic() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
@@ -118,7 +118,7 @@ for path in sorted(paths):
         .collect();
     assert_eq!(paths.len(), 21, "18 async-await + 3 async-generator rows");
 
-    let out_dir = std::env::var_os("ABCD_ASYNC_OUT").map(PathBuf::from);
+    let out_dir = std::env::var_os("EREK_ASYNC_OUT").map(PathBuf::from);
     // Parallel per-fixture rewrites (rayon): in write-out mode each
     // fixture rewrites once; otherwise twice with the byte-identity
     // assert inside the map. Writes and report lines replay serially in

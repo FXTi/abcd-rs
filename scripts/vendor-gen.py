@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Offline upstream vendor snapshot & FFI/ISA code generator for abcd-rs.
+"""Offline upstream vendor snapshot & FFI/ISA code generator for erek.
 
 Subcommands:
   sync     Populate `vendor/arkcompiler_runtime_core/` from an upstream git
            commit (or `--from-local` checkout), write `vendor/UPSTREAM.toml`
            with a full per-file SHA-256 manifest, and run `codegen`.
   codegen  Regenerate all pre-generated C++ headers and Rust FFI/ISA bindings
-           under `vendor/generated/`, `abcd-isa-sys/`, and `abcd-file-sys/`.
+           under `vendor/generated/`, `erek-abc-isa-sys/`, and `erek-abc-file-sys/`.
   verify   Verify in CI that (1) every file in `vendor/arkcompiler_runtime_core/`
            matches `vendor/UPSTREAM.toml` with zero local edits or stray files,
            and (2) every committed generated file is byte-identical to a fresh
@@ -38,10 +38,10 @@ SNAPSHOT_DIR = VENDOR_DIR / "arkcompiler_runtime_core"
 UPSTREAM_TOML = VENDOR_DIR / "UPSTREAM.toml"
 VENDOR_GEN_DIR = VENDOR_DIR / "generated"
 
-ISA_SYS_DIR = REPO_ROOT / "abcd-isa-sys"
-ISA_DIR = REPO_ROOT / "abcd-isa"
-FILE_SYS_DIR = REPO_ROOT / "abcd-file-sys"
-FILE_DIR = REPO_ROOT / "abcd-file"
+ISA_SYS_DIR = REPO_ROOT / "erek-abc-isa-sys"
+ISA_DIR = REPO_ROOT / "erek-abc-isa"
+FILE_SYS_DIR = REPO_ROOT / "erek-abc-file-sys"
+FILE_DIR = REPO_ROOT / "erek-abc-file"
 
 DEFAULT_REPO = "https://github.com/openharmony/arkcompiler_runtime_core.git"
 SUBTREES: Tuple[str, ...] = (
@@ -54,7 +54,7 @@ SUBTREES: Tuple[str, ...] = (
 )
 SKIP_DIR_NAMES = {"test", "tests", "unittest", "benchmarks"}
 # Only the three header-only definitions needed for `pandasm::Value` static_assert
-# pins in `abcd-file-sys` are retained from `assembler/` (#39).
+# pins in `erek-abc-file-sys` are retained from `assembler/` (#39).
 ASSEMBLER_ALLOWED_FILES = {
     "assembler/annotation.h",
     "assembler/assembly-type.h",
@@ -1526,7 +1526,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
             targets.vendor_gen / out_name,
         )
 
-    # 2. abcd-isa-sys generated C++ & raw FFI Rust bindings
+    # 2. erek-abc-isa-sys generated C++ & raw FFI Rust bindings
     for erb_name, out_name in [
         ("isa_bridge_emit_dispatch.h.erb", "isa_bridge_emit_dispatch.h"),
         ("isa_bridge_valid_opcode.h.erb", "isa_bridge_valid_opcode.h"),
@@ -1549,7 +1549,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     )
     run_rustfmt(isa_bindings_rs)
 
-    # 3. Pure-Rust abcd-isa generated tables + dev-only oracle helper + pandasm insn_ctor
+    # 3. Pure-Rust erek-abc-isa generated tables + dev-only oracle helper + pandasm insn_ctor
     bytecode_rs = targets.isa_src_gen / "bytecode.rs"
     run_ruby_gen(
         gen_rb,
@@ -1591,7 +1591,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     )
     run_rustfmt(insn_ctor_rs)
 
-    # 4. abcd-file-sys generated Rust & C++ static_assert checks
+    # 4. erek-abc-file-sys generated Rust & C++ static_assert checks
     enum_rs_text, enum_cpp_checks = generate_vendor_enums(
         SNAPSHOT_DIR, targets.vendor_gen
     )
@@ -1683,7 +1683,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     else:
         if not args.commit:
             fail("`sync` requires `--commit <sha>` (or `--from-local <dir>`)")
-        with tempfile.TemporaryDirectory(prefix="abcd-vendor-sync-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="erek-vendor-sync-") as tmp:
             clone_dir = pathlib.Path(tmp) / "upstream"
             subprocess.run(
                 [
@@ -1761,7 +1761,7 @@ def cmd_codegen(_args: argparse.Namespace) -> None:
 def cmd_verify(_args: argparse.Namespace) -> None:
     verify_snapshot()
     committed = default_targets()
-    with tempfile.TemporaryDirectory(prefix="abcd-vendor-verify-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="erek-vendor-verify-") as tmp:
         root = pathlib.Path(tmp)
         fresh = CodegenTargets(
             vendor_gen=root / "vendor_gen",
@@ -1776,12 +1776,12 @@ def cmd_verify(_args: argparse.Namespace) -> None:
         errs: List[str] = []
         for want_d, got_d, lbl in [
             (fresh.vendor_gen, committed.vendor_gen, "vendor/generated"),
-            (fresh.isa_bridge_gen, committed.isa_bridge_gen, "abcd-isa-sys/bridge/generated"),
-            (fresh.isa_sys_src_gen, committed.isa_sys_src_gen, "abcd-isa-sys/src/generated"),
-            (fresh.isa_src_gen, committed.isa_src_gen, "abcd-isa/src/generated"),
-            (fresh.isa_test_gen, committed.isa_test_gen, "abcd-isa/tests/integration/generated"),
-            (fresh.file_sys_src_gen, committed.file_sys_src_gen, "abcd-file-sys/src/generated"),
-            (fresh.file_pandasm_gen, committed.file_pandasm_gen, "abcd-file/src/pandasm/generated"),
+            (fresh.isa_bridge_gen, committed.isa_bridge_gen, "erek-abc-isa-sys/bridge/generated"),
+            (fresh.isa_sys_src_gen, committed.isa_sys_src_gen, "erek-abc-isa-sys/src/generated"),
+            (fresh.isa_src_gen, committed.isa_src_gen, "erek-abc-isa/src/generated"),
+            (fresh.isa_test_gen, committed.isa_test_gen, "erek-abc-isa/tests/integration/generated"),
+            (fresh.file_sys_src_gen, committed.file_sys_src_gen, "erek-abc-file-sys/src/generated"),
+            (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc-file/src/pandasm/generated"),
         ]:
             errs.extend(compare_dirs(want_d, got_d, lbl))
         if errs:

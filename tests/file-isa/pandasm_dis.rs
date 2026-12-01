@@ -1,8 +1,8 @@
 //! Group K — whole-file pandasm byte-diff gate against upstream ark_disasm.
 //!
-//! `abcd dis` must be BYTE-IDENTICAL to upstream `ark_disasm` (design
+//! `erek dis` must be BYTE-IDENTICAL to upstream `ark_disasm` (design
 //! cli-plan.md §4.1, maintainer ruling 2026-09-28). This test decodes every
-//! corpus fixture, renders it with [`abcd_file::pandasm::emit_file`], and
+//! corpus fixture, renders it with [`erek_abc_file::pandasm::emit_file`], and
 //! compares against the image-provided `reference.pa` BYTE BY BYTE — the
 //! instruction-level comparison in `main.rs` normalizes both sides; this
 //! gate normalizes nothing.
@@ -17,18 +17,18 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test file-isa -- --ignored --nocapture \
+//! cargo test -p erek-workspace --test file-isa -- --ignored --nocapture \
 //!     pandasm_byte_identical
 //! ```
 //!
-//! `ABCD_PANDASM_DIS_FILTER=<substring>` restricts to manifest rows whose
+//! `EREK_PANDASM_DIS_FILTER=<substring>` restricts to manifest rows whose
 //! `abc` path contains the substring (iteration aid; full-corpus CI runs
 //! unset).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
-use abcd_file::decode;
+use erek_abc_file::decode;
 use rayon::prelude::*;
 
 /// Ledger of documented byte-level divergences (class name → abc paths).
@@ -90,7 +90,7 @@ fn first_diff(rel: &str, ours: &[u8], reference: &[u8]) -> String {
 fn exported_corpus_pandasm_byte_identical() {
     let root = crate::exported_corpus_root();
     let rows = crate::manifest_select(&root, crate::SELECT_ABC_PANDASM);
-    let filter = std::env::var("ABCD_PANDASM_DIS_FILTER").ok();
+    let filter = std::env::var("EREK_PANDASM_DIS_FILTER").ok();
     let ledger = load_ledger();
     // Reverse index: path → divergence class (double-listing is red).
     let mut listed: BTreeMap<&str, &str> = BTreeMap::new();
@@ -127,7 +127,7 @@ fn exported_corpus_pandasm_byte_identical() {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .expect("fixture basename");
-            let ours = abcd_file::pandasm::emit_file(&file, source_name);
+            let ours = erek_abc_file::pandasm::emit_file(&file, source_name);
             let reference = std::fs::read(root.join(pandasm)).expect("reference.pa");
             if ours == reference {
                 None

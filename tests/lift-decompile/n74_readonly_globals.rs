@@ -19,16 +19,16 @@
 //!
 //! Registered in `main.rs` as `mod n74_readonly_globals;`.
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_file::{AccessFlags, Builder, CodeEntity, Type, decode};
-use abcd_isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use abcd_lift::lift_file;
+use erek_abc_file::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc_isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc_lift::lift_file;
+use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// A 12.x file whose global class carries one static method
 /// `f() { return Number.<prop> + Number.<prop>; }` — the property-load
 /// result has TWO uses, so the decompiler declares it as a named temp
 /// (hint: the property name) instead of inlining it.
-fn build_prop_temp(prop: &str) -> abcd_ir::Module {
+fn build_prop_temp(prop: &str) -> erek_ir::Module {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -60,7 +60,7 @@ fn build_prop_temp(prop: &str) -> abcd_ir::Module {
 /// `f() { return <global> + <global>; }` — the TryGetGlobal name is the
 /// temp hint (the `const Infinity = globalThis.Infinity;` shape of
 /// test262 built-ins/Infinity/S15.1.1.2_A1).
-fn build_global_temp(name: &str) -> abcd_ir::Module {
+fn build_global_temp(name: &str) -> erek_ir::Module {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -83,7 +83,7 @@ fn build_global_temp(name: &str) -> abcd_ir::Module {
     lift_file(&file).expect("lift")
 }
 
-fn decompile(module: &abcd_ir::Module) -> String {
+fn decompile(module: &erek_ir::Module) -> String {
     decompile_module(module, &EmitOptions::default()).text
 }
 
@@ -142,9 +142,9 @@ fn nonwritable_global_node_behavior() {
         eprintln!("NODE-EVIDENCE node not found on this host — behavior run skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-n74-node");
+    let dir = std::env::temp_dir().join("erek-n74-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
-    let cases: Vec<(String, abcd_ir::Module, &str)> = vec![
+    let cases: Vec<(String, erek_ir::Module, &str)> = vec![
         ("NaN".to_string(), build_prop_temp("NaN"), "NaN"),
         (
             "Infinity".to_string(),

@@ -18,7 +18,7 @@
 //! (`interpreter-inl.cpp:1365-1372`: imm counts this; window
 //! [func, this, args...]) and has zero corpus coverage — untouched.
 //!
-//! **Cause B — MUTF-8 lone-surrogate lossy string decode (abcd-file).**
+//! **Cause B — MUTF-8 lone-surrogate lossy string decode (erek-abc-file).**
 //! `read_string` converts through the bridge's lossless MUTF-8 → UTF-16
 //! path, but `String::from_utf16` fails on lone surrogates (invalid in
 //! Rust `String`) and fell back to a raw-byte `to_string_lossy` view —
@@ -41,13 +41,13 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture n72_unicode
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture n72_unicode
 //! ```
 
 use std::path::PathBuf;
 
-use abcd_isa::Bytecode;
-use abcd_lower::LowerOptions;
+use erek_abc_isa::Bytecode;
+use erek_abc_lower::LowerOptions;
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
 
@@ -90,7 +90,7 @@ const N72_ROWS: [(&str, Expect); 5] = [
 ];
 
 /// Count modern range-call instructions with the given argc immediate.
-fn range_calls_with_argc(file: &abcd_file::File, argc: i64) -> usize {
+fn range_calls_with_argc(file: &erek_abc_file::File, argc: i64) -> usize {
     let mut count = 0usize;
     for class in file.classes.values() {
         for method in &class.methods {
@@ -117,7 +117,7 @@ fn range_calls_with_argc(file: &abcd_file::File, argc: i64) -> usize {
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn n72_unicode_cluster_fixtures_rewrite_losslessly() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
@@ -137,7 +137,7 @@ fn n72_unicode_cluster_fixtures_rewrite_losslessly() {
         };
         match expect {
             Expect::RangeCalls { argc, count } => {
-                let decoded = abcd_file::decode(&encoded).expect("re-decode rewritten fixture");
+                let decoded = erek_abc_file::decode(&encoded).expect("re-decode rewritten fixture");
                 let found = range_calls_with_argc(&decoded, *argc);
                 if found != *count {
                     eprintln!(

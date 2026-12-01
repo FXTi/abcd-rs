@@ -2,43 +2,43 @@
 
 ## Shipped Foundation
 
-- **Vendored Container & ISA Stack (`abcd-isa-sys`, `abcd-isa`, `abcd-file-sys`, `abcd-file`, `abcd-hap`)**:
+- **Vendored Container & ISA Stack (`erek-abc-isa-sys`, `erek-abc-isa`, `erek-abc-file-sys`, `erek-abc-file`, `erek-pkg`)**:
   - Hermetic `vendor/arkcompiler_runtime_core/` snapshot (`OpenHarmony-v7.0-Release`) verified by `vendor/UPSTREAM.toml` SHA-256 and `109` compile-time C++17 `static_assert` enum locks—zero Git submodules, zero `bindgen`/`libclang`, zero build-time Ruby.
-  - 100% pure Safe Rust (`.abc` reader `#49`, modern/legacy ISA codec `#91`, DWARF/LNP decoder `#44`, and ZIP/HAP unpacker `#46`) across `60B` dynamic (`0.0.0.2`, `0.0.0.3`, `9.0.0.0`–`24.0.0.0`) and `64B`/`72B` static (`0.0.0.5`, `0.0.0.6`, `0.1.0.7`) containers with `DecodeMode::{Strict, Forensic}`, lazy `Arc<[u8]>` `MethodCode::Span`, C++ differential reader oracles, relocated `encode`, and byte-identical `abcd dis` (`5,517/5,517` vs. `ark_disasm`).
-- **Format-Independent `94`-Op SSA IR & Rewriter (`abcd-ir`, `abcd-lift`, `abcd-opt`, `abcd-lower`)**:
+  - 100% pure Safe Rust (`.abc` reader `#49`, modern/legacy ISA codec `#91`, DWARF/LNP decoder `#44`, and ZIP/HAP unpacker `#46`) across `60B` dynamic (`0.0.0.2`, `0.0.0.3`, `9.0.0.0`–`24.0.0.0`) and `64B`/`72B` static (`0.0.0.5`, `0.0.0.6`, `0.1.0.7`) containers with `DecodeMode::{Strict, Forensic}`, lazy `Arc<[u8]>` `MethodCode::Span`, C++ differential reader oracles, relocated `encode`, and byte-identical `erek dis` (`5,517/5,517` vs. `ark_disasm`).
+- **Format-Independent `94`-Op SSA IR & Rewriter (`erek-ir`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool` (`#72`), bit-identical parallel Braun SSA lifting (`#84`), `Effects`-derived optimization (`Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, `inline`), Hack–Grund–Goos + CSSA register allocation (`#93`), streaming batched `rewrite_file_owned` (`#84`), per-method `u16` entity compaction, and full `--merge-abc` + `242/242` modern wild `.hap` rewrite gates (`1,149/1,149` × 3 variants + `2,685/2,685` `test262` VM oracle).
-- **Static Analysis, IFDS Taint & Decompiler (`abcd-analysis`, `abcd-taint`, `abcd-decompile`, `abcd-cli`)**:
+- **Static Analysis, IFDS Taint & Decompiler (`erek-analysis`, `erek-taint`, `erek-decompile`, `erek-cli`)**:
   - Iterative Semi-NCA dominators (`#92`), Ramsey forward labeled-block region structuring (`#95`), throwing-only `EdgeKind::Exceptional` CFG pruning (`#100`), adaptive `1-CFA`/`0-CFA` `HybridBitSet` whole-module PTA (`#98`), `ArkUiPropertyIndex` + `ClosedDispatchIndex` (`#97`), factored sparse two-phase sink-corridor IFDS (`FactoredGraph` + `GlobalLane` + `SparseJumpCache`, `#99`), zero-clone `PreparedModule` + `EntryPlan` steady-state `while (*)` OHOS lifecycle harness (`#71`, `#94`), and uncapped `58,699`-function `modules.abc` / sub-3-GiB `300k`-function `@ohos.*`/`@kit.*` taint analysis.
-  - Three-stage JS/TS decompiler (`1,149/1,149` dream gate, `2,680/2,685` `test262` dream gate, `64/64` wild recompile gate) with deduplicated instruction-weight batching (`#84`), `--split-modules`, and `--arkui` V1 sugar, exposed through the unified `abcd` CLI (`--jobs`, `--timings`, `--forensic`) and gated by a `27`-job CI pipeline.
+  - Three-stage JS/TS decompiler (`1,149/1,149` dream gate, `2,680/2,685` `test262` dream gate, `64/64` wild recompile gate) with deduplicated instruction-weight batching (`#84`), `--split-modules`, and `--arkui` V1 sugar, exposed through the unified `erek` CLI (`--jobs`, `--timings`, `--forensic`) and gated by a `27`-job CI pipeline.
 
 ---
 
 ## Active ArkCompiler Deep-Water Milestones (`#35`, `#36`, `#70`)
 
-1. **[#35](https://github.com/FXTi/abcd-rs/issues/35) & [#70](https://github.com/FXTi/abcd-rs/issues/70) — Decompiler Readability, Obfuscation Robustness & ArkUI V2 Recovery**:
+1. **[#35](https://github.com/erek-rs/erek/issues/35) & [#70](https://github.com/erek-rs/erek/issues/70) — Decompiler Readability, Obfuscation Robustness & ArkUI V2 Recovery**:
    - High-readability desugaring (`this` arrow recovery, `?.`/`??`, destructuring, TS enums/decorators), `arkguard` `--name-cache` resilience, and ArkUI V2 (`@ComponentV2`, `@Local`, `@Param`, `@Once`, `@Event`, `@Monitor`, `@ObservedV2`/`@Trace`) lifecycle/sugar reconstruction.
-2. **[#36](https://github.com/FXTi/abcd-rs/issues/36) (`#62`–`#69`) — ArkTS 1.2 Static Bytecode (`0.1.0.x` / `ets2panda`) & 1.1↔1.2 Interop**:
+2. **[#36](https://github.com/erek-rs/erek/issues/36) (`#62`–`#69`) — ArkTS 1.2 Static Bytecode (`0.1.0.x` / `ets2panda`) & 1.1↔1.2 Interop**:
    - Independent static ISA codegen (`#62`, `#64`), `0.0.0.5`/`0.0.0.6`/`0.1.0.7` static container & hybrid `.hap` decoding (`#63`), orthogonal static typed `Op` family (`#65`), static Braun SSA lifter (`#66`), `interop_js`/`ESValue`/`ANI` cross-dialect taint (`#67`), typed ArkTS 1.2 decompilation (`#68`), and isolated `ets2panda`/`ark` CI oracle gates (`#69`).
 
 ---
 
-## Dual-Pillar Evolution: Zero-C++ Workspace, Symmetric 19-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/FXTi/abcd-rs/issues/106))
+## Dual-Pillar Evolution: Zero-C++ Workspace, Symmetric 19-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/erek-rs/erek/issues/106))
 
-Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`erek-abc-{isa,file,lift,lower}` ↔ `erek-hbc-{isa,file,lift,lower}`, `erek-pkg`, `erek-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; atomic `abcd-*` → `erek-*` workspace rename tracked in [#112](https://github.com/FXTi/abcd-rs/issues/112)):
+Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`erek-abc-{isa,file,lift,lower}` ↔ `erek-hbc-{isa,file,lift,lower}`, `erek-pkg`, `erek-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; atomic `erek-*` → `erek-*` workspace rename tracked in [#112](https://github.com/erek-rs/erek/issues/112)):
 
-1. **[Stage 0 — `#107`](https://github.com/FXTi/abcd-rs/issues/107) — Frontend-Neutral `erek-ir` Purification**:
+1. **[Stage 0 — `#107`](https://github.com/erek-rs/erek/issues/107) — Frontend-Neutral `erek-ir` Purification**:
    - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` + `tests/dependency_ring_gate.rs` with zero regressions on all `27` CI gates.
-2. **[Stage 1A — `#108`](https://github.com/FXTi/abcd-rs/issues/108) — Pure-Rust `.abc` Writer, Excluded `oracles/abc-cpp/` & Pure-Python `vendor-gen.py`**:
+2. **[Stage 1A — `#108`](https://github.com/erek-rs/erek/issues/108) — Pure-Rust `.abc` Writer, Excluded `oracles/abc-cpp/` & Pure-Python `vendor-gen.py`**:
    - Pure Safe Rust `.abc` container writer in `erek-abc-file`, moving `abc-isa-sys` + `abc-file-sys` into an excluded `oracles/abc-cpp/` nested workspace (`./scripts/test-local.sh oracle`) and porting remaining Ruby `.erb` templates to Python so default `cargo build/test --workspace` requires **zero C++17, zero Ruby, and zero Docker**.
-3. **[Stage 1B — `#109`](https://github.com/FXTi/abcd-rs/issues/109) — Sink ECMA-262 Builtin Facts & Extract `erek-model-ohos`**:
+3. **[Stage 1B — `#109`](https://github.com/erek-rs/erek/issues/109) — Sink ECMA-262 Builtin Facts & Extract `erek-model-ohos`**:
    - Sink ECMA-262 builtin callback/alias facts into `erek-analysis` (`standards.md` §2.5), keep ECMA-262 taint templates in `erek-taint`, and extract `~26k` LoC of OHOS/ArkUI domain logic into `erek-model-ohos` (`decompile` feature-gating `--arkui` sugar) over pre-indexed dense channel & lifecycle tables.
-4. **[Stage 2 — `#110`](https://github.com/FXTi/abcd-rs/issues/110) — Symmetric `erek-hbc-isa` + `erek-hbc-file`, `erek-pkg` & Hermes Legacy (`v84`–`v96`)**:
+4. **[Stage 2 — `#110`](https://github.com/erek-rs/erek/issues/110) — Symmetric `erek-hbc-isa` + `erek-hbc-file`, `erek-pkg` & Hermes Legacy (`v84`–`v96`)**:
    - Verbatim SHA-256-locked MIT `vendor/hermes/v{N}/` spec bundles (`0` Hermes C++), width-erased `HbcOp` + `spec/overlay.toml` + `CodeSlice` switch-table codec in `erek-hbc-isa`, container reader/`.hasm` disassembler in `erek-hbc-file`, magic-byte `.hap`/`.app`/`.apk`/`.ipa` unpacking in `erek-pkg`, shared `erek-lift-core` + `erek-hbc-lift` (`v84`–`v96`), `erek-model-rn`, and containerized `hermesc`/`hermes` `test262` Dream Gate.
-5. **[Stage 3 — `#111`](https://github.com/FXTi/abcd-rs/issues/111) — Hermes V1 (`v98`–`v99`), `v99`-Pinned `erek-hbc-lower` Rewriter & `erek-model-rnoh` (`.hbc ↔ .abc`)**:
+5. **[Stage 3 — `#111`](https://github.com/erek-rs/erek/issues/111) — Hermes V1 (`v98`–`v99`), `v99`-Pinned `erek-hbc-lower` Rewriter & `erek-model-rnoh` (`.hbc ↔ .abc`)**:
    - Hermes V1 (`v98`–`v99`, tracking `v100` once tagged) reader/lifter + V1 generator state-machine folding, pure-Rust **`v99`-targeted `.hbc` writer (`erek-hbc-file`) + `erek-hbc-lower` SSA bytecode rewriter** (including legacy-coroutine-to-V1-state-machine lowering, verified on the `v99` `hermes` VM), and dedicated **`erek-model-rnoh`** linking `.hap` `resources/rawfile/*.hbc` ↔ ArkTS `UITurboModule` ↔ `@ohos.*` sinks end-to-end.
 
 ---
 
 ## Post-Horizon Surfaces
 
-- **Interactive Inspection Surfaces ([#1](https://github.com/FXTi/abcd-rs/issues/1) — `abcd-mcp` / `abcd-gui`)**: Expose stabilized IR, cross-module/cross-bridge call graphs, taint paths, and split/framework decompilation views to AI agents (MCP) and interactive desktop workflows.
+- **Interactive Inspection Surfaces ([#1](https://github.com/erek-rs/erek/issues/1) — `abcd-mcp` / `abcd-gui`)**: Expose stabilized IR, cross-module/cross-bridge call graphs, taint paths, and split/framework decompilation views to AI agents (MCP) and interactive desktop workflows.

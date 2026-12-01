@@ -1,6 +1,6 @@
-# Agent & Contributor Guide (`abcd-rs`)
+# Agent & Contributor Guide (`erek`)
 
-This file defines the day-to-day workflow, crate ownership boundaries, and verification rules for contributors and coding agents working in `abcd-rs`.
+This file defines the day-to-day workflow, crate ownership boundaries, and verification rules for contributors and coding agents working in `erek`.
 
 For binding architectural rules and historical design rulings, read:
 - [`design/standards.md`](design/standards.md) — Project-wide engineering & architectural standards
@@ -13,7 +13,7 @@ For binding architectural rules and historical design rulings, read:
 
 - **Design & Guidance Only**: Only active architecture specifications (`design/*.md`), engineering standards (`AGENTS.md`, `design/standards.md`, `design/decisions.md`), and concise crate guides (`*/README.md`) belong in the repository.
 - **No Dev Diaries or External Notes**: Never commit phase logs, investigation scratchpads, or third-party engine study notes into the repository. Record investigation context, alternatives considered, and benchmark deltas in **GitHub Issues** and **Commit Messages**.
-- **Zero Binary Test Blobs**: Never commit `.abc`, `.hap`, `.hsp`, or `.app` binary fixtures. Synthesize L1 unit/integration fixtures programmatically (`abcd_file::Builder`, IR builders, in-memory ZIP builders).
+- **Zero Binary Test Blobs**: Never commit `.abc`, `.hap`, `.hsp`, or `.app` binary fixtures. Synthesize L1 unit/integration fixtures programmatically (`erek_abc_file::Builder`, IR builders, in-memory ZIP builders).
 
 ---
 
@@ -21,18 +21,18 @@ For binding architectural rules and historical design rulings, read:
 
 | Layer | Crates | Allowed Workspace Dependencies |
 | :--- | :--- | :--- |
-| **FFI & Container Base** | `abcd-isa-sys`, `abcd-isa`, `abcd-file-sys`, `abcd-file`, `abcd-hap` | `abcd-isa` → *(none — `abcd-isa-sys` in `[dev-dependencies]` only)*; `abcd-file` → `abcd-file-sys`, `abcd-isa`; `abcd-hap` → *(none)* |
-| **Semantic SSA IR** | `abcd-ir` | *(none — zero internal workspace dependencies)* |
-| **IR Passes & Analysis** | `abcd-opt`, `abcd-analysis`, `abcd-taint`, `abcd-decompile` | `abcd-opt`, `abcd-analysis` → `abcd-ir`; `abcd-taint`, `abcd-decompile` → `abcd-ir`, `abcd-analysis` |
-| **Format Converters** | `abcd-lift`, `abcd-lower` | `abcd-lift` → `abcd-file`, `abcd-ir`, `abcd-isa`; `abcd-lower` → `abcd-ir`, `abcd-file`, `abcd-isa` |
-| **CLI & Integration** | `abcd-cli`, root `abcd-rs` (`tests/*`) | Top-level consumers; `abcd-cli` is the **only** crate permitted to set `#[global_allocator]` |
+| **FFI & Container Base** | `erek-abc-isa-sys`, `erek-abc-isa`, `erek-abc-file-sys`, `erek-abc-file`, `erek-pkg` | `erek-abc-isa` → *(none — `erek-abc-isa-sys` in `[dev-dependencies]` only)*; `erek-abc-file` → `erek-abc-file-sys`, `erek-abc-isa`; `erek-pkg` → *(none)* |
+| **Semantic SSA IR** | `erek-ir` | *(none — zero internal workspace dependencies)* |
+| **IR Passes & Analysis** | `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile` | `erek-opt`, `erek-analysis` → `erek-ir`; `erek-taint`, `erek-decompile` → `erek-ir`, `erek-analysis` |
+| **Format Converters** | `erek-abc-lift`, `erek-abc-lower` | `erek-abc-lift` → `erek-abc-file`, `erek-ir`, `erek-abc-isa`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa` |
+| **CLI & Integration** | `erek-cli`, root `erek` (`tests/*`) | Top-level consumers; `erek-cli` is the **only** crate permitted to set `#[global_allocator]` |
 
 ### Multi-Agent Coordination Rule
-- **Sub-crate threads (`ABCD · abcd-<name>`)** own code, unit/integration tests, and `README.md` strictly inside their assigned crate directory (`abcd-<name>/**`). Sub-crate threads must **never** run mutating `git` commands (`commit`, `checkout`, `restore`, `clean`, `push`).
-- **Coordinator thread (`ABCD 主线程`)** exclusively owns root files (`Cargo.toml`, `README.md`, `AGENTS.md`, `design/**`, `tests/**`, `scripts/**`, `.github/**`) and serializes all Git/GitHub operations and CI checks.
-- **Fix at the Right Architectural Layer (Coordinator Cross-Crate Routing Duty)**: Because sub-crate threads are strictly confined to `abcd-<name>/**`, pushing a cross-cutting bug, precision gap, or scaling bottleneck solely onto a downstream consumer (`abcd-taint`, `abcd-decompile`, `abcd-cli`) structurally pressures that worker into building local workarounds or shadow analyses. Whenever diagnosis shows a symptom originates in an upstream layer (`abcd-file`, `abcd-lift`, `abcd-ir`, `abcd-opt`, `abcd-analysis`), the Coordinator (`ABCD 主线程`) **must** intercept immediately and route the fix—or file a dedicated issue—in the canonical owning upstream crate (`design/standards.md` §2.5). Sub-crate threads that uncover an upstream root cause must stop and report the boundary mismatch to the Coordinator rather than papering over it locally.
+- **Sub-crate threads (`EREK · erek-<name>`)** own code, unit/integration tests, and `README.md` strictly inside their assigned crate directory (`erek-<name>/**`). Sub-crate threads must **never** run mutating `git` commands (`commit`, `checkout`, `restore`, `clean`, `push`).
+- **Coordinator thread (`EREK 主线程`)** exclusively owns root files (`Cargo.toml`, `README.md`, `AGENTS.md`, `design/**`, `tests/**`, `scripts/**`, `.github/**`) and serializes all Git/GitHub operations and CI checks.
+- **Fix at the Right Architectural Layer (Coordinator Cross-Crate Routing Duty)**: Because sub-crate threads are strictly confined to `erek-<name>/**`, pushing a cross-cutting bug, precision gap, or scaling bottleneck solely onto a downstream consumer (`erek-taint`, `erek-decompile`, `erek-cli`) structurally pressures that worker into building local workarounds or shadow analyses. Whenever diagnosis shows a symptom originates in an upstream layer (`erek-abc-file`, `erek-abc-lift`, `erek-ir`, `erek-opt`, `erek-analysis`), the Coordinator (`EREK 主线程`) **must** intercept immediately and route the fix—or file a dedicated issue—in the canonical owning upstream crate (`design/standards.md` §2.5). Sub-crate threads that uncover an upstream root cause must stop and report the boundary mismatch to the Coordinator rather than papering over it locally.
 - **T3 Code Dispatch Protocol**:
-  - **Crate implementation waves**: Always dispatch per-crate tasks to the persistent `ABCD · abcd-<name>` threads via `t3_thread_list` → `t3_thread_send` (pass `freshContext: true` across major milestone boundaries when accumulated thread history is stale/heavy) followed by `t3_thread_wait` + `t3_thread_read`. This preserves a clean 1-thread-per-crate sidebar, live `running` status in T3 Code, and `full-access` command permissions.
+  - **Crate implementation waves**: Always dispatch per-crate tasks to the persistent `EREK · erek-<name>` threads via `t3_thread_list` → `t3_thread_send` (pass `freshContext: true` across major milestone boundaries when accumulated thread history is stale/heavy) followed by `t3_thread_wait` + `t3_thread_read`. This preserves a clean 1-thread-per-crate sidebar, live `running` status in T3 Code, and `full-access` command permissions.
   - **Cross-provider / multi-model blind reviews**: Dispatch read-only review agents via `delegate_task` (`orchestrator_capabilities` → `delegate_task`).
   - **Ban on provider-internal `invoke_subagent` under T3 Code**: Never spawn ACP `invoke_subagent` workers in T3 Code — `creationSource: "provider"` subagents neither expose a T3 `latestRunId` (rendering as `idle` in the UI) nor inherit T3 `full-access` command permissions.
 
@@ -40,7 +40,7 @@ For binding architectural rules and historical design rulings, read:
 
 ## 3. Mandatory Engineering Invariants
 
-1. **Absolute Ban on Recursion (Zero Direct, Mutual, or Derived-Trait Recursion)**: Never write direct call-stack recursion, mutual function-call cycles, or compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on recursive types anywhere in `abcd-rs` (Rust crates, C/C++ bridges/shims, and `scripts/*.py`). Always use explicit heap workstacks with cycle guards, enforced by `unconditional_recursion = "deny"`, `tests/zero_recursion_gate.rs`, and `256 KiB`-stack regression tests.
+1. **Absolute Ban on Recursion (Zero Direct, Mutual, or Derived-Trait Recursion)**: Never write direct call-stack recursion, mutual function-call cycles, or compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on recursive types anywhere in `erek` (Rust crates, C/C++ bridges/shims, and `scripts/*.py`). Always use explicit heap workstacks with cycle guards, enforced by `unconditional_recursion = "deny"`, `tests/zero_recursion_gate.rs`, and `256 KiB`-stack regression tests.
 2. **Bit-Exact Determinism (`N20`)**: Never iterate `HashMap` or `HashSet` directly to assign IDs, emit bytecodes/constants/relocations, or order reports. Use dense index order, bitsets, insertion-ordered tables, or explicit sorting.
 3. **Error Honesty & Zero Panics**:
    - Non-test library code enforces `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`. Malformed untrusted inputs must return typed `Result::Err`, never panic or abort.

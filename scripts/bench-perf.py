@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repeatable wall-time, CPU, peak-RSS, and SHA-256 determinism benchmark harness (#33).
 
-Measures `abcd` CLI commands on a multi-MB `--merge-abc` bundle (default: `./modules.abc`)
+Measures `erek` CLI commands on a multi-MB `--merge-abc` bundle (default: `./modules.abc`)
 and optional OpenHarmony `.hap` taint target without invoking Docker / OrbStack.
 
 Usage:
@@ -147,12 +147,12 @@ def main() -> int:
     parser.add_argument(
         "--hap",
         default="exports/corpus/wild/wild-haps/OpenHarmony-5.0.0-Release/SystemUI-DropdownPanel.hap",
-        help="Optional .hap container for `abcd taint --preset ohos` benchmark",
+        help="Optional .hap container for `erek taint --preset ohos` benchmark",
     )
     parser.add_argument(
         "--bin",
         default=None,
-        help="Path to release `abcd` binary (builds `cargo build --release -p abcd-cli` if omitted)",
+        help="Path to release `erek` binary (builds `cargo build --release -p erek-cli` if omitted)",
     )
     parser.add_argument("--json", default=None, help="Write JSON report to path")
     args = parser.parse_args()
@@ -164,19 +164,19 @@ def main() -> int:
         return 1
 
     if args.bin:
-        abcd_bin = Path(args.bin)
+        erek_bin = Path(args.bin)
     else:
         subprocess.run(
-            ["cargo", "build", "--release", "-p", "abcd-cli", "--quiet"],
+            ["cargo", "build", "--release", "-p", "erek-cli", "--quiet"],
             cwd=repo_root,
             check=True,
         )
-        abcd_bin = repo_root / "target" / "release" / "abcd"
+        erek_bin = repo_root / "target" / "release" / "erek"
 
     abc_bytes = abc_path.stat().st_size
     results: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="abcd-bench-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="erek-bench-") as tmp:
         tmp_dir = Path(tmp)
         pa_out = tmp_dir / "out.pa"
         js_out = tmp_dir / "out.js"
@@ -184,31 +184,31 @@ def main() -> int:
         rw_out = tmp_dir / "rewritten.abc"
 
         cases: list[tuple[str, list[str], int, Path | None, bool]] = [
-            ("info", [str(abcd_bin), "info", str(abc_path)], abc_bytes, None, False),
+            ("info", [str(erek_bin), "info", str(abc_path)], abc_bytes, None, False),
             (
                 "info --verify",
-                [str(abcd_bin), "info", "--verify", str(abc_path)],
+                [str(erek_bin), "info", "--verify", str(abc_path)],
                 abc_bytes,
                 None,
                 False,
             ),
             (
                 "dis -o",
-                [str(abcd_bin), "dis", str(abc_path), "-o", str(pa_out)],
+                [str(erek_bin), "dis", str(abc_path), "-o", str(pa_out)],
                 abc_bytes,
                 pa_out,
                 False,
             ),
             (
                 "analyze",
-                [str(abcd_bin), "analyze", str(abc_path)],
+                [str(erek_bin), "analyze", str(abc_path)],
                 abc_bytes,
                 None,
                 False,
             ),
             (
                 "decompile -o",
-                [str(abcd_bin), "decompile", str(abc_path), "-o", str(js_out)],
+                [str(erek_bin), "decompile", str(abc_path), "-o", str(js_out)],
                 abc_bytes,
                 js_out,
                 False,
@@ -216,7 +216,7 @@ def main() -> int:
             (
                 "decompile --split-modules --arkui",
                 [
-                    str(abcd_bin),
+                    str(erek_bin),
                     "decompile",
                     "--split-modules",
                     "--arkui",
@@ -230,7 +230,7 @@ def main() -> int:
             ),
             (
                 "rewrite --opt",
-                [str(abcd_bin), "rewrite", "--opt", str(abc_path), "-o", str(rw_out)],
+                [str(erek_bin), "rewrite", "--opt", str(abc_path), "-o", str(rw_out)],
                 abc_bytes,
                 rw_out,
                 False,
@@ -242,7 +242,7 @@ def main() -> int:
             cases.append(
                 (
                     f"taint --preset ohos ({hap_path.name})",
-                    [str(abcd_bin), "taint", "--preset", "ohos", str(hap_path)],
+                    [str(erek_bin), "taint", "--preset", "ohos", str(hap_path)],
                     hap_path.stat().st_size,
                     None,
                     False,

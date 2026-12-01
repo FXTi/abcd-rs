@@ -1,6 +1,6 @@
-//! lift → lower integration suites, migrated from `abcd-lower/tests/`
+//! lift → lower integration suites, migrated from `erek-abc-lower/tests/`
 //! (the cross-crate corpus gates; the crate-local L1 lowering tests stay
-//! in `abcd-lower/tests/`).
+//! in `erek-abc-lower/tests/`).
 //!
 //! Layout choice: one Cargo target per data-flow chain
 //! (`tests/lift-lower/main.rs` + one module per former standalone test
@@ -9,7 +9,7 @@
 //! module path, e.g.:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture corpus_lower_oracle
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture corpus_lower_oracle
 //! ```
 
 mod corpus_lower_async;

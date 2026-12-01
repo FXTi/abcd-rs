@@ -1,6 +1,6 @@
-# OpenHarmony Application Containers (`abcd-hap`)
+# OpenHarmony Application Containers (`erek-pkg`)
 
-`abcd-hap` is a pure-Rust, zero-C container reader for OpenHarmony and HarmonyOS NEXT application packages (`.hap`, `.hsp`, `.app`, `.hqf`), extracting bytecode payloads and manifest metadata directly from in-memory byte slices (`&[u8]`).
+`erek-pkg` is a pure-Rust, zero-C container reader for OpenHarmony and HarmonyOS NEXT application packages (`.hap`, `.hsp`, `.app`, `.hqf`), extracting bytecode payloads and manifest metadata directly from in-memory byte slices (`&[u8]`).
 
 ---
 
@@ -35,4 +35,4 @@ OpenHarmony packages are restricted PKZIP archives produced by upstream `develop
 1. **Signing-Block Safe & DoS-Bounded EOCD Discovery**: Scans backward up to the `65,535`-byte ZIP comment ceiling for position-consistent `PK\x05\x06` candidates (`pos + 22 + comment_len == len`), pre-filters non-empty central directories in `O(1)` by requiring `PK\x01\x02` at `cd_offset`, and caps full central-directory walk attempts so crafted EOCD floods cannot trigger quadratic scans.
 2. **Authoritative Local Header Offsets**: Uses the central directory for entry discovery, compression method, CRC-32, and sizes, then validates each entry's `PK\x03\x04` local header variable-length filename/extra fields to compute the exact payload range.
 3. **Integrity & Decompression Bomb Defenses**: Rejects multi-disk (`Error::MultiDisk`), ZIP64 (`Error::Zip64`), encrypted (`Error::Encrypted`), and unsupported compression (`Error::UnsupportedMethod`) entries; enforces `Limits` (`Error::EntryTooLarge`) and RFC 1951 DEFLATE ratio bounds before allocating; verifies inflated byte length against the central directory (`Error::Inflate`); and verifies IEEE CRC-32 on both `STORED` and `DEFLATE` reads (`Error::CrcMismatch`).
-4. **Zip-Slip Prevention**: `abcd-hap` operates purely in memory and never touches the host filesystem; downstream file-writing consumers (`abcd-cli`) sanitize module/entry names before constructing output paths.
+4. **Zip-Slip Prevention**: `erek-pkg` operates purely in memory and never touches the host filesystem; downstream file-writing consumers (`erek-cli`) sanitize module/entry names before constructing output paths.

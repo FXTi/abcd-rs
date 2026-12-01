@@ -1,6 +1,6 @@
 //! Hand-built IR module scaffolding for the taint mechanism/probe tests
-//! (verbatim from `abcd-taint/tests/common/mod.rs`; mirrors
-//! `abcd-analysis`'s cfg(test)-private testutil — duplicated because that
+//! (verbatim from `erek-taint/tests/common/mod.rs`; mirrors
+//! `erek-analysis`'s cfg(test)-private testutil — duplicated because that
 //! one is not public).
 //!
 //! Kept separate from [`super::decompile_scaffold`]: the two look similar
@@ -12,11 +12,11 @@
     reason = "shared hand-built IR scaffolding; each taint test target uses a subset of helpers"
 )]
 
-use abcd_ir::consts::Const;
-use abcd_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
-use abcd_ir::module::{ClassData, FunctionKind};
-use abcd_ir::ty::Ty;
-use abcd_ir::{
+use erek_ir::consts::Const;
+use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
+use erek_ir::module::{ClassData, FunctionKind};
+use erek_ir::ty::Ty;
+use erek_ir::{
     BlockId, ClassId, ConstId, Edge, EdgeKind, FuncId, InstId, Loc, Module, Op, Sym, ValueDef,
     ValueId,
 };
@@ -159,7 +159,7 @@ pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
         m,
         b,
         Op::BinaryOp {
-            op: abcd_ir::BinOp::Add,
+            op: erek_ir::BinOp::Add,
             left: l,
             right: r,
         },

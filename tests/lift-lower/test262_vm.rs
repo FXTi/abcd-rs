@@ -1,12 +1,12 @@
 //! Opt-in test262 VM-oracle suite (test262 P2): for every manifest row
 //! with `origin.kind == "test262"` (2685 fixtures, all
 //! `runtime.status == "recorded"` — a raw behavior record baked into the
-//! image, never a pass/fail judgment), decode → `abcd_lift::lift_file`
+//! image, never a pass/fail judgment), decode → `erek_abc_lift::lift_file`
 //! (v0.2 lift) → ir2 verify → lower → encode through the SAME
 //! `front_end` + `rewrite_fixture` pipeline as `corpus_lower_oracle`
 //! (v2lift variant, default `LowerOptions`), writing candidates to
-//! `$ABCD_TEST262_VM_DIR/v2lift/` plus a FILTERED index (test262 rows
-//! only) at `$ABCD_TEST262_VM_DIR/index.jsonl` for
+//! `$EREK_TEST262_VM_DIR/v2lift/` plus a FILTERED index (test262 rows
+//! only) at `$EREK_TEST262_VM_DIR/index.jsonl` for
 //! `scripts/compare-rewritten-corpus.py`.
 //!
 //! Unlike the project corpus there is exactly ONE variant (v2lift): the
@@ -66,7 +66,7 @@
 //!   instructions' (isa.yaml `imm:u8`, no wide form) slot immediate past
 //!   u8 once a method's total IC slots exceeded 256. The lower now
 //!   mirrors upstream es2panda's `PandaGen::ReArrangeIc()`
-//!   (`rearrange_ic_slots` in abcd-lower/src/isel.rs): one-byte-slot
+//!   (`rearrange_ic_slots` in erek-abc-lower/src/isel.rs): one-byte-slot
 //!   instructions re-allocate first from 0, sixteen-bit ones continue,
 //!   one-byte overflow degrades to the runtime's INVALID_IC_SLOT (0xFF)
 //!   no-cache sentinel. Regression-pinned by the `n71_ic_slots` suite
@@ -82,17 +82,17 @@
 //!   `target/test262-vm/oracle-v2lift-exact.json`.
 //!
 //! Selection: by default ALL test262 rows are processed. Setting
-//! `ABCD_TEST262_VM_CASE` to a comma-separated case list restricts the
+//! `EREK_TEST262_VM_CASE` to a comma-separated case list restricts the
 //! run (debugging); a filtered run wipes only the selected fixtures'
 //! target files and skips the count/zero-skip gates.
 //!
-//! Output root: `$ABCD_TEST262_VM_DIR` (must be absolute) or
+//! Output root: `$EREK_TEST262_VM_DIR` (must be absolute) or
 //! `target/test262-vm/` under the repo root.
 //!
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture test262_vm
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture test262_vm
 //! python3 scripts/compare-rewritten-corpus.py \
 //!   target/test262-vm/index.jsonl target/test262-vm/v2lift \
 //!   --recorded --recorded-stderr error-name --allow-missing \
@@ -104,7 +104,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use abcd_lower::LowerOptions;
+use erek_abc_lower::LowerOptions;
 use rayon::prelude::*;
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
@@ -112,12 +112,12 @@ use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
 #[test]
 #[ignore = "requires exported GHCR corpus and docker"]
 fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
-    // Output root: $ABCD_TEST262_VM_DIR (absolute) or target/test262-vm.
-    let out_root = std::env::var_os("ABCD_TEST262_VM_DIR")
+    // Output root: $EREK_TEST262_VM_DIR (absolute) or target/test262-vm.
+    let out_root = std::env::var_os("EREK_TEST262_VM_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test262-vm")
@@ -130,7 +130,7 @@ fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
     let out_index = out_root.join("index.jsonl");
 
     // Selection: every row with origin.kind == "test262", optionally
-    // restricted to the comma-separated cases in ABCD_TEST262_VM_CASE.
+    // restricted to the comma-separated cases in EREK_TEST262_VM_CASE.
     // Paths are sorted so reports are deterministic. The same python
     // invocation writes the FILTERED index (raw test262 JSONL lines,
     // sorted by abc path) that the compare step consumes. (Same python3
@@ -141,7 +141,7 @@ fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
         .arg(
             r#"
 import json, os, sys
-cases = set(filter(None, (c.strip() for c in os.environ.get("ABCD_TEST262_VM_CASE", "").split(","))))
+cases = set(filter(None, (c.strip() for c in os.environ.get("EREK_TEST262_VM_CASE", "").split(","))))
 rows = []
 with open(sys.argv[1], encoding="utf-8") as manifest:
     for line in manifest:
@@ -171,7 +171,7 @@ for path, _ in rows:
     );
     let paths = String::from_utf8(output.stdout).expect("UTF-8 fixture paths");
 
-    let case_filter = std::env::var("ABCD_TEST262_VM_CASE").unwrap_or_default();
+    let case_filter = std::env::var("EREK_TEST262_VM_CASE").unwrap_or_default();
     let full_run = case_filter.trim().is_empty();
 
     // Fresh output tree per run (same stale-file discipline as
@@ -275,7 +275,7 @@ for path, _ in rows:
     if full_run {
         // Hard gate (test262 P2, hard-error discipline): ZERO rewrite
         // skips. The 24-row encode-high-vreg-no-wide-form class was
-        // resolved by the N71 fix (ReArrangeIc mirror in abcd-lower
+        // resolved by the N71 fix (ReArrangeIc mirror in erek-abc-lower
         // isel) and delisted; any skip — new class or a regression of
         // the resolved one — fails here, so the gate can never
         // silently rot.

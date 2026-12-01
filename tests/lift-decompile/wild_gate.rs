@@ -2,9 +2,9 @@
 //! gate, plus an offline zero-Docker companion gate (`wild_gate_offline`).
 //! Specification: `design/decompile.md` & `design/ci.md` — enforced invariants:
 //!
-//! - **A — recompile acceptance.** Per core-25 package: `abcd_hap`
-//!   container extract → per module `abcd_file::decode` →
-//!   `abcd_lift::lift_file` → `verify_module` (0 errors) → decompile
+//! - **A — recompile acceptance.** Per core-25 package: `erek_pkg`
+//!   container extract → per module `erek_abc_file::decode` →
+//!   `erek_abc_lift::lift_file` → `verify_module` (0 errors) → decompile
 //!   with the dream gate's recompile config (`EmitOptions::call_entry`)
 //!   → the GHCR image's es2abc (24.0.0.0/baseline, script mode — 0/64
 //!   core-25 modules are ESM-flagged) **must accept** the emitted text
@@ -47,14 +47,14 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-decompile --release -- --ignored --nocapture wild_gate
+//! cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture wild_gate
 //! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_decompile::split::decompile_module_split;
+use erek_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::split::decompile_module_split;
 use rayon::prelude::*;
 
 /// The core-25 selection (q-P12 pick list; evaluation §2/§3.2). Paths
@@ -110,7 +110,7 @@ const FALLBACK_TRIPWIRE_PERCENT: f64 = 1.0;
 
 /// The exported wild corpus root; same override as the hap-file gate.
 fn wild_corpus_root() -> PathBuf {
-    std::env::var_os("ABCD_CORPUS_WILD_ROOT")
+    std::env::var_os("EREK_CORPUS_WILD_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus/wild/wild-haps")
@@ -193,7 +193,7 @@ const HARD7: &[&str] = &[
 
 /// Total method count of a decoded file (the function-count metric the
 /// recheck applies to BOTH sides identically).
-fn file_method_count(file: &abcd_file::File) -> usize {
+fn file_method_count(file: &erek_abc_file::File) -> usize {
     file.classes.values().map(|c| c.methods.len()).sum()
 }
 
@@ -280,10 +280,11 @@ struct ModuleOut {
 /// rayon propagates the panic out of the parallel loop.
 fn process_module(pkg: &str, entry: &str, data: &[u8]) -> ModuleOut {
     let rel = format!("{pkg}#{entry}");
-    let file = abcd_file::decode(data).unwrap_or_else(|e| panic!("wild-gate decode {rel}: {e}"));
+    let file =
+        erek_abc_file::decode(data).unwrap_or_else(|e| panic!("wild-gate decode {rel}: {e}"));
     let module =
-        abcd_lift::lift_file(&file).unwrap_or_else(|e| panic!("wild-gate lift {rel}: {e:?}"));
-    let report = abcd_ir::verify_module(&module);
+        erek_abc_lift::lift_file(&file).unwrap_or_else(|e| panic!("wild-gate lift {rel}: {e:?}"));
+    let report = erek_ir::verify_module(&module);
     assert!(
         report.errors.is_empty(),
         "wild-gate verify {rel}: {} errors, first: {:?}",
@@ -382,7 +383,7 @@ fn generate(packages: &[WildPackage]) -> Vec<ModuleOut> {
             bytes.len(),
             pkg.size
         );
-        let modules = abcd_hap::abc_modules(&bytes)
+        let modules = erek_pkg::abc_modules(&bytes)
             .unwrap_or_else(|e| panic!("wild-gate container {}: {e}", pkg.path));
         for m in &modules {
             work.push((
@@ -451,7 +452,7 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
     let mut work: Vec<(String, String, Vec<u8>)> = Vec::new();
     for pkg in packages {
         let bytes = std::fs::read(root.join(&pkg.path)).expect("read wild package");
-        let modules = abcd_hap::abc_modules(&bytes).expect("extract wild abc modules");
+        let modules = erek_pkg::abc_modules(&bytes).expect("extract wild abc modules");
         for m in &modules {
             work.push((
                 pkg.path.clone(),
@@ -464,8 +465,8 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
         .par_iter()
         .map(|(pkg, entry, data)| {
             let rel = format!("{pkg}#{entry}");
-            let file = abcd_file::decode(data).expect("decode wild module");
-            let module = abcd_lift::lift_file(&file).expect("lift wild module");
+            let file = erek_abc_file::decode(data).expect("decode wild module");
+            let module = erek_abc_lift::lift_file(&file).expect("lift wild module");
             let split1 = decompile_module_split(&module, &arkui_opts);
             let split2 = decompile_module_split(&module, &arkui_opts);
             assert_eq!(
@@ -626,7 +627,7 @@ fn wild_gate_full() {
         let path = gate.join("abc").join(&out.rel);
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("wild-gate recompiled artifact {}: {e}", out.rel));
-        let file = abcd_file::decode(&bytes)
+        let file = erek_abc_file::decode(&bytes)
             .unwrap_or_else(|e| panic!("wild-gate recompiled decode {}: {e}", out.rel));
         let recompiled = file_method_count(&file);
         assert!(

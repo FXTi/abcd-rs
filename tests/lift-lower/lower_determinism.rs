@@ -1,5 +1,5 @@
 //! Opt-in determinism harness (N20, v0.2 port of
-//! `abcd-ir/tests/lower_determinism.rs`): the v0.2 lift → lower →
+//! `erek-ir/tests/lower_determinism.rs`): the v0.2 lift → lower →
 //! MethodBody → encode path must be byte-reproducible.
 //!
 //! For every selected fixture this test performs:
@@ -12,23 +12,23 @@
 //!   nondeterminism).
 //!
 //! On a mismatch the harness pinpoints the first differing function and the
-//! first differing instruction inside it (per-function `abcd_isa::encode`
+//! first differing instruction inside it (per-function `erek_abc_isa::encode`
 //! comparison), so the failing stage and shape are visible in the log.
 //!
 //! Selection: all `runtime.status == "passed"` manifest rows, optionally
-//! restricted by `ABCD_DETERMINISM_CASES` (comma-separated substrings of the
+//! restricted by `EREK_DETERMINISM_CASES` (comma-separated substrings of the
 //! manifest-relative abc path). (The v0.1 harness's opt variant has no v0.2
 //! counterpart at P2 — passes land at P3.)
 //!
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower -- --ignored --nocapture lower_determinism
-//! ABCD_DETERMINISM_CASES=destructuring,exception-finally \
-//!   cargo test -p abcd-rs --test lift-lower -- --ignored --nocapture lower_determinism
+//! cargo test -p erek-workspace --test lift-lower -- --ignored --nocapture lower_determinism
+//! EREK_DETERMINISM_CASES=destructuring,exception-finally \
+//!   cargo test -p erek-workspace --test lift-lower -- --ignored --nocapture lower_determinism
 //! ```
 //!
-//! Migrated from `abcd-lower/tests/lower_determinism.rs` to the root
+//! Migrated from `erek-abc-lower/tests/lower_determinism.rs` to the root
 //! package's `tests/lift-lower/` target; the root package's manifest dir
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
@@ -36,17 +36,17 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use abcd_file::File;
-use abcd_ir::{FuncId, Module, verify_module};
-use abcd_lift::lift_file;
-use abcd_lower::{lower_function, to_method_body};
+use erek_abc_file::File;
+use erek_abc_lift::lift_file;
+use erek_abc_lower::{lower_function, to_method_body};
+use erek_ir::{FuncId, Module, verify_module};
 use rayon::prelude::*;
 
 /// Read → decode → v0.2 lift → verify (same front end as
 /// corpus_lower_oracle).
 fn front_end(path: &std::path::Path) -> Option<(File, Module)> {
     let data = std::fs::read(path).ok()?;
-    let file = abcd_file::decode(&data).ok()?;
+    let file = erek_abc_file::decode(&data).ok()?;
     let module = lift_file(&file).ok()?;
     if !verify_module(&module).is_ok() {
         return None;
@@ -78,7 +78,7 @@ fn rewrite_fixture(module: &Module, file: &File) -> Option<Vec<u8>> {
             }
         }
     }
-    abcd_file::encode(&rebuilt).ok()
+    erek_abc_file::encode(&rebuilt).ok()
 }
 
 /// First difference between two byte slices: (index, a, b) or length diff.
@@ -114,8 +114,8 @@ fn pinpoint(module_a: &Module, module_b: &Module, file: &File) -> String {
         ) else {
             continue;
         };
-        let ea = abcd_isa::encode(&la.bytecodes).map(|(b, _)| b);
-        let eb = abcd_isa::encode(&lb.bytecodes).map(|(b, _)| b);
+        let ea = erek_abc_isa::encode(&la.bytecodes).map(|(b, _)| b);
+        let eb = erek_abc_isa::encode(&lb.bytecodes).map(|(b, _)| b);
         match (ea, eb) {
             (Ok(ba), Ok(bb)) if ba == bb => {}
             (Ok(ba), Ok(bb)) => {
@@ -156,7 +156,7 @@ fn pinpoint(module_a: &Module, module_b: &Module, file: &File) -> String {
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn corpus_lower_is_byte_deterministic() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
@@ -165,7 +165,7 @@ fn corpus_lower_is_byte_deterministic() {
         .arg(
             r#"
 import json, os, sys
-filters = list(filter(None, (c.strip() for c in os.environ.get("ABCD_DETERMINISM_CASES", "").split(","))))
+filters = list(filter(None, (c.strip() for c in os.environ.get("EREK_DETERMINISM_CASES", "").split(","))))
 paths = []
 with open(sys.argv[1], encoding="utf-8") as manifest:
     for line in manifest:

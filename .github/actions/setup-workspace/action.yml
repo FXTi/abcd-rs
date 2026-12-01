@@ -1,4 +1,4 @@
-name: Setup abcd-rs workspace
+name: Setup erek workspace
 description: Install Rust toolchain (and optional Ruby / corpus fixtures) after checkout.
 inputs:
   toolchain:

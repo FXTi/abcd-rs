@@ -37,7 +37,7 @@
 //! Table-driven over the 16 ledger rows: each fixture is lifted +
 //! lowered + encoded through the SAME `front_end` + `rewrite_fixture`
 //! v2lift pipeline as `corpus_lower_oracle`/`test262_vm`, written under
-//! `$ABCD_N72_DIR/v2lift/`, and then VM-compared against the baked
+//! `$EREK_N72_DIR/v2lift/`, and then VM-compared against the baked
 //! runtime record via `scripts/compare-rewritten-corpus.py --recorded
 //! --recorded-stderr error-name` (the upstream test262 runner's stderr
 //! rule — see test262_vm.rs). Red at HEAD (16 exit_code divergences),
@@ -46,13 +46,13 @@
 //! Run:
 //!
 //! ```text
-//! cargo test -p abcd-rs --test lift-lower --release -- --ignored --nocapture n72
+//! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture n72
 //! ```
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use abcd_lower::LowerOptions;
+use erek_abc_lower::LowerOptions;
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};
 
@@ -81,14 +81,14 @@ const N72_FIXTURES: [&str; 16] = [
 #[test]
 #[ignore = "requires exported GHCR corpus, python3, and LOCAL docker"]
 fn n72_callthisrange_argc_excludes_this() {
-    let root = std::env::var_os("ABCD_CORPUS_ROOT")
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // Output root: $ABCD_N72_DIR (absolute) or target/n72-vm. A fresh
+    // Output root: $EREK_N72_DIR (absolute) or target/n72-vm. A fresh
     // tree per run: stale candidates must never mask a regression.
-    let out_root = std::env::var_os("ABCD_N72_DIR")
+    let out_root = std::env::var_os("EREK_N72_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("target/n72-vm"));
     assert!(

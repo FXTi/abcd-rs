@@ -1,9 +1,9 @@
-//! Corpus agreement check: `abcd_analysis::control::Dominators` must agree
-//! with `abcd_ir::verify`'s private iterative dominator computation on every
+//! Corpus agreement check: `erek_analysis::control::Dominators` must agree
+//! with `erek_ir::verify`'s private iterative dominator computation on every
 //! corpus function.
 
 use crate::common;
-use abcd_ir::{FuncId, Module};
+use erek_ir::{FuncId, Module};
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct DomCounts {

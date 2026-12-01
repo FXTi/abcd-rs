@@ -1,6 +1,6 @@
 //! N53 evidence (v2-P2b): `callruntime.definesendableclass` keeps its
 //! opcode identity through the WHOLE v2 pipeline — decode → v0.2 lift
-//! (`Op::DefineSendableClass`) → abcd-lower isel
+//! (`Op::DefineSendableClass`) → erek-abc-lower isel
 //! (`Bytecode::CallruntimeDefinesendableclass`) → encode → decode.
 //!
 //! v0.1 collapsed the opcode into `InstData::DefineClassWithBuffer`
@@ -10,12 +10,12 @@
 //! available evidence is this structural round-trip plus the upstream
 //! ark_disasm rendering of the rewritten fixture (collected out of
 //! band via the docker toolchain image — the rewritten bytes are
-//! written to `$ABCD_N53_REWRITE` when set).
+//! written to `$EREK_N53_REWRITE` when set).
 //!
 //! Vendor grounding:
 //! - `callruntime.definesendableclass imm1:u16, method_id,
 //!   literalarray_id, imm2:u16, v:in:top`
-//!   (abcd-isa-sys/arkcompiler_runtime_core/isa/isa.yaml:861-866);
+//!   (erek-abc-isa-sys/arkcompiler_runtime_core/isa/isa.yaml:861-866);
 //! - the runtime builds the class through
 //!   `SlowRuntimeStub::CreateSharedClass`
 //!   (arkcompiler_ets_runtime-master/ecmascript/interpreter/
@@ -25,21 +25,21 @@
 //!   `defineclasswithbuffer`'s `SlowRuntimeStub::CreateClassWithBuffer`
 //!   (interpreter_assembly.cpp:6007/6033).
 //!
-//! Migrated from `abcd-lower/tests/lower_sendable_class.rs` to the root
+//! Migrated from `erek-abc-lower/tests/lower_sendable_class.rs` to the root
 //! package's `tests/lift-lower/` target; the root package's manifest dir
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
 
 use std::path::PathBuf;
 
-use abcd_file::File;
-use abcd_ir::{FuncId, Module, Op, verify_module};
-use abcd_isa::Bytecode;
-use abcd_lift::lift_file;
-use abcd_lower::{lower_function, to_method_body};
+use erek_abc_file::File;
+use erek_abc_isa::Bytecode;
+use erek_abc_lift::lift_file;
+use erek_abc_lower::{lower_function, to_method_body};
+use erek_ir::{FuncId, Module, Op, verify_module};
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("ABCD_CORPUS_ROOT")
+    std::env::var_os("EREK_CORPUS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
 }
@@ -119,14 +119,14 @@ fn sendable_class_opcode_identity_roundtrips_v2() {
     let mut used: Option<(PathBuf, File, Module, usize)> = None;
     for path in &candidates {
         let data = std::fs::read(path).expect("fixture");
-        let file = abcd_file::decode(&data).expect("decode");
+        let file = erek_abc_file::decode(&data).expect("decode");
         let source_count = sendable_opcode_count(&file);
         if source_count == 0 {
             continue;
         }
         let module = match lift_file(&file) {
             Ok(m) => m,
-            Err(abcd_lift::LiftError::LiteralArrayOutOfRange(_)) => continue,
+            Err(erek_abc_lift::LiftError::LiteralArrayOutOfRange(_)) => continue,
             Err(e) => panic!("v0.2 lift {}: {e}", path.display()),
         };
         used = Some((path.clone(), file, module, source_count));
@@ -188,17 +188,17 @@ fn sendable_class_opcode_identity_roundtrips_v2() {
             }
         }
     }
-    let encoded = abcd_file::encode(&rebuilt).expect("encode");
-    let rewritten = abcd_file::decode(&encoded).expect("decode rewritten");
+    let encoded = erek_abc_file::encode(&rebuilt).expect("encode");
+    let rewritten = erek_abc_file::decode(&encoded).expect("decode rewritten");
     assert_eq!(
         sendable_opcode_count(&rewritten),
         source_count,
         "rewritten file must still carry callruntime.definesendableclass"
     );
 
-    // Out-of-band ark_disasm evidence: with $ABCD_N53_REWRITE set,
+    // Out-of-band ark_disasm evidence: with $EREK_N53_REWRITE set,
     // drop the rewritten bytes for the docker toolchain's ark_disasm.
-    if let Some(out) = std::env::var_os("ABCD_N53_REWRITE") {
+    if let Some(out) = std::env::var_os("EREK_N53_REWRITE") {
         let out = PathBuf::from(out);
         std::fs::write(&out, &encoded).expect("write rewritten fixture");
         eprintln!("N53 rewritten fixture written to {}", out.display());

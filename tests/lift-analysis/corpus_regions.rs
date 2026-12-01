@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use abcd_analysis::control::reachable_blocks;
-use abcd_decompile::structure::regions::{
+use erek_analysis::control::reachable_blocks;
+use erek_decompile::structure::regions::{
     EdgeClass, EscapeHatch, LoopKind, RegionNode, RegionTree, structure_regions,
 };
-use abcd_ir::{FuncId, Module};
+use erek_ir::{FuncId, Module};
 
 #[derive(Default)]
 pub(crate) struct RegionStats {
@@ -97,7 +97,7 @@ pub(crate) fn check_fixture(module: &Module, relative: &str) -> RegionStats {
             }
         }
         let universe = reachable_blocks(module, func, &|b| {
-            abcd_analysis::control::block_succs(module, b)
+            erek_analysis::control::block_succs(module, b)
         })
         .len();
         assert_eq!(

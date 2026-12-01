@@ -1,0 +1,23 @@
+[package]
+name = "erek-ir"
+description = "The SSA IR — format-independent program representation (design/ir.md)"
+edition = "2024"
+rust-version = "1.88"
+version = "0.1.0-alpha.1"
+license = "Apache-2.0"
+repository = "https://github.com/erek-rs/erek"
+readme = "README.md"
+keywords = ["ssa", "ir", "compiler", "bytecode", "ecmascript"]
+categories = ["compilers"]
+
+# DELIBERATE INVARIANT (design/ir.md):
+# this crate must NEVER depend on erek-abc-file, erek-abc-isa, erek-abc-file-sys, or
+# erek-abc-isa-sys. The IR describes a *program*, never a *file*; all container/
+# encoding knowledge lives in the lift/lower crates. This is enforced
+# structurally by the crate graph — do not add such a dependency.
+[dependencies]
+hashbrown = { version = "0.17", default-features = false }
+thiserror = "2"
+
+[lints]
+workspace = true

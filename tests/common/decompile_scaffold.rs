@@ -1,5 +1,5 @@
 //! Hand-built module scaffolding for the decompile tests (verbatim from
-//! `abcd-decompile/tests/common/mod.rs`; mirrors `abcd-analysis`'s
+//! `erek-decompile/tests/common/mod.rs`; mirrors `erek-analysis`'s
 //! testutil: blocks get terminators, results are wired to
 //! `ValueDef::Inst`, CFG edges are recorded on the successor side).
 //!
@@ -12,11 +12,11 @@
     reason = "shared hand-built IR scaffolding; each decompile test target uses a subset of helpers"
 )]
 
-use abcd_ir::consts::Const;
-use abcd_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
-use abcd_ir::module::{ClassData, FunctionKind};
-use abcd_ir::ty::Ty;
-use abcd_ir::{
+use erek_ir::consts::Const;
+use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
+use erek_ir::module::{ClassData, FunctionKind};
+use erek_ir::ty::Ty;
+use erek_ir::{
     BlockId, ClassId, ConstId, Edge, EdgeKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
@@ -178,7 +178,7 @@ pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
         m,
         b,
         Op::BinaryOp {
-            op: abcd_ir::op::BinOp::Add,
+            op: erek_ir::op::BinOp::Add,
             left: r,
             right: l,
         },

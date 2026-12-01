@@ -1,0 +1,30 @@
+[package]
+name = "erek-decompile"
+description = "Bytecode → JS/TS decompiler on the SSA IR: expression recovery, pattern-independent structuring, JS/TS emission"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+readme = "README.md"
+
+# Crate-graph invariant (design/decompile.md §3.1): erek-decompile is a pure
+# consumer of erek-ir + erek-analysis and must NEVER depend on the format crates
+# (erek-abc-file/erek-abc-isa/erek-abc-file-sys/erek-abc-isa-sys) nor on erek-abc-lift/erek-abc-lower/
+# erek-opt in its library. Selected integration tests under tests/ pull
+# erek-abc-file + erek-abc-isa + erek-abc-lift as DEV-dependencies only; full corpus and
+# wild-package recompile gates live in workspace-level `tests/lift-decompile/`.
+#
+# Pipeline rule (design/decompile.md §3.2): the `erek-opt` `inline` pass
+# must never run before decompile — it destroys function boundaries.
+[dependencies]
+erek-ir = { workspace = true }
+erek-analysis = { workspace = true }
+rayon = { workspace = true }
+
+[dev-dependencies]
+erek-abc-file = { workspace = true }
+erek-abc-isa = { workspace = true }
+erek-abc-lift = { workspace = true }
+
+[lints]
+workspace = true

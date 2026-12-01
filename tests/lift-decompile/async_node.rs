@@ -1,5 +1,5 @@
 //! N68/G6 node evidence (synthetic, no corpus required): three async
-//! mini-cases built through the `abcd_file::Builder` (real .abc files),
+//! mini-cases built through the `erek_abc_file::Builder` (real .abc files),
 //! lifted, decompiled, and executed under `node` — the dream gate's VM
 //! oracle is not-applicable for async (ark_js_vm does not schedule the
 //! host promise loop), so node carries the behavior evidence.
@@ -21,20 +21,20 @@
 //! absent the behavior assertions skip (reported); the text-shape pins
 //! always run.
 //!
-//! Migrated from `abcd-decompile/tests/async_node.rs` to the root
+//! Migrated from `erek-decompile/tests/async_node.rs` to the root
 //! package's `tests/lift-decompile/` target; the IR scaffolding moved to
 //! the root package's `tests/common/decompile_scaffold.rs`, and — the
 //! root package's manifest dir IS the repo root — the corpus/target
 //! paths lost the crate-local `..`.
 
-use abcd_decompile::emit::{EmitOptions, decompile_module};
-use abcd_file::{AccessFlags, Builder, FunctionKind as FileKind, Type, decode};
-use abcd_isa::{Bytecode, Imm, Reg, encode as encode_bytecodes};
-use abcd_lift::lift_file;
+use erek_abc_file::{AccessFlags, Builder, FunctionKind as FileKind, Type, decode};
+use erek_abc_isa::{Bytecode, Imm, Reg, encode as encode_bytecodes};
+use erek_abc_lift::lift_file;
+use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// Build a 12.x file whose global class carries one static ASYNC method
 /// with the given bytecodes; decode and lift it.
-fn build_async(name: &str, bytecodes: &[Bytecode], num_vregs: u32) -> abcd_ir::Module {
+fn build_async(name: &str, bytecodes: &[Bytecode], num_vregs: u32) -> erek_ir::Module {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -47,7 +47,7 @@ fn build_async(name: &str, bytecodes: &[Bytecode], num_vregs: u32) -> abcd_ir::M
 }
 
 /// Case A: async completion — `async function f() { return 1 + 41; }`.
-fn case_a() -> abcd_ir::Module {
+fn case_a() -> erek_ir::Module {
     build_async(
         "f",
         &[
@@ -65,7 +65,7 @@ fn case_a() -> abcd_ir::Module {
 }
 
 /// Case B: async rejection — `async function g() { throw 7; }`.
-fn case_b() -> abcd_ir::Module {
+fn case_b() -> erek_ir::Module {
     build_async(
         "g",
         &[
@@ -80,7 +80,7 @@ fn case_b() -> abcd_ir::Module {
 }
 
 /// Case C: awaited value — `async function h() { return await 5; }`.
-fn case_c() -> abcd_ir::Module {
+fn case_c() -> erek_ir::Module {
     build_async(
         "h",
         &[
@@ -95,7 +95,7 @@ fn case_c() -> abcd_ir::Module {
     )
 }
 
-fn decompile(module: &abcd_ir::Module) -> String {
+fn decompile(module: &erek_ir::Module) -> String {
     decompile_module(module, &EmitOptions::default()).text
 }
 
@@ -143,7 +143,7 @@ fn async_fold_node_behavior() {
     }
     let node = "node";
 
-    let dir = std::env::temp_dir().join("abcd-n68-node");
+    let dir = std::env::temp_dir().join("erek-n68-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
 
     // Per-case syntax check on the pure decompiled text.
@@ -198,15 +198,15 @@ fn async_fold_node_behavior() {
 // fold dissolved the machinery into plain `await` control flow.
 
 use crate::common::decompile_scaffold::*;
-use abcd_ir::module::FunctionKind;
-use abcd_ir::op::{BinOp, CmpOp, UnOp};
-use abcd_ir::{Const, Edge, EdgeKind, FuncId, Module, Op, ValueId};
+use erek_ir::module::FunctionKind;
+use erek_ir::op::{BinOp, CmpOp, UnOp};
+use erek_ir::{Const, Edge, EdgeKind, FuncId, Module, Op, ValueId};
 
 /// `AsyncFunctionAwaitUncaught(funcobj, acc=v)` + `SuspendGenerator` +
 /// the completion pair; returns (resume, mode).
 fn await_site(
     m: &mut Module,
-    b: abcd_ir::BlockId,
+    b: erek_ir::BlockId,
     funcobj: ValueId,
     v: ValueId,
 ) -> (ValueId, ValueId) {
@@ -228,11 +228,11 @@ fn await_site(
 /// else continue at the returned block.
 fn await_dispatch(
     m: &mut Module,
-    b: abcd_ir::BlockId,
+    b: erek_ir::BlockId,
     mode: ValueId,
     resume: ValueId,
-    throw_b: abcd_ir::BlockId,
-    cont: abcd_ir::BlockId,
+    throw_b: erek_ir::BlockId,
+    cont: erek_ir::BlockId,
 ) {
     let one = load_number(m, b, 1.0);
     let eq = emit(
@@ -268,13 +268,13 @@ fn await_dispatch(
 }
 
 /// `AsyncFunctionResolve(funcobj, acc=v)` + return (`DirectReturn`).
-fn async_resolve_return(m: &mut Module, b: abcd_ir::BlockId, funcobj: ValueId, v: ValueId) {
+fn async_resolve_return(m: &mut Module, b: erek_ir::BlockId, funcobj: ValueId, v: ValueId) {
     let res = emit(m, b, Op::AsyncResolve { funcobj, value: v });
     emit_void(m, b, Op::Return { value: Some(res) });
 }
 
 /// The catch-all rejection wrapper over the protected blocks.
-fn async_catch_all(m: &mut Module, f: FuncId, funcobj: ValueId, protected: Vec<abcd_ir::BlockId>) {
+fn async_catch_all(m: &mut Module, f: FuncId, funcobj: ValueId, protected: Vec<erek_ir::BlockId>) {
     let handler = add_block(m, f);
     let exc = add_exception_param(m, handler);
     let rej = emit(
@@ -292,7 +292,7 @@ fn async_catch_all(m: &mut Module, f: FuncId, funcobj: ValueId, protected: Vec<a
 /// Case D: awaits inside a real loop — `async function d() {
 /// let s = 0; let i = 3; while (i != 0) { s = s + await 5; i = i - 1; }
 /// return s; }` — resolves 15.
-fn case_d() -> abcd_ir::Module {
+fn case_d() -> erek_ir::Module {
     let mut m = mk_module();
     let f = add_func_kind(&mut m, "d", FunctionKind::Async);
     let b0 = entry_of(&m, f);
@@ -385,7 +385,7 @@ fn case_d() -> abcd_ir::Module {
     // Wire the back-edge phi incomings.
     for (phi, v) in [(s_phi, s2), (i_phi, i2)] {
         let iid = match m.value(phi).expect("value").def {
-            abcd_ir::ValueDef::Inst(iid) => iid,
+            erek_ir::ValueDef::Inst(iid) => iid,
             _ => panic!("phi must be an inst"),
         };
         if let Op::Phi { entries } = &mut m.inst_mut(iid).expect("inst").op {
@@ -399,7 +399,7 @@ fn case_d() -> abcd_ir::Module {
 
 /// Case E: `async function e(x) { return await x; }` — resolves/rejects
 /// with whatever the awaited promise settles to.
-fn case_e() -> abcd_ir::Module {
+fn case_e() -> erek_ir::Module {
     let mut m = mk_module();
     let f = add_func_kind(&mut m, "e", FunctionKind::Async);
     let b0 = entry_of(&m, f);
@@ -418,7 +418,7 @@ fn case_e() -> abcd_ir::Module {
 /// Case E2: a rejection crossing the dispatch's THROW arm into a USER
 /// catch — `async function e2(x) { try { return await x; } catch (u) {
 /// return u + 100; } }` — `e2(Promise.reject(9))` resolves 109.
-fn case_e2() -> abcd_ir::Module {
+fn case_e2() -> erek_ir::Module {
     let mut m = mk_module();
     let f = add_func_kind(&mut m, "e2", FunctionKind::Async);
     let b0 = entry_of(&m, f);
@@ -492,7 +492,7 @@ fn async_machine_fold_node_behavior() {
         return;
     }
 
-    let dir = std::env::temp_dir().join("abcd-n68r-node");
+    let dir = std::env::temp_dir().join("erek-n68r-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
 
     // Per-case syntax check on the pure decompiled text.
@@ -557,14 +557,14 @@ fn async_machine_fold_node_behavior() {
 /// The pieces every es2abc async-generator function shares.
 struct AGScaffold {
     genobj: ValueId,
-    handler: abcd_ir::BlockId,
-    protected: Vec<abcd_ir::BlockId>,
+    handler: erek_ir::BlockId,
+    protected: Vec<erek_ir::BlockId>,
 }
 
 /// Begin an async-generator function: the hidden funcObj param, the
 /// `CreateAsyncGeneratorObj` temp (lifted to `Op::CreateGenerator`),
 /// and the entry protocol suspend (`Prepare`).
-fn agen_begin(m: &mut Module, name: &str) -> (FuncId, abcd_ir::BlockId, AGScaffold) {
+fn agen_begin(m: &mut Module, name: &str) -> (FuncId, erek_ir::BlockId, AGScaffold) {
     let f = add_func_kind(m, name, FunctionKind::AsyncGenerator);
     let entry = entry_of(m, f);
     let funcobj = add_param(m, f);
@@ -613,7 +613,7 @@ fn agen_finish(m: &mut Module, f: FuncId, sc: &AGScaffold) {
 /// `SuspendGenerator` + the resumption pair; returns (resume, mode).
 fn agen_await(
     m: &mut Module,
-    b: abcd_ir::BlockId,
+    b: erek_ir::BlockId,
     sc: &AGScaffold,
     v: ValueId,
 ) -> (ValueId, ValueId) {
@@ -644,10 +644,10 @@ fn agen_throw_dispatch(
     m: &mut Module,
     f: FuncId,
     sc: &mut AGScaffold,
-    b: abcd_ir::BlockId,
+    b: erek_ir::BlockId,
     mode: ValueId,
     resume: ValueId,
-) -> abcd_ir::BlockId {
+) -> erek_ir::BlockId {
     let cont = add_block(m, f);
     let throw_b = add_block(m, f);
     let one = load_number(m, b, 1.0);
@@ -689,7 +689,7 @@ fn agen_throw_dispatch(
 /// true)` + return — in the lifted form `return { value: genobj,
 /// done: v }` (the lift folds v0=generator into the iter-result's
 /// `value` slot and v1=value into the `done` slot; v0.1 parity).
-fn agen_completion(m: &mut Module, b: abcd_ir::BlockId, sc: &AGScaffold, v: ValueId) {
+fn agen_completion(m: &mut Module, b: erek_ir::BlockId, sc: &AGScaffold, v: ValueId) {
     let iro = emit(
         m,
         b,
@@ -710,9 +710,9 @@ fn agen_yield(
     m: &mut Module,
     f: FuncId,
     sc: &mut AGScaffold,
-    b: abcd_ir::BlockId,
+    b: erek_ir::BlockId,
     v: ValueId,
-) -> (ValueId, abcd_ir::BlockId) {
+) -> (ValueId, erek_ir::BlockId) {
     let (r, mode) = agen_await(m, b, sc, v);
     let cont = agen_throw_dispatch(m, f, sc, b, mode, r);
     sc.protected.push(cont);
@@ -803,7 +803,7 @@ fn agen_yield(
 
 /// Case I: two plain yields — `async function* agi() { yield 1;
 /// yield 2; }`.
-fn case_i() -> abcd_ir::Module {
+fn case_i() -> erek_ir::Module {
     let mut m = mk_module();
     let (f, entry, mut sc) = agen_begin(&mut m, "agi");
     let one = load_number(&mut m, entry, 1.0);
@@ -821,7 +821,7 @@ fn case_i() -> abcd_ir::Module {
 /// Case J: a rejection through a yield chain — `async function* agj()
 /// { yield 1; throw 7; }` (the user throw propagates through the
 /// catch-all `AsyncGeneratorReject`).
-fn case_j() -> abcd_ir::Module {
+fn case_j() -> erek_ir::Module {
     let mut m = mk_module();
     let (f, entry, mut sc) = agen_begin(&mut m, "agj");
     let one = load_number(&mut m, entry, 1.0);
@@ -836,7 +836,7 @@ fn case_j() -> abcd_ir::Module {
 /// Case K: a source-level await, a bound yield result, and an
 /// explicit return — `async function* agk(p1) { const a = await p1;
 /// const x = yield a; return x; }`.
-fn case_k() -> abcd_ir::Module {
+fn case_k() -> erek_ir::Module {
     let mut m = mk_module();
     let (f, entry, mut sc) = agen_begin(&mut m, "agk");
     let p1 = add_param(&mut m, f);
@@ -908,7 +908,7 @@ fn async_generator_machine_fold_node_behavior() {
         return;
     }
 
-    let dir = std::env::temp_dir().join("abcd-dp14-node");
+    let dir = std::env::temp_dir().join("erek-dp14-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
 
     // Per-case syntax check on the pure decompiled text.
@@ -970,7 +970,7 @@ fn async_generator_corpus_node_check() {
         eprintln!("NODE-CHECK node not found on this host — skipped");
         return;
     }
-    let dir = std::env::temp_dir().join("abcd-dp14-corpus-nodecheck");
+    let dir = std::env::temp_dir().join("erek-dp14-corpus-nodecheck");
     std::fs::create_dir_all(&dir).expect("tempdir");
     for rel in [
         "24.0.0.0/local/async-generator/baseline/input.abc",
@@ -978,7 +978,7 @@ fn async_generator_corpus_node_check() {
         "24.0.0.0/local/async-generator/optimized/input.abc",
     ] {
         let data = std::fs::read(root.join(rel)).expect("read fixture");
-        let file = abcd_file::decode(&data).expect("decode fixture");
+        let file = erek_abc_file::decode(&data).expect("decode fixture");
         let module = lift_file(&file).expect("lift fixture");
         let d = decompile_module(&module, &EmitOptions::default());
         // The fold consumed the whole machine: no fallback honesty
@@ -1014,7 +1014,7 @@ fn async_generator_corpus_node_check() {
 /// evidence run:
 ///
 /// ```text
-/// cargo test -p abcd-rs --test lift-decompile --release -- \
+/// cargo test -p erek-workspace --test lift-decompile --release -- \
 ///   --ignored --nocapture async_corpus_emit
 /// python3 scripts/dream-gate.py …  # the recompile step is driven
 /// # ad hoc per scripts/dream-gate.py's compile_one flags
@@ -1057,7 +1057,7 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
         let f: Vec<&str> = row.split('\t').collect();
         let (abc, version, profile) = (f[0], f[1], f[2]);
         let data = std::fs::read(root.join(abc)).expect("read fixture");
-        let file = abcd_file::decode(&data).expect("decode fixture");
+        let file = erek_abc_file::decode(&data).expect("decode fixture");
         let module = lift_file(&file).expect("lift fixture");
         let d = decompile_module(
             &module,
@@ -1104,7 +1104,7 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
 
 /// Case F: case E's full await machinery (`return await x`) with the
 /// metadata kind forced to plain `Function` — the exact wild shape.
-fn case_f() -> abcd_ir::Module {
+fn case_f() -> erek_ir::Module {
     let mut m = mk_module();
     let f = add_func_kind(&mut m, "f_gap", FunctionKind::Function);
     let b0 = entry_of(&m, f);
@@ -1121,9 +1121,9 @@ fn case_f() -> abcd_ir::Module {
 }
 
 /// Case G: case C's bytecodes (`return await 5`) built through the
-/// `abcd_file::Builder` WITHOUT the async metadata tag — the
+/// `erek_abc_file::Builder` WITHOUT the async metadata tag — the
 /// end-to-end decode → lift → decompile path the wild pipeline runs.
-fn case_g() -> abcd_ir::Module {
+fn case_g() -> erek_ir::Module {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -1146,7 +1146,7 @@ fn case_g() -> abcd_ir::Module {
 
 /// Case H (negative pin): a plain function WITHOUT `AsyncFunctionEnter`
 /// must NOT be upgraded — no spurious `async` keyword.
-fn case_h() -> abcd_ir::Module {
+fn case_h() -> erek_ir::Module {
     let mut m = mk_module();
     let f = add_func_kind(&mut m, "h_plain", FunctionKind::Function);
     let b0 = entry_of(&m, f);
@@ -1190,7 +1190,7 @@ fn async_kind_evidence_upgrades_metadata_gap() {
         return;
     }
     let node = "node";
-    let dir = std::env::temp_dir().join("abcd-bugA-node");
+    let dir = std::env::temp_dir().join("erek-bugA-node");
     std::fs::create_dir_all(&dir).expect("tempdir");
     for (i, text) in [&f_text, &g_text, &h_text].iter().enumerate() {
         let out = dir.join(format!("case{i}.js"));

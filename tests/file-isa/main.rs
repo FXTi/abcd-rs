@@ -4,17 +4,17 @@
 //! - Group J (`modules_abc_decodes_fully_with_v24_table`): full-opcode decode
 //!   against a local-only production `modules.abc` when present;
 //! - ISA round-trip (`exported_corpus_method_bytecodes_roundtrip_through_isa`):
-//!   `abcd_isa::encode` → `abcd_isa::decode` over every method of all 5,517
+//!   `erek_abc_isa::encode` → `erek_abc_isa::decode` over every method of all 5,517
 //!   corpus fixtures;
-//! - Group K (`pandasm_dis`): byte-for-byte `abcd dis` identity against
+//! - Group K (`pandasm_dis`): byte-for-byte `erek dis` identity against
 //!   upstream `ark_disasm` (`reference.pa`) across all 5,517 fixtures;
-//! - Group L (`pandasm_asm`): text and binary `abcd asm` round-trips across all
+//! - Group L (`pandasm_asm`): text and binary `erek asm` round-trips across all
 //!   5,517 fixtures;
 //! - Entity & `--merge-abc` metadata identity rewrites (`arithmetic`,
 //!   `moduleRecordIdx`, `scopeNames`, `moduleRequestPhaseIdx`).
 
-use abcd_file::{decode, encode};
-use abcd_isa::{Version, decode as decode_isa, encode as encode_isa};
+use erek_abc_file::{decode, encode};
+use erek_abc_isa::{Version, decode as decode_isa, encode as encode_isa};
 use rayon::prelude::*;
 use std::process::Command;
 
@@ -22,7 +22,7 @@ mod pandasm_asm;
 mod pandasm_dis;
 
 pub(crate) fn exported_corpus_root() -> std::path::PathBuf {
-    std::env::var_os("ABCD_CORPUS_ROOT")
+    std::env::var_os("EREK_CORPUS_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
 }
@@ -178,7 +178,7 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
                 .unwrap_or_else(|error| panic!("decode {relative}: {error}"));
             let output = encode(&file).unwrap_or_else(|error| panic!("encode {relative}: {error}"));
             let rewritten = decode(&output).expect("decode rewritten fixture");
-            let snapshot = |f: &abcd_file::File| {
+            let snapshot = |f: &erek_abc_file::File| {
                 f.all_methods()
                     .map(|(_, method)| {
                         let name = f.strings.resolve(method.name).unwrap().to_owned();
@@ -189,17 +189,17 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
                             .flat_map(|bc| {
                                 bc.entity_operands().into_iter().map(|(kind, id)| {
                                     let resolved = match body.entities[&(kind, id.0)] {
-                                        abcd_file::EntityRef::String { id: sid, .. } => {
+                                        erek_abc_file::EntityRef::String { id: sid, .. } => {
                                             f.strings.resolve(sid).unwrap().to_owned()
                                         }
-                                        abcd_file::EntityRef::Method(midx) => {
+                                        erek_abc_file::EntityRef::Method(midx) => {
                                             let (_, _, m) = f.method_by_idx(midx).unwrap();
                                             f.strings.resolve(m.name).unwrap().to_owned()
                                         }
-                                        abcd_file::EntityRef::ExternalMethod { name, .. } => {
-                                            f.strings.resolve(name).unwrap().to_owned()
-                                        }
-                                        abcd_file::EntityRef::LiteralArray(lidx) => format!(
+                                        erek_abc_file::EntityRef::ExternalMethod {
+                                            name, ..
+                                        } => f.strings.resolve(name).unwrap().to_owned(),
+                                        erek_abc_file::EntityRef::LiteralArray(lidx) => format!(
                                             "lit_len={}",
                                             f.literal_arrays[lidx.index()].values.len()
                                         ),
@@ -219,7 +219,7 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
         .collect();
     let mut checked = 0;
     for (relative, output) in relatives.iter().zip(&outputs) {
-        if let Some(directory) = std::env::var_os("ABCD_REWRITTEN_DIR") {
+        if let Some(directory) = std::env::var_os("EREK_REWRITTEN_DIR") {
             let target = std::path::PathBuf::from(directory).join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, output).expect("write oracle candidate");
@@ -230,7 +230,7 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
 }
 
 /// Render a module/scope record field value into comparable strings.
-fn module_field_snapshots(f: &abcd_file::File) -> Vec<(String, String)> {
+fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (desc, cls) in &f.classes {
         for field in &cls.fields {
@@ -240,7 +240,7 @@ fn module_field_snapshots(f: &abcd_file::File) -> Vec<(String, String)> {
                 f.strings.resolve(field.name).unwrap_or("?")
             );
             let value = match &field.initial_value {
-                Some(abcd_file::FieldValue::ModuleData(md)) => {
+                Some(erek_abc_file::FieldValue::ModuleData(md)) => {
                     let requests: Vec<&str> = md
                         .requests
                         .iter()
@@ -250,8 +250,8 @@ fn module_field_snapshots(f: &abcd_file::File) -> Vec<(String, String)> {
                         .records
                         .iter()
                         .map(|rec| {
-                            use abcd_file::ModuleRecord::*;
-                            let r = |sid: abcd_file::StringId| {
+                            use erek_abc_file::ModuleRecord::*;
+                            let r = |sid: erek_abc_file::StringId| {
                                 f.strings.resolve(sid).unwrap_or("?").to_owned()
                             };
                             match rec {
@@ -289,15 +289,15 @@ fn module_field_snapshots(f: &abcd_file::File) -> Vec<(String, String)> {
                         .collect();
                     format!("module({requests:?};{})", records.join(","))
                 }
-                Some(abcd_file::FieldValue::ModuleRequestPhase(p)) => {
+                Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => {
                     format!("phase({:?})", p.flags)
                 }
-                Some(abcd_file::FieldValue::LiteralArrayRef { index, .. }) => {
+                Some(erek_abc_file::FieldValue::LiteralArrayRef { index, .. }) => {
                     let values: Vec<String> = f.literal_arrays[index.index()]
                         .values
                         .iter()
                         .map(|v| match v {
-                            abcd_file::LiteralValue::String(sid) => {
+                            erek_abc_file::LiteralValue::String(sid) => {
                                 f.strings.resolve(*sid).unwrap_or("?").to_owned()
                             }
                             other => format!("{other:?}"),
@@ -305,7 +305,7 @@ fn module_field_snapshots(f: &abcd_file::File) -> Vec<(String, String)> {
                         .collect();
                     format!("scope({})", values.join(","))
                 }
-                Some(abcd_file::FieldValue::JsonFileContent { content, .. }) => {
+                Some(erek_abc_file::FieldValue::JsonFileContent { content, .. }) => {
                     format!("json({:?})", f.strings.resolve(*content).unwrap_or("?"))
                 }
                 other => format!("{other:?}"),
@@ -364,7 +364,7 @@ fn rewritten_corpus_module_cases() {
         .collect();
     let mut checked = 0;
     for (relative, output) in relatives.iter().zip(&outputs) {
-        if let Some(directory) = std::env::var_os("ABCD_REWRITTEN_DIR") {
+        if let Some(directory) = std::env::var_os("EREK_REWRITTEN_DIR") {
             let target = std::path::PathBuf::from(directory).join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, output).expect("write oracle candidate");
@@ -408,7 +408,7 @@ fn rewritten_corpus_module_request_phase_cases() {
                 .values()
                 .flat_map(|c| c.fields.iter())
                 .filter_map(|f| match &f.initial_value {
-                    Some(abcd_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
+                    Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
                     _ => None,
                 })
                 .collect();
@@ -431,7 +431,7 @@ fn rewritten_corpus_module_request_phase_cases() {
                 .values()
                 .flat_map(|c| c.fields.iter())
                 .filter_map(|f| match &f.initial_value {
-                    Some(abcd_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
+                    Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
                     _ => None,
                 })
                 .collect();
@@ -444,7 +444,7 @@ fn rewritten_corpus_module_request_phase_cases() {
         .collect();
     let mut checked = 0;
     for (relative, output) in relatives.iter().zip(&outputs) {
-        if let Some(directory) = std::env::var_os("ABCD_REWRITTEN_DIR") {
+        if let Some(directory) = std::env::var_os("EREK_REWRITTEN_DIR") {
             let target = std::path::PathBuf::from(directory).join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, output).expect("write disasm candidate");
@@ -458,8 +458,8 @@ fn rewritten_corpus_module_request_phase_cases() {
 }
 
 /// Across all 5,517 exported corpus fixtures, verify that lazy zero-copy
-/// decoding (`abcd_file::decode_lazy`, `#49`) produces byte-identical `pandasm`
-/// disassembly to eager `abcd_file::decode` and keeps every method body in
+/// decoding (`erek_abc_file::decode_lazy`, `#49`) produces byte-identical `pandasm`
+/// disassembly to eager `erek_abc_file::decode` and keeps every method body in
 /// `MethodCode::Span` form without upfront `Vec<Bytecode>` materialization.
 #[test]
 #[ignore = "requires exported GHCR corpus"]
@@ -473,25 +473,25 @@ fn exported_corpus_decode_lazy_matches_eager_pandasm() {
             .unwrap_or_else(|e| panic!("fixture missing at {}: {e}", path.display()));
         let eager =
             decode(&data).unwrap_or_else(|e| panic!("decode failed at {}: {e:?}", path.display()));
-        let lazy = abcd_file::decode_lazy(std::sync::Arc::from(data.as_slice()))
+        let lazy = erek_abc_file::decode_lazy(std::sync::Arc::from(data.as_slice()))
             .unwrap_or_else(|e| panic!("decode_lazy failed at {}: {e:?}", path.display()));
         for (_, m) in lazy.all_methods() {
             if let Some(body) = &m.body {
                 assert!(
-                    matches!(body.code, abcd_file::MethodCode::Span(_)),
+                    matches!(body.code, erek_abc_file::MethodCode::Span(_)),
                     "{rel}: decode_lazy must retain MethodCode::Span"
                 );
             }
         }
-        let pa_eager = abcd_file::pandasm::emit_file(&eager, "corpus.abc");
-        let pa_lazy = abcd_file::pandasm::emit_file(&lazy, "corpus.abc");
+        let pa_eager = erek_abc_file::pandasm::emit_file(&eager, "corpus.abc");
+        let pa_lazy = erek_abc_file::pandasm::emit_file(&lazy, "corpus.abc");
         assert_eq!(pa_eager, pa_lazy, "{rel}: lazy vs eager pandasm mismatch");
     });
 }
 
 /// Across all 5,517 exported corpus fixtures, verify that parallel lifting
 /// (`LiftOptions { parallel: true }`, `#84`) produces a 100% structurally
-/// identical `abcd_ir::Module` to sequential lifting (`parallel: false`).
+/// identical `erek_ir::Module` to sequential lifting (`parallel: false`).
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn exported_corpus_parallel_lift_matches_sequential_structurally() {
@@ -502,25 +502,25 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
         let path = root.join(rel);
         let data = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("fixture missing at {}: {e}", path.display()));
-        let file = abcd_file::decode_lazy(std::sync::Arc::from(data))
+        let file = erek_abc_file::decode_lazy(std::sync::Arc::from(data))
             .unwrap_or_else(|e| panic!("decode_lazy failed at {}: {e:?}", path.display()));
-        let seq = abcd_lift::lift_file_with_options(
+        let seq = erek_abc_lift::lift_file_with_options(
             &file,
-            &abcd_lift::LiftOptions {
+            &erek_abc_lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: false,
             },
         );
-        let par = abcd_lift::lift_file_with_options(
+        let par = erek_abc_lift::lift_file_with_options(
             &file,
-            &abcd_lift::LiftOptions {
+            &erek_abc_lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: true,
             },
         );
         match (seq, par) {
             (Ok(m_seq), Ok(m_par)) => {
-                if let Err(diff) = abcd_ir::modules_structurally_eq(&m_seq, &m_par) {
+                if let Err(diff) = erek_ir::modules_structurally_eq(&m_seq, &m_par) {
                     panic!("{rel}: parallel vs sequential lift mismatch: {diff}");
                 }
             }
@@ -552,23 +552,24 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
         eprintln!("modules.abc absent at {} — skipped", path.display());
         return;
     };
-    let file = abcd_file::decode_lazy(std::sync::Arc::from(data)).expect("decode_lazy modules.abc");
-    let m_seq = abcd_lift::lift_file_with_options(
+    let file =
+        erek_abc_file::decode_lazy(std::sync::Arc::from(data)).expect("decode_lazy modules.abc");
+    let m_seq = erek_abc_lift::lift_file_with_options(
         &file,
-        &abcd_lift::LiftOptions {
+        &erek_abc_lift::LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
         },
     )
     .expect("sequential lift modules.abc");
-    let m_par = abcd_lift::lift_file_with_options(
+    let m_par = erek_abc_lift::lift_file_with_options(
         &file,
-        &abcd_lift::LiftOptions {
+        &erek_abc_lift::LiftOptions {
             retain_tail_capacity: true,
             parallel: true,
         },
     )
     .expect("parallel lift modules.abc");
-    abcd_ir::modules_structurally_eq(&m_seq, &m_par)
+    erek_ir::modules_structurally_eq(&m_seq, &m_par)
         .expect("modules.abc parallel vs sequential Module must be 100% structurally identical");
 }

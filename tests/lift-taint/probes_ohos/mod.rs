@@ -3,23 +3,23 @@
 //! callback, and WebView JSBridge) precision probe suite (#27).
 //!
 //! Every probe asserts both exact `(tp, fp, fn)` counts AND exact 1-based sink
-//! marker line identities (`Inst.loc.line`) under [`abcd_taint::ohos_preset`],
+//! marker line identities (`Inst.loc.line`) under [`erek_taint::ohos_preset`],
 //! pairing every positive flow with a clean negative control (`fp = 0`).
 
-use abcd_analysis::module_link::merge_ir_modules;
-use abcd_file::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
-use abcd_ir::consts::Const;
-use abcd_ir::function::{Block, FunctionData, Inst, Value};
-use abcd_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
-use abcd_ir::module::{
+use erek_abc_file::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
+use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
+use erek_analysis::module_link::merge_ir_modules;
+use erek_ir::consts::Const;
+use erek_ir::function::{Block, FunctionData, Inst, Value};
+use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
+use erek_ir::module::{
     ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, Modifiers, Module, ModuleRequest,
 };
-use abcd_ir::op::{CallKind, DefineClassData, ModuleVarKind, Op};
-use abcd_ir::ty::Ty;
-use abcd_ir::verify::verify_module;
-use abcd_ir::{Loc, ValueDef};
-use abcd_isa::{Bytecode, EntityId, Imm, Reg};
-use abcd_taint::{ohos_preset, run_taint};
+use erek_ir::op::{CallKind, DefineClassData, ModuleVarKind, Op};
+use erek_ir::ty::Ty;
+use erek_ir::verify::verify_module;
+use erek_ir::{Loc, ValueDef};
+use erek_taint::{ohos_preset, run_taint};
 
 pub(super) fn add_record(m: &mut Module, desc: &str) -> ClassId {
     let cid = ClassId::new(m.classes.len() as u32);
