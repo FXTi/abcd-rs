@@ -402,7 +402,7 @@ jobs:
           sudo ./llvm.sh 23
           clang++-23 --version
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Collect coverage (front: pkg + isa + file + lift + lower)
+      - name: "Collect coverage (front: pkg + isa + file + lift + lower)"
         if: matrix.lane == 'front'
         run: |
           set -euo pipefail
@@ -423,7 +423,7 @@ jobs:
             --skip n73_segv \
             --skip merge_abc_docker_oracle
           cargo llvm-cov report --release --lcov --output-path lcov-front.info
-      - name: Collect coverage (middle: ir + opt + analysis + taint)
+      - name: "Collect coverage (middle: ir + opt + analysis + taint)"
         if: matrix.lane == 'middle'
         run: |
           set -euo pipefail
@@ -436,7 +436,7 @@ jobs:
             --test zero_recursion_gate --test lift-analysis --test lift-taint \
             -- --include-ignored
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info
-      - name: Collect coverage (decompile-cli: decompile + cli + facade)
+      - name: "Collect coverage (decompile-cli: decompile + cli + facade)"
         if: matrix.lane == 'decompile-cli'
         run: |
           set -euo pipefail
