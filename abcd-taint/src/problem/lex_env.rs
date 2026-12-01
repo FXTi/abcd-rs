@@ -1376,15 +1376,13 @@ impl<'m> TaintProblem<'m> {
                                                     | Op::CopyDataProps {
                                                         dst: object,
                                                         src: value,
-                                                    } => {
-                                                        if crate::names::peel_movs_fast(
-                                                            self.module,
-                                                            *object,
-                                                        ) == p0
-                                                            && cur_tracked.contains(value)
-                                                        {
-                                                            return None;
-                                                        }
+                                                    } if crate::names::peel_movs_fast(
+                                                        self.module,
+                                                        *object,
+                                                    ) == p0
+                                                        && cur_tracked.contains(value) =>
+                                                    {
+                                                        return None;
                                                     }
                                                     _ => {}
                                                 }

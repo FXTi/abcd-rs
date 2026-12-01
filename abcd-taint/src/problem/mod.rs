@@ -183,13 +183,10 @@ impl Hasher for DetIntHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(c);
-            self.mix(u64::from_le_bytes(buf));
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix(u64::from_le_bytes(c));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut buf = [0u8; 8];
             buf[..rem.len()].copy_from_slice(rem);

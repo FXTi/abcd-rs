@@ -691,21 +691,21 @@ impl<'m> TaintProblem<'m> {
                         cseen.push(cid);
                         match self.module.consts.get(cid) {
                             Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
-                            Some(Const::ArrayLiteral(items)) => {
+                            Some(Const::ArrayLiteral(items))
                                 if items.iter().any(|&ic| {
                                     self.module.consts.get(ic) == Some(&Const::String(tj_sym))
-                                }) {
-                                    tj_ctors.insert(cls.ctor);
-                                    tj_sites.insert(iid);
-                                }
+                                }) =>
+                            {
+                                tj_ctors.insert(cls.ctor);
+                                tj_sites.insert(iid);
                             }
-                            Some(Const::ObjectLiteral { keys, .. }) => {
+                            Some(Const::ObjectLiteral { keys, .. })
                                 if keys.iter().any(|&kc| {
                                     self.module.consts.get(kc) == Some(&Const::String(tj_sym))
-                                }) {
-                                    tj_ctors.insert(cls.ctor);
-                                    tj_sites.insert(iid);
-                                }
+                                }) =>
+                            {
+                                tj_ctors.insert(cls.ctor);
+                                tj_sites.insert(iid);
                             }
                             _ => {}
                         }
@@ -721,12 +721,12 @@ impl<'m> TaintProblem<'m> {
                         cseen.push(cid);
                         match self.module.consts.get(cid) {
                             Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
-                            Some(Const::ObjectLiteral { keys, .. }) => {
+                            Some(Const::ObjectLiteral { keys, .. })
                                 if keys.iter().any(|&kc| {
                                     self.module.consts.get(kc) == Some(&Const::String(tj_sym))
-                                }) {
-                                    tj_sites.insert(iid);
-                                }
+                                }) =>
+                            {
+                                tj_sites.insert(iid);
                             }
                             _ => {}
                         }

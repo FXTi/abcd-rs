@@ -171,10 +171,10 @@ impl<'m> TaintProblem<'m> {
                     match &inst.op {
                         Op::SuspendGenerator { value, .. }
                         | Op::AwaitUncaught { value, .. }
-                        | Op::Await { value } => {
-                            if !vals.contains(value) {
-                                vals.push(*value);
-                            }
+                        | Op::Await { value }
+                            if !vals.contains(value) =>
+                        {
+                            vals.push(*value);
                         }
                         _ => {}
                     }
