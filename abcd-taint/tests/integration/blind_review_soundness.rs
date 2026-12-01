@@ -1150,7 +1150,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
     let s_first = intern(&mut m, "adj_alias_a");
     let s_second = intern(&mut m, "adj_alias_b");
     let s_third = intern(&mut m, "adj_alias_c");
-    let (even_sym, odd_sym) = if s_first.index() % 2 == 0 {
+    let (even_sym, odd_sym) = if s_first.index().is_multiple_of(2) {
         (s_first, s_second)
     } else {
         (s_second, s_third)
