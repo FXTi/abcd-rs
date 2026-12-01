@@ -9,7 +9,7 @@
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool` (`#72`), bit-identical parallel Braun SSA lifting (`#84`), `Effects`-derived optimization (`Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, `inline`), Hack–Grund–Goos + CSSA register allocation (`#93`), streaming batched `rewrite_file_owned` (`#84`), per-method `u16` entity compaction, and full `--merge-abc` + `242/242` modern wild `.hap` rewrite gates (`1,149/1,149` × 3 variants + `2,685/2,685` `test262` VM oracle).
 - **Static Analysis, IFDS Taint & Decompiler (`erek-analysis`, `erek-taint`, `erek-decompile`, `erek-cli`)**:
   - Iterative Semi-NCA dominators (`#92`), Ramsey forward labeled-block region structuring (`#95`), throwing-only `EdgeKind::Exceptional` CFG pruning (`#100`), adaptive `1-CFA`/`0-CFA` `HybridBitSet` whole-module PTA (`#98`), `ArkUiPropertyIndex` + `ClosedDispatchIndex` (`#97`), factored sparse two-phase sink-corridor IFDS (`FactoredGraph` + `GlobalLane` + `SparseJumpCache`, `#99`), zero-clone `PreparedModule` + `EntryPlan` steady-state `while (*)` OHOS lifecycle harness (`#71`, `#94`), and uncapped `58,699`-function `modules.abc` / sub-3-GiB `300k`-function `@ohos.*`/`@kit.*` taint analysis.
-  - Three-stage JS/TS decompiler (`1,149/1,149` dream gate, `2,680/2,685` `test262` dream gate, `64/64` wild recompile gate) with deduplicated instruction-weight batching (`#84`), `--split-modules`, and `--arkui` V1 sugar, exposed through the unified `erek` CLI (`--jobs`, `--timings`, `--forensic`) and gated by a `27`-job CI pipeline.
+  - Three-stage JS/TS decompiler (`1,149/1,149` dream gate, `2,680/2,685` `test262` dream gate, `64/64` wild recompile gate) with deduplicated instruction-weight batching (`#84`), `--split-modules`, and `--arkui` V1 sugar, exposed through the unified `erek` CLI (`--jobs`, `--timings`, `--forensic`), pure-Rust `erek` facade crate, and `bindings/erek-py` wheel, gated by a `22`-job 4-tier cloud CI pipeline (`#114`) plus `erek-oracles` and `erek-private-bench`.
 
 ---
 
@@ -24,10 +24,10 @@
 
 ## Dual-Pillar Evolution: Zero-C++ Workspace, Symmetric 19-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/erek-rs/erek/issues/106))
 
-Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`erek-abc-{isa,file,lift,lower}` ↔ `erek-hbc-{isa,file,lift,lower}`, `erek-pkg`, `erek-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; atomic `erek-*` → `erek-*` workspace rename tracked in [#112](https://github.com/erek-rs/erek/issues/112)):
+Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`erek-abc-{isa,file,lift,lower}` ↔ `erek-hbc-{isa,file,lift,lower}`, `erek-pkg`, `erek-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; atomic `abcd-*` → `erek-*` workspace rename completed in [#112](https://github.com/erek-rs/erek/issues/112)):
 
 1. **[Stage 0 — `#107`](https://github.com/erek-rs/erek/issues/107) — Frontend-Neutral `erek-ir` Purification**:
-   - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` + `tests/dependency_ring_gate.rs` with zero regressions on all `27` CI gates.
+   - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` + `tests/dependency_ring_gate.rs` with zero regressions on all `22` CI gates.
 2. **[Stage 1A — `#108`](https://github.com/erek-rs/erek/issues/108) — Pure-Rust `.abc` Writer, Excluded `oracles/abc-cpp/` & Pure-Python `vendor-gen.py`**:
    - Pure Safe Rust `.abc` container writer in `erek-abc-file`, moving `abc-isa-sys` + `abc-file-sys` into an excluded `oracles/abc-cpp/` nested workspace (`./scripts/test-local.sh oracle`) and porting remaining Ruby `.erb` templates to Python so default `cargo build/test --workspace` requires **zero C++17, zero Ruby, and zero Docker**.
 3. **[Stage 1B — `#109`](https://github.com/erek-rs/erek/issues/109) — Sink ECMA-262 Builtin Facts & Extract `erek-model-ohos`**:
@@ -41,4 +41,4 @@ Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc
 
 ## Post-Horizon Surfaces
 
-- **Interactive Inspection Surfaces ([#1](https://github.com/erek-rs/erek/issues/1) — `abcd-mcp` / `abcd-gui`)**: Expose stabilized IR, cross-module/cross-bridge call graphs, taint paths, and split/framework decompilation views to AI agents (MCP) and interactive desktop workflows.
+- **Interactive Inspection Surfaces ([#1](https://github.com/erek-rs/erek/issues/1) — `erek-mcp` / `erek-gui`)**: Expose stabilized IR, cross-module/cross-bridge call graphs, taint paths, and split/framework decompilation views to AI agents (MCP) and interactive desktop workflows.

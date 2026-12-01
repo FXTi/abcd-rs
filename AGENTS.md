@@ -9,11 +9,16 @@ For binding architectural rules and historical design rulings, read:
 
 ---
 
-## 1. Repository & Documentation Scope
+## 1. Repository, Cloud Persistence & Org Topology
 
-- **Design & Guidance Only**: Only active architecture specifications (`design/*.md`), engineering standards (`AGENTS.md`, `design/standards.md`, `design/decisions.md`), and concise crate guides (`*/README.md`) belong in the repository.
+- **Stateless Cloud Host & GitHub-Only Persistence**: Development hosts (such as `refmon3`) are **stateless compute**. Never leave architectural decisions, investigation context, benchmark baselines, or custom test fixtures only in local files, stashes, unpushed branches, or session memory. Every persistent artifact belongs in one of the three `erek-rs` GitHub repositories:
+  - **`erek-rs/erek`** *(public monorepo)* — All Rust crates, Python bindings (`bindings/erek-py`), active specifications (`design/*.md`), `AGENTS.md`, `oracles.lock.toml`, and GitHub Issues / PRs.
+  - **`erek-rs/erek-oracles`** *(public oracle & corpus factory)* — Reproducible OpenHarmony/ArkCompiler & Hermes toolchains, public `.abc`/`.hap` Release tarballs (`corpus-abc-v1`), and `ghcr.io/erek-rs/oracle-abc` CI images.
+  - **`erek-rs/erek-private-bench`** *(private commercial scale gate)* — Proprietary large-bundle regression fixtures (`modules.abc` `fixtures-v1`) and isolated cloud scale benchmarks.
+- **Design & Guidance Only**: Only active architecture specifications (`design/*.md`), engineering standards (`AGENTS.md`, `design/standards.md`, `design/decisions.md`), and concise crate guides (`*/README.md`) belong in `erek-rs/erek`.
 - **No Dev Diaries or External Notes**: Never commit phase logs, investigation scratchpads, or third-party engine study notes into the repository. Record investigation context, alternatives considered, and benchmark deltas in **GitHub Issues** and **Commit Messages**.
-- **Zero Binary Test Blobs**: Never commit `.abc`, `.hap`, `.hsp`, or `.app` binary fixtures. Synthesize L1 unit/integration fixtures programmatically (`erek_abc_file::Builder`, IR builders, in-memory ZIP builders).
+- **Zero Binary Test Blobs in Git**: Never commit `.abc`, `.hap`, `.hsp`, `.app`, `.apk`, `.ipa`, or `.hbc` binary fixtures into Git history. Synthesize L1 fixtures programmatically (`erek_abc_file::Builder`, IR builders, in-memory ZIP builders) and hydrate large corpora via `./scripts/fetch-corpus.sh`.
+- **GitHub Identity Isolation on Shared Hosts**: Commits pushed to `erek-rs/*` must use the configured GitHub contributor identity (enforced locally via `.git/hooks/pre-commit` installed by `./scripts/bootstrap-cloud.sh`), never leaking host-local or internal GitLab emails.
 
 ---
 
@@ -25,7 +30,7 @@ For binding architectural rules and historical design rulings, read:
 | **Semantic SSA IR** | `erek-ir` | *(none — zero internal workspace dependencies)* |
 | **IR Passes & Analysis** | `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile` | `erek-opt`, `erek-analysis` → `erek-ir`; `erek-taint`, `erek-decompile` → `erek-ir`, `erek-analysis` |
 | **Format Converters** | `erek-abc-lift`, `erek-abc-lower` | `erek-abc-lift` → `erek-abc-file`, `erek-ir`, `erek-abc-isa`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa` |
-| **CLI & Integration** | `erek-cli`, root `erek` (`tests/*`) | Top-level consumers; `erek-cli` is the **only** crate permitted to set `#[global_allocator]` |
+| **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` |
 
 ### Multi-Agent Coordination Rule
 - **Sub-crate threads (`EREK · erek-<name>`)** own code, unit/integration tests, and `README.md` strictly inside their assigned crate directory (`erek-<name>/**`). Sub-crate threads must **never** run mutating `git` commands (`commit`, `checkout`, `restore`, `clean`, `push`).
@@ -53,13 +58,15 @@ For binding architectural rules and historical design rulings, read:
 
 ---
 
-## 4. Local Verification & CI Policy
+## 4. Host Verification & Cloud CI Policy
 
-- **Absolute Ban on Local Docker / OrbStack**: Never invoke `docker` or `orbctl` on the local developer machine. Cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, coverage, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run exclusively on GitHub Actions CI (`27` jobs).
-- **Standard Local Gate Runner**:
+- **Zero Host Docker Requirement**: Never invoke `docker` or `orbctl` during interactive development on local or cloud dev hosts (`refmon3`). Public corpora hydrate over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh`; cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, 3-way parallel `Coverage`, and containerized `ark_js_vm` / `es2abc` oracle comparisons run on GitHub Actions CI (`22` jobs across 4 tiers + `erek-private-bench`).
+- **Standard Cloud Bootstrap & Gate Runners**:
   ```sh
-  ./scripts/test-local.sh quick    # fmt + clippy + fast unit tests (<5s incremental)
-  ./scripts/test-local.sh full     # fmt + clippy + rustdoc (-D warnings) + vendor-verify + workspace L1 tests (<15s)
-  ./scripts/test-local.sh corpus   # host-native #[ignore] corpus suites when exports/ / modules.abc exist locally
-  ./scripts/test-local.sh all      # full + corpus (zero Docker)
+  ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + pre-commit identity guard + corpus hydration + full L1 gate
+  ./scripts/fetch-corpus.sh both       # hydrate 5,517 .abc + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
+  ./scripts/test-local.sh quick        # fmt + clippy + fast unit tests (<5s incremental)
+  ./scripts/test-local.sh full         # fmt + clippy + rustdoc (-D warnings) + vendor-verify + workspace L1 tests (<15s)
+  ./scripts/test-local.sh corpus       # host-native #[ignore] corpus suites against hydrated exports/
+  ./scripts/test-local.sh all          # full + corpus (zero Docker)
   ```
