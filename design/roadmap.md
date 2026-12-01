@@ -8,22 +8,37 @@
 - **Format-Independent `94`-Op SSA IR & Rewriter (`abcd-ir`, `abcd-lift`, `abcd-opt`, `abcd-lower`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool` (`#72`), bit-identical parallel Braun SSA lifting (`#84`), `Effects`-derived optimization (`Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, `inline`), Hack–Grund–Goos + CSSA register allocation (`#93`), streaming batched `rewrite_file_owned` (`#84`), per-method `u16` entity compaction, and full `--merge-abc` + `242/242` modern wild `.hap` rewrite gates (`1,149/1,149` × 3 variants + `2,685/2,685` `test262` VM oracle).
 - **Static Analysis, IFDS Taint & Decompiler (`abcd-analysis`, `abcd-taint`, `abcd-decompile`, `abcd-cli`)**:
-  - Iterative Semi-NCA dominators (`#92`), Ramsey forward labeled-block region structuring (`#95`), cursor-driven IFDS tabulation with shared `IfdsResult` CSR (`#78`), Rung `0` / `0.5` / `1` / `2` (`k=1` root-cone-sliced PTA with sparse `Rung2Tables` and `PackedCtx`, `#78`, `#84`) precision ladder, zero-clone `PreparedModule` + `EntryPlan` steady-state `while (*)` OHOS lifecycle harness (`#71`, `#94`), and sub-3-GiB `300k`-function `@ohos.*`/`@kit.*` taint engine.
+  - Iterative Semi-NCA dominators (`#92`), Ramsey forward labeled-block region structuring (`#95`), throwing-only `EdgeKind::Exceptional` CFG pruning (`#100`), adaptive `1-CFA`/`0-CFA` `HybridBitSet` whole-module PTA (`#98`), `ArkUiPropertyIndex` + `ClosedDispatchIndex` (`#97`), factored sparse two-phase sink-corridor IFDS (`FactoredGraph` + `GlobalLane` + `SparseJumpCache`, `#99`), zero-clone `PreparedModule` + `EntryPlan` steady-state `while (*)` OHOS lifecycle harness (`#71`, `#94`), and uncapped `58,699`-function `modules.abc` / sub-3-GiB `300k`-function `@ohos.*`/`@kit.*` taint analysis.
   - Three-stage JS/TS decompiler (`1,149/1,149` dream gate, `2,680/2,685` `test262` dream gate, `64/64` wild recompile gate) with deduplicated instruction-weight batching (`#84`), `--split-modules`, and `--arkui` V1 sugar, exposed through the unified `abcd` CLI (`--jobs`, `--timings`, `--forensic`) and gated by a `27`-job CI pipeline.
 
 ---
 
-## Active Deep-Water Milestones (`#35` – `#36`, `#39`)
+## Active ArkCompiler Deep-Water Milestones (`#35`, `#36`, `#70`)
 
-1. **[#39](https://github.com/FXTi/abcd-rs/issues/39) — FFI Upfront Validation & Exception-Boundary Cleanup**:
-   - Pre-validate `RESTART_LOCAL` LNP opcodes and index-section limits before C++ entry, eliminate `~FatalLogStream() noexcept(false)` destructor throws in `vendor/shim/utils/logger.h`, prune uncompiled `assembler/` snapshot files, and trim redundant `try/catch` frames on pure ISA queries.
-2. **[#35](https://github.com/FXTi/abcd-rs/issues/35) — Decompiler Readability, Destructuring & ArkUI V2 Recovery**:
-   - Improve variable naming, destructuring/optional-chaining/short-circuit idioms, TS type recovery, and ArkUI V2 (`@ComponentV2`, `@Local`, `@Param`, `@Once`, `@Event`, `@Monitor`, `@ObservedV2`/`@Trace`) declarative reconstruction in `abcd-decompile`.
-3. **[#36](https://github.com/FXTi/abcd-rs/issues/36) — ArkTS 1.2 Static Bytecode (`0.1.0.7` / `ets2panda`) Support**:
-   - Extend container/ISA decoding, `abcd-ir` static calling-convention & typed operations, `abcd-lift`, `abcd-analysis`/`abcd-taint`, and `abcd-decompile` to support statically typed ArkTS 1.2 `.abc` modules alongside dynamic ArkTS 1.1 / ECMAScript.
+1. **[#35](https://github.com/FXTi/abcd-rs/issues/35) & [#70](https://github.com/FXTi/abcd-rs/issues/70) — Decompiler Readability, Obfuscation Robustness & ArkUI V2 Recovery**:
+   - High-readability desugaring (`this` arrow recovery, `?.`/`??`, destructuring, TS enums/decorators), `arkguard` `--name-cache` resilience, and ArkUI V2 (`@ComponentV2`, `@Local`, `@Param`, `@Once`, `@Event`, `@Monitor`, `@ObservedV2`/`@Trace`) lifecycle/sugar reconstruction.
+2. **[#36](https://github.com/FXTi/abcd-rs/issues/36) (`#62`–`#69`) — ArkTS 1.2 Static Bytecode (`0.1.0.x` / `ets2panda`) & 1.1↔1.2 Interop**:
+   - Independent static ISA codegen (`#62`, `#64`), `0.0.0.5`/`0.0.0.6`/`0.1.0.7` static container & hybrid `.hap` decoding (`#63`), orthogonal static typed `Op` family (`#65`), static Braun SSA lifter (`#66`), `interop_js`/`ESValue`/`ANI` cross-dialect taint (`#67`), typed ArkTS 1.2 decompilation (`#68`), and isolated `ets2panda`/`ark` CI oracle gates (`#69`).
 
 ---
 
-## Post-Deep-Water Horizon
+## Dual-Pillar Evolution: Zero-C++ Runtime, Hermes (`.hbc`) & RNOH ([#106](https://github.com/FXTi/abcd-rs/issues/106))
 
-- **Interactive Inspection Surfaces (`abcd-mcp` / `abcd-gui`)**: Expose stabilized IR, cross-module call graphs, taint paths, and split/ArkUI decompilation views to AI agents (MCP) and interactive desktop workflows once `#33`–`#36` settle.
+Per `ADR-25` and `ADR-26`, `abcd-rs` focuses strictly on the two mainstream register-based mobile/cross-platform JS/TS AOT bytecode ecosystems—**ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)**—plus their intersection in **React Native for OpenHarmony (RNOH)**:
+
+1. **[Stage 0 — `#107`](https://github.com/FXTi/abcd-rs/issues/107) — Frontend-Neutral `abcd-ir` Purification**:
+   - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` with zero regressions on all `27` CI gates.
+2. **[Stage 1A — `#108`](https://github.com/FXTi/abcd-rs/issues/108) — Pure-Rust `.abc` Writer (`0` Production C++) & `specs/REGISTRY.toml`**:
+   - Pure Safe Rust `.abc` container writer in `abcd-file`, relegating `abcd-file-sys` to `[dev-dependencies]` differential oracle status, plus offline Git-verified `(ecosystem, version, variant)` spec registry (`specs/REGISTRY.toml`).
+3. **[Stage 1B — `#109`](https://github.com/FXTi/abcd-rs/issues/109) — Extract `abcd-model-ohos` Over Pre-Indexed Domain Facts**:
+   - Isolate `~26k` LoC of OHOS/ArkUI domain logic (`OhmUrl`, `ArkUiPropertyIndex`, `ohos_lifecycle`, `@ohos.*` rules, `--arkui` sugar) into `abcd-model-ohos` feeding monomorphic core PTA/IFDS/decompile engines via pre-indexed dense channel & lifecycle tables.
+4. **[Stage 2 — `#110`](https://github.com/FXTi/abcd-rs/issues/110) — Hermes Legacy HBC (`v84`–`v96`), `abcd-lift-core` & `abcd-model-rn`**:
+   - Pure-Rust multi-version `abcd-hbc` reader/disassembler, shared `abcd-lift-core` + `abcd-hbc-lift` (`v84`–`v96`), APK/IPA bundle discovery, `abcd-model-rn` (Metro `__d`/`__r` module splitting + RN NativeModules/TurboModules/JSI taint rules), and containerized `hermesc`/`hermes` `test262` Dream Gate.
+5. **[Stage 3 — `#111`](https://github.com/FXTi/abcd-rs/issues/111) — Hermes V1 (`v97`–`v100+`), Latest-V1 `abcd-hbc-lower` Rewriter & RNOH (`.hbc ↔ .abc`)**:
+   - Hermes V1 (`v97`–`v100+`) reader/variant sniffer/lifter, pure-Rust **single-latest-version Hermes V1 `.hbc` writer + `abcd-hbc-lower` SSA bytecode rewriter** (including legacy-coroutine-to-V1-state-machine lowering), and end-to-end **RNOH `.hap` (`rawfile/hermes_bundle.hbc` ↔ ArkTS TurboModule ↔ `@ohos.*`)** cross-bytecode taint analysis.
+
+---
+
+## Post-Horizon Surfaces
+
+- **Interactive Inspection Surfaces ([#1](https://github.com/FXTi/abcd-rs/issues/1) — `abcd-mcp` / `abcd-gui`)**: Expose stabilized IR, cross-module/cross-bridge call graphs, taint paths, and split/framework decompilation views to AI agents (MCP) and interactive desktop workflows.

@@ -9,13 +9,13 @@ Authoritative architecture specifications, engineering standards, and design dec
 ## Governance & Engineering Rules
 
 - [**Project Engineering Standards (`standards.md`)**](standards.md) — Layering ring, zero input-depth recursion, linear scaling, bit-exact determinism, error honesty, C++ FFI firewall bounds, and zero-Docker local testing.
-- [**Architecture Decisions & `N*` Registry (`decisions.md`)**](decisions.md) — Canonical `ADR-01`–`ADR-12` rulings, quick lookup for `N*` source-comment tags, and retired legacy rulings.
+- [**Architecture Decisions & `N*` Registry (`decisions.md`)**](decisions.md) — Canonical `ADR-01`–`ADR-26` rulings, quick lookup for `N*` source-comment tags, and retired legacy rulings.
 - [**Agent & Contributor Guide (`../AGENTS.md`)**](../AGENTS.md) — Crate ownership table, multi-agent Git coordination, and `./scripts/test-local.sh` commands.
 
 ## Architecture & Subsystem Specifications
 
 - [**Architecture Overview (`overview.md`)**](overview.md) — 13-crate dependency graph, pipeline data flow, and supported `.abc` format versions (`0.0.0.2`, `9.0.0.0`–`24.0.0.0`, and static ArkTS 1.2 `0.1.0.7`).
-- [**Roadmap (`roadmap.md`)**](roadmap.md) — Shipped capabilities and active `#33`–`#36` deep-water milestones.
+- [**Roadmap (`roadmap.md`)**](roadmap.md) — Shipped capabilities, active ArkCompiler milestones (`#35`, `#36`, `#70`), and the dual-pillar Zero-C++ + Hermes (`.hbc`) / RNOH evolution (`#106`–`#111`).
 - [**ISA & Bytecode Layer (`isa.md`)**](isa.md) & [**ISA Compatibility (`isa-compat.md`)**](isa-compat.md) — Vendored `isa.yaml` codegen, typed `Bytecode` stream codec, entity relocation, and legacy `0.0.0.2` / static `0.1.0.7` version handling.
 - [**`.abc` File Format Layer (`file-format.md`)**](file-format.md) — `libpandafile` FFI bridge (`abcd-file-sys`), `File` container model (`abcd-file`), dual-bucket MUTF-8 strings, nested literal/module/annotation relocation, and `pandasm` `.pa` text disassembler/assembler.
 - [**OpenHarmony Containers (`hap-container.md`)**](hap-container.md) — Pure-Rust `.hap` / `.hsp` / `.app` / `.hqf` ZIP reader (`abcd-hap`), signing-block tolerance, and multi-module discovery.
