@@ -47,6 +47,10 @@ fn exported_corpus_wild_hap_gates() {
     let root = wild_corpus_root();
     let manifest_path = root.join("manifest.json");
     if !manifest_path.exists() {
+        assert!(
+            std::env::var_os("EREK_REQUIRE_FIXTURES").is_none_or(|v| v != "1"),
+            "EREK_REQUIRE_FIXTURES=1 but wild corpus absent at {root:?}"
+        );
         // Skip-by-absence: no corpus on this host. Never a failure — the
         // CI job always exports first, so CI never reaches this arm.
         eprintln!("hap-file: no wild corpus at {root:?}, skipping (corpus not exported)");
@@ -199,6 +203,10 @@ fn exported_corpus_wild_hap_rewrite_gates() {
     let root = wild_corpus_root();
     let manifest_path = root.join("manifest.json");
     if !manifest_path.exists() {
+        assert!(
+            std::env::var_os("EREK_REQUIRE_FIXTURES").is_none_or(|v| v != "1"),
+            "EREK_REQUIRE_FIXTURES=1 but wild corpus absent at {root:?}"
+        );
         eprintln!("hap-file rewrite: no wild corpus at {root:?}, skipping (corpus not exported)");
         return;
     }

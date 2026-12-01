@@ -716,4 +716,45 @@ for p in a["probes"]:
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn probe_sources_match_annotations_lines() {
+        let root = repo_root();
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                r#"
+import json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+ann = json.loads((root / "tests/lift-taint/probes_annotations.json").read_text(encoding="utf-8"))
+src_root = root / "tests/lift-taint/probes_src"
+errors = []
+for p in ann["probes"]:
+    fp = src_root / p["file"]
+    if not fp.is_file():
+        errors.append(f"missing probe source: {fp}")
+        continue
+    lines = fp.read_text(encoding="utf-8").splitlines()
+    for s in p["sinks"]:
+        ln = s["line"]
+        if ln < 1 or ln > len(lines):
+            errors.append(f"{p['id']}: line {ln} out of range (1..={len(lines)})")
+        elif "print(" not in lines[ln - 1]:
+            errors.append(f"{p['id']}: line {ln} lacks print(...): {lines[ln - 1]!r}")
+if errors:
+    sys.stderr.write("\n".join(errors) + "\n")
+    sys.exit(1)
+print(f"verified {len(ann['probes'])} probe JS sources")
+"#,
+            )
+            .arg(&root)
+            .output()
+            .expect("python3 required for L1 probe source verification");
+        assert!(
+            out.status.success(),
+            "probe_annotations.json drifted from tests/lift-taint/probes_src:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

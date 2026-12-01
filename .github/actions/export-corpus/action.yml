@@ -1,27 +1,51 @@
-name: Export ArkCompiler test corpus
-description: Pull the digest-pinned arkcompiler-test image and export corpus fixtures.
+name: Hydrate ArkCompiler test corpus
+description: Hydrate corpus/wild fixtures over HTTPS from locked Release tarballs, and optionally pull the VM oracle container image.
 inputs:
   image:
-    description: Digest-pinned arkcompiler-test image reference
-    required: true
+    description: Optional override for digest-pinned oracle-abc image reference
+    required: false
+    default: ""
   mode:
     description: "'corpus' (5517 fixtures), 'wild' (156 OHOS haps), or 'both'"
     required: false
     default: corpus
+  pull-image:
+    description: "Whether to docker pull the live VM oracle image ('true' or 'false')"
+    required: false
+    default: "false"
 
 runs:
   using: composite
   steps:
-    - name: Export corpus fixtures (${{ inputs.mode }})
+    - name: Hydrate offline fixtures (${{ inputs.mode }}) via HTTPS Release tarballs
       shell: bash
       run: |
         set -euo pipefail
-        docker pull "${{ inputs.image }}"
-        if [ "${{ inputs.mode }}" = "corpus" ] || [ "${{ inputs.mode }}" = "both" ]; then
-          mkdir -p exports/corpus
-          docker run --rm --platform linux/amd64 -v "$PWD/exports/corpus:/work" "${{ inputs.image }}" export /work
+        ./scripts/fetch-corpus.sh "${{ inputs.mode }}"
+
+    - name: Pull VM oracle container image
+      if: inputs.pull-image == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        eval "$(python3 - <<'PY'
+        import tomllib
+        from pathlib import Path
+        abc = tomllib.loads(Path("oracles.lock.toml").read_text(encoding="utf-8"))["abc"]
+        print(f"PRIMARY_IMG='{abc['image']}'")
+        print(f"SEED_IMG='{abc['seed_image']}'")
+        PY
+        )"
+        TARGET_IMG="${{ inputs.image }}"
+        if [ -z "$TARGET_IMG" ]; then
+          TARGET_IMG="$PRIMARY_IMG"
         fi
-        if [ "${{ inputs.mode }}" = "wild" ] || [ "${{ inputs.mode }}" = "both" ]; then
-          mkdir -p exports/corpus/wild
-          docker run --rm --platform linux/amd64 -v "$PWD/exports/corpus:/work" "${{ inputs.image }}" export-wild /work/wild
+        if docker pull "$TARGET_IMG"; then
+          echo "ARK_TEST_IMAGE=$TARGET_IMG" >> "$GITHUB_ENV"
+        elif [ "$TARGET_IMG" = "$PRIMARY_IMG" ] && [ -n "$SEED_IMG" ]; then
+          echo "::notice::Primary GHCR package ($PRIMARY_IMG) not yet public; falling back to digest-pinned seed ($SEED_IMG)."
+          docker pull "$SEED_IMG"
+          echo "ARK_TEST_IMAGE=$SEED_IMG" >> "$GITHUB_ENV"
+        else
+          exit 1
         fi

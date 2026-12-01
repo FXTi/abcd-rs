@@ -34,8 +34,22 @@ from pathlib import Path
 import subprocess
 import sys
 
-IMAGE = os.environ.get("ARK_TEST_IMAGE", "ghcr.io/fxti/arkcompiler-test:latest")
 REPO = Path(__file__).resolve().parent.parent
+
+
+def _default_abc_image() -> str:
+    env_img = os.environ.get("ARK_TEST_IMAGE", "").strip()
+    if env_img:
+        return env_img
+    lock = REPO / "oracles.lock.toml"
+    for line in lock.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("image ="):
+            return s.split("=", 1)[1].strip().strip('"')
+    raise RuntimeError(f"ARK_TEST_IMAGE unset and no image in {lock}")
+
+
+IMAGE = _default_abc_image()
 GATE = Path(
     os.environ.get("EREK_DREAM_GATE_DIR", REPO / "target" / "dream-gate")
 )

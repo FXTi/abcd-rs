@@ -158,11 +158,11 @@ jobs:
             exit 1
           fi
           echo "codegen_rc=$codegen_rc" >> "$GITHUB_OUTPUT"
-          git add vendor/ erek-abc-isa-sys/ erek-abc-file-sys/
+          git add vendor/ erek-abc-isa-sys/ erek-abc-isa/ erek-abc-file-sys/ erek-abc-file/
           {
             echo '### Drift summary (`vendor/` + pre-generated bindings)'
             echo '```'
-            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated erek-abc-isa-sys erek-abc-file-sys
+            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated erek-abc-isa-sys erek-abc-isa erek-abc-file-sys erek-abc-file
             echo '```'
           } > drift-summary.md
           git commit -m "chore(vendor): sync arkcompiler_runtime_core to ${{ steps.tag.outputs.latest }}
@@ -178,8 +178,8 @@ jobs:
         if: steps.repin.outcome == 'success'
         run: |
           set +e
-          cargo build > build.log 2>&1; build_rc=$?
-          cargo test > test.log 2>&1; test_rc=$?
+          cargo build --workspace --locked > build.log 2>&1; build_rc=$?
+          cargo test --workspace --locked > test.log 2>&1; test_rc=$?
           echo "build_rc=$build_rc" >> "$GITHUB_OUTPUT"
           echo "test_rc=$test_rc" >> "$GITHUB_OUTPUT"
           echo "build: exit $build_rc — test: exit $test_rc"
@@ -188,7 +188,7 @@ jobs:
       - name: Create PR
         if: steps.repin.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.EREK_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           branch="${{ steps.repin.outputs.branch }}"

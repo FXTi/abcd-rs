@@ -122,12 +122,24 @@ def error_name(stderr):
     return match.group(1) if match else None
 
 
+def _default_abc_image() -> str:
+    env_img = os.environ.get("ARK_TEST_IMAGE", "").strip()
+    if env_img:
+        return env_img
+    lock = Path(__file__).resolve().parent.parent / "oracles.lock.toml"
+    for line in lock.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("image ="):
+            return s.split("=", 1)[1].strip().strip('"')
+    raise RuntimeError(f"ARK_TEST_IMAGE unset and no image in {lock}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="exported index.jsonl")
     parser.add_argument("candidates", type=Path, help="rewritten ABC root")
     parser.add_argument("--case", action="append", dest="cases", default=[])
-    parser.add_argument("--image", default="ghcr.io/fxti/arkcompiler-test:latest")
+    parser.add_argument("--image", default=None)
     parser.add_argument(
         "--allow-missing",
         action="store_true",
@@ -174,6 +186,8 @@ def main():
         "hard-error discipline)",
     )
     args = parser.parse_args()
+    if not args.image:
+        args.image = _default_abc_image()
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
     if args.sample < 1:

@@ -1,0 +1,15 @@
+# Single source of truth for external oracle images and offline Release tarballs.
+# Consumed by `.github/workflows/ci.yml`, `.github/actions/export-corpus`,
+# `scripts/fetch-corpus.sh`, `scripts/dream-gate.py`, `scripts/compare-rewritten-corpus.py`,
+# and integration oracle harnesses under `tests/`.
+
+[abc]
+repo = "erek-rs/erek-oracles"
+image = "ghcr.io/erek-rs/oracle-abc@sha256:6d66c06542f961e29f2359ba44f807e5452be4eb1ab552e3f51e9f79b623b689"
+seed_image = "ghcr.io/fxti/arkcompiler-test@sha256:a39526126a10b9bc5fdde3f1560ad41c66403ca046d36157d7b771e16690f70b"
+toolchain_release = "toolchain-ohos-7.0"
+corpus_release = "corpus-abc-v1"
+corpus_archive = "corpus-abc-v1.tar.zst"
+corpus_sha256 = "06a49c0b5e9a7764d2a2f043678a4627ad320c7c8e5f126e6bde56bc22134d5c"
+wild_archive = "wild-haps-v1.tar.zst"
+wild_sha256 = "4d83f3e011a92bda47dc6eeb1c6a9a607b30509c9835ca524c09c20f6915124d"
