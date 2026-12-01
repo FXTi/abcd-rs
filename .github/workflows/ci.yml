@@ -103,11 +103,13 @@ jobs:
           cd /tmp
           /tmp/erek-py-venv/bin/python - <<'PY'
           import erek
-          assert erek.classify_payload(b"PANDA\x00\x00\x00" + bytes([12, 0, 6, 0]))["kind"] == "abc"
+          abc_hdr = b"PANDA\x00\x00\x00\x11\x22\x33\x44" + bytes([12, 0, 6, 0])
+          res = erek.classify_payload(abc_hdr)
+          assert res["kind"] == "abc" and res["version"] == "12.0.6.0", res
           assert erek.classify_payload(b"PK\x03\x04" + b"\x00" * 26)["kind"] == "zip"
           assert erek.classify_payload(b"not-bytecode")["kind"] == "unknown"
-          ops = erek.decode_abc_bytecode(bytes([0x64]))
-          assert len(ops) == 1 and ops[0]["mnemonic"] == "returnundefined"
+          ops = erek.decode_abc_bytecode(bytes([0x65]))
+          assert len(ops) == 1 and ops[0]["mnemonic"] == "returnundefined", ops
           try:
               erek.inspect_zip_entries(b"not-a-zip")
               raise AssertionError("expected ValueError on malformed ZIP")
@@ -188,7 +190,7 @@ jobs:
         if: matrix.kind == 'arm32'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+          sudo apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user libc6-armhf-cross libstdc++-12-dev-armhf-cross
       - uses: ./.github/actions/setup-workspace
         with:
           targets: ${{ matrix.kind == 'win32' && 'i686-pc-windows-msvc' || (matrix.kind == 'arm32' && 'armv7-unknown-linux-gnueabihf' || '') }}
@@ -206,6 +208,7 @@ jobs:
           -p erek-workspace -p erek -p erek-abc-isa-sys -p erek-abc-isa
           -p erek-abc-file-sys -p erek-abc-file -p erek-pkg -p erek-ir -p erek-cli
         env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
           CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
