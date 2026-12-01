@@ -138,7 +138,7 @@ impl IfdsProblem for MultiCalleeLocalAnchorProblem {
                 if callee == self.callee_a {
                     // Reverse-offset entry order so `callee_a` and `callee_b` assign
                     // distinct local `AnchorId`s to identical `FactId`s!
-                    if k % 2 == 0 {
+                    if k.is_multiple_of(2) {
                         out.emit(DiamondFact::Tag(149 - k));
                     }
                     out.pass_through();

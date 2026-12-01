@@ -117,7 +117,7 @@ fn call_sink(m: &mut Module, bid: BlockId, sink_sym: Sym, arg: ValueId) -> InstI
 fn emit_padding(m: &mut Module, bid: BlockId, c_one: ConstId, count: usize) {
     let mut acc = push_op(m, bid, Op::LoadConst(c_one), true).1;
     for i in 0..count {
-        if i % 3 == 0 {
+        if i.is_multiple_of(3) {
             acc = push_op(m, bid, Op::Mov { src: acc }, true).1;
         } else {
             let one = push_op(m, bid, Op::LoadConst(c_one), true).1;

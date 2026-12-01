@@ -389,7 +389,7 @@ fn wave23_single_and_multi_contributor_joins_and_inverted_index_site_replay() {
                         // Partition anchors across 4 distinct caller facts + overlapping ranges!
                         let bucket = (k % 4) as u8;
                         out.emit(W23Fact::LocalPart(bucket));
-                        if k % 7 == 0 {
+                        if k.is_multiple_of(7) {
                             out.emit(W23Fact::LocalPart((bucket + 1) & 3));
                         }
                         if k < 8 {
@@ -958,7 +958,7 @@ fn wave24_indexed_callee_sites_exit_dispatch_and_single_lookup_uncaught_cache() 
                             out.emit(W24Fact::EntryGroup(i % 4));
                             out.emit(W24Fact::EntryGroup((i + 1) % 4));
                         }
-                        W24Fact::IdUncEmpty if i % 3 == 0 => out.pass_through(),
+                        W24Fact::IdUncEmpty if i.is_multiple_of(3) => out.pass_through(),
                         W24Fact::IdUncSelf if i % 3 == 1 => out.pass_through(),
                         W24Fact::IdUncOther if i % 3 == 2 => out.pass_through(),
                         _ => {}

@@ -1264,8 +1264,8 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
     let (f_run, b_run) = add_fn_in(&mut m, cid, "run50", FunctionKind::Function, 3);
     let p_this = m.functions[f_run.index()].params[2];
     let v_one_r = load_const(&mut m, b_run, c_one);
-    for step in 0..50 {
-        if step % 2 == 0 {
+    for step in 0..50u32 {
+        if step.is_multiple_of(2) {
             let _ = push_op(
                 &mut m,
                 b_run,

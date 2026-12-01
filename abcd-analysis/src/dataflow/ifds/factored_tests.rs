@@ -1274,7 +1274,9 @@ impl IfdsProblem for Wave20AnchorDomainProblem {
         d3: &Wave20Fact,
     ) -> (bool, bool) {
         match *d3 {
-            Wave20Fact::Anchor(k) if callee == self.one_callee && k % 4 == 0 => (true, true),
+            Wave20Fact::Anchor(k) if callee == self.one_callee && k.is_multiple_of(4) => {
+                (true, true)
+            }
             Wave20Fact::Anchor(k) if callee == self.multi_a && k % 4 == 1 => (true, false),
             _ => (false, false),
         }

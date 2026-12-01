@@ -867,7 +867,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
     let mut first_cone = None;
     for (i, &ts) in tail_syms.iter().enumerate() {
         let fid_id = FactId(100 + i as u32);
-        let hk = if i % 2 == 0 {
+        let hk = if i.is_multiple_of(2) {
             hk_obj_weak
         } else {
             hk_obj_strong

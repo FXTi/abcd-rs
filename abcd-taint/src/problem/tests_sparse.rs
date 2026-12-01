@@ -167,7 +167,7 @@ fn call_method(
 fn emit_irrelevant_padding(m: &mut Module, bid: BlockId, c_one: ConstId, count: usize) -> ValueId {
     let mut acc = load_const(m, bid, c_one);
     for step in 0..count {
-        if step % 3 == 0 {
+        if step.is_multiple_of(3) {
             acc = push_op(m, bid, Op::Mov { src: acc }, true).1;
         } else {
             let one = load_const(m, bid, c_one);

@@ -253,7 +253,7 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
     // `this.state` or call `log_leaf(arg)` (never reading `activeStart`).
     let mut helper_syms = Vec::with_capacity(10);
     let mut class_items = Vec::new();
-    for i in 0..10 {
+    for i in 0..10u32 {
         let hname = format!("helper_{i}");
         let hsym = m.sym.intern(&hname);
         helper_syms.push(hsym);
@@ -261,7 +261,7 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
         m.functions[f_h.index()].modifiers = Modifiers::PUBLIC;
         let p_h_this = m.functions[f_h.index()].params[2];
         let p_h_arg = m.functions[f_h.index()].params[3];
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             let _ = push_op(
                 &mut m,
                 b_h,
