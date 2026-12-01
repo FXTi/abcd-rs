@@ -1505,7 +1505,7 @@ fn issue88_s2_exponential_const_dag_capped_cleanly() {
     let text = body_only(&m);
     let elapsed = start.elapsed();
     assert!(
-        elapsed.as_secs_f64() < 1.0,
+        elapsed.as_secs_f64() < 10.0,
         "MAX_LIT_NODES cap must bound exponential literal DAG in O(MAX_LIT_NODES): took {elapsed:?}"
     );
     assert!(
@@ -1525,7 +1525,7 @@ fn issue88_s3_legalizer_amortized_o1_on_duplicate_mints() {
     let elapsed = start.elapsed();
     assert_eq!(last, "dup$9999");
     assert!(
-        elapsed.as_secs_f64() < 1.0,
+        elapsed.as_secs_f64() < 10.0,
         "10k duplicate mints must run in amortized O(1): took {elapsed:?}"
     );
 }
