@@ -22,20 +22,20 @@
 
 ---
 
-## Dual-Pillar Evolution: Zero-C++ Runtime, Hermes (`.hbc`) & RNOH ([#106](https://github.com/FXTi/abcd-rs/issues/106))
+## Dual-Pillar Evolution: Zero-C++ Workspace, Symmetric 19-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/FXTi/abcd-rs/issues/106))
 
-Per `ADR-25` and `ADR-26`, `abcd-rs` focuses strictly on the two mainstream register-based mobile/cross-platform JS/TS AOT bytecode ecosystems—**ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)**—plus their intersection in **React Native for OpenHarmony (RNOH)**:
+Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`<p>-abc-{isa,file,lift,lower}` ↔ `<p>-hbc-{isa,file,lift,lower}`, `<p>-pkg`, `<p>-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; `<p>-*` prefix rename executes atomically once finalized):
 
-1. **[Stage 0 — `#107`](https://github.com/FXTi/abcd-rs/issues/107) — Frontend-Neutral `abcd-ir` Purification**:
-   - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` with zero regressions on all `27` CI gates.
-2. **[Stage 1A — `#108`](https://github.com/FXTi/abcd-rs/issues/108) — Pure-Rust `.abc` Writer (`0` Production C++) & `specs/REGISTRY.toml`**:
-   - Pure Safe Rust `.abc` container writer in `abcd-file`, relegating `abcd-file-sys` to `[dev-dependencies]` differential oracle status, plus offline Git-verified `(ecosystem, version, variant)` spec registry (`specs/REGISTRY.toml`).
-3. **[Stage 1B — `#109`](https://github.com/FXTi/abcd-rs/issues/109) — Extract `abcd-model-ohos` Over Pre-Indexed Domain Facts**:
-   - Isolate `~26k` LoC of OHOS/ArkUI domain logic (`OhmUrl`, `ArkUiPropertyIndex`, `ohos_lifecycle`, `@ohos.*` rules, `--arkui` sugar) into `abcd-model-ohos` feeding monomorphic core PTA/IFDS/decompile engines via pre-indexed dense channel & lifecycle tables.
-4. **[Stage 2 — `#110`](https://github.com/FXTi/abcd-rs/issues/110) — Hermes Legacy HBC (`v84`–`v96`), `abcd-lift-core` & `abcd-model-rn`**:
-   - Pure-Rust multi-version `abcd-hbc` reader/disassembler, shared `abcd-lift-core` + `abcd-hbc-lift` (`v84`–`v96`), APK/IPA bundle discovery, `abcd-model-rn` (Metro `__d`/`__r` module splitting + RN NativeModules/TurboModules/JSI taint rules), and containerized `hermesc`/`hermes` `test262` Dream Gate.
-5. **[Stage 3 — `#111`](https://github.com/FXTi/abcd-rs/issues/111) — Hermes V1 (`v97`–`v100+`), Latest-V1 `abcd-hbc-lower` Rewriter & RNOH (`.hbc ↔ .abc`)**:
-   - Hermes V1 (`v97`–`v100+`) reader/variant sniffer/lifter, pure-Rust **single-latest-version Hermes V1 `.hbc` writer + `abcd-hbc-lower` SSA bytecode rewriter** (including legacy-coroutine-to-V1-state-machine lowering), and end-to-end **RNOH `.hap` (`rawfile/hermes_bundle.hbc` ↔ ArkTS TurboModule ↔ `@ohos.*`)** cross-bytecode taint analysis.
+1. **[Stage 0 — `#107`](https://github.com/FXTi/abcd-rs/issues/107) — Frontend-Neutral `<p>-ir` Purification**:
+   - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums, first-class `EnvBase` lexical environment values (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch`, and `tests/ir_neutrality_gate.rs` + `tests/dependency_ring_gate.rs` with zero regressions on all `27` CI gates.
+2. **[Stage 1A — `#108`](https://github.com/FXTi/abcd-rs/issues/108) — Pure-Rust `.abc` Writer, Excluded `oracles/abc-cpp/` & Pure-Python `vendor-gen.py`**:
+   - Pure Safe Rust `.abc` container writer in `<p>-abc-file`, moving `abc-isa-sys` + `abc-file-sys` into an excluded `oracles/abc-cpp/` nested workspace (`./scripts/test-local.sh oracle`) and porting remaining Ruby `.erb` templates to Python so default `cargo build/test --workspace` requires **zero C++17, zero Ruby, and zero Docker**.
+3. **[Stage 1B — `#109`](https://github.com/FXTi/abcd-rs/issues/109) — Sink ECMA-262 Builtin Facts & Extract `<p>-model-ohos`**:
+   - Sink ECMA-262 builtin callback/alias facts into `<p>-analysis` (`standards.md` §2.5), keep ECMA-262 taint templates in `<p>-taint`, and extract `~26k` LoC of OHOS/ArkUI domain logic into `<p>-model-ohos` (`decompile` feature-gating `--arkui` sugar) over pre-indexed dense channel & lifecycle tables.
+4. **[Stage 2 — `#110`](https://github.com/FXTi/abcd-rs/issues/110) — Symmetric `<p>-hbc-isa` + `<p>-hbc-file`, `<p>-pkg` & Hermes Legacy (`v84`–`v96`)**:
+   - Verbatim SHA-256-locked MIT `vendor/hermes/v{N}/` spec bundles (`0` Hermes C++), width-erased `HbcOp` + `spec/overlay.toml` + `CodeSlice` switch-table codec in `<p>-hbc-isa`, container reader/`.hasm` disassembler in `<p>-hbc-file`, magic-byte `.hap`/`.app`/`.apk`/`.ipa` unpacking in `<p>-pkg`, shared `<p>-lift-core` + `<p>-hbc-lift` (`v84`–`v96`), `<p>-model-rn`, and containerized `hermesc`/`hermes` `test262` Dream Gate.
+5. **[Stage 3 — `#111`](https://github.com/FXTi/abcd-rs/issues/111) — Hermes V1 (`v98`–`v99`), `v99`-Pinned `<p>-hbc-lower` Rewriter & `<p>-model-rnoh` (`.hbc ↔ .abc`)**:
+   - Hermes V1 (`v98`–`v99`, tracking `v100` once tagged) reader/lifter + V1 generator state-machine folding, pure-Rust **`v99`-targeted `.hbc` writer (`<p>-hbc-file`) + `<p>-hbc-lower` SSA bytecode rewriter** (including legacy-coroutine-to-V1-state-machine lowering, verified on the `v99` `hermes` VM), and dedicated **`<p>-model-rnoh`** linking `.hap` `resources/rawfile/*.hbc` ↔ ArkTS `UITurboModule` ↔ `@ohos.*` sinks end-to-end.
 
 ---
 
