@@ -1,5 +1,8 @@
 # abcd-rs
 
+[![CI](https://github.com/FXTi/abcd-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/FXTi/abcd-rs/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/github/FXTi/abcd-rs/graph/badge.svg)](https://codecov.io/github/FXTi/abcd-rs)
+
 A high-performance Rust toolkit for inspecting, disassembling, assembling, optimizing, rewriting, statically analyzing, and decompiling OpenHarmony / HarmonyOS NEXT ArkCompiler (`.abc`) bytecode and application packages (`.hap`, `.hsp`, `.app`, `.hqf`).
 
 ---
