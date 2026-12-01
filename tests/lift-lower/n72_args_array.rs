@@ -172,7 +172,17 @@ with open(sys.argv[2], "w", encoding="utf-8") as filtered:
     // test262 runner's rule). No --expect-divergences: this cluster must
     // pass CLEAN.
     let image = std::env::var("ARK_TEST_IMAGE").unwrap_or_else(|_| {
-        "ghcr.io/fxti/arkcompiler-test@sha256:45f4daf6e422d67a26dd55a524c7c32246e8adf40145523a615e0ae344ae3ea3".to_string()
+        let lock_path = repo.join("oracles.lock.toml");
+        let text = std::fs::read_to_string(&lock_path).unwrap_or_else(|e| {
+            panic!(
+                "ARK_TEST_IMAGE unset and {} unreadable: {e}",
+                lock_path.display()
+            )
+        });
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix("image ="))
+            .map(|v| v.trim().trim_matches('"').to_string())
+            .unwrap_or_else(|| panic!("no `image = ...` in {}", lock_path.display()))
     });
     let status = Command::new("python3")
         .arg(repo.join("scripts/compare-rewritten-corpus.py"))

@@ -28,7 +28,18 @@ pub(crate) fn exported_corpus_root() -> std::path::PathBuf {
 }
 
 fn corpus_path() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("EREK_PRIVATE_FIXTURES_DIR") {
+        return std::path::PathBuf::from(dir).join("modules.abc");
+    }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc")
+}
+
+fn assert_private_fixture_optional(path: &std::path::Path) {
+    assert!(
+        std::env::var_os("EREK_REQUIRE_PRIVATE_FIXTURES").is_none_or(|v| v != "1"),
+        "EREK_REQUIRE_PRIVATE_FIXTURES=1 but modules.abc is absent at {}",
+        path.display()
+    );
 }
 
 /// Parse the corpus manifest with Python's standard JSON parser.
@@ -75,6 +86,7 @@ pub(crate) const SELECT_ABC_PANDASM: &str = r#"        assert all("\n" not in ro
 fn modules_abc_decodes_fully_with_v24_table() {
     let path = corpus_path();
     let Ok(data) = std::fs::read(&path) else {
+        assert_private_fixture_optional(&path);
         eprintln!("modules.abc absent at {} — skipped", path.display());
         return;
     };
@@ -549,6 +561,7 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
 fn modules_abc_parallel_lift_matches_sequential_structurally() {
     let path = corpus_path();
     let Ok(data) = std::fs::read(&path) else {
+        assert_private_fixture_optional(&path);
         eprintln!("modules.abc absent at {} — skipped", path.display());
         return;
     };

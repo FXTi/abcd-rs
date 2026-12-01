@@ -558,14 +558,35 @@ fn synthetic_merge_abc_all_four_pipelines_across_versions() {
     }
 }
 
+fn locked_abc_image() -> String {
+    if let Ok(img) = std::env::var("ARK_TEST_IMAGE")
+        && !img.trim().is_empty()
+    {
+        return img;
+    }
+    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("oracles.lock.toml");
+    let text = std::fs::read_to_string(&lock_path).unwrap_or_else(|e| {
+        panic!(
+            "ARK_TEST_IMAGE unset and {} unreadable: {e}",
+            lock_path.display()
+        )
+    });
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("image =") {
+            return rest.trim().trim_matches('"').to_string();
+        }
+    }
+    panic!("no `image = ...` found in {}", lock_path.display());
+}
+
 /// Full upstream black-box oracle (`es2abc --module --merge-abc`, `ark_disasm`,
 /// and `ark_js_vm --entry-point=main`) inside a single `$ARK_TEST_IMAGE`
 /// container across `12.0.6.0`, `13.0.1.0`, and `24.0.0.0`.
 #[test]
-#[ignore = "requires docker and ARK_TEST_IMAGE (gated in CI lift-lower)"]
+#[ignore = "requires docker and ARK_TEST_IMAGE (gated in CI)"]
 fn merge_abc_docker_oracle() {
-    let image = std::env::var("ARK_TEST_IMAGE")
-        .unwrap_or_else(|_| "ghcr.io/fxti/arkcompiler-test:latest".to_string());
+    let image = locked_abc_image();
     let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("merge-abc-oracle");
@@ -1202,10 +1223,17 @@ fn synthetic_merge_abc_commercial_edge_cases_across_versions() {
 }
 
 #[test]
-#[ignore = "requires local-only modules.abc (gitignored)"]
+#[ignore = "requires private modules.abc fixture"]
 fn modules_abc_commercial_bundle_rewrite_v2lift_and_v2opt() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc");
+    let path = std::env::var_os("EREK_PRIVATE_FIXTURES_DIR")
+        .map(|d| std::path::PathBuf::from(d).join("modules.abc"))
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc"));
     if !path.exists() {
+        assert!(
+            std::env::var_os("EREK_REQUIRE_PRIVATE_FIXTURES").is_none_or(|v| v != "1"),
+            "EREK_REQUIRE_PRIVATE_FIXTURES=1 but modules.abc is absent at {}",
+            path.display()
+        );
         eprintln!("modules.abc absent at {} — skipped", path.display());
         return;
     }

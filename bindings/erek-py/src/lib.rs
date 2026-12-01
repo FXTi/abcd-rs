@@ -41,8 +41,7 @@ fn classify_payload<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, Py
 /// and return central-directory entry metadata without writing to disk.
 #[pyfunction]
 fn inspect_zip_entries<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let archive =
-        pkg::ZipArchive::open(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let archive = pkg::ZipArchive::open(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let list = PyList::empty(py);
     for entry in archive.entries() {
         let name: &str = &entry.name;
@@ -61,8 +60,7 @@ fn inspect_zip_entries<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py,
 /// and decompression-bomb limits).
 #[pyfunction]
 fn extract_abc_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let modules =
-        pkg::abc_modules(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let modules = pkg::abc_modules(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let list = PyList::empty(py);
     for m in &modules {
         let entry_name: &str = &m.entry_name;

@@ -1,0 +1,16 @@
+# Nextest configuration for EREK (`erek-rs/erek`).
+#
+# Prevents full-core Rayon corpus sweeps and shared-directory oracle generators
+# from starving sibling tests on 4-vCPU cloud runners without forcing the entire
+# test binary into `--test-threads=1`.
+
+[test-groups]
+heavy-serial = { max-threads = 1 }
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.default.overrides]]
+filter = "test(corpus_decompile_gate) | test(corpus_stage_a_gate) | test(dream_gate) | test(wild_gate)"
+test-group = "heavy-serial"

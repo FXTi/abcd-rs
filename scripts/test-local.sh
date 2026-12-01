@@ -25,7 +25,7 @@ mode="${1:-fast}"
 run_fast() {
     echo "==> [L1] Workspace unit & synthetic integration tests (zero external fixtures)"
     EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
-    EREK_WILD_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test --workspace
 }
 
@@ -33,7 +33,7 @@ run_crate() {
     local pkg="${1:?usage: scripts/test-local.sh crate <crate-name>}"
     echo "==> [Crate] ${pkg}: unit + integration + clippy"
     EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
-    EREK_WILD_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test -p "${pkg}" --lib --tests
     cargo clippy -p "${pkg}" --no-deps --all-targets -- -D warnings
 }

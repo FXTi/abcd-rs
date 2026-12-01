@@ -57,12 +57,10 @@ serde_json = "1"
 bitflags = "2"
 toml = "0.9"
 mimalloc = "0.1"
-miniz_oxide = "0.9"
 rayon = "1"
 libm = { version = "0.2", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 
-erek-abc-isa-sys = { path = "erek-abc-isa-sys" }
 erek-abc-isa = { version = "0.1.0-alpha.1", path = "erek-abc-isa" }
 erek-abc-file-sys = { path = "erek-abc-file-sys" }
 erek-abc-file = { path = "erek-abc-file" }

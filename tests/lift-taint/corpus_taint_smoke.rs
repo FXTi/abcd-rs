@@ -207,11 +207,27 @@ fn taint_smoke_all_fixtures() {
     );
 }
 
+fn private_modules_abc_path() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("EREK_PRIVATE_FIXTURES_DIR") {
+        return std::path::PathBuf::from(dir).join("modules.abc");
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc")
+}
+
+fn require_private_fixtures() -> bool {
+    std::env::var_os("EREK_REQUIRE_PRIVATE_FIXTURES").is_some_and(|v| v == "1")
+}
+
 #[test]
-#[ignore = "requires local-only modules.abc (gitignored)"]
+#[ignore = "requires private modules.abc fixture"]
 fn modules_abc_ohos_prepared_and_pta_smoke() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc");
+    let path = private_modules_abc_path();
     if !path.is_file() {
+        assert!(
+            !require_private_fixtures(),
+            "EREK_REQUIRE_PRIVATE_FIXTURES=1 but modules.abc is absent at {}",
+            path.display()
+        );
         eprintln!(
             "skipping modules.abc ohos prepared+pta gate: {} absent",
             path.display()
@@ -249,7 +265,7 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
         "context symbol interned during harness append must persist on PreparedModule::module() (#74)"
     );
 
-    // #78 / #84: CallGraph + root-sliced Rung-2 PTA must converge uncapped within 30s in --release.
+    // #78 / #84: CallGraph + root-sliced Rung-2 PTA must converge uncapped with bounded work.
     let bg = erek_analysis::callgraph::CallGraph::build_with_links(module, links);
     let pta_cfg = erek_analysis::dataflow::pta::PtaConfig {
         harness_func: harness_fid,
@@ -267,12 +283,12 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
         !pta_out.stats().capped,
         "harness-rooted Rung-2 PTA on modules.abc must finish uncapped"
     );
-    let elapsed = start.elapsed();
-    let max_secs = if cfg!(debug_assertions) { 240 } else { 60 };
     assert!(
-        elapsed.as_secs() < max_secs,
-        "modules.abc prepared+pta pipeline regressed in wall-clock time: {elapsed:?} (budget < {max_secs}s)"
+        pta_out.stats().activations > 0 && pta_out.stats().activations < 500_000,
+        "modules.abc Rung-2 PTA activation budget regressed: {}",
+        pta_out.stats().activations
     );
+    let elapsed = start.elapsed();
     eprintln!(
         "MODULES-ABC-OHOS-PREPARED-PTA funcs={} pta_activations={} elapsed={elapsed:?}",
         module.functions.len(),
@@ -286,10 +302,15 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
 /// `S_corridor_safe` Two-Phase IFDS + `IfdsConfig::step_budget`), and `#100`
 /// (non-throwing `Exceptional` CFG edge pruning + `CoroutineIndex`).
 #[test]
-#[ignore = "requires local-only modules.abc (gitignored)"]
+#[ignore = "requires private modules.abc fixture"]
 fn modules_abc_ohos_taint_full_ifds_gate() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("modules.abc");
+    let path = private_modules_abc_path();
     if !path.is_file() {
+        assert!(
+            !require_private_fixtures(),
+            "EREK_REQUIRE_PRIVATE_FIXTURES=1 but modules.abc is absent at {}",
+            path.display()
+        );
         eprintln!(
             "skipping modules.abc full IFDS taint gate: {} absent",
             path.display()
@@ -331,6 +352,11 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
         !report.hits.is_empty(),
         "modules.abc taint gate must retain true OHOS preset sink hits (#97-#100)"
     );
+    assert!(
+        report.ifds_steps > 0 && report.ifds_steps < 50_000_000,
+        "modules.abc deterministic IFDS step budget regressed: {}",
+        report.ifds_steps
+    );
     for hit in &report.hits {
         if let erek_taint::TaintBase::Global(sym) = hit.fact.base {
             assert!(
@@ -347,9 +373,82 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
         report.ifds_steps,
         report.alias_rung_used,
     );
-    let max_secs = if cfg!(debug_assertions) { 600 } else { 180 };
+}
+
+/// Public multi-megabyte `--merge-abc` OHOS scale gate over the largest
+/// Apache-2.0 system apps in `wild-haps`, ensuring every public PR exercises
+/// whole-module adaptive Rung-2 PTA and uncapped Two-Phase IFDS at scale
+/// without requiring proprietary `modules.abc`.
+#[test]
+#[ignore = "requires exported wild corpus (wild-haps)"]
+fn wild_haps_public_ohos_taint_scale_gate() {
+    let wild_root = std::env::var_os("EREK_CORPUS_WILD_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus/wild/wild-haps")
+        });
+    if !wild_root.join("manifest.json").is_file() {
+        assert!(
+            std::env::var_os("EREK_REQUIRE_FIXTURES").is_none_or(|v| v != "1"),
+            "EREK_REQUIRE_FIXTURES=1 but wild corpus absent at {}",
+            wild_root.display()
+        );
+        eprintln!(
+            "skipping public wild-haps OHOS taint scale gate: {} absent",
+            wild_root.display()
+        );
+        return;
+    }
+
+    const PUBLIC_SCALE_HAPS: &[&str] = &[
+        "OpenHarmony-4.0-Release/Settings.hap",
+        "OpenHarmony-7.0-Beta1/Photos.hap",
+        "OpenHarmony-6.1-LTS/Contacts.hap",
+        "OpenHarmony-5.1.0-Release/Settings.hap",
+    ];
+
+    let config = erek_taint::ohos_preset();
+    let mut total_funcs = 0usize;
+    let mut total_steps = 0usize;
+
+    for rel in PUBLIC_SCALE_HAPS {
+        let hap_bytes = std::fs::read(wild_root.join(rel))
+            .unwrap_or_else(|e| panic!("read public scale hap {rel}: {e}"));
+        let modules = erek_pkg::abc_modules(&hap_bytes)
+            .unwrap_or_else(|e| panic!("extract abc_modules from {rel}: {e}"));
+        assert!(!modules.is_empty(), "expected .abc modules inside {rel}");
+        for m in modules {
+            let raw: std::sync::Arc<[u8]> = std::sync::Arc::from(m.data.as_slice());
+            let file = erek_abc_file::decode_lazy(raw)
+                .unwrap_or_else(|e| panic!("decode_lazy {rel}#{}: {e}", m.entry_name));
+            let ir = erek_abc_lift::lift_file_with_options(
+                &file,
+                &erek_abc_lift::LiftOptions {
+                    retain_tail_capacity: config.ohos_lifecycle,
+                    parallel: true,
+                },
+            )
+            .unwrap_or_else(|e| panic!("lift {rel}#{}: {e}", m.entry_name));
+            drop(file);
+
+            let prepared = erek_taint::PreparedModule::owned(ir, &config);
+            let report = erek_taint::run_taint_prepared(&prepared, &config);
+            assert!(
+                !report.ifds_capped,
+                "public scale gate IFDS must finish uncapped on {rel}#{}",
+                m.entry_name
+            );
+            total_funcs += prepared.module().functions.len();
+            total_steps += report.ifds_steps;
+        }
+    }
+
     assert!(
-        elapsed.as_secs() < max_secs,
-        "modules.abc taint --preset ohos regressed in wall-clock time: {elapsed:?} (budget < {max_secs}s)"
+        total_funcs >= 10_000,
+        "expected >= 10,000 lifted IR functions across public scale HAPs, got {total_funcs}"
+    );
+    eprintln!(
+        "PUBLIC-WILD-OHOS-TAINT-SCALE haps={} total_funcs={total_funcs} total_ifds_steps={total_steps}",
+        PUBLIC_SCALE_HAPS.len()
     );
 }
