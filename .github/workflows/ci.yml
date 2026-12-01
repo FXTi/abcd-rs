@@ -100,14 +100,17 @@ jobs:
           maturin build --release --locked --manifest-path bindings/erek-py/Cargo.toml --out dist
           python3 -m venv /tmp/erek-py-venv
           /tmp/erek-py-venv/bin/pip install dist/erek-*.whl
+          cd /tmp
           /tmp/erek-py-venv/bin/python - <<'PY'
           import erek
-          assert erek.classify_bytes(b"PANDA\x00\x00\x00" + b"\x00" * 52) == "abc"
-          assert erek.classify_bytes(b"PK\x03\x04" + b"\x00" * 26) == "zip"
-          assert erek.classify_bytes(b"not-bytecode") == "unknown"
+          assert erek.classify_payload(b"PANDA\x00\x00\x00" + bytes([12, 0, 6, 0]))["kind"] == "abc"
+          assert erek.classify_payload(b"PK\x03\x04" + b"\x00" * 26)["kind"] == "zip"
+          assert erek.classify_payload(b"not-bytecode")["kind"] == "unknown"
+          ops = erek.decode_abc_bytecode(bytes([0x64]))
+          assert len(ops) == 1 and ops[0]["mnemonic"] == "returnundefined"
           try:
-              erek.decode_abc_summary(b"PANDA\x00\x00\x00truncated")
-              raise AssertionError("expected ValueError on malformed ABC")
+              erek.inspect_zip_entries(b"not-a-zip")
+              raise AssertionError("expected ValueError on malformed ZIP")
           except ValueError:
               pass
           print("erek-py wheel smoke passed:", erek.__version__)
@@ -255,8 +258,7 @@ jobs:
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -p erek-decompile --test integration
-          -p erek-workspace --test file-isa --test file-lift --test hap-file
+          -E '(package(erek-decompile) & binary(integration)) | (package(erek-workspace) & (binary(file-isa) | binary(file-lift) | binary(hap-file)))'
 
   abc-analysis:
     name: abc-analysis (callgraph + dom + taint probes + public OHOS scale, zero Docker)
@@ -277,7 +279,7 @@ jobs:
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -p erek-workspace --test lift-analysis --test lift-taint
+          -E 'package(erek-workspace) & (binary(lift-analysis) | binary(lift-taint))'
 
   abc-vm:
     name: abc-vm (merge-abc + lift-lower x3 + test262-vm oracle)
@@ -300,15 +302,14 @@ jobs:
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -p erek-workspace --test merge-abc
+          -E 'package(erek-workspace) & binary(merge-abc)'
       - name: Corpus rewrite suites (serial to protect shared EREK_LOWERED_DIR)
         env:
           EREK_LOWERED_DIR: ${{ github.workspace }}/target/lowered-out
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast --test-threads 1
-          -p erek-workspace --test lift-lower
-          -E 'not test(test262_vm)'
+          -E 'package(erek-workspace) & binary(lift-lower) & not test(test262_vm)'
       - name: VM oracle compare (v2lift / v2opt / v2inline)
         shell: bash
         run: |
@@ -327,8 +328,7 @@ jobs:
           set -euo pipefail
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap . \
             --run-ignored only --no-fail-fast \
-            -p erek-workspace --test lift-lower \
-            -E 'test(test262_vm)'
+            -E 'package(erek-workspace) & binary(lift-lower) & test(test262_vm)'
           python3 scripts/compare-rewritten-corpus.py \
             target/test262-vm/index.jsonl target/test262-vm/v2lift \
             --recorded --recorded-stderr error-name --allow-missing \
@@ -358,8 +358,7 @@ jobs:
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -p erek-workspace --test lift-decompile
-          -E 'not test(dream_gate_generate) and not test(dream_gate_t262_generate) and not test(wild_gate_full) and not test(wild_gate_red_proof_es2abc_rejection)'
+          -E 'package(erek-workspace) & binary(lift-decompile) & not test(dream_gate_generate) & not test(dream_gate_t262_generate) & not test(wild_gate_full) & not test(wild_gate_red_proof_es2abc_rejection)'
       - name: Upload dream-gate reports
         if: always()
         uses: actions/upload-artifact@v7
