@@ -7,11 +7,11 @@
 //!    `CorridorState` (`heap_fact_reader_cone`, `comp_accepted_calls`,
 //!    `harness_obs_memo`, `retain_memo`, `upward_obs_memo`, `harness_branch_memo`);
 //! 3. Exact `Local` taint-use liveness (`ThrowIfSuperNotCalled`, `StoreProp.object`,
-//!    pure ArkUI render/bookkeeping calls), monotone `GetLexVar` alias dedup, and
+//!    pure reactive render/bookkeeping calls), monotone `GetLexVar` alias dedup, and
 //!    pre-emission `allowed_props` filtering with `SetObjectWithProto` / `Param` /
 //!    `@Watch` / closure-mutation soundness;
 //! 4. `ChannelObserverIndex::pid_pub_scope_memo` epoch invalidation and
-//!    `ArkUiTaintIndex::ctr_call_bits` exactness.
+//!    `ReactiveTaintIndex::ctr_call_bits` exactness.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -80,7 +80,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -393,12 +393,12 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
     let sink_post_iid = call_sink(&mut m, b_po, s_sink_post, v_retp);
     let _ = push_op(&mut m, b_po, Op::Return { value: None }, false);
 
-    // Synthetic `__erek_ohos_harness__`: `h_entry` (`f_e0` pos 0, `f_e1` pos 1, `f_e2` pos 2)
+    // Synthetic `__erek_lifecycle_harness__`: `h_entry` (`f_e0` pos 0, `f_e1` pos 1, `f_e2` pos 2)
     // followed by loop `h_loop` (`f_post_pub`, `f_post_obs` at `POST_ENTRY_POS`).
     let (h_fid, h_entry) = add_fn_in(
         &mut m,
         cid,
-        "__erek_ohos_harness__",
+        "__erek_lifecycle_harness__",
         FunctionKind::Function,
         3,
     );
@@ -467,7 +467,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
     });
 
     let cfg = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_W46_STICKY".to_owned(),
         }],
@@ -860,7 +860,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
     let (ret_main, _) = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
     let cfg = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_W46_CONE".to_owned(),
         }],
@@ -965,16 +965,16 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
     assert!(!prob.allow_state_into_callee_id(call_cb, f_env_cb, FactId(302), &tf_lex1));
 }
 
-/// Suite 3: `ViewPU` `GetLexVar(0, 1)` + `ThrowIfSuperNotCalled` + `StoreProp` +
+/// Suite 3: `BaseView` `GetLexVar(0, 1)` + `ThrowIfSuperNotCalled` + `StoreProp` +
 /// `observeComponentCreation2` emits `0` dead `Local` facts, filters unrelated `Named`
 /// chains on single-`LoadProp` temporaries, and preserves `SetObjectWithProto`,
 /// `Param` / closure-mutation, and `@Watch` soundness.
 #[test]
-fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly() {
-    let (mut m, cid) = mk_esm_module("Lwave46/ViewPuGetLexVar;");
+fn baseview_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly() {
+    let (mut m, cid) = mk_esm_module("Lwave46/BaseViewGetLexVar;");
     let s_src = m.sym.intern("SRC_W46_LEX");
     let s_clean = m.sym.intern("CLEAN_CONST");
-    let s_view_pu = m.sym.intern("ViewPU");
+    let s_view_pu = m.sym.intern("BaseView");
     let s_obs2 = m.sym.intern("observeComponentCreation2");
     let s_decl_watch = m.sym.intern("declareWatch");
     let s_on_watch = m.sym.intern("onWatchedChanged");
@@ -994,7 +994,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         unrelated_props.push(m.sym.intern(&format!("unrel_{i}")));
     }
 
-    // Render closure passed to `this.observeComponentCreation2(cb, ViewPU)`.
+    // Render closure passed to `this.observeComponentCreation2(cb, BaseView)`.
     let (f_render_cb, b_rcb) = add_fn_in(&mut m, cid, "render_elmt_cb", FunctionKind::Function, 5);
     let _ = push_op(&mut m, b_rcb, Op::Return { value: None }, false);
 
@@ -1013,7 +1013,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
     let _ = call_sink(&mut m, b_wcb, s_sink_watch, v_wval);
     let _ = push_op(&mut m, b_wcb, Op::Return { value: None }, false);
 
-    // `PhotoItem` (`ViewPU` subclass) constructor:
+    // `PhotoItem` (`BaseView` subclass) constructor:
     // - `NewLexEnv` + `PutLexVar(0, 1, tainted_env_obj)` with 12 `unrel_i` + `onlyProp`
     // - 12 `v_i = GetLexVar(0, 1); ThrowIfSuperNotCalled(v_i); StoreProp(v_i, unrel_i, clean)`
     // - `v_r = GetLexVar(0, 1); ThrowIfSuperNotCalled(v_r); v_m = LoadProp(v_r, "observeComponentCreation2"); Call(v_m, v_r, ...)`
@@ -1180,7 +1180,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
     let _ = call_sink(&mut m, b_ctor, s_sink_only, v_only_loaded);
     let _ = push_op(&mut m, b_ctor, Op::Return { value: None }, false);
 
-    // `initialRender()`: `v_r = GetLexVar(0, 1); ThrowIfSuperNotCalled(v_r); v_m = LoadProp(v_r, "observeComponentCreation2"); Call(v_m, v_r, [cb, ViewPU])`
+    // `initialRender()`: `v_r = GetLexVar(0, 1); ThrowIfSuperNotCalled(v_r); v_m = LoadProp(v_r, "observeComponentCreation2"); Call(v_m, v_r, [cb, BaseView])`
     let (f_ir, b_ir) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
     let _ = push_op(
         &mut m,
@@ -1425,7 +1425,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
     let _ = call_sink(&mut m, b_mc, s_sink_mut, v_mread);
     let _ = push_op(&mut m, b_mc, Op::Return { value: None }, false);
 
-    // `func_main_0`: defines `PhotoItem extends ViewPU`, instantiates it, and runs controls A & B.
+    // `func_main_0`: defines `PhotoItem extends BaseView`, instantiates it, and runs controls A & B.
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let v_vpu_base = get_global(&mut m, b_main, s_view_pu);
     let c_ir_n = m.consts.push(Const::String(s_initial_render));
@@ -1506,8 +1506,51 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
     }
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
+    let model3 = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::{DeclareWatchCall, ViewRenderCall};
+            rm.declare_watch_calls.insert(
+                dw_call_iid,
+                DeclareWatchCall {
+                    recv: p_ctor_this,
+                    cb: v_wcb_ref,
+                },
+            );
+            rm.view_render_calls.insert(
+                obs2_call_iid,
+                ViewRenderCall::ObserveComponent {
+                    cb: v_rcb_val,
+                    view_class: Some(v_vpu_ir),
+                },
+            );
+        })
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            idx.declare_watch_calls.insert(
+                dw_call_iid,
+                crate::reactive::DeclareWatchInfo {
+                    recv_this: p_ctor_this,
+                    prop_arg: v_wstr,
+                    watch_funcs: vec![f_watch_cb],
+                },
+            );
+            idx.render_closure_calls.insert(
+                obs2_call_iid,
+                crate::reactive::RenderClosureInfo {
+                    kind: crate::reactive::RenderClosureKind::ObserveComponent,
+                    cb_funcs: vec![f_render_cb],
+                },
+            );
+            gap_edges.entry(dw_call_iid).or_default().push(f_watch_cb);
+            gap_edges
+                .entry(obs2_call_iid)
+                .or_default()
+                .push(f_render_cb);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
+        platform_model: Some(model3),
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_W46_LEX".to_owned(),
         }],
@@ -1531,12 +1574,21 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
     // White-box checks on `TaintProblem`.
     let links = ModuleLinkTable::build(&m);
     let prop_stores = ClassPropStores::build(&m);
-    let base_cg = CallGraph::build_with_links(&m, &links);
+    let rm = std::sync::Arc::new(
+        cfg.platform_model
+            .as_ref()
+            .unwrap()
+            .build_reactive_model(&m, &links),
+    );
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &rm);
+    let pta_cfg = PtaConfig {
+        reactive_model: Some(std::sync::Arc::clone(&rm)),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
-    let prob = TaintProblem::new_with_indexed(
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
         Cow::Borrowed(&links),
         prop_stores,
@@ -1545,10 +1597,11 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &reg,
         &cfg,
         None,
+        Some(rm),
     );
 
-    assert!(!prob.arkui.is_modeled_arkui_ctr_call(obs2_call_iid));
-    assert!(!prob.arkui.is_modeled_arkui_ctr_call(dw_call_iid));
+    assert!(!prob.reactive.is_modeled_reactive_ctr_call(obs2_call_iid));
+    assert!(!prob.reactive.is_modeled_reactive_ctr_call(dw_call_iid));
     assert!(prob.can_skip_call_callee_this(obs2_call_iid));
 
     for &(vi, succ_iid) in &dead_lex_vals {
@@ -1628,18 +1681,18 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
 }
 
 /// Suite 4: `pid_pub_scope_memo` epoch invalidation (including `u32::MAX` wraparound)
-/// and `ArkUiTaintIndex::ctr_call_bits` separation from non-CTR ArkUI calls.
+/// and `ReactiveTaintIndex::ctr_call_bits` separation from non-CTR reactive calls.
 #[test]
-fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness() {
+fn pid_pub_scope_memo_and_reactive_ctr_call_bits_preserve_epoch_and_ctr_exactness() {
     let (mut m, cid) = mk_esm_module("Lwave46/PubScopeMemoAndCtr;");
     let s_src = m.sym.intern("SRC_W46_MEMO");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
     let s_tok = m.sym.intern("tok");
     let s_sink = m.sym.intern("sink_w46_memo");
 
-    // `f_pub`: writes `AppStorage.setOrCreate("tok", src)`.
+    // `f_pub`: writes `GlobalStore.setOrCreate("tok", src)`.
     let (f_pub, b_pub) = add_fn_in(&mut m, cid, "pub_helper", FunctionKind::Function, 3);
     let v_as1 = get_global(&mut m, b_pub, s_app_storage);
     let (_, v_soc) = push_op(
@@ -1667,7 +1720,7 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
     );
     let _ = push_op(&mut m, b_pub, Op::Return { value: None }, false);
 
-    // `f_read`: reads `AppStorage.get("tok")` -> `sink_w46_memo`.
+    // `f_read`: reads `GlobalStore.get("tok")` -> `sink_w46_memo`.
     let (f_read, b_read) = add_fn_in(&mut m, cid, "read_helper", FunctionKind::Function, 3);
     let v_as2 = get_global(&mut m, b_read, s_app_storage);
     let (_, v_get_m) = push_op(
@@ -1754,8 +1807,42 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
     );
     let _ = push_op(&mut m, b_root, Op::Return { value: None }, false);
 
+    let tok_chan = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_tok);
+    let model4 = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ChannelApiCall;
+            rm.channel_api_calls.insert(
+                soc_call_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_tok),
+                    value: v_src,
+                },
+            );
+            rm.channel_api_calls.insert(
+                get_call_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_tok),
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_pub]);
+            rm.channel_writer_funcs_by_key[0].insert(s_tok, Box::new([f_pub]));
+            rm.channel_write_site_count[0] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.channel_write_calls
+                .insert(soc_call_iid, vec![(tok_chan, v_src)]);
+            idx.channel_value_operands
+                .push((tok_chan, soc_call_iid, v_src));
+            idx.channel_read_calls.insert(get_call_iid, tok_chan);
+            idx.channel_global_readers.push((tok_chan, f_read));
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
+        platform_model: Some(model4),
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_W46_MEMO".to_owned(),
         }],
@@ -1766,12 +1853,21 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
     };
     let links = ModuleLinkTable::build(&m);
     let prop_stores = ClassPropStores::build(&m);
-    let base_cg = CallGraph::build_with_links(&m, &links);
+    let rm = std::sync::Arc::new(
+        cfg.platform_model
+            .as_ref()
+            .unwrap()
+            .build_reactive_model(&m, &links),
+    );
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &rm);
+    let pta_cfg = PtaConfig {
+        reactive_model: Some(std::sync::Arc::clone(&rm)),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
-    let prob = TaintProblem::new_with_indexed(
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
         Cow::Borrowed(&links),
         prop_stores,
@@ -1780,11 +1876,12 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
         &reg,
         &cfg,
         None,
+        Some(rm),
     );
 
-    assert!(prob.arkui.is_modeled_arkui_ctr_call(soc_call_iid));
-    assert!(prob.arkui.is_modeled_arkui_ctr_call(get_call_iid));
-    assert!(!prob.arkui.is_modeled_arkui_ctr_call(uc3));
+    assert!(prob.reactive.is_modeled_reactive_ctr_call(soc_call_iid));
+    assert!(prob.reactive.is_modeled_reactive_ctr_call(get_call_iid));
+    assert!(!prob.reactive.is_modeled_reactive_ctr_call(uc3));
 
     let dummy_fact = Fact::of(TaintFact {
         base: TaintBase::Global(s_tok),

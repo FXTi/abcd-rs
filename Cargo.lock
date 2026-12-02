@@ -232,6 +232,7 @@ dependencies = [
  "erek-analysis",
  "erek-decompile",
  "erek-ir",
+ "erek-model-ohos",
  "erek-opt",
  "erek-pkg",
  "erek-taint",
@@ -260,6 +261,20 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "hashbrown",
  "thiserror",
+]
+
+[[package]]
+name = "erek-model-ohos"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-isa",
+ "erek-abc-lift",
+ "erek-analysis",
+ "erek-decompile",
+ "erek-ir",
+ "erek-taint",
+ "serde_json",
 ]
 
 [[package]]
@@ -304,6 +319,7 @@ dependencies = [
  "erek-analysis",
  "erek-decompile",
  "erek-ir",
+ "erek-model-ohos",
  "erek-opt",
  "erek-pkg",
  "erek-taint",

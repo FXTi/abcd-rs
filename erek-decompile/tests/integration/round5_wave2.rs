@@ -483,13 +483,13 @@ fn part1_async_eq_throw_await_folds_under_if_cond_use_counting() {
 
 #[test]
 fn es2abc_dynamic_arkts_getter_hides_three_abi_slots() {
-    // Reproduces OpenHarmony-6.1-LTS `Photos.hap` (`SaveUIExtensionPage`):
+    // Reproduces wild dynamic-ArkTS getter frame layout:
     // `es2abc` tags dynamic `.ets` records with `SourceLang::ArkTS` while
     // emitting `L_ESSlotNumberAnnotation;` and 3 hidden ABI slots
     // `(a0=funcobj, a1=new.target, a2=this)`. Concise getters must emit
     // `get id() { return this; }`, never `get id(p0, p1, p2)`.
     let mut m = Module::new();
-    let ark_sym = m.sym.intern("Lcom/ohos/photos/Page;");
+    let ark_sym = m.sym.intern("Lcom/example/photos/Page;");
     let mut ark_cls = erek_ir::module::ClassData::new(ark_sym, ark_sym);
     ark_cls.source_lang = erek_ir::SourceLang::ArkTS;
     m.classes.push(ark_cls);

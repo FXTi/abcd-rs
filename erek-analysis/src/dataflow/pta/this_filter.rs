@@ -21,7 +21,7 @@ use erek_ir::{
     ValueId,
 };
 
-use crate::callgraph::{ArkUiPropertyIndex, CallGraph, CallTargets};
+use crate::callgraph::{CallGraph, CallTargets, ReactiveModelIndex};
 use crate::dataflow::callable::{classify_dyn_prop_key, const_string_sym, definitely_not_callable};
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::frame::frame_slots_of;
@@ -269,7 +269,7 @@ impl ThisFilterIndex {
         module: &Module,
         links: &ModuleLinkTable,
         base: &CallGraph,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         env_stack_at: &[Arc<EnvState>],
         lex_captured_mutated: &DetHashSet<(InstId, u16)>,
         ctor_class_sites: &DetHashMap<FuncId, Vec<InstId>>,
@@ -340,7 +340,8 @@ impl ThisFilterIndex {
                             carrier_insts.push((fd.class_id, iid));
                         }
                         Op::Call { .. }
-                            if arkui.is_observed_decorator_call(iid) && inst.result.is_some() =>
+                            if reactive.is_observed_decorator_call(iid)
+                                && inst.result.is_some() =>
                         {
                             carrier_insts.push((fd.class_id, iid));
                         }
@@ -403,7 +404,7 @@ impl ThisFilterIndex {
                             }
                         }
                     }
-                    Op::Call { args, .. } if arkui.is_observed_decorator_call(iid) => {
+                    Op::Call { args, .. } if reactive.is_observed_decorator_call(iid) => {
                         if let Some(r) = inst.result
                             && !base_cls_vals.contains(&r)
                         {
@@ -619,14 +620,14 @@ impl ThisFilterIndex {
                     }
                 }
             }
-            for bridge in arkui.bridges_of_class(cls_site) {
+            for bridge in reactive.bridges_of_class(cls_site) {
                 class_inst_has_accessor.insert((cls_site, bridge.prop));
                 non_exclusive_funcs.insert(bridge.getter);
                 if let Some(sf) = bridge.setter {
                     non_exclusive_funcs.insert(sf);
                 }
             }
-            for acc in arkui.accessors_of_class(cls_site) {
+            for acc in reactive.accessors_of_class(cls_site) {
                 if !acc.is_static {
                     class_inst_has_accessor.insert((cls_site, acc.prop));
                 }
@@ -904,7 +905,7 @@ impl ThisFilterIndex {
                             }
                         }
                         Op::DefineGetterSetterByValue { key, .. } => {
-                            if !arkui.is_sealed_accessor_attach(iid) {
+                            if !reactive.is_sealed_accessor_attach(iid) {
                                 match const_string_sym(module, *key) {
                                     Some(sym) => {
                                         own_written_or_accessor_syms.insert(sym);
@@ -947,7 +948,7 @@ impl ThisFilterIndex {
                     };
                     match &inst.op {
                         Op::DefineFunc { body, .. } if !proto_callable_defs.contains(&iid) => {
-                            if !arkui.is_sealed_accessor_attach(iid) {
+                            if !reactive.is_sealed_accessor_attach(iid) {
                                 non_exclusive_funcs.insert(*body);
                             }
                         }
@@ -991,7 +992,7 @@ impl ThisFilterIndex {
                                     setter,
                                     ..
                                 } => {
-                                    arkui.is_sealed_accessor_attach(iid)
+                                    reactive.is_sealed_accessor_attach(iid)
                                         && *obj == ov
                                         && *getter != ov
                                         && *setter != ov
@@ -1045,7 +1046,7 @@ impl ThisFilterIndex {
                                     setter,
                                     ..
                                 } => {
-                                    arkui.is_sealed_accessor_attach(iid)
+                                    reactive.is_sealed_accessor_attach(iid)
                                         && *obj == ov
                                         && *getter != ov
                                         && *setter != ov
@@ -1096,7 +1097,7 @@ impl ThisFilterIndex {
                                 | Op::LoadPropDyn { object, .. } => *object == ov,
                                 _ => is_pure_primitive_op(module, &inst.op),
                             };
-                            if !fn_proto_read_only && !arkui.is_polyfill_reflect_set(iid) {
+                            if !fn_proto_read_only && !reactive.is_polyfill_reflect_set(iid) {
                                 any_untracked_fn_proto_mutated = true;
                             }
                         }
@@ -1167,11 +1168,11 @@ impl ThisFilterIndex {
                 .get(&hv)
                 .copied()
                 .or_else(|| must_cls.get(&phv).copied())
-                .or_else(|| arkui.class_super_of(cls_site))
+                .or_else(|| reactive.class_super_of(cls_site))
                 && sup_site != cls_site
             {
                 class_super_site.insert(cls_site, sup_site);
-            } else if !arkui.is_direct_sdk_base_class(cls_site) {
+            } else if !reactive.is_direct_sdk_base_class(cls_site) {
                 unresolved_heritage_classes.insert(cls_site);
             }
         }

@@ -11,8 +11,8 @@ use super::this_filter::ThisFilterIndex;
 use erek_ir::{FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::callgraph::{
-    ArkUiPropertyIndex, CallEdge, CallEdgeKind, CallGraph, CallTargets, ClosedDispatchIndex,
-    ClosedDispatchOracle,
+    CallEdge, CallEdgeKind, CallGraph, CallTargets, ClosedDispatchIndex, ClosedDispatchOracle,
+    ReactiveModelIndex,
 };
 use crate::dataflow::alias::QueryAnswer;
 use crate::dataflow::heap::{
@@ -24,7 +24,7 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 #[cfg(doc)]
 use super::analyze;
-use super::arkui_storage_canary::StorageCanaryGroup;
+use super::channel_canary::StorageCanaryGroup;
 use super::env::{EnvAnswer, EnvState};
 use super::scan::{
     ConstMethodRefMemo, callable_body, is_harness_func, is_object_assign_callee, is_super_call_kind,
@@ -176,11 +176,9 @@ impl<'m> Pta<'m> {
         if root_sliced && !self.stats.capped {
             let scanned_funcs: DetHashSet<FuncId> = self.scanned.iter().map(|&(f, _)| f).collect();
             let mut seeded_unscanned = false;
-            let mut read_named_keys: BTreeSet<(
-                crate::callgraph::arkui_state::StorageChannel,
-                Sym,
-            )> = BTreeSet::new();
-            let mut read_all_channels: BTreeSet<crate::callgraph::arkui_state::StorageChannel> =
+            let mut read_named_keys: BTreeSet<(crate::callgraph::reactive::ChannelDomain, Sym)> =
+                BTreeSet::new();
+            let mut read_all_channels: BTreeSet<crate::callgraph::reactive::ChannelDomain> =
                 BTreeSet::new();
             for raw_pid in 0..self.graph.ptr_len() {
                 let pid = PtrId(raw_pid as u32);
@@ -188,25 +186,25 @@ impl<'m> Pta<'m> {
                     continue;
                 }
                 match self.graph.ptr(pid) {
-                    Ptr::Field(ObjLoc::ArkUiStorageNamed(ch, ksym, _), Slot::ArkUiWrapperVal) => {
+                    Ptr::Field(ObjLoc::NamedChannel(ch, ksym, _), Slot::ReactiveCellVal) => {
                         read_named_keys.insert((ch, ksym));
                     }
-                    Ptr::Field(ObjLoc::ArkUiStorageAll(ch, _), Slot::ArkUiWrapperVal) => {
+                    Ptr::Field(ObjLoc::ChannelCatchAll(ch, _), Slot::ReactiveCellVal) => {
                         read_all_channels.insert(ch);
                     }
                     _ => {}
                 }
             }
-            for ch in crate::callgraph::arkui_state::StorageChannel::ALL {
+            for ch in crate::callgraph::reactive::ChannelDomain::ALL {
                 if self
-                    .arkui
-                    .dyn_storage_writer_funcs(ch)
+                    .reactive
+                    .dyn_channel_writer_funcs(ch)
                     .iter()
                     .any(|wf| !scanned_funcs.contains(wf))
                 {
                     for is_rec in [false, true] {
                         self.add_fact(
-                            Ptr::Field(ObjLoc::ArkUiStorageDyn(ch, is_rec), Slot::ArkUiWrapperVal),
+                            Ptr::Field(ObjLoc::WildcardChannel(ch, is_rec), Slot::ReactiveCellVal),
                             Obj::Unknown,
                         );
                     }
@@ -214,14 +212,14 @@ impl<'m> Pta<'m> {
                 }
                 if read_all_channels.contains(&ch)
                     && self
-                        .arkui
-                        .all_storage_writer_funcs(ch)
+                        .reactive
+                        .all_channel_writer_funcs(ch)
                         .iter()
                         .any(|wf| !scanned_funcs.contains(wf))
                 {
                     for is_rec in [false, true] {
                         self.add_fact(
-                            Ptr::Field(ObjLoc::ArkUiStorageAll(ch, is_rec), Slot::ArkUiWrapperVal),
+                            Ptr::Field(ObjLoc::ChannelCatchAll(ch, is_rec), Slot::ReactiveCellVal),
                             Obj::Unknown,
                         );
                     }
@@ -230,16 +228,16 @@ impl<'m> Pta<'m> {
             }
             for (ch, ksym) in read_named_keys {
                 if self
-                    .arkui
-                    .storage_writer_funcs_for_key(ch, ksym)
+                    .reactive
+                    .channel_writer_funcs_for_key(ch, ksym)
                     .iter()
                     .any(|wf| !scanned_funcs.contains(wf))
                 {
                     for is_rec in [false, true] {
                         self.add_fact(
                             Ptr::Field(
-                                ObjLoc::ArkUiStorageNamed(ch, ksym, is_rec),
-                                Slot::ArkUiWrapperVal,
+                                ObjLoc::NamedChannel(ch, ksym, is_rec),
+                                Slot::ReactiveCellVal,
                             ),
                             Obj::Unknown,
                         );
@@ -262,7 +260,7 @@ impl<'m> Pta<'m> {
             env_stack_at,
             coroutines,
             static_lex_env,
-            arkui,
+            reactive,
             global_dyn_written,
             root_keep,
             slice_allow,
@@ -287,7 +285,7 @@ impl<'m> Pta<'m> {
             external_super_class_sites,
             sdk_lifecycle_super_ctors,
             this_filter,
-            local_storage_locs,
+            channel_handle_locs,
             storage_link_wrappers,
             mega_storage_write_ptrs,
             mega_storage_direct_objs,
@@ -347,7 +345,7 @@ impl<'m> Pta<'m> {
             class_sites,
             external_super_class_sites,
             sdk_lifecycle_super_ctors,
-            local_storage_locs,
+            channel_handle_locs,
             storage_link_wrappers,
             ctor_class_activations,
             ctor_class_sites,
@@ -485,7 +483,7 @@ impl<'m> Pta<'m> {
                 config.harness_func,
                 object_assign_shadowed,
                 &external_super_ctors,
-                &arkui,
+                &reactive,
                 &this_filter,
                 &mega_storage_write_ptrs,
                 &mega_storage_direct_objs,
@@ -699,10 +697,10 @@ impl<'m> Pta<'m> {
             matches!(
                 o,
                 Obj::Proto(
-                    ObjLoc::ArkUiStorageAll(_, _)
-                        | ObjLoc::ArkUiStorageAllDeep(_)
-                        | ObjLoc::ArkUiStorageDyn(_, _)
-                        | ObjLoc::ArkUiStorageDynDeep(_)
+                    ObjLoc::ChannelCatchAll(_, _)
+                        | ObjLoc::ChannelCatchAllDeep(_)
+                        | ObjLoc::WildcardChannel(_, _)
+                        | ObjLoc::WildcardChannelDeep(_)
                 )
             )
         };
@@ -971,7 +969,7 @@ impl<'m> Pta<'m> {
         ));
 
         // Whole-module closed-dispatch refinement (`#97`): upgrades sealed class
-        // & ArkUI reactive `ViewPU` method calls (including uncalled methods like
+        // & reactive reactive reactive component method calls (including uncalled methods like
         // `onActive()`) before computing `singletons`.
         let closed_dispatch = if !stats_engine.capped && !root_sliced {
             let raw_oracle = RawAnswersOracle {
@@ -981,12 +979,12 @@ impl<'m> Pta<'m> {
                 escaped_site_bits: &escaped_site_bits,
                 known_sites_valid_bits: &known_sites_valid_bits,
             };
-            let closed = Arc::new(ClosedDispatchIndex::build_with_arkui(
+            let closed = Arc::new(ClosedDispatchIndex::build_with_reactive(
                 module,
                 links,
                 &static_lex_env,
                 &coroutines,
-                &arkui,
+                &reactive,
                 &graph,
                 &raw_oracle,
                 config.harness_func,
@@ -997,7 +995,7 @@ impl<'m> Pta<'m> {
         } else {
             None
         };
-        drop((coroutines, static_lex_env, arkui));
+        drop((coroutines, static_lex_env, reactive));
 
         let singletons =
             SingletonSiteClassifier::build_with_links(module, links, &graph, config.harness_func);
@@ -1137,7 +1135,7 @@ fn compute_externally_invocable(
     explicit_harness: Option<FuncId>,
     object_assign_shadowed: bool,
     external_super_ctors: &DetHashSet<FuncId>,
-    arkui: &ArkUiPropertyIndex,
+    reactive: &ReactiveModelIndex,
     this_filter: &ThisFilterIndex,
     mega_storage_write_ptrs: &[Vec<Ptr>; 4],
     mega_storage_direct_objs: &[Vec<Obj>; 4],
@@ -1208,16 +1206,9 @@ fn compute_externally_invocable(
                 }
             }
         }
-        for comp in crate::ohos_lifecycle::discover_components(module, links, None) {
-            if let Some(slot) = unrec.get_mut(comp.ctor.index()) {
+        for &fid in &reactive.lifecycle_entry_funcs {
+            if let Some(slot) = unrec.get_mut(fid.index()) {
                 *slot = true;
-            }
-            for fids in comp.methods.values() {
-                for &mfid in fids {
-                    if let Some(slot) = unrec.get_mut(mfid.index()) {
-                        *slot = true;
-                    }
-                }
             }
         }
         // Synthetic unit-test modules with no `func_main_0`: treat 0-caller
@@ -1306,20 +1297,20 @@ fn compute_externally_invocable(
         match p {
             Ptr::Field(loc, _) => {
                 fields_by_obj.entry(loc).or_default().push(p);
-                if let ObjLoc::ArkUiStorageNamed(ch, _, is_rec)
-                | ObjLoc::ArkUiStorageDyn(ch, is_rec) = loc
+                if let ObjLoc::NamedChannel(ch, _, is_rec) | ObjLoc::WildcardChannel(ch, is_rec) =
+                    loc
                 {
                     storage_field_ptrs[ch.idx()][usize::from(is_rec)].push(p);
                 }
                 if roots.is_some()
                     && matches!(
                         loc,
-                        ObjLoc::ArkUiProvide(_, _)
-                            | ObjLoc::ArkUiStorageNamed(_, _, _)
-                            | ObjLoc::ArkUiStorageDyn(_, _)
-                            | ObjLoc::ArkUiStorageDynDeep(_)
-                            | ObjLoc::ArkUiStorageAll(_, _)
-                            | ObjLoc::ArkUiStorageAllDeep(_)
+                        ObjLoc::ContextChannel(_, _)
+                            | ObjLoc::NamedChannel(_, _, _)
+                            | ObjLoc::WildcardChannel(_, _)
+                            | ObjLoc::WildcardChannelDeep(_)
+                            | ObjLoc::ChannelCatchAll(_, _)
+                            | ObjLoc::ChannelCatchAllDeep(_)
                     )
                 {
                     pts.for_each_obj_id(pid, |o| {
@@ -1499,7 +1490,7 @@ fn compute_externally_invocable(
                             setter,
                             ..
                         } => {
-                            let sealed_cls_attach = arkui.is_sealed_accessor_attach(iid)
+                            let sealed_cls_attach = reactive.is_sealed_accessor_attach(iid)
                                 && !pts.contains_unknown_or_global(Ptr::Local(*obj, ctx));
                             if !sealed_cls_attach {
                                 for &v in [getter, setter] {
@@ -1518,7 +1509,7 @@ fn compute_externally_invocable(
                                         erek_ir::FunctionKind::Getter
                                             | erek_ir::FunctionKind::Setter
                                     )
-                                }) && arkui
+                                }) && reactive
                                     .bridges_of_class(iid)
                                     .iter()
                                     .all(|b| b.getter != mfid && b.setter != Some(mfid))
@@ -1669,7 +1660,7 @@ fn compute_externally_invocable(
                     for &mfid in const_method_refs.get(module, cls.members) {
                         mark_unrec(mfid.index(), &mut unrec, &mut unrec_queue);
                     }
-                    for acc in arkui.accessors_of_class(site) {
+                    for acc in reactive.accessors_of_class(site) {
                         if let Some(gf) = acc.getter {
                             mark_unrec(gf.index(), &mut unrec, &mut unrec_queue);
                         }
@@ -1712,7 +1703,7 @@ fn compute_externally_invocable(
                         }
                     };
                 match loc {
-                    ObjLoc::ArkUiStorageAll(ch, is_rec) => {
+                    ObjLoc::ChannelCatchAll(ch, is_rec) => {
                         enqueue_canary_group(
                             StorageCanaryGroup::all_group(ch),
                             &mut escaped_objs,
@@ -1722,7 +1713,7 @@ fn compute_externally_invocable(
                             enqueue_ptr(fp, pts, &mut escaped_objs, &mut obj_queue);
                         }
                     }
-                    ObjLoc::ArkUiStorageAllDeep(ch) => {
+                    ObjLoc::ChannelCatchAllDeep(ch) => {
                         enqueue_canary_group(
                             StorageCanaryGroup::all_group(ch),
                             &mut escaped_objs,
@@ -1734,7 +1725,7 @@ fn compute_externally_invocable(
                             }
                         }
                     }
-                    ObjLoc::ArkUiStorageDyn(ch, _) | ObjLoc::ArkUiStorageDynDeep(ch) => {
+                    ObjLoc::WildcardChannel(ch, _) | ObjLoc::WildcardChannelDeep(ch) => {
                         enqueue_canary_group(
                             StorageCanaryGroup::dyn_group(ch),
                             &mut escaped_objs,
@@ -2000,7 +1991,7 @@ impl<'m> Rung2AliasOracle<'m> {
     /// in every reachable context (`!stats.capped && !stats.root_sliced`, `#98`, `#99`).
     ///
     /// Unlike [`ClosedDispatchOracle::known_sites_ignoring_unknown`] (which returns
-    /// `None` when `value` also carries a thresholded `ArkUiStorage` canary), this
+    /// `None` when `value` also carries a thresholded channel canary), this
     /// returns `Some(sites)` even when `value` carries `Obj::Unknown` or a storage
     /// canary, certifying that every concrete `Obj::Site { keyed: true }` reaching
     /// `value` was scanned at `value`'s owner.

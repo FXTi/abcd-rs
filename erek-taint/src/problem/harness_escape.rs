@@ -1,4 +1,4 @@
-//! OHOS harness heap-escape condensation (`O(|V_esc| + |E_esc|)` iterative Tarjan SCC
+//! Lifecycle harness heap-escape condensation (`O(|V_esc| + |E_esc|)` iterative Tarjan SCC
 //! + dense per-instruction bitflags) and cross-harness state gating (`#99`).
 
 use std::collections::{HashMap, VecDeque};
@@ -425,7 +425,7 @@ impl<'m> TaintProblem<'m> {
                         };
                         let is_seed = if is_main {
                             is_keyed_alloc(&inst.op)
-                                || self.arkui.is_storage_handle_site(iid)
+                                || self.reactive.is_channel_handle_site(iid)
                                 || matches!(
                                     inst.op,
                                     Op::NewLexEnv { .. }
@@ -440,7 +440,7 @@ impl<'m> TaintProblem<'m> {
                                 )
                         } else {
                             matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_))
-                                || (self.arkui.is_storage_handle_site(iid)
+                                || (self.reactive.is_channel_handle_site(iid)
                                     && self.classify_local_site_escape(iid)
                                         != LocalSiteEscape::DirectOnly)
                                 || inst.result.is_some_and(|res_v| {
@@ -480,7 +480,7 @@ impl<'m> TaintProblem<'m> {
                 .collect();
             let peeled = crate::names::peel_movs_fast(self.module, val);
             if let Some(ValueDef::Inst(diid)) = self.module.value(peeled).map(|v| v.def) {
-                if self.arkui.is_storage_handle_site(diid) {
+                if self.reactive.is_channel_handle_site(diid) {
                     out.push(diid);
                 }
                 match self.module.inst(diid).map(|i| &i.op) {
@@ -561,7 +561,7 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        for &(csym, ciid, cval) in self.arkui.channel_value_operands() {
+        for &(csym, ciid, cval) in self.reactive.channel_value_operands() {
             let mut c_sites = {
                 let oracle = self.oracle.borrow();
                 let mut s = oracle.known_sites_at(cval, ciid);
@@ -869,7 +869,7 @@ impl<'m> TaintProblem<'m> {
             })
     }
 
-    /// Prune returned `Heap(sites)` facts entering `__erek_ohos_harness__` when no
+    /// Prune returned `Heap(sites)` facts entering the synthetic lifecycle harness when no
     /// harness-dispatched component method (or cross-component cone) can read them (`#99`).
     pub(super) fn can_harness_observe_returned_heap(
         &self,
@@ -1015,11 +1015,11 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
-    /// Gate state-base facts crossing synthetic `__erek_ohos_harness__` call
-    /// and return edges so component-local `this`/`this.context`, `LexVar`,
+    /// Gate state-base facts crossing synthetic lifecycle harness call
+    /// and return edges so component-local `this`/context properties, `LexVar`,
     /// `NewLexEnv`, `Heap(EMPTY)` wildcards, component-local heap allocations,
     /// and scoped `ModuleVar` exports do not cross-pollute unrelated modules or
-    /// `ViewPU` components.
+    /// UI components.
     pub(super) fn allow_state_across_harness(
         &self,
         call: InstId,

@@ -9,21 +9,17 @@ pub(super) use erek_ir::{
     BlockId, CallKind, ClassId, Const, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId,
 };
 
-mod arkui_primitives;
 mod classes_spread_and_escapes;
 mod context_and_fields;
-mod ctor_super_and_view_sdk;
+mod ctor_super;
 mod dense_graph;
 mod index_and_array_length;
 mod lex_env;
-mod ohos_sdk_and_storage;
 mod polymorphic_this_filter;
+mod reactive_and_channel;
 mod root_slicing;
 mod scaling_and_session;
 mod wave10_corpus_xrays;
-mod wave11_storage_enum_and_this_filter;
-mod wave13_mega_storage;
-mod wave17_dyn_import_carriers;
 mod whole_app_sealing;
 
 /// Run the engine with the default config over `m`.

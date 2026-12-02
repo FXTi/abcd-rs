@@ -32,9 +32,9 @@ fn proto_family_keys_are_stable() {
         (ProtoFamily::Object, "Object.prototype"),
         (ProtoFamily::RegExp, "RegExp.prototype"),
         (ProtoFamily::Function, "Function.prototype"),
-        (ProtoFamily::Str, "String.prototype"),
-        (ProtoFamily::Num, "Number.prototype"),
-        (ProtoFamily::Bool, "Boolean.prototype"),
+        (ProtoFamily::String, "String.prototype"),
+        (ProtoFamily::Number, "Number.prototype"),
+        (ProtoFamily::Boolean, "Boolean.prototype"),
         (ProtoFamily::Iterator, "Iterator.prototype"),
     ];
     for (family, key) in want {
@@ -98,22 +98,22 @@ fn const_wrapper_families() {
 
     let fn_ = families(&m, n);
     assert!(
-        fn_.families.contains(&ProtoFamily::Num),
+        fn_.families.contains(&ProtoFamily::Number),
         "the number load: {fn_:?}"
     );
     let fb = families(&m, b);
     assert!(
-        fb.families.contains(&ProtoFamily::Bool),
+        fb.families.contains(&ProtoFamily::Boolean),
         "the bool load: {fb:?}"
     );
     let fd = families(&m, cd);
     assert!(
-        fd.families.contains(&ProtoFamily::Num),
+        fd.families.contains(&ProtoFamily::Number),
         "the const-DEFINED number (the walk arm): {fd:?}"
     );
     let fs = families(&m, cs);
     assert!(
-        fs.families.contains(&ProtoFamily::Str),
+        fs.families.contains(&ProtoFamily::String),
         "the const-DEFINED string: {fs:?}"
     );
 }
@@ -407,7 +407,7 @@ fn global_provenance_try_store_global() {
     let recv = try_get_global(&mut m, entry, "g");
     let fr = families(&m, recv);
     assert!(
-        fr.families.contains(&ProtoFamily::Str),
+        fr.families.contains(&ProtoFamily::String),
         "the TryStoreGlobal store typed the global: {fr:?}"
     );
     assert!(!fr.precise, "a global hop is never precise");

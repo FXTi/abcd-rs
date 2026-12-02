@@ -2,8 +2,8 @@
 //! and dense `FuncId` bitset helpers (`#97`).
 //!
 //! Provides a single canonical implementation shared by `erek-analysis`
-//! (`callgraph::closed_dispatch`, `callgraph::arkui_state`, `dataflow::pta`)
-//! and downstream `erek-taint`.
+//! (`callgraph::closed_dispatch`, `callgraph::reactive`, `dataflow::pta`)
+//! and downstream crates.
 
 use std::collections::HashSet;
 

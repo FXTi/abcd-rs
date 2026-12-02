@@ -124,7 +124,7 @@ impl<'m> TaintProblem<'m> {
     }
 
     #[inline]
-    pub(super) fn cannot_be_user_heap_site(&self, value: ValueId) -> bool {
+    pub(crate) fn cannot_be_user_heap_site(&self, value: ValueId) -> bool {
         let idx = value.index();
         let word = idx / 64;
         let mask = 1u64 << (idx % 64);
@@ -195,7 +195,7 @@ impl<'m> TaintProblem<'m> {
             }) if is_global_object(self.module, *gobj) => *g,
             _ => return false,
         };
-        if self.global_stores.contains_key(&g) || self.global_sources.contains(&g) {
+        if self.global_stores.contains_key(&g) || self.global_sources.contains_key(&g) {
             return false;
         }
         matches!(
@@ -379,7 +379,7 @@ impl<'m> TaintProblem<'m> {
                     }
                     Some(Op::Call { callee, kind, .. }) => {
                         let mut prim_call = false;
-                        if self.arkui.is_non_host_escaping_call(diid)
+                        if self.reactive.is_non_host_escaping_call(diid)
                             && let Oracle::Rung2(o, _) = &*self.oracle.borrow()
                         {
                             let ans = o.query(pv, diid);
@@ -430,14 +430,18 @@ impl<'m> TaintProblem<'m> {
                                     if let Some(cached_cls) = self.site_class.borrow().get(&diid) {
                                         matches!(
                                             cached_cls,
-                                            SiteClass::Summary { name, .. }
-                                                if Self::is_primitive_return_summary(name)
+                                            SiteClass::Summary {
+                                                returns_primitive: true,
+                                                ..
+                                            }
                                         )
                                     } else {
                                         matches!(
                                             self.compute_class(diid, true).0,
-                                            SiteClass::Summary { ref name, .. }
-                                                if Self::is_primitive_return_summary(name)
+                                            SiteClass::Summary {
+                                                returns_primitive: true,
+                                                ..
+                                            }
                                         )
                                     };
                             }
@@ -449,8 +453,8 @@ impl<'m> TaintProblem<'m> {
                         {
                             let callees = self.callgraph.callees_of_call_at(diid);
                             if !callees.is_empty()
-                                && !self.arkui.has_custom_call_flow(diid)
-                                && !self.arkui.is_modeled_arkui_ctr_call(diid)
+                                && !self.reactive.has_custom_call_flow(diid)
+                                && !self.reactive.is_modeled_reactive_ctr_call(diid)
                                 && !self.gap_call_sites.contains(&diid)
                                 && !self.call_return_sources.contains(&diid)
                                 && callees.iter().all(|&cf| {
@@ -585,14 +589,18 @@ impl<'m> TaintProblem<'m> {
                         if let Some(cached_cls) = self.site_class.borrow().get(&diid) {
                             return matches!(
                                 cached_cls,
-                                SiteClass::Summary { name, .. }
-                                    if Self::is_primitive_return_summary(name)
+                                SiteClass::Summary {
+                                    returns_primitive: true,
+                                    ..
+                                }
                             );
                         }
                         return matches!(
                             self.compute_class(diid, true).0,
-                            SiteClass::Summary { ref name, .. }
-                                if Self::is_primitive_return_summary(name)
+                            SiteClass::Summary {
+                                returns_primitive: true,
+                                ..
+                            }
                         );
                     }
                     false
@@ -810,7 +818,7 @@ impl<'m> TaintProblem<'m> {
     /// Unknown-on-either-side is deliberately NOT evidence for locals:
     /// params/globals would alias every load (documented rung-0 choice,
     /// kept under rung 1 — the engine only sharpens the site sets).
-    pub(super) fn local_alias_evidence(&self, v: ValueId, object: ValueId, at: InstId) -> bool {
+    pub(crate) fn local_alias_evidence(&self, v: ValueId, object: ValueId, at: InstId) -> bool {
         if v == object
             || crate::names::peel_movs_fast(self.module, v)
                 == crate::names::peel_movs_fast(self.module, object)
@@ -1528,7 +1536,7 @@ impl<'m> TaintProblem<'m> {
         all_new.then_some(this_param)
     }
 
-    pub(super) fn ctor_this_of(&self, fid: FuncId) -> Option<ValueId> {
+    pub(crate) fn ctor_this_of(&self, fid: FuncId) -> Option<ValueId> {
         ctor_this_of_module(self.module, fid)
     }
 

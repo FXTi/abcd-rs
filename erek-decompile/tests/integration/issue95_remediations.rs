@@ -10,20 +10,21 @@
 //!   recovery without `L_ES*` annotation sniffing (`D3`).
 //! - `UnOp::IsTrue` `!!x` precedence & boolean condition peeling (`R5-3`),
 //!   deduplicated `catch_names` (`R5-3`), full-stack `#private` lookup +
-//!   `#p{abs}_{slot}` fallback + `#static` alignment (`R5-4`), `--arkui` live
-//!   `undefined` temp preservation, `fold_rest_destructure` safety & quoted keys,
-//!   irreducible dispatch `TryRegion` / phi / `D$k` fidelity (`R5-5`),
-//!   conditional-phi non-inlining & degenerate `CondBranch` side-effect
-//!   preservation (`R5-6a`), strict `===` `switch` folding (`R5-6b`), ESM
-//!   `[[RequestedModules]]` ordering / quoted exports / import collision
-//!   disambiguation / 4- & 5-field `OhmUrl` splitting (`R5-6c`), and statement
-//!   parenthesization / lexical `{ let ... }` scoping / `Fallback` `may_throw`.
+//!   `#p{abs}_{slot}` fallback + `#static` alignment (`R5-4`),
+//!   `DecompileExtension` module-init hook contract, `fold_rest_destructure`
+//!   safety & quoted keys, irreducible dispatch `TryRegion` / phi / `D$k`
+//!   fidelity (`R5-5`), conditional-phi non-inlining & degenerate `CondBranch`
+//!   side-effect preservation (`R5-6a`), strict `===` `switch` folding (`R5-6b`),
+//!   ESM `[[RequestedModules]]` ordering / quoted exports / import collision
+//!   disambiguation / `SplitPathPolicy` multi-record splitting (`R5-6c`), and
+//!   statement parenthesization / lexical `{ let ... }` scoping / `Fallback`
+//!   `may_throw`.
 
 use crate::common::*;
-use erek_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::emit::{DecompileExtension, EmitOptions, Emitter, decompile_module};
 use erek_decompile::expr::{ArrayElem, Expr, Lit, ObjEntry, ObjKey};
 use erek_decompile::recover::{Stmt, recover_func};
-use erek_decompile::split::decompile_module_split;
+use erek_decompile::split::{SplitPathPolicy, decompile_module_split};
 use erek_decompile::structure::regions::{RegionId, TryPlan, structure_regions};
 use erek_decompile::structure::{CatchClause, Leaf, SNode, SwitchCase, structure_func};
 use erek_ir::consts::Const;
@@ -936,228 +937,92 @@ fn nested_closure_private_names_fallback_and_static_private_sanitization() {
 }
 
 #[test]
-fn arkui_preserves_live_undefined_temp_in_func_main_0() {
+fn extension_module_init_preserves_live_undefined_temp_in_func_main_0() {
+    #[derive(Debug)]
+    struct LiveTempExt;
+
+    impl DecompileExtension for LiveTempExt {
+        fn try_emit_module_init(
+            &self,
+            em: &mut Emitter<'_>,
+            func: FuncId,
+            out: &mut String,
+        ) -> bool {
+            let (rf, body) = em.func_nodes(func, true);
+            em.stats_mut().functions += 1;
+            em.set_current_fn_has_fallback(false);
+            em.set_current_kind(rf.kind);
+            out.push_str("/* custom module init */\n");
+            for n in &body {
+                if let SNode::Stmts(leaves) = n {
+                    for l in leaves {
+                        if matches!(l, Leaf::Raw(Stmt::Return(None))) {
+                            continue;
+                        }
+                        em.emit_leaf(l, 0, out);
+                    }
+                } else {
+                    em.emit_node(n, 0, out);
+                }
+            }
+            true
+        }
+    }
+
     let mut m = Module::new();
     let cid = ClassId::new(0);
-    let c_sym = m.sym.intern("L@bundle:demo/entry/ets/pages/LiveTemp;");
+    let c_sym = m.sym.intern("Ldemo/entry/pages/LiveTemp;");
     m.classes.push(ClassData::new(c_sym, c_sym));
 
-    let add_ark_fn = |m: &mut Module, name: &str, kind: FunctionKind| -> FuncId {
-        let sym = m.sym.intern(name);
-        let fid = FuncId::new(m.functions.len() as u32);
-        let mut fd = FunctionData::new(cid, sym, kind);
-        fd.modifiers |= Modifiers::STATIC;
-        m.functions.push(fd);
-        m.classes[0].methods.push(fid);
-        let bid = BlockId::new(m.blocks.len() as u32);
-        m.blocks.push(Block::default());
-        m.func_mut(fid).unwrap().blocks.push(bid);
-        for _ in 0..3 {
-            add_param(m, fid);
-        }
-        fid
-    };
-
-    let f_ctor = add_ark_fn(&mut m, "LiveCard", FunctionKind::Constructor);
-    {
-        let b = entry_of(&m, f_ctor);
-        let this_v = m.func(f_ctor).unwrap().params[2];
-        emit_void(
-            &mut m,
-            b,
-            Op::Return {
-                value: Some(this_v),
-            },
-        );
-    }
-    let f_rerender = add_ark_fn(&mut m, "rerender", FunctionKind::Function);
-    {
-        let b = entry_of(&m, f_rerender);
-        emit_void(&mut m, b, Op::Return { value: None });
-    }
-    let f_txt_obs = add_ark_fn(&mut m, "txtObs", FunctionKind::Arrow);
-    {
-        let _elmt = add_param(&mut m, f_txt_obs);
-        let _first = add_param(&mut m, f_txt_obs);
-        let b = entry_of(&m, f_txt_obs);
-        let txt_sym = m.sym.intern("Text");
-        let ucid = m.consts.push(Const::Undefined);
-        let udef = emit(&mut m, b, Op::LoadConst(ucid));
-        let txt = emit(
-            &mut m,
-            b,
-            Op::TryGetGlobal {
-                name: txt_sym,
-                default: Some(udef),
-            },
-        );
-        let cr_sym = m.sym.intern("create");
-        let cr_fn = emit(
-            &mut m,
-            b,
-            Op::LoadProp {
-                object: txt,
-                name: cr_sym,
-            },
-        );
-        let hi = load_string(&mut m, b, "Hi");
-        let _ = emit(
-            &mut m,
-            b,
-            Op::Call {
-                callee: cr_fn,
-                this: Some(txt),
-                args: vec![hi],
-                kind: CallKind::Dynamic,
-            },
-        );
-        emit_void(&mut m, b, Op::Return { value: None });
-    }
-    let f_render = add_ark_fn(&mut m, "initialRender", FunctionKind::Function);
-    {
-        let b = entry_of(&m, f_render);
-        let this_v = m.func(f_render).unwrap().params[2];
-        let obs_sym = m.sym.intern("observeComponentCreation2");
-        let obs_fn = emit(
-            &mut m,
-            b,
-            Op::LoadProp {
-                object: this_v,
-                name: obs_sym,
-            },
-        );
-        let df = emit(
-            &mut m,
-            b,
-            Op::DefineFunc {
-                env: erek_ir::EnvBase::Current,
-                body: f_txt_obs,
-                captures: vec![],
-                length: 2,
-            },
-        );
-        let cl = emit(&mut m, b, Op::AllocClosure { func: df });
-        let txt_sym = m.sym.intern("Text");
-        let ucid = m.consts.push(Const::Undefined);
-        let udef = emit(&mut m, b, Op::LoadConst(ucid));
-        let txt_g = emit(
-            &mut m,
-            b,
-            Op::TryGetGlobal {
-                name: txt_sym,
-                default: Some(udef),
-            },
-        );
-        let _ = emit(
-            &mut m,
-            b,
-            Op::Call {
-                callee: obs_fn,
-                this: Some(this_v),
-                args: vec![cl, txt_g],
-                kind: CallKind::Dynamic,
-            },
-        );
-        emit_void(&mut m, b, Op::Return { value: None });
+    let sym = m.sym.intern("func_main_0");
+    let f_main = FuncId::new(0);
+    let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+    fd.modifiers |= Modifiers::STATIC;
+    m.functions.push(fd);
+    m.classes[0].methods.push(f_main);
+    let b = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(f_main).unwrap().blocks.push(b);
+    for _ in 0..3 {
+        add_param(&mut m, f_main);
     }
 
-    let f_main = add_ark_fn(&mut m, "func_main_0", FunctionKind::Function);
-    {
-        let b = entry_of(&m, f_main);
-        let ucid = m.consts.push(Const::Undefined);
-        // `live_undef` has TWO uses across `sideEffect(live_undef, live_undef)` so
-        // Stage A materializes `const v... = undefined;` in `func_main_0`!
-        let live_undef = emit(&mut m, b, Op::LoadConst(ucid));
+    let ucid = m.consts.push(Const::Undefined);
+    let live_undef = emit(&mut m, b, Op::LoadConst(ucid));
+    let se_sym = m.sym.intern("sideEffect");
+    let udef3 = emit(&mut m, b, Op::LoadConst(ucid));
+    let se_fn = emit(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: se_sym,
+            default: Some(udef3),
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b,
+        Op::Call {
+            callee: se_fn,
+            this: None,
+            args: vec![live_undef, live_undef],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: None });
 
-        let vpu_sym = m.sym.intern("ViewPU");
-        let udef2 = emit(&mut m, b, Op::LoadConst(ucid));
-        let vpu = emit(
-            &mut m,
-            b,
-            Op::TryGetGlobal {
-                name: vpu_sym,
-                default: Some(udef2),
-            },
-        );
-        let s_rerender = m.sym.intern("rerender");
-        let s_render = m.sym.intern("initialRender");
-        let members = const_array(
-            &mut m,
-            vec![
-                Const::String(s_rerender),
-                Const::method_ref(f_rerender),
-                Const::String(s_render),
-                Const::method_ref(f_render),
-            ],
-        );
-        let cls_val = emit(
-            &mut m,
-            b,
-            Op::DefineClass(Box::new(erek_ir::DefineClassData {
-                ctor: f_ctor,
-                heritage: Some(vpu),
-                members,
-                member_attrs: vec![],
-                count: 2,
-            })),
-        );
-        let reg_sym = m.sym.intern("registerNamedRoute");
-        let udef_reg = emit(&mut m, b, Op::LoadConst(ucid));
-        let reg_fn = emit(
-            &mut m,
-            b,
-            Op::TryGetGlobal {
-                name: reg_sym,
-                default: Some(udef_reg),
-            },
-        );
-        let empty_route = load_string(&mut m, b, "");
-        let _ = emit(
-            &mut m,
-            b,
-            Op::Call {
-                callee: reg_fn,
-                this: None,
-                args: vec![cls_val, empty_route],
-                kind: CallKind::Direct,
-            },
-        );
-
-        let se_sym = m.sym.intern("sideEffect");
-        let udef3 = emit(&mut m, b, Op::LoadConst(ucid));
-        let se_fn = emit(
-            &mut m,
-            b,
-            Op::TryGetGlobal {
-                name: se_sym,
-                default: Some(udef3),
-            },
-        );
-        let _ = emit(
-            &mut m,
-            b,
-            Op::Call {
-                callee: se_fn,
-                this: None,
-                args: vec![live_undef, live_undef],
-                kind: CallKind::Direct,
-            },
-        );
-        emit_void(&mut m, b, Op::Return { value: None });
-    }
-
-    let ark_opts = EmitOptions {
-        arkui: true,
+    let ext_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(LiveTempExt)),
         ..EmitOptions::default()
     };
-    let out = decompile_module(&m, &ark_opts).text;
+    let out = decompile_module(&m, &ext_opts).text;
     assert!(
-        out.contains("@Component\nstruct LiveCard"),
-        "ArkUI struct must be recovered:\n{out}"
+        out.contains("/* custom module init */"),
+        "extension module-init hook must execute:\n{out}"
     );
     assert!(
-        out.contains("= undefined;") && out.contains("(v28, v28)"),
-        "live `const t = undefined;` referenced by surviving statement in func_main_0 must NOT be stripped:\n{out}"
+        out.contains("= undefined;") && out.contains("sideEffect"),
+        "live `const t = undefined;` referenced in func_main_0 must survive:\n{out}"
     );
 }
 
@@ -1578,7 +1443,7 @@ fn strict_eq_folds_to_switch_while_loose_eq_stays_if_else() {
 }
 
 #[test]
-fn esm_side_effect_request_order_quoted_export_import_collision_and_ohmurl_4_and_5_field() {
+fn esm_side_effect_request_order_quoted_export_import_collision_and_custom_split_policy() {
     // 1. Single-file ESM: side-effect-only `"./polyfill"` at `module_requests[0]`
     //    must emit BEFORE `import { foo as foo$1 } from "./app";` (`foo` collides
     //    with top-level `var foo;`), and non-ident export `"a-b"` must be quoted!
@@ -1673,11 +1538,38 @@ fn esm_side_effect_request_order_quoted_export_import_collision_and_ohmurl_4_and
         );
     }
 
-    // 2. `--split-modules` with 4-field (`@normalized:N&&entry&ets/util/Four`)
-    //    and 5-field (`@normalized:N&entry&com.demo&ets/pages/Five&1.0.0`) OHMUrls:
+    // 2. `--split-modules` with custom `SplitPathPolicy` peeling 4-field and
+    //    5-field scheme descriptors (`pkg-norm:...`) into relative imports:
     {
+        fn peel_norm(raw: &str) -> &str {
+            let stripped = raw
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+                .unwrap_or(raw);
+            let Some(rest) = stripped.strip_prefix("pkg-norm:") else {
+                return stripped;
+            };
+            let parts: Vec<&str> = rest.split('&').filter(|p| !p.is_empty()).collect();
+            parts
+                .iter()
+                .copied()
+                .find(|p| p.contains('/'))
+                .unwrap_or(stripped)
+        }
+        fn norm_lookup(raw_spec: &str) -> Option<Vec<String>> {
+            if !raw_spec.starts_with("pkg-norm:") {
+                return None;
+            }
+            Some(vec![peel_norm(raw_spec).to_string()])
+        }
+        let policy = SplitPathPolicy {
+            peel_logical_path: peel_norm,
+            internal_bundle_lookup_keys: norm_lookup,
+            ..SplitPathPolicy::STANDARD
+        };
+
         let mut m = Module::new();
-        let d4 = m.sym.intern("L@normalized:N&&entry&ets/util/Four;");
+        let d4 = m.sym.intern("Lpkg-norm:N&&entry&src/util/Four;");
         let c4 = ClassData::new(d4, d4);
         let s_x = m.sym.intern("x");
         m.classes.push(c4);
@@ -1697,9 +1589,9 @@ fn esm_side_effect_request_order_quoted_export_import_collision_and_ohmurl_4_and
 
         let d5 = m
             .sym
-            .intern("L@normalized:N&entry&com.demo&ets/pages/Five&1.0.0;");
+            .intern("Lpkg-norm:N&entry&com.demo&src/pages/Five&1.0.0;");
         let c5 = ClassData::new(d5, d5);
-        let req4 = m.sym.intern("@normalized:N&&entry&ets/util/Four&");
+        let req4 = m.sym.intern("pkg-norm:N&&entry&src/util/Four&");
         m.classes.push(c5);
         let _ = m.add_module_record(erek_ir::ModuleRecord {
             name: d5,
@@ -1733,20 +1625,26 @@ fn esm_side_effect_request_order_quoted_export_import_collision_and_ohmurl_4_and
             emit_void(&mut m, b, Op::Return { value: None });
         }
 
-        let split = decompile_module_split(&m, &EmitOptions::default());
+        let split = decompile_module_split(
+            &m,
+            &EmitOptions {
+                split_policy: Some(policy),
+                ..EmitOptions::default()
+            },
+        );
         let paths: Vec<&str> = split.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert!(
-            paths.contains(&"ets/util/Four.js") && paths.contains(&"ets/pages/Five.js"),
-            "both 4-field and 5-field @normalized: OHMUrls must split cleanly: {paths:?}"
+            paths.contains(&"src/util/Four.js") && paths.contains(&"src/pages/Five.js"),
+            "both 4-field and 5-field custom-policy descriptors must split cleanly: {paths:?}"
         );
         let five = split
             .files
             .iter()
-            .find(|f| f.rel_path == "ets/pages/Five.js")
+            .find(|f| f.rel_path == "src/pages/Five.js")
             .unwrap();
         assert!(
             five.text.contains("from \"../util/Four\""),
-            "5-field record importing 4-field @normalized: OHMUrl must rewrite to relative path:\n{}",
+            "5-field record importing 4-field descriptor must rewrite to relative path:\n{}",
             five.text
         );
     }

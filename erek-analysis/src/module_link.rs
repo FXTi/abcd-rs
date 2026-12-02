@@ -29,7 +29,69 @@ use erek_ir::op::Op;
 use erek_ir::remap::{IdRemapper, remap_module_body};
 use erek_ir::symbol::SymbolTable;
 
-use crate::ohmurl::{OhmUrl, OhmUrlKind};
+fn default_strip_descriptor(raw: &str) -> &str {
+    raw.strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(raw)
+}
+
+fn default_is_external_sdk(_raw: &str) -> bool {
+    false
+}
+
+fn default_normalized_bundle_parts(_raw: &str) -> Option<(&str, &str, &str)> {
+    None
+}
+
+fn default_is_package_path(norm: &str) -> bool {
+    norm.starts_with("node_modules/") || norm.contains("/node_modules/")
+}
+
+fn default_extract_package_subpath(_norm: &str) -> Option<&str> {
+    None
+}
+
+fn default_collapse_package_subpath(_subpath: &str) -> Option<String> {
+    None
+}
+
+/// Pluggable module-specifier framing and bundle-URL policy for [`ModuleLinkTable`] (`ADR-26` §3).
+#[derive(Clone, Copy, Debug)]
+pub struct SpecifierPolicy {
+    /// Strip surrounding class-descriptor framing (defaults to peeling `L...;`).
+    pub strip_descriptor: fn(&str) -> &str,
+    /// Return `true` when the specifier names an external host/SDK module outside the bundle.
+    pub is_external_sdk: fn(&str) -> bool,
+    /// Peel container URL prefixes to a logical intra-bundle path (defaults to [`Self::strip_descriptor`]).
+    pub peel_logical_path: fn(&str) -> &str,
+    /// Decompose normalized multi-bundle specifiers into `(module_name, bundle_name, import_path)` (defaults to `None`).
+    pub normalized_bundle_parts: fn(&str) -> Option<(&str, &str, &str)>,
+    /// Return `true` when a normalized intra-bundle path resides inside a third-party package directory (defaults to `node_modules/`).
+    pub is_package_path: fn(&str) -> bool,
+    /// Extract a package-manager subpath from a normalized logical path (defaults to `None`).
+    pub extract_package_subpath: fn(&str) -> Option<&str>,
+    /// Collapse an intra-package source-root prefix inside a package subpath (defaults to `None`).
+    pub collapse_package_subpath: fn(&str) -> Option<String>,
+}
+
+impl SpecifierPolicy {
+    /// Engine-neutral standard ECMAScript / class-descriptor policy.
+    pub const STANDARD: Self = Self {
+        strip_descriptor: default_strip_descriptor,
+        is_external_sdk: default_is_external_sdk,
+        peel_logical_path: default_strip_descriptor,
+        normalized_bundle_parts: default_normalized_bundle_parts,
+        is_package_path: default_is_package_path,
+        extract_package_subpath: default_extract_package_subpath,
+        collapse_package_subpath: default_collapse_package_subpath,
+    };
+}
+
+impl Default for SpecifierPolicy {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
 
 /// Compiler-synthetic metadata record descriptors in `--merge-abc` files.
 const SYNTHETIC_DESCRIPTORS: &[&str] = &[
@@ -154,7 +216,7 @@ pub struct ExternalSlotTarget {
     /// JSON record (`jsonFileContent`).
     pub json_consts: Vec<ConstId>,
     /// External `(module_request, import_name)` pairs that did not resolve to
-    /// an internal record (e.g. `@ohos.net.http`, `@kit.NetworkKit`).
+    /// an internal record (for example, external host/SDK modules).
     pub external_imports: Vec<(Sym, Sym)>,
     /// `true` when at least one resolution path left the bundle (an external
     /// SDK module or missing export).
@@ -164,6 +226,8 @@ pub struct ExternalSlotTarget {
 /// Whole-module ES `import` / `export` linkage index over [`Module`].
 #[derive(Clone, Debug)]
 pub struct ModuleLinkTable {
+    /// Active specifier normalization policy.
+    policy: SpecifierPolicy,
     /// Function → owning `ClassId`.
     func_class: Vec<ClassId>,
     /// Block → owning `FuncId`.
@@ -192,8 +256,8 @@ pub struct ModuleLinkTable {
     class_rel_path: BTreeMap<ClassId, String>,
     /// Candidate module specifier lookup keys → internal record `ClassId`.
     key_to_class: HashMap<String, ClassId>,
-    /// Bundled OHPM package subpath lookup keys → matching internal record `ClassId`s.
-    ohpm_subpath_classes: BTreeMap<String, Vec<ClassId>>,
+    /// Bundled package subpath lookup keys → matching internal record `ClassId`s.
+    pkg_subpath_classes: BTreeMap<String, Vec<ClassId>>,
     /// Per-instruction resolved internal target `ClassId`s for `Op::DynamicImport` (`#97`).
     dynamic_import_targets: BTreeMap<InstId, Box<[ClassId]>>,
     /// Exported / stored `ModuleSlotRef`s reachable from resolved internal `Op::DynamicImport`s.
@@ -216,14 +280,48 @@ pub struct ModuleLinkTable {
 }
 
 impl ModuleLinkTable {
-    /// Construct the cross-module resolution index for `module`.
+    /// Return the [`SpecifierPolicy`] used by this linkage table.
+    #[must_use]
+    #[inline]
+    pub const fn policy(&self) -> SpecifierPolicy {
+        self.policy
+    }
+
+    /// Construct the cross-module resolution index for `module` using [`SpecifierPolicy::STANDARD`].
+    ///
+    /// # Note
+    ///
+    /// Constructs [`ModuleLinkTable`] with [`SpecifierPolicy::STANDARD`]. Platform-bundle
+    /// callers (`@bundle:`, `@normalized:`, Metro, custom package stores, etc.) should use
+    /// [`Self::build_with_policy`] and pass the resulting table to downstream `*_with_links*`
+    /// entry points.
+    #[must_use]
     pub fn build(module: &Module) -> Self {
-        Self::build_with_harness(module, None)
+        Self::build_with_policy(module, None, SpecifierPolicy::STANDARD)
     }
 
     /// Construct the cross-module resolution index for `module` with an explicit
-    /// optional lifecycle `harness_func` (`#75`, `#76`).
+    /// optional lifecycle `harness_func` using [`SpecifierPolicy::STANDARD`] (`#75`, `#76`).
+    ///
+    /// # Note
+    ///
+    /// Constructs [`ModuleLinkTable`] with [`SpecifierPolicy::STANDARD`]. Platform-bundle
+    /// callers (`@bundle:`, `@normalized:`, Metro, custom package stores, etc.) should use
+    /// [`Self::build_with_policy`] and pass the resulting table to downstream `*_with_links*`
+    /// entry points.
+    #[must_use]
     pub fn build_with_harness(module: &Module, harness_func: Option<FuncId>) -> Self {
+        Self::build_with_policy(module, harness_func, SpecifierPolicy::STANDARD)
+    }
+
+    /// Construct the cross-module resolution index for `module` with an explicit
+    /// optional lifecycle `harness_func` and custom [`SpecifierPolicy`].
+    #[must_use]
+    pub fn build_with_policy(
+        module: &Module,
+        harness_func: Option<FuncId>,
+        policy: SpecifierPolicy,
+    ) -> Self {
         let func_class: Vec<ClassId> = module.functions.iter().map(|f| f.class_id).collect();
         let mut block_func = vec![None; module.blocks.len()];
         for (fi, f) in module.functions.iter().enumerate() {
@@ -241,7 +339,7 @@ impl ModuleLinkTable {
         let mut json_by_class: BTreeMap<ClassId, ConstId> = BTreeMap::new();
         let mut class_rel_path: BTreeMap<ClassId, String> = BTreeMap::new();
         let mut key_to_class: HashMap<String, ClassId> = HashMap::new();
-        let mut ohpm_subpath_classes: BTreeMap<String, Vec<ClassId>> = BTreeMap::new();
+        let mut pkg_subpath_classes: BTreeMap<String, Vec<ClassId>> = BTreeMap::new();
         let mut esm_record_count = 0usize;
 
         for (ci, cls) in module.classes.iter().enumerate() {
@@ -272,14 +370,14 @@ impl ModuleLinkTable {
             }
 
             let desc = sym_str(module, cls.descriptor);
-            let raw_name = strip_descriptor(desc);
-            if !raw_name.is_empty() && !is_sdk_specifier(raw_name) {
-                let norm = normalize_logical_path(raw_name);
-                if let Some(ohpm_subpath) = extract_ohpm_subpath(&norm) {
-                    record_ohpm_subpath_keys(&mut ohpm_subpath_classes, cid, ohpm_subpath);
+            let raw_name = (policy.strip_descriptor)(desc);
+            if !raw_name.is_empty() && !(policy.is_external_sdk)(raw_name) {
+                let norm = normalize_logical_path(raw_name, &policy);
+                if let Some(pkg_subpath) = (policy.extract_package_subpath)(&norm) {
+                    record_pkg_subpath_keys(&mut pkg_subpath_classes, cid, pkg_subpath, &policy);
                 }
                 class_rel_path.insert(cid, norm.clone());
-                for k in candidate_keys(raw_name, &norm) {
+                for k in candidate_keys(raw_name, &norm, &policy) {
                     key_to_class.entry(k).or_insert(cid);
                 }
             }
@@ -297,7 +395,7 @@ impl ModuleLinkTable {
             }
         }
 
-        for (k, cids) in &ohpm_subpath_classes {
+        for (k, cids) in &pkg_subpath_classes {
             if cids.len() == 1 {
                 key_to_class.entry(k.clone()).or_insert(cids[0]);
             }
@@ -353,7 +451,14 @@ impl ModuleLinkTable {
         }
 
         let resolve_spec = |from_cid: ClassId, spec_sym: Sym| -> Option<ClassId> {
-            resolve_spec_with(module, &class_rel_path, &key_to_class, from_cid, spec_sym)
+            resolve_spec_with(
+                module,
+                &policy,
+                &class_rel_path,
+                &key_to_class,
+                from_cid,
+                spec_sym,
+            )
         };
 
         let mut exports_by_class: BTreeMap<ClassId, ClassExportIndex<'_>> = BTreeMap::new();
@@ -584,7 +689,7 @@ impl ModuleLinkTable {
             }
             let mut register_sym = |sym: Sym, set_func_path: bool| {
                 let raw_sym_str = sym_str(module, sym);
-                if raw_sym_str.is_empty() || is_sdk_specifier(raw_sym_str) {
+                if raw_sym_str.is_empty() || (policy.is_external_sdk)(raw_sym_str) {
                     return;
                 }
                 push_unique_func(require_by_sym.entry(sym).or_default(), efid);
@@ -592,13 +697,13 @@ impl ModuleLinkTable {
                     require_by_key.entry(raw_sym_str.to_owned()).or_default(),
                     efid,
                 );
-                let raw_clean = strip_descriptor(raw_sym_str);
-                if !raw_clean.is_empty() && !is_sdk_specifier(raw_clean) {
-                    let norm = normalize_logical_path(raw_clean);
+                let raw_clean = (policy.strip_descriptor)(raw_sym_str);
+                if !raw_clean.is_empty() && !(policy.is_external_sdk)(raw_clean) {
+                    let norm = normalize_logical_path(raw_clean, &policy);
                     if set_func_path && !norm.is_empty() {
                         func_rel_path.entry(efid).or_insert_with(|| norm.clone());
                     }
-                    for k in candidate_keys(raw_clean, &norm) {
+                    for k in candidate_keys(raw_clean, &norm, &policy) {
                         push_unique_func(require_by_key.entry(k).or_default(), efid);
                     }
                 }
@@ -615,6 +720,7 @@ impl ModuleLinkTable {
         }
 
         let mut table = ModuleLinkTable {
+            policy,
             func_class,
             block_func,
             external_loads,
@@ -627,7 +733,7 @@ impl ModuleLinkTable {
             unresolved_star_classes,
             class_rel_path,
             key_to_class,
-            ohpm_subpath_classes,
+            pkg_subpath_classes,
             dynamic_import_targets: BTreeMap::new(),
             dynamic_import_slots: BTreeSet::new(),
             has_unknown_dynamic_import: false,
@@ -647,7 +753,7 @@ impl ModuleLinkTable {
     /// Extend `func_class`, `block_func`, `slot_stores`, and `Op::DynamicImport`
     /// tracking in `O(Δ)` for functions and basic blocks appended to `module`
     /// after this table was built (for example, via
-    /// [`crate::ohos_lifecycle::EntryPlan::append`]; `#71`).
+    /// [`crate::lifecycle::EntryPlan::append`]; `#71`).
     pub fn extend_appended(&mut self, module: &Module) {
         let old_funcs = self.func_class.len();
         let old_blocks = self.block_func.len();
@@ -739,13 +845,15 @@ impl ModuleLinkTable {
             self.has_unknown_dynamic_import = true;
             return;
         };
+        let policy = self.policy;
         let raw = sym_str(module, spec_sym);
-        if raw.is_empty() || is_sdk_specifier(raw) {
+        if raw.is_empty() || (policy.is_external_sdk)(raw) {
             return;
         }
         let mut matched_targets: BTreeSet<ClassId> = BTreeSet::new();
         if let Some(target_cid) = resolve_spec_with(
             module,
+            &policy,
             &self.class_rel_path,
             &self.key_to_class,
             from_cid,
@@ -754,7 +862,7 @@ impl ModuleLinkTable {
             matched_targets.insert(target_cid);
         }
         if !(raw.starts_with("./") || raw.starts_with("../")) {
-            for cand in collect_candidates(raw, None) {
+            for cand in collect_candidates(raw, None, &policy) {
                 for probe in [
                     Some(cand.as_str()),
                     cand.strip_suffix("/index")
@@ -763,12 +871,12 @@ impl ModuleLinkTable {
                 .into_iter()
                 .flatten()
                 {
-                    if let Some(cids) = self.ohpm_subpath_classes.get(probe) {
+                    if let Some(cids) = self.pkg_subpath_classes.get(probe) {
                         matched_targets.extend(cids.iter().copied());
                     }
                     let low = probe.to_ascii_lowercase();
                     if low != probe
-                        && let Some(cids) = self.ohpm_subpath_classes.get(&low)
+                        && let Some(cids) = self.pkg_subpath_classes.get(&low)
                     {
                         matched_targets.extend(cids.iter().copied());
                     }
@@ -782,10 +890,13 @@ impl ModuleLinkTable {
                 }
                 return;
             }
-            if raw.starts_with("@bundle:")
-                || raw.starts_with("@package:")
-                || raw.starts_with("@app:")
-                || raw.starts_with("@normalized:")
+            let has_scheme_prefix = raw
+                .split('/')
+                .next()
+                .is_some_and(|head| head.starts_with('@') && head.contains(':'));
+            if has_scheme_prefix
+                || (policy.normalized_bundle_parts)(raw).is_some()
+                || (policy.peel_logical_path)(raw) != (policy.strip_descriptor)(raw)
                 || raw.starts_with('&')
             {
                 return;
@@ -818,12 +929,25 @@ impl ModuleLinkTable {
                 }
             }
             for (&cid, norm) in &self.class_rel_path {
-                let is_pkg = norm.starts_with("pkg_modules/") || norm.contains("/pkg_modules/");
+                let is_pkg = (policy.is_package_path)(norm)
+                    || (policy.extract_package_subpath)(norm).is_some();
                 let norm_low = norm.to_ascii_lowercase();
-                let collapsed = collapse_src_main(&norm_low);
+                let collapsed = (policy.collapse_package_subpath)(&norm_low);
                 let views = [Some(norm_low.as_str()), collapsed.as_deref()];
                 let hit = views.into_iter().flatten().any(|v| {
                     let v_stem = v.strip_suffix("/index").unwrap_or(v);
+                    let v_pkg_dir = if is_pkg
+                        && let Some((parent, file)) = v.rsplit_once('/')
+                        && let Some(dir_leaf) = parent.rsplit('/').next()
+                        && !dir_leaf.is_empty()
+                        && file
+                            .strip_prefix(dir_leaf)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                    {
+                        Some(parent)
+                    } else {
+                        None
+                    };
                     full_suffixes
                         .iter()
                         .chain(scoped_suffixes.iter().filter(|s| is_pkg || s.contains('/')))
@@ -832,7 +956,10 @@ impl ModuleLinkTable {
                                 && (v == suf
                                     || v_stem == suf
                                     || v.ends_with(&format!("/{suf}"))
-                                    || v_stem.ends_with(&format!("/{suf}")))
+                                    || v_stem.ends_with(&format!("/{suf}"))
+                                    || v_pkg_dir.is_some_and(|d| {
+                                        d == suf || d.ends_with(&format!("/{suf}"))
+                                    }))
                         })
                 });
                 if hit {
@@ -1030,7 +1157,8 @@ impl ModuleLinkTable {
             return Vec::new();
         };
         let raw = sym_str(module, spec_sym);
-        if raw.is_empty() || is_sdk_specifier(raw) {
+        let policy = self.policy;
+        if raw.is_empty() || (policy.is_external_sdk)(raw) {
             return Vec::new();
         }
         if raw.bytes().all(|b| b.is_ascii_digit())
@@ -1094,12 +1222,13 @@ impl ModuleLinkTable {
         {
             return fids.clone();
         }
-        let raw_clean = strip_descriptor(raw);
-        let norm_opt = (!raw_clean.is_empty() && !is_sdk_specifier(raw_clean))
-            .then(|| normalize_logical_path(raw_clean));
-        let mut candidates = collect_candidates(raw, norm_opt.as_deref());
+        let raw_clean = (policy.strip_descriptor)(raw);
+        let norm_opt = (!raw_clean.is_empty() && !(policy.is_external_sdk)(raw_clean))
+            .then(|| normalize_logical_path(raw_clean, &policy));
+        let candidates_base = collect_candidates(raw, norm_opt.as_deref(), &policy);
+        let mut candidates = candidates_base;
         if raw_clean != raw {
-            for c in collect_candidates(raw_clean, norm_opt.as_deref()) {
+            for c in collect_candidates(raw_clean, norm_opt.as_deref(), &policy) {
                 push_unique(&mut candidates, c);
             }
         }
@@ -1112,7 +1241,7 @@ impl ModuleLinkTable {
         {
             return vec![efid];
         }
-        let mut ohpm_hits = Vec::new();
+        let mut pkg_hits = Vec::new();
         for cand in &candidates {
             for probe in [
                 Some(cand.as_str()),
@@ -1122,16 +1251,16 @@ impl ModuleLinkTable {
             .into_iter()
             .flatten()
             {
-                if let Some(cids) = self.ohpm_subpath_classes.get(probe) {
+                if let Some(cids) = self.pkg_subpath_classes.get(probe) {
                     for &cid in cids {
                         if let Some(&efid) = self.require_by_class.get(&cid) {
-                            push_unique_func(&mut ohpm_hits, efid);
+                            push_unique_func(&mut pkg_hits, efid);
                         }
                     }
                 }
             }
         }
-        ohpm_hits
+        pkg_hits
     }
 }
 
@@ -1702,13 +1831,14 @@ fn lookup_candidates_in(
 
 fn resolve_spec_with(
     module: &Module,
+    policy: &SpecifierPolicy,
     class_rel_path: &BTreeMap<ClassId, String>,
     key_to_class: &HashMap<String, ClassId>,
     from_cid: ClassId,
     spec_sym: Sym,
 ) -> Option<ClassId> {
     let raw = sym_str(module, spec_sym);
-    if raw.is_empty() || is_sdk_specifier(raw) {
+    if raw.is_empty() || (policy.is_external_sdk)(raw) {
         return None;
     }
     if raw.starts_with("./") || raw.starts_with("../") {
@@ -1727,35 +1857,12 @@ fn resolve_spec_with(
         }
         return lookup_candidates_in(key_to_class, &rel_candidates);
     }
-    let candidates = collect_candidates(raw, None);
+    let candidates = collect_candidates(raw, None, policy);
     lookup_candidates_in(key_to_class, &candidates)
 }
 
 fn sym_str(module: &Module, sym: Sym) -> &str {
     module.sym.resolve(sym).unwrap_or("")
-}
-
-fn strip_descriptor(desc: &str) -> &str {
-    OhmUrl::strip_descriptor(desc)
-}
-
-fn is_sdk_specifier(s: &str) -> bool {
-    OhmUrl::is_sdk_specifier(s)
-}
-
-/// Parse `@normalized:<rest>` or bare `&<rest>` OHMUrl forms into
-/// `(mod_name, bundle_name, import_path)` via [`OhmUrl`].
-fn parse_normalized_ohmurl(raw: &str) -> Option<(&str, &str, &str)> {
-    let parsed = OhmUrl::parse(raw)?;
-    if matches!(parsed.kind, OhmUrlKind::Normalized { .. }) && !parsed.import_path.is_empty() {
-        Some((parsed.module_name, parsed.bundle_name, parsed.import_path))
-    } else {
-        None
-    }
-}
-
-fn peel_ohmurl(raw: &str) -> &str {
-    OhmUrl::peel_import_path(raw)
 }
 
 fn strip_known_ext(path: &str) -> &str {
@@ -1769,8 +1876,8 @@ fn strip_known_ext(path: &str) -> &str {
     path
 }
 
-fn normalize_logical_path(raw: &str) -> String {
-    let peeled = peel_ohmurl(raw);
+fn normalize_logical_path(raw: &str, policy: &SpecifierPolicy) -> String {
+    let peeled = (policy.peel_logical_path)(raw);
     let segs: Vec<&str> = peeled
         .split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
@@ -1778,41 +1885,22 @@ fn normalize_logical_path(raw: &str) -> String {
     strip_known_ext(&segs.join("/")).to_owned()
 }
 
-fn extract_ohpm_subpath(norm: &str) -> Option<&str> {
-    if !(norm.starts_with("pkg_modules/.ohpm/") || norm.contains("/pkg_modules/.ohpm/")) {
-        return None;
-    }
-    let (_, after) = norm.rsplit_once("/pkg_modules/")?;
-    (!after.is_empty()).then_some(after)
-}
-
-fn collapse_src_main(path: &str) -> Option<String> {
-    for marker in ["/src/main/ets/", "/src/main/js/"] {
-        if let Some((prefix, tail)) = path.split_once(marker)
-            && !prefix.is_empty()
-            && !tail.is_empty()
-        {
-            return Some(format!("{prefix}/{tail}"));
-        }
-    }
-    None
-}
-
-fn record_ohpm_subpath_keys(
-    ohpm_subpath_classes: &mut BTreeMap<String, Vec<ClassId>>,
+fn record_pkg_subpath_keys(
+    pkg_subpath_classes: &mut BTreeMap<String, Vec<ClassId>>,
     cid: ClassId,
     after: &str,
+    policy: &SpecifierPolicy,
 ) {
     let mut insert_one = |k: String| {
         if k.is_empty() {
             return;
         }
-        let list = ohpm_subpath_classes.entry(k).or_default();
+        let list = pkg_subpath_classes.entry(k).or_default();
         if !list.contains(&cid) {
             list.push(cid);
         }
     };
-    let collapsed = collapse_src_main(after);
+    let collapsed = (policy.collapse_package_subpath)(after);
     for view in [Some(after), collapsed.as_deref()].into_iter().flatten() {
         insert_one(view.to_owned());
         insert_one(view.replace('/', "."));
@@ -1840,12 +1928,18 @@ fn push_unique(out: &mut Vec<String>, candidate: String) {
     }
 }
 
-fn collect_candidates(raw: &str, extra_norm: Option<&str>) -> Vec<String> {
+fn collect_candidates(
+    raw: &str,
+    extra_norm: Option<&str>,
+    policy: &SpecifierPolicy,
+) -> Vec<String> {
     let mut out = Vec::with_capacity(10);
     push_unique(&mut out, raw.to_owned());
     push_unique(&mut out, strip_known_ext(raw).to_owned());
 
-    if let Some((mod_name, bundle_name, import_path)) = parse_normalized_ohmurl(raw) {
+    if let Some((mod_name, bundle_name, import_path)) =
+        (policy.normalized_bundle_parts)(raw).filter(|(_, _, imp)| !imp.is_empty())
+    {
         let imp = strip_known_ext(import_path);
         let dots = imp.replace('/', ".");
         if !bundle_name.is_empty() {
@@ -1880,7 +1974,7 @@ fn collect_candidates(raw: &str, extra_norm: Option<&str>) -> Vec<String> {
         }
     }
 
-    let p = peel_ohmurl(raw);
+    let p = (policy.peel_logical_path)(raw);
     let p_no_ext = strip_known_ext(p);
     push_unique(&mut out, p.to_owned());
     push_unique(&mut out, p_no_ext.to_owned());
@@ -1903,8 +1997,8 @@ fn collect_candidates(raw: &str, extra_norm: Option<&str>) -> Vec<String> {
     out
 }
 
-fn candidate_keys(raw_name: &str, norm_no_ext: &str) -> Vec<String> {
-    collect_candidates(raw_name, Some(norm_no_ext))
+fn candidate_keys(raw_name: &str, norm_no_ext: &str, policy: &SpecifierPolicy) -> Vec<String> {
+    collect_candidates(raw_name, Some(norm_no_ext), policy)
 }
 
 fn resolve_posix_relative(from_path_no_ext: &str, rel_spec: &str) -> Option<String> {
@@ -1977,10 +2071,9 @@ pub(crate) fn is_standalone_single_module(module: &Module, harness_func: Option<
 
 // ── Multi-`.abc` IR combiner (`merge_ir_modules` / `merge_ir_modules_owned`) ──
 
-/// Combine multiple lifted [`Module`]s (for example, `entry.hap` + shared
-/// `.hsp` libraries from an `.app` container) into one unified [`Module`] so
-/// cross-container `@bundle:` / ES / CJS / Metro module imports resolve in a
-/// single whole-app call-graph, PTA, and IFDS pass.
+/// Combine multiple lifted [`Module`]s into one unified [`Module`] using
+/// [`SpecifierPolicy::STANDARD`] so cross-module ES / CJS / Metro imports
+/// resolve in a single whole-program call-graph, PTA, and IFDS pass.
 ///
 /// Each input pair `(module_name, module)` has standalone `L_GLOBAL;` records
 /// renamed to `L<module_name>;` with top-level `imports`/`exports`/`module_requests`
@@ -1988,11 +2081,19 @@ pub(crate) fn is_standalone_single_module(module: &Module, harness_func: Option<
 ///
 /// Prefer [`merge_ir_modules_owned`] when the caller can yield owned [`Module`]s
 /// by value to avoid cloning module `0` and stream modules `1..N` one at a time.
+#[must_use]
 pub fn merge_ir_modules(inputs: &[(&str, &Module)]) -> Module {
-    merge_ir_modules_owned(inputs.iter().map(|&(name, m)| (name, m.clone())))
+    merge_ir_modules_with_policy(inputs, SpecifierPolicy::STANDARD)
 }
 
-/// Streaming by-value multi-`.abc` [`Module`] combiner (`#71`).
+/// Combine multiple borrowed [`Module`]s into one unified [`Module`] using an
+/// explicit [`SpecifierPolicy`].
+#[must_use]
+pub fn merge_ir_modules_with_policy(inputs: &[(&str, &Module)], policy: SpecifierPolicy) -> Module {
+    merge_ir_modules_owned_with_policy(inputs.iter().map(|&(name, m)| (name, m.clone())), policy)
+}
+
+/// Streaming by-value multi-module [`Module`] combiner using [`SpecifierPolicy::STANDARD`] (`#71`).
 ///
 /// - **Single-element fast path**: returns `m` directly without cloning when
 ///   `m` already carries [`Module::module_records`] metadata, or normalizes
@@ -2002,7 +2103,18 @@ pub fn merge_ir_modules(inputs: &[(&str, &Module)]) -> Module {
 ///   and moving each module's arenas (including [`Module::module_records`])
 ///   into the accumulator and dropping each input [`Module`] before advancing
 ///   `inputs`.
+#[must_use]
 pub fn merge_ir_modules_owned<I, S>(inputs: I) -> Module
+where
+    I: IntoIterator<Item = (S, Module)>,
+    S: AsRef<str>,
+{
+    merge_ir_modules_owned_with_policy(inputs, SpecifierPolicy::STANDARD)
+}
+
+/// Streaming by-value multi-module [`Module`] combiner with an explicit [`SpecifierPolicy`].
+#[must_use]
+pub fn merge_ir_modules_owned_with_policy<I, S>(inputs: I, policy: SpecifierPolicy) -> Module
 where
     I: IntoIterator<Item = (S, Module)>,
     S: AsRef<str>,
@@ -2015,23 +2127,23 @@ where
         if !out.module_records.is_empty() {
             return out;
         }
-        normalize_module_in_place(&mut out, first_name.as_ref());
+        normalize_module_in_place(&mut out, first_name.as_ref(), policy);
         return out;
     };
 
-    normalize_module_in_place(&mut out, first_name.as_ref());
+    normalize_module_in_place(&mut out, first_name.as_ref(), policy);
     drop(first_name);
 
-    append_module_owned(&mut out, second_name.as_ref(), second_mod);
+    append_module_owned(&mut out, second_name.as_ref(), second_mod, policy);
     drop(second_name);
 
     for (mod_name, src) in iter {
-        append_module_owned(&mut out, mod_name.as_ref(), src);
+        append_module_owned(&mut out, mod_name.as_ref(), src, policy);
     }
     out
 }
 
-fn normalize_module_in_place(m: &mut Module, mod_name: &str) {
+fn normalize_module_in_place(m: &mut Module, mod_name: &str, policy: SpecifierPolicy) {
     let standalone = is_standalone_single_module(m, None);
     let top_imports = std::mem::take(&mut m.imports);
     let top_exports = std::mem::take(&mut m.exports);
@@ -2040,10 +2152,11 @@ fn normalize_module_in_place(m: &mut Module, mod_name: &str) {
         return;
     }
 
+    let mod_clean = (policy.strip_descriptor)(mod_name);
     let has_top_esm = !top_imports.is_empty() || !top_exports.is_empty() || !top_reqs.is_empty();
-    let renamed_syms = (!mod_name.is_empty()).then(|| {
-        let d = m.sym.intern(&format!("L{mod_name};"));
-        let n = m.sym.intern(mod_name);
+    let renamed_syms = (!mod_clean.is_empty()).then(|| {
+        let d = m.sym.intern(&format!("L{mod_clean};"));
+        let n = m.sym.intern(mod_clean);
         (d, n)
     });
     let global_indices: Vec<usize> = (0..m.classes.len())
@@ -2152,8 +2265,8 @@ impl IdRemapper for AppendRemapper<'_> {
     }
 }
 
-fn append_module_owned(dst: &mut Module, mod_name: &str, mut src: Module) {
-    normalize_module_in_place(&mut src, mod_name);
+fn append_module_owned(dst: &mut Module, mod_name: &str, mut src: Module, policy: SpecifierPolicy) {
+    normalize_module_in_place(&mut src, mod_name, policy);
 
     let class_offset = dst.classes.len() as u32;
     let func_offset = dst.functions.len() as u32;

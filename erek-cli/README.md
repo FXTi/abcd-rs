@@ -4,7 +4,7 @@ Unified command-line interface (`erek`) for the `erek` ArkCompiler bytecode tool
 
 ## 1. Purpose & Input Contract
 
-`erek-cli` is a thin orchestration binary sitting atop `erek-pkg`, `erek-abc-file`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`, `erek-analysis`, `erek-taint`, and `erek-decompile`:
+`erek-cli` is a thin orchestration binary sitting atop `erek-pkg`, `erek-abc-file`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`, `erek-analysis`, `erek-taint`, `erek-decompile`, and `erek-model-ohos`:
 
 - **Automatic format sniffing & zero-copy `Arc<[u8]>` loading ([`src/input.rs`](src/input.rs))**: every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) accepts both standalone `.abc` files (`PANDA\0\0\0`) and OpenHarmony ZIP containers (`.hap`, `.hsp`, `.app`, `.hqf`, `PK\x03\x04` / `PK\x05\x06`). Inflated and nested container entries convert to `InputModule.abc: Arc<[u8]>` in `O(1)` via `erek_pkg::EntryData::into_arc`, decode through zero-copy `MethodCode::Span` (`erek_abc_file::decode_lazy`), and drop the raw `.abc` buffer immediately once lifting (`erek-abc-lift`) completes.
 - **Explicit multi-module disambiguation**: single-module `.hap`/`.hsp`/`.hqf` archives run directly; multi-module `.app` bundles and per-ability `.hap`s never pick an arbitrary module silently and require `--module <NAME>` or `--all` (colliding package names—matched case-insensitively for APFS/NTFS safety while preserving original case—disambiguate deterministically as `<module>__<entry-stem>`).
@@ -27,7 +27,7 @@ Global flags accepted before or after any subcommand:
 | `decompile` | `erek decompile [-o <path>] [--split-modules] [--arkui] [--ts] [--line-anchors] [--call-entry] [--forensic] [--module <name> \| --all] <input>` | Decompiles pre-opt SSA IR to JS, TypeScript annotations (`--ts`), `--merge-abc` multi-file trees (`--split-modules`), and ArkUI `@Component struct` / `build()` views (`--arkui`). |
 | `rewrite` | `erek rewrite [-o <path>] [--opt] [--check] [--module <name> \| --all] <input>` | Rewrites `.abc` through `decode_lazy → lift → verify → [opt] → rewrite_file_owned → encode` with optional `--opt` passes and `--check` (`re-decode → re-lift → re-verify`) verification. |
 | `analyze` | `erek analyze [--callgraph] [--dominators] [--pta] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Emits IR arena summaries, call-graph resolution histograms, adaptive Rung-2 pointer-analysis telemetry (`--pta` / `--pta-budget`, including `collapsed_0cfa_funcs` and `root_sliced`), per-site targets (`--callgraph`), and RPO immediate-dominator trees (`--dominators`). |
-| `taint` | `erek taint [--preset ohos] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--ifds-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Runs zero-clone interprocedural IFDS taint analysis (`PreparedModule::owned` + `run_taint_prepared`) with the built-in OpenHarmony rule pack (`--preset ohos`), custom TOML configs (`--config`), alias/PTA/IFDS budget controls (`pta_root_sliced`, `ifds_steps`/`ifds_capped`, `ohos_lifecycle`), and streaming cross-`.abc` linking (`--link-modules` via `merge_ir_modules_owned`). |
+| `taint` | `erek taint [--preset ohos] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--ifds-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Runs zero-clone interprocedural IFDS taint analysis (`PreparedModule::owned` + `run_taint_prepared`) with the OpenHarmony platform model & rule pack (`erek-model-ohos`, `--preset ohos`), custom TOML configs (`--config`), alias/PTA/IFDS budget controls (`pta_root_sliced`, `ifds_steps`/`ifds_capped`, `ohos_lifecycle` / `lifecycle_harness`), and streaming cross-`.abc` linking (`--link-modules` via `merge_ir_modules_owned_with_policy`). |
 
 ## 3. Exit Codes, Stdio Discipline & Global Allocator
 
@@ -64,7 +64,7 @@ builtin_summaries = true
 seed_all_functions = true
 follow_returns_past_seeds = true
 native_identity = true
-ohos_lifecycle = true
+ohos_lifecycle = true # (alias: lifecycle_harness = true)
 max_field_chain = 5
 alias_rung = 2        # 0 = local def-chain, 1 = demand alias, 2 = k=1 Andersen PTA
 # pta_step_budget = 250000

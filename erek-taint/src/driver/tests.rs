@@ -1,6 +1,7 @@
 use super::*;
+use crate::platform::test_support::{TEST_HOST_CTX_GLOBAL, TEST_HOST_INTENT_GLOBAL, TestHostModel};
 use erek_analysis::dataflow::heap::FieldKey;
-use erek_analysis::ohos_lifecycle::{OHOS_CONTEXT_GLOBAL, OHOS_HARNESS_FUNC, OHOS_WANT_GLOBAL};
+use erek_analysis::lifecycle::DEFAULT_LIFECYCLE_HARNESS_FUNC;
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::module::{ClassData, FunctionKind, Modifiers};
@@ -227,7 +228,7 @@ fn hits_sort_strictly_by_fact_and_sink_at_same_call_and_position() {
                 name: "alpha_sink".to_owned(),
             },
         ],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -278,7 +279,7 @@ fn hits_sort_strictly_by_fact_and_sink_at_same_call_and_position() {
     }
 }
 
-/// `#71` & `#74`: Ability module WITHOUT `"context"` pre-interned in `module.sym`:
+/// `#71` & `#74`: HostAbility module WITHOUT `"context"` pre-interned in `module.sym`:
 /// `PreparedModule::owned` synthesizes the harness in-place, drops hash indexes,
 /// resolves `"context"` without `<sym N>`, and matches `run_taint(&orig, &cfg)`.
 #[test]
@@ -292,8 +293,8 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
     let (ctor, b_ctor, _) = add_fn(&mut m, cid, "EntryAbility", FunctionKind::Constructor, 3);
     emit_void(&mut m, b_ctor, Op::Return { value: None });
 
-    // `onCreate(this, want)` forwards `this` (whose `.context` slot is initialized
-    // by `__erek_ohos_harness__`) directly to `sink(this)` WITHOUT mentioning `"context"`!
+    // `onCreate(this, intent)` forwards `this` (whose `.context` slot is initialized
+    // by `__erek_lifecycle_harness__`) directly to `sink(this)` WITHOUT mentioning `"context"`!
     let (on_create, b_oc, p_oc) = add_fn(&mut m, cid, "onCreate", FunctionKind::Function, 5);
     let s_sink = m.sym.intern("sink");
     let sink_callee = emit_val(
@@ -317,12 +318,12 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
     emit_void(&mut m, b_oc, Op::Return { value: None });
 
     let (_main_fn, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
-    let s_uiab = m.sym.intern("UIAbility");
-    let uiab = emit_val(
+    let s_host_ab = m.sym.intern("HostAbility");
+    let host_ab = emit_val(
         &mut m,
         b_main,
         Op::TryGetGlobal {
-            name: s_uiab,
+            name: s_host_ab,
             default: None,
         },
     );
@@ -337,7 +338,7 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
             ctor,
-            heritage: Some(uiab),
+            heritage: Some(host_ab),
             members,
             member_attrs: Vec::new(),
             count: 1,
@@ -350,12 +351,13 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
 
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
-            name: OHOS_CONTEXT_GLOBAL.to_owned(),
+            name: TEST_HOST_CTX_GLOBAL.to_owned(),
         }],
         sinks: vec![SinkSpec::Call {
             name: "sink".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(TestHostModel::arc()),
         ..TaintConfig::default()
     };
 
@@ -400,7 +402,7 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
         "expected TaintFact carrying harness-interned `.context` field"
     );
 
-    // Also verify `PreparedModule::borrowed` on a plain non-OHOS module does ZERO clone.
+    // Also verify `PreparedModule::borrowed` on a plain single-record module does ZERO clone.
     let mut plain = Module::new();
     let pd = plain.sym.intern("L_GLOBAL;");
     let pn = plain.sym.intern("_GLOBAL");
@@ -421,11 +423,11 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
     );
 }
 
-/// `#75`: A user function literally named `"__erek_ohos_harness__"` must never be
+/// `#75`: A user function literally named `"__erek_lifecycle_harness__"` must never be
 /// suppressed or scrubbed, both standalone and alongside a genuine synthesized
-/// OpenHarmony Ability harness.
+/// HostAbility lifecycle harness.
 #[test]
-fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
+fn decoy_user_func_named_lifecycle_harness_is_never_suppressed_or_scrubbed() {
     let build_module = |with_real_ability: bool| -> (Module, FuncId) {
         let mut m = Module::new();
         let d_glob = m.sym.intern("L_GLOBAL;");
@@ -433,10 +435,15 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
         let cid = ClassId::new(0);
         m.classes.push(ClassData::new(d_glob, n_glob));
 
-        // User decoy function literally named `"__erek_ohos_harness__"` reading a global
-        // source AND a stored global, forwarding to `sink`.
-        let (decoy_fn, b_decoy, _) =
-            add_fn(&mut m, cid, OHOS_HARNESS_FUNC, FunctionKind::Function, 3);
+        // User decoy function literally named `"__erek_lifecycle_harness__"` reading a global
+        // source AND forwarding to `sink`.
+        let (decoy_fn, b_decoy, _) = add_fn(
+            &mut m,
+            cid,
+            DEFAULT_LIFECYCLE_HARNESS_FUNC,
+            FunctionKind::Function,
+            3,
+        );
         let s_src = m.sym.intern("USER_SECRET");
         let s_sink = m.sym.intern("sink");
         let secret = emit_val(
@@ -496,12 +503,12 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
 
             let (_main_fn, b_main, _) =
                 add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
-            let s_uiab = m.sym.intern("UIAbility");
-            let uiab = emit_val(
+            let s_host_ab = m.sym.intern("HostAbility");
+            let host_ab = emit_val(
                 &mut m,
                 b_main,
                 Op::TryGetGlobal {
-                    name: s_uiab,
+                    name: s_host_ab,
                     default: None,
                 },
             );
@@ -516,13 +523,13 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
                 b_main,
                 Op::DefineClass(Box::new(DefineClassData {
                     ctor,
-                    heritage: Some(uiab),
+                    heritage: Some(host_ab),
                     members,
                     member_attrs: Vec::new(),
                     count: 1,
                 })),
             );
-            // Invoke user's decoy `__erek_ohos_harness__` from `func_main_0`.
+            // Invoke user's decoy `__erek_lifecycle_harness__` from `func_main_0`.
             let decoy_ref_cid = m.consts.push(Const::method_ref(decoy_fn));
             let decoy_callee = emit_val(&mut m, b_main, Op::LoadConst(decoy_ref_cid));
             let _ = emit_val(
@@ -563,17 +570,18 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
                 name: "USER_SECRET".to_owned(),
             },
             SourceSpec::GlobalLoad {
-                name: OHOS_WANT_GLOBAL.to_owned(),
+                name: TEST_HOST_INTENT_GLOBAL.to_owned(),
             },
         ],
         sinks: vec![SinkSpec::Call {
             name: "sink".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(TestHostModel::arc()),
         ..TaintConfig::default()
     };
 
-    // 1. Standalone module with decoy `"__erek_ohos_harness__"`.
+    // 1. Standalone module with decoy `"__erek_lifecycle_harness__"`.
     let (m_standalone, decoy_standalone) = build_module(false);
     let prep_standalone = PreparedModule::owned(m_standalone, &cfg);
     assert!(prep_standalone.harness().is_some_and(|h| h.func.is_none()));
@@ -583,11 +591,11 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
             .hits
             .iter()
             .any(|h| h.seed.0 == decoy_standalone),
-        "standalone decoy __erek_ohos_harness__ hit must not be suppressed: {:?}",
+        "standalone decoy __erek_lifecycle_harness__ hit must not be suppressed: {:?}",
         rep_standalone.hits
     );
 
-    // 2. Module with BOTH user decoy `"__erek_ohos_harness__"` AND a real Ability
+    // 2. Module with BOTH user decoy `"__erek_lifecycle_harness__"` AND a real Ability
     //    (so a genuine synthetic harness is ALSO synthesized at `FuncId(base_funcs)`).
     let (m_both, decoy_both) = build_module(true);
     let prep_both = PreparedModule::owned(m_both, &cfg);
@@ -599,12 +607,12 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
     let rep_both = run_taint_prepared(&prep_both, &cfg);
     assert!(
         rep_both.hits.iter().any(|h| h.seed.0 == decoy_both),
-        "user decoy __erek_ohos_harness__ hit must survive alongside synthetic harness: {:?}",
+        "user decoy __erek_lifecycle_harness__ hit must survive alongside synthetic harness: {:?}",
         rep_both.hits
     );
     assert!(
         rep_both.hits.len() >= 2,
-        "both decoy USER_SECRET flow and Ability onCreate(want) flow must fire"
+        "both decoy USER_SECRET flow and Ability onCreate(intent) flow must fire"
     );
     assert!(
         rep_both.hits.iter().all(|h| h.seed.0 != synth_fid),
@@ -824,7 +832,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
     );
     emit_void(&mut m, b_load_b, Op::Return { value: None });
 
-    // Two `ViewPU` components `CompA` and `CompB` dispatched by `__erek_ohos_harness__`.
+    // Two `BaseView` components `CompA` and `CompB` dispatched by `__erek_lifecycle_harness__`.
     let (comp_a_ctor, b_ca_ctor, _) = add_fn(&mut m, cid, "CompA", FunctionKind::Constructor, 3);
     emit_void(&mut m, b_ca_ctor, Op::Return { value: None });
     let (comp_a_appear, b_ca_app, _) =
@@ -972,7 +980,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         },
     );
 
-    let s_viewpu = m.sym.intern("ViewPU");
+    let s_viewpu = m.sym.intern("BaseView");
     let s_about = m.sym.intern("aboutToAppear");
     let viewpu_v = emit_val(
         &mut m,
@@ -1015,7 +1023,8 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         sinks: vec![SinkSpec::Call {
             name: "sink".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(TestHostModel::arc()),
         ..TaintConfig::default()
     };
     let rep = run_taint(&m, &cfg);
@@ -1095,7 +1104,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
         let s_about = m.sym.intern("aboutToAppear");
         let s_render = m.sym.intern("initialRender");
         let s_show = m.sym.intern("onPageShow");
-        let s_viewpu = m.sym.intern("ViewPU");
+        let s_viewpu = m.sym.intern("BaseView");
 
         // Escaped bare `DefineFunc` closure in `cid_a` capturing `slot 1` -> `sink_a(v)`.
         let (esc_cb_a, b_esc_a, _) = add_fn(&mut m, cid_a, "escapedCbA", FunctionKind::Arrow, 3);
@@ -1448,7 +1457,8 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
                     name: "sink_b".to_owned(),
                 },
             ],
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
+            platform_model: Some(TestHostModel::arc()),
             ..TaintConfig::default()
         };
         run_taint(&m, &cfg)
@@ -1541,7 +1551,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         let cid_a = add_consumer_cls(spec_a);
         let cid_b = add_consumer_cls(spec_b);
 
-        let s_viewpu = m.sym.intern("ViewPU");
+        let s_viewpu = m.sym.intern("BaseView");
         let s_about = m.sym.intern("aboutToAppear");
         let s_render = m.sym.intern("initialRender");
         let s_load = m.sym.intern("loadData");
@@ -2109,7 +2119,8 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
                     name: "sink_sibling_b".to_owned(),
                 },
             ],
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
+            platform_model: Some(TestHostModel::arc()),
             ..TaintConfig::default()
         };
         run_taint(&m, &cfg)
@@ -2141,6 +2152,152 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             !rep.hits.iter().any(|h| h.sink == "sink_sibling_b"),
             "{label}: sibling caller of shared helper must not receive CompA's local env: {:?}",
             rep.hits
+        );
+    }
+}
+
+#[test]
+fn prepared_module_pins_platform_model_across_bare_run_taint_prepared() {
+    #[derive(Debug)]
+    struct PinnedNameRules;
+
+    impl PlatformNameRules for PinnedNameRules {
+        fn global_alias(&self, global_name: &str) -> Option<&'static str> {
+            match global_name {
+                "__raw_sdk_xform__" => Some("PinnedSdk.Transform"),
+                "__raw_sdk_sink__" => Some("PinnedSdk.Sink"),
+                _ => None,
+            }
+        }
+    }
+
+    let mut m = Module::new();
+    let d_glob = m.sym.intern("L_GLOBAL;");
+    let n_glob = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_glob, n_glob));
+
+    let (_main_fn, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let s_src = m.sym.intern("TAINT_SRC");
+    let s_xform_g = m.sym.intern("__raw_sdk_xform__");
+    let s_encode = m.sym.intern("encode");
+    let s_sink_g = m.sym.intern("__raw_sdk_sink__");
+    let s_send = m.sym.intern("send");
+
+    let v_src = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let v_xform_recv = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_xform_g,
+            default: None,
+        },
+    );
+    let v_encode = emit_val(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: v_xform_recv,
+            name: s_encode,
+        },
+    );
+    let v_encoded = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_encode,
+            this: Some(v_xform_recv),
+            args: vec![v_src],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let v_sink_recv = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink_g,
+            default: None,
+        },
+    );
+    let v_send = emit_val(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: v_sink_recv,
+            name: s_send,
+        },
+    );
+    let sink_iid = emit_void(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_send,
+            this: Some(v_sink_recv),
+            args: vec![v_encoded],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let model = TestHostModel::new()
+        .with_name_rules(Arc::new(PinnedNameRules))
+        .with_summary(
+            "PinnedSdk.Transform.encode",
+            Some(1),
+            Summary::new("PinnedSdk.Transform.encode")
+                .flow(
+                    crate::summary::Endpoint::Param(0),
+                    crate::summary::Endpoint::Return,
+                )
+                .exclusive(),
+        )
+        .into_arc();
+
+    let prep_cfg = TaintConfig {
+        platform_model: Some(Arc::clone(&model)),
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+    let prepared_borrowed = PreparedModule::borrowed(&m, &prep_cfg);
+    assert!(prepared_borrowed.platform_model().is_some());
+    let prepared_owned = PreparedModule::owned(m.clone(), &prep_cfg);
+    assert!(prepared_owned.platform_model().is_some());
+
+    // Omit `platform_model` and disable `native_identity` so flow from `v_src` ->
+    // `v_encoded` -> `PinnedSdk.Sink.send` requires BOTH the pinned framework summary
+    // (`PinnedSdk.Transform.encode`) AND the pinned `PlatformNameRules` in `TaintProblem`
+    // and `collect_hits`.
+    let run_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "TAINT_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "PinnedSdk.Sink.send".to_owned(),
+        }],
+        native_identity: false,
+        lifecycle_harness: false,
+        platform_model: None,
+        ..TaintConfig::default()
+    };
+    for prepared in [&prepared_borrowed, &prepared_owned] {
+        let rep = run_taint_prepared(prepared, &run_cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.call == sink_iid && h.sink == "PinnedSdk.Sink.send"),
+            "run_taint_prepared with bare TaintConfig must preserve pinned platform_model: {:?}",
+            rep.hits
+        );
+        assert_eq!(
+            rep.summary_hits.get("PinnedSdk.Transform.encode").copied(),
+            Some(1)
         );
     }
 }

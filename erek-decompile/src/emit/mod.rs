@@ -71,7 +71,65 @@ mod tests;
 use expr::fmt_loc;
 
 pub(in crate::emit) use stmt::{InlineHeaderStyle, PrintRoot, PrintTask, escaped_temps};
-pub(crate) use stmt::{lex_decls, stmt_exprs};
+pub use stmt::{lex_decls, stmt_exprs};
+
+/// Pluggable syntax-sugar extension for Stage-C emission and multi-module
+/// `--split-modules` directory splitting (`ADR-26` §3).
+///
+/// Downstream framework model crates (under `feature = "decompile"`)
+/// implement this trait to inspect pre-structured [`PreparedFunc`] bodies,
+/// precompute nested component/class renderings into [`Emitter`]'s component
+/// cache, and customize module-initializer emission without coupling
+/// `erek-decompile` to platform frameworks.
+pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
+    /// Optional default file extension (without leading dot, e.g. `Some("ets")`)
+    /// used by [`crate::split::decompile_module_split`] when this extension is
+    /// active.
+    fn default_split_ext(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether [`crate::split::decompile_module_split`] should omit the
+    /// standard `// Decompiled by erek-decompile ...` comment preamble on split
+    /// source files.
+    fn suppress_split_preamble(&self) -> bool {
+        false
+    }
+
+    /// Whether inline closure and method [`PreparedFunc`] entries should be
+    /// retained across lookups (`peek_prepared`) rather than consumed once from
+    /// the per-batch map.
+    fn retain_inline_prepared(&self) -> bool {
+        false
+    }
+
+    /// Top-level declaration names emitted directly by
+    /// [`Self::try_emit_module_init`] for `pre`, allowing `--split-modules` to
+    /// suppress redundant `let <Name>;` module-slot predeclarations while still
+    /// reserving `<Name>` in the scope legalizer.
+    fn main_suppressed_let_names(&self, _pre: &PreparedFunc) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// Precompute any nested component/class syntax-sugar renderings reachable
+    /// from `func` before `func` is emitted, registering results via
+    /// [`Emitter::insert_sugar_component`].
+    fn precompute_components(&self, _em: &mut Emitter<'_>, _func: FuncId) {}
+
+    /// Attempt to emit a module-initializer function (`func_main_0` or
+    /// `FuncRole::ModuleInit`) at module top level.
+    ///
+    /// Returns `true` when handled and written to `out`, or `false` to fall back
+    /// to standard top-level function emission.
+    fn try_emit_module_init(
+        &self,
+        _em: &mut Emitter<'_>,
+        _func: FuncId,
+        _out: &mut String,
+    ) -> bool {
+        false
+    }
+}
 
 /// Emitter options.
 #[derive(Clone, Debug, Default)]
@@ -97,11 +155,12 @@ pub struct EmitOptions {
     /// `undefined` under es2abc's strict functions (N74). Off by
     /// default — human-facing output stays clean.
     pub call_entry: bool,
-    /// Reconstruct OpenHarmony ArkUI declarative `@Entry` / `@Component struct`
-    /// definitions (`@State`, `@Prop`, `@Link`, `@Provide`, `@Consume`,
-    /// `build() { ... }`) from `ets_loader`-lowered `ViewPU` / `View` classes
-    /// (#26 Phase 3). Off by default so JS recompile gates stay pure ES.
-    pub arkui: bool,
+    /// Optional syntax-sugar / component recovery extension (`ADR-26` §3).
+    /// `None` by default so baseline emission stays pure ECMAScript/TypeScript.
+    pub extension: Option<std::sync::Arc<dyn DecompileExtension>>,
+    /// Optional path normalization and bundle specifier policy for
+    /// `--split-modules` (`None` uses [`crate::split::SplitPathPolicy::STANDARD`]).
+    pub split_policy: Option<crate::split::SplitPathPolicy>,
 }
 
 /// Emission counters (the corpus gate prints them verbatim).
@@ -206,10 +265,10 @@ pub(crate) fn decompile_module_with_limits(
 /// ASTs or the full module source text in memory.
 ///
 /// Top-level functions and their transitive inline functions (closures, class
-/// constructors/methods, object-shape methods, and `--arkui` prototype methods)
-/// are prepared in bounded parallel batches (`65,536` deduplicated instructions /
-/// `512` functions), emitted in deterministic [`FuncId`] order, written per
-/// function to `out`, and immediately dropped. Output bytes and
+/// constructors/methods, object-shape methods, and extension-managed prototype
+/// methods) are prepared in bounded parallel batches (`65,536` deduplicated
+/// instructions / `512` functions), emitted in deterministic [`FuncId`] order,
+/// written per function to `out`, and immediately dropped. Output bytes and
 /// [`DecompileStats`] are 100% identical to [`decompile_module`].
 pub fn decompile_module_to_writer<W: Write>(
     module: &Module,
@@ -244,7 +303,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         hoisted: BTreeSet::new(),
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
-        arkui_components: HashMap::new(),
+        sugar_components: HashMap::new(),
     };
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
     out.write_all(
@@ -384,7 +443,53 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             _ => {}
         }
     }
-    let mut declared_module_locals = BTreeSet::new();
+    // Top-level functions (computed ahead of local-slot predeclarations so an
+    // active `DecompileExtension` can suppress duplicate `let <Struct>;` hoists
+    // consistently with `--split-modules`).
+    let top_funcs: Vec<FuncId> = (0..module.functions.len())
+        .map(|i| FuncId::new(i as u32))
+        .filter(|f| !consumed.contains(f))
+        .collect();
+
+    let mut suppressed_lets = BTreeSet::new();
+    let mut pre_prepared_inits: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+    if !opts.call_entry
+        && !local_slots.is_empty()
+        && let Some(ext) = opts.extension.as_deref()
+    {
+        let init_funcs: Vec<FuncId> = top_funcs
+            .iter()
+            .copied()
+            .filter(|&f| {
+                module.func(f).is_some_and(|fd| {
+                    fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+                })
+            })
+            .collect();
+        match init_funcs.as_slice() {
+            [] => {}
+            &[f] => {
+                let pre = prepare_func_only(module, Some(&index), f, true);
+                suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
+                pre_prepared_inits.insert(f, pre);
+            }
+            _ => {
+                let prepared_inits: Vec<(FuncId, PreparedFunc)> = init_funcs
+                    .into_par_iter()
+                    .map(|f| (f, prepare_func_only(module, Some(&index), f, true)))
+                    .collect();
+                for (f, pre) in prepared_inits {
+                    suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
+                    pre_prepared_inits.insert(f, pre);
+                }
+            }
+        }
+    }
+    for sname in &suppressed_lets {
+        em.fn_names.reserve(sname);
+    }
+
+    let mut declared_module_locals = suppressed_lets;
     for s in &local_slots {
         let name = record_env
             .and_then(|env| env.local_slots.get(s))
@@ -411,11 +516,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         writeln!(out, "let {name}; /* orphan lexenv slot (G1) */")?;
     }
 
-    // Top-level functions in bounded parallel batches.
-    let top_funcs: Vec<FuncId> = (0..module.functions.len())
-        .map(|i| FuncId::new(i as u32))
-        .filter(|f| !consumed.contains(f))
-        .collect();
+    // Emit top-level functions in bounded parallel batches.
     let mut entry_call: Option<String> = None;
     let mut fn_buf = String::new();
     let mut cursor = 0usize;
@@ -429,29 +530,47 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         );
         let chunk = &top_funcs[cursor..cursor + take];
         cursor += take;
-        let prepared_batch: Vec<(FuncId, PreparedFunc)> = batch_fids
-            .into_par_iter()
-            .map(|fid| {
-                let top_level = !consumed.contains(&fid);
-                (fid, prepare_func_only(module, Some(&index), fid, top_level))
-            })
-            .collect();
-        em.prepared = prepared_batch.into_iter().collect();
+        let mut reused_batch: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+        let mut to_prepare: Vec<FuncId> = Vec::with_capacity(batch_fids.len());
+        for fid in batch_fids {
+            let top_level = !consumed.contains(&fid);
+            if let Some(pre) = pre_prepared_inits.remove(&fid) {
+                if pre.top_level == top_level {
+                    reused_batch.insert(fid, pre);
+                    continue;
+                }
+                pre_prepared_inits.insert(fid, pre);
+            }
+            to_prepare.push(fid);
+        }
+        if !to_prepare.is_empty() {
+            let prepared_batch: Vec<(FuncId, PreparedFunc)> = to_prepare
+                .into_par_iter()
+                .map(|fid| {
+                    let top_level = !consumed.contains(&fid);
+                    (fid, prepare_func_only(module, Some(&index), fid, top_level))
+                })
+                .collect();
+            reused_batch.extend(prepared_batch);
+        }
+        em.prepared = reused_batch;
 
         for &f in chunk {
             fn_buf.clear();
-            if opts.arkui {
-                crate::arkui::precompute_arkui_components(&mut em, f);
+            if let Some(ext) = opts.extension.as_deref() {
+                ext.precompute_components(&mut em, f);
             }
             let is_module_init = module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             });
-            if opts.arkui
-                && !opts.call_entry
+            if !opts.call_entry
                 && is_module_init
-                && crate::arkui::try_emit_arkui_main(&mut em, f, &mut fn_buf)
+                && opts
+                    .extension
+                    .as_deref()
+                    .is_some_and(|ext| ext.try_emit_module_init(&mut em, f, &mut fn_buf))
             {
-                em.arkui_components.clear();
+                em.sugar_components.clear();
                 out.write_all(fn_buf.as_bytes())?;
                 if fn_buf.capacity() > MAX_RETAINED_FN_BUF {
                     fn_buf = String::new();
@@ -462,18 +581,18 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
-            if opts.arkui {
-                em.arkui_components.clear();
+            if opts.extension.is_some() {
+                em.sugar_components.clear();
             }
             out.write_all(fn_buf.as_bytes())?;
             if fn_buf.capacity() > MAX_RETAINED_FN_BUF {
                 fn_buf = String::new();
             }
         }
-        // Drop any remaining ASTs in this batch (e.g. skipped synthetic ArkUI methods)
+        // Drop any remaining ASTs in this batch (e.g. skipped synthetic extension methods)
         // before starting the next batch.
         em.prepared.clear();
-        em.arkui_components.clear();
+        em.sugar_components.clear();
     }
 
     // The recompile gate: invoke the module entry point WITH the
@@ -1071,7 +1190,9 @@ pub(crate) fn next_bounded_top_batch(
     next_bounded_top_batch_cached(module, &method_refs, inst_weights, top_funcs, limits)
 }
 
-pub(crate) struct Emitter<'m> {
+/// Stateful Stage-C source emitter shared across top-level functions, inline
+/// closures/classes, and [`DecompileExtension`] syntax-sugar hooks.
+pub struct Emitter<'m> {
     pub(crate) module: &'m Module,
     pub(crate) index: Option<&'m DecompileIndex>,
     pub(crate) opts: &'m EmitOptions,
@@ -1103,18 +1224,41 @@ pub(crate) struct Emitter<'m> {
     /// Active function emission stack to break cyclic `DefineFunc` / `MethodRef`
     /// inline chains without stack overflow (`#87.5`).
     pub(crate) emitting_funcs: HashSet<FuncId>,
-    /// Precomputed `@Component struct` outputs keyed by `(ctor, var_name)` so
-    /// [`Emitter::step_start_class`] never calls back into `crate::arkui`.
-    pub(crate) arkui_components: HashMap<(FuncId, String), (String, DecompileStats, bool)>,
+    /// Precomputed component/class syntax-sugar outputs keyed by
+    /// `(ctor, var_name)` so [`Emitter::step_start_class`] splices extension
+    /// renderings without mutual call-graph cycles.
+    pub(crate) sugar_components: HashMap<(FuncId, String), (String, DecompileStats, bool)>,
 }
 
-#[derive(Clone)]
-pub(crate) struct PreparedFunc {
-    pub(crate) top_level: bool,
-    pub(crate) rf: RecoveredFunc,
-    pub(crate) body: Vec<SNode>,
-    pub(crate) struct_stats: StructStats,
-    pub(crate) fold_stats: FoldStats,
+/// Precomputed per-function Stage A → Stage B → desugar-folds bundle.
+#[derive(Clone, Debug)]
+pub struct PreparedFunc {
+    /// Whether `late_decl_fold` prepared this body for top-level emission.
+    pub top_level: bool,
+    /// Stage-A recovered function metadata, parameters, and block statements.
+    pub rf: RecoveredFunc,
+    /// Stage-B structured and folded statement tree.
+    pub body: Vec<SNode>,
+    /// Structuring counters accumulated while building `body`.
+    pub struct_stats: StructStats,
+    /// Desugar-fold counters accumulated while folding `body`.
+    pub fold_stats: FoldStats,
+}
+
+impl PreparedFunc {
+    /// Borrow the Stage-A [`RecoveredFunc`] header and block statements.
+    #[inline]
+    #[must_use]
+    pub fn rf(&self) -> &RecoveredFunc {
+        &self.rf
+    }
+
+    /// Borrow the Stage-B structured and folded [`SNode`] sequence.
+    #[inline]
+    #[must_use]
+    pub fn body(&self) -> &[SNode] {
+        &self.body
+    }
 }
 
 /// Whether `name` matches the synthetic unnamed-lexenv fallback shape
@@ -1361,6 +1505,8 @@ pub(crate) fn prepare_func_only(
     func: FuncId,
     top_level: bool,
 ) -> PreparedFunc {
+    #[cfg(test)]
+    prepare_count_tracker::record(module, func, top_level);
     let rf = match index {
         Some(idx) => recover_func_with_index(module, func, idx),
         None => recover_func(module, func),
@@ -1383,10 +1529,124 @@ pub(crate) fn prepare_func(
     (finish_prepare(module, rf, top_level), orphans)
 }
 
-/// The full per-function pipeline: Stage A → Stage B → folds.
+/// Public state accessors and per-function Stage A → Stage B → folds helpers on [`Emitter`].
 impl<'m> Emitter<'m> {
+    /// Underlying [`Module`] being emitted.
+    #[inline]
+    #[must_use]
+    pub fn module(&self) -> &'m Module {
+        self.module
+    }
+
+    /// Optional prebuilt module-wide [`DecompileIndex`].
+    #[inline]
+    #[must_use]
+    pub fn index(&self) -> Option<&'m DecompileIndex> {
+        self.index
+    }
+
+    /// Active [`EmitOptions`] governing this emission pass.
+    #[inline]
+    #[must_use]
+    pub fn opts(&self) -> &'m EmitOptions {
+        self.opts
+    }
+
+    /// Immutable view of the accumulated [`DecompileStats`].
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> &DecompileStats {
+        &self.stats
+    }
+
+    /// Mutable access to the accumulated [`DecompileStats`].
+    #[inline]
+    pub fn stats_mut(&mut self) -> &mut DecompileStats {
+        &mut self.stats
+    }
+
+    /// Whether the function currently being emitted recorded at least one
+    /// fallback comment.
+    #[inline]
+    #[must_use]
+    pub fn current_fn_has_fallback(&self) -> bool {
+        self.current_fn_has_fallback
+    }
+
+    /// Update whether the function currently being emitted recorded a fallback.
+    #[inline]
+    pub fn set_current_fn_has_fallback(&mut self, v: bool) {
+        self.current_fn_has_fallback = v;
+    }
+
+    /// [`FunctionKind`] of the function currently being emitted.
+    #[inline]
+    #[must_use]
+    pub fn current_kind(&self) -> FunctionKind {
+        self.current_kind
+    }
+
+    /// Set the [`FunctionKind`] of the function currently being emitted.
+    #[inline]
+    pub fn set_current_kind(&mut self, k: FunctionKind) {
+        self.current_kind = k;
+    }
+
+    /// Current nesting depth of class-body emission (`> 0` enables `#private`
+    /// syntax).
+    #[inline]
+    #[must_use]
+    pub fn class_depth(&self) -> usize {
+        self.class_depth
+    }
+
+    /// Set the current nesting depth of class-body emission.
+    #[inline]
+    pub fn set_class_depth(&mut self, d: usize) {
+        self.class_depth = d;
+    }
+
+    /// Escaped temporary names hoisted to `var` in the active function scope.
+    #[inline]
+    #[must_use]
+    pub fn hoisted(&self) -> &BTreeSet<String> {
+        &self.hoisted
+    }
+
+    /// Mutable access to the escaped temporary names hoisted in the active
+    /// function scope.
+    #[inline]
+    pub fn hoisted_mut(&mut self) -> &mut BTreeSet<String> {
+        &mut self.hoisted
+    }
+
+    /// Return `true` if a precomputed syntax-sugar component rendering is
+    /// already cached for `(ctor, name)`.
+    #[inline]
+    #[must_use]
+    pub fn has_sugar_component(&self, ctor: FuncId, name: &str) -> bool {
+        self.sugar_components
+            .contains_key(&(ctor, name.to_string()))
+    }
+
+    /// Register a precomputed syntax-sugar component rendering for `(ctor, name)`
+    /// so subsequent non-sendable, non-hoisted `Expr::Class` declarations splice
+    /// `rendered` and fold `stats` / `had_fb` into this [`Emitter`].
+    #[inline]
+    pub fn insert_sugar_component(
+        &mut self,
+        ctor: FuncId,
+        name: String,
+        rendered: String,
+        stats: DecompileStats,
+        had_fb: bool,
+    ) {
+        self.sugar_components
+            .insert((ctor, name), (rendered, stats, had_fb));
+    }
+
     /// Inspect (or prepare on-demand) `func` without consuming its batch slot.
-    pub(crate) fn peek_prepared(&mut self, func: FuncId, top_level: bool) -> Cow<'_, PreparedFunc> {
+    pub fn peek_prepared(&mut self, func: FuncId, top_level: bool) -> Cow<'_, PreparedFunc> {
         if !self.prepared.contains_key(&func) {
             let pre = prepare_func_only(self.module, self.index, func, top_level);
             self.prepared.insert(func, pre);
@@ -1402,11 +1662,7 @@ impl<'m> Emitter<'m> {
     /// Consume the precomputed Stage A → Stage B → folds output (removing it
     /// from `self.prepared` so its AST is freed immediately after emission), or
     /// recompute on demand for the `< 0.1%` tail-duplicated inline closures.
-    pub(crate) fn func_nodes(
-        &mut self,
-        func: FuncId,
-        top_level: bool,
-    ) -> (RecoveredFunc, Vec<SNode>) {
+    pub fn func_nodes(&mut self, func: FuncId, top_level: bool) -> (RecoveredFunc, Vec<SNode>) {
         self.stats.function_bodies += 1;
         let p = match self.prepared.remove(&func) {
             Some(pre) if pre.top_level == top_level => pre,
@@ -1499,4 +1755,54 @@ pub(crate) fn merge_fold_stats(mut a: FoldStats, b: &FoldStats) -> FoldStats {
     a.yield_star_bound += b.yield_star_bound;
     a.dead_exit_throw += b.dead_exit_throw;
     a
+}
+
+#[cfg(test)]
+pub(in crate::emit) mod prepare_count_tracker {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use erek_ir::FuncId;
+    use erek_ir::module::Module;
+
+    type TrackedCounts = HashMap<usize, BTreeMap<(FuncId, bool), usize>>;
+
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static TRACKED: OnceLock<Mutex<TrackedCounts>> = OnceLock::new();
+
+    fn table() -> &'static Mutex<TrackedCounts> {
+        TRACKED.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(in crate::emit) fn record(module: &Module, func: FuncId, top_level: bool) {
+        if ACTIVE.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let key = std::ptr::from_ref(module) as usize;
+        if let Ok(mut guard) = table().lock()
+            && let Some(counts) = guard.get_mut(&key)
+        {
+            *counts.entry((func, top_level)).or_insert(0) += 1;
+        }
+    }
+
+    pub(in crate::emit) fn measure<R>(
+        module: &Module,
+        f: impl FnOnce() -> R,
+    ) -> (R, BTreeMap<(FuncId, bool), usize>) {
+        let key = std::ptr::from_ref(module) as usize;
+        if let Ok(mut guard) = table().lock() {
+            guard.insert(key, BTreeMap::new());
+        }
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        let result = f();
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        let counts = table()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&key))
+            .unwrap_or_default();
+        (result, counts)
+    }
 }

@@ -419,7 +419,7 @@ pub(super) fn reconstruct_path(
                         kind: erek_ir::CallKind::SuperForwardAllArgs,
                         ..
                     }
-                ) && !problem.is_modeled_arkui_call(*call);
+                ) && !problem.is_modeled_reactive_call(*call);
                 peeled_ops.clear();
                 if skip_unrelated_locals {
                     if let Some(bv) = call_base {

@@ -62,6 +62,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path oracles/abc-cpp/Cargo.toml --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p erek-model-ohos --all-targets --no-default-features --locked -- -D warnings
       - run: cargo check --workspace --all-targets --no-default-features --locked
       - run: cargo clippy --manifest-path oracles/abc-cpp/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Build docs with -D warnings
@@ -96,6 +97,7 @@ jobs:
         run: |
           cargo +1.88 check --workspace --locked
           cargo +1.88 check --workspace --no-default-features --locked
+          cargo +1.88 check -p erek-model-ohos --no-default-features --locked
       - name: Verify crates.io packaging on publishable crates
         run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc-isa -p erek-ir -p erek
       - name: Lint & build bindings/erek-py abi3 wheel + Python smoke
@@ -171,7 +173,9 @@ jobs:
         run: cargo test --workspace --locked
       - name: cargo test (--no-default-features zero-C/C++ workspace)
         if: matrix.label == 'ubuntu-22.04-x64'
-        run: cargo test --workspace --no-default-features --locked
+        run: |
+          cargo test --workspace --no-default-features --locked
+          cargo test -p erek-model-ohos --no-default-features --locked
       - name: cargo test (oracles/abc-cpp C++17 differential suite)
         if: matrix.label == 'ubuntu-22.04-x64'
         run: cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
@@ -432,7 +436,7 @@ jobs:
             --skip n73_segv \
             --skip merge_abc_docker_oracle
           cargo llvm-cov report --release --lcov --output-path lcov-front.info
-      - name: "Collect coverage (middle: ir + opt + analysis + taint)"
+      - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos)"
         if: matrix.lane == 'middle'
         run: |
           set -euo pipefail
@@ -441,8 +445,12 @@ jobs:
             -p erek-ir -p erek-opt -p erek-analysis -p erek-taint \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
+            -p erek-model-ohos --features decompile \
+            --lib --tests
+          cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \
             --test zero_recursion_gate --test zero_cpp_workspace_gate \
+            --test ir_neutrality_gate --test dependency_ring_gate \
             --test lift-analysis --test lift-taint \
             -- --include-ignored
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info

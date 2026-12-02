@@ -10,7 +10,7 @@ use crate::dataflow::heap::peel_movs;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::frame::frame_slots_of;
 
-use super::arkui::ArkUiCallHandler;
+use super::reactive::ReactiveCallHandler;
 use super::scan::{is_numeric_prop_sym, is_pure_primitive_op, is_super_call_kind};
 use super::solver::Pta;
 use super::this_filter::extract_instance_method_call_prop;
@@ -624,7 +624,7 @@ impl<'m> Pta<'m> {
                 self.materialize_const_callable(pl_val, call, caller_ctx);
                 self.register_deferred(
                     local(pl_val),
-                    Handler::ArkUiCall(ArkUiCallHandler::InvokeViewParamsLambda {
+                    Handler::ReactiveCall(ReactiveCallHandler::InvokeViewParamsLambda {
                         call_site: call,
                         caller_ctx,
                     }),
@@ -899,12 +899,10 @@ impl<'m> Pta<'m> {
         if this.is_none_or(|t| peel_movs(self.module, t) != peel_movs(self.module, *recv)) {
             return None;
         }
-        let stores_args = match self.module.sym.resolve(*method_sym)? {
-            "push" | "unshift" | "splice" | "fill" => true,
-            "pop" | "shift" | "slice" | "concat" | "copyWithin" | "reverse" | "join"
-            | "indexOf" | "lastIndexOf" | "includes" | "at" => false,
-            _ => return None,
-        };
+        let stores_args = matches!(
+            crate::builtins::classify_array_proto_method(self.module.sym.resolve(*method_sym)?)?,
+            crate::builtins::ArrayProtoMethodKind::MutatesElements
+        );
         self.graph
             .pts_nonempty_all(Ptr::Local(*recv, caller_ctx), |o| {
                 matches!(

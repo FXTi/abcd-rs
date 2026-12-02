@@ -8,8 +8,8 @@ use erek_ir::{
     BlockId, CallKind, Const, ConstId, FuncId, Module, Op, Sym, UnOp, ValueDef, ValueId,
 };
 
-use crate::callgraph::arkui_state::StorageApiCall;
-use crate::callgraph::{ArkUiPropertyIndex, CallGraph};
+use crate::callgraph::reactive::ChannelApiCall;
+use crate::callgraph::{CallGraph, ReactiveModelIndex};
 use crate::dataflow::heap::is_keyed_alloc;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::frame::frame_slots_of;
@@ -507,8 +507,8 @@ pub(super) fn class_named_methods(
     out
 }
 
-/// Collect component `this` receivers inside `__erek_ohos_harness__` that
-/// belong to an Ability / ExtensionAbility (`StoreProp(inst, "context", ..)`
+/// Collect component `this` receivers inside `__erek_lifecycle_harness__` that
+/// belong to an Ability / lifecycle component (`StoreProp(inst, "context", ..)`
 /// or non-`New` non-`LoadConst` lifecycle arguments) or to a component with at
 /// least one method/constructor in `root_keep`.
 pub(super) fn collect_active_harness_receivers_in(
@@ -527,10 +527,7 @@ pub(super) fn collect_active_harness_receivers_in(
                 continue;
             };
             match &inst.op {
-                Op::StoreProp { object, name, .. }
-                    if module.sym.resolve(*name) == Some("context")
-                        && !is_load_const(module, *object) =>
-                {
+                Op::StoreProp { object, .. } if !is_load_const(module, *object) => {
                     active.insert(*object);
                 }
                 Op::Call {
@@ -573,8 +570,8 @@ pub(super) fn is_harness_func(
 
 /// Whether `heritage` in `DefineClass` inside `in_func` traces cleanly (at most
 /// one `LoadProp` hop on `globalThis` or an external module namespace/import) to
-/// an unshadowed host global or pure external module import (`ViewPU`,
-/// `UIAbility`, `*ExtensionAbility`, `Error`, …; `#98`).
+/// an unshadowed host global or pure external module import (reactive component,
+/// lifecycle component, extension component, `Error`, …; `#98`).
 pub(super) fn is_clean_external_heritage(
     module: &Module,
     links: &ModuleLinkTable,
@@ -644,7 +641,7 @@ pub(super) fn compute_sliced_bfs(
     module: &Module,
     links: &ModuleLinkTable,
     base: &CallGraph,
-    arkui: &ArkUiPropertyIndex,
+    reactive: &ReactiveModelIndex,
     env_stack_at: &[Arc<EnvState>],
     root_funcs: &[FuncId],
     root_keep: &BTreeSet<FuncId>,
@@ -789,18 +786,21 @@ pub(super) fn compute_sliced_bfs(
                             );
                         }
                         let storage_read: Option<(
-                            crate::callgraph::arkui_state::StorageChannel,
+                            crate::callgraph::reactive::ChannelDomain,
                             Option<Sym>,
-                        )> = match arkui.storage_api_call(iid) {
-                            Some(StorageApiCall::Read { channel, key }) => Some((channel, key)),
-                            _ => arkui
+                        )> = match reactive.channel_api_call(iid) {
+                            Some(ChannelApiCall::Read {
+                                domain: channel,
+                                key,
+                            }) => Some((channel, key)),
+                            _ => reactive
                                 .wrapper_call(iid)
-                                .and_then(|w| Some((w.storage_channel?, w.storage_key))),
+                                .and_then(|w| Some((w.channel_domain?, w.channel_key))),
                         };
                         if let Some((ch, opt_key)) = storage_read {
                             match opt_key {
                                 Some(ksym) => {
-                                    for &wf in arkui.storage_writer_funcs_for_key(ch, ksym) {
+                                    for &wf in reactive.channel_writer_funcs_for_key(ch, ksym) {
                                         enqueue_extra(
                                             wf,
                                             next_hop,
@@ -809,7 +809,7 @@ pub(super) fn compute_sliced_bfs(
                                             &mut extra_enqueued,
                                         );
                                     }
-                                    for &wf in arkui.dyn_storage_writer_funcs(ch) {
+                                    for &wf in reactive.dyn_channel_writer_funcs(ch) {
                                         enqueue_extra(
                                             wf,
                                             next_hop,
@@ -820,7 +820,7 @@ pub(super) fn compute_sliced_bfs(
                                     }
                                 }
                                 None => {
-                                    for &wf in arkui.all_storage_writer_funcs(ch) {
+                                    for &wf in reactive.all_channel_writer_funcs(ch) {
                                         enqueue_extra(
                                             wf,
                                             next_hop,
@@ -1479,9 +1479,9 @@ impl<'m> Pta<'m> {
                     Op::LoadProp { object, name } => {
                         if let Some(r) = inst.result {
                             let result = local(r);
-                            if self.arkui.is_view_local_storage_load(iid) {
+                            if let Some(domain) = self.reactive.view_channel_handle_load(iid) {
                                 let ls_loc = ObjLoc::Site(iid, ctx);
-                                self.local_storage_locs.insert(ls_loc);
+                                self.channel_handle_locs.insert(ls_loc, domain);
                                 self.add_fact(
                                     result,
                                     Obj::Site {
@@ -1668,7 +1668,7 @@ impl<'m> Pta<'m> {
                         );
                     }
                     Op::LoadSuper { key, .. } => {
-                        if !self.arkui.is_sdk_super_method_load(iid)
+                        if !self.reactive.is_sdk_super_method_load(iid)
                             && let Some(r) = inst.result
                         {
                             let result = local(r);
@@ -2150,7 +2150,7 @@ impl<'m> Pta<'m> {
                         args,
                         kind,
                     } => {
-                        if self.try_scan_arkui_call(
+                        if self.try_scan_reactive_call(
                             func,
                             iid,
                             ctx,
@@ -2201,8 +2201,8 @@ impl<'m> Pta<'m> {
                         }
 
                         // Wire enclosing constructor `this` into `super(...)` result
-                        // immediately so external/bodiless base classes (`ViewPU`,
-                        // `UIAbility`, …) preserve `constructed_instance` (`#98`).
+                        // immediately so external/bodiless base classes (reactive component,
+                        // lifecycle component, …) preserve `constructed_instance` (`#98`).
                         if is_super_call_kind(*kind) {
                             if let Some(r) = inst.result {
                                 let super_this = this
@@ -2227,8 +2227,8 @@ impl<'m> Pta<'m> {
                                 self.materialize_const_callable(pl_val, iid, ctx);
                                 self.register(
                                     local(pl_val),
-                                    Handler::ArkUiCall(
-                                        super::arkui::ArkUiCallHandler::InvokeViewParamsLambda {
+                                    Handler::ReactiveCall(
+                                        super::reactive::ReactiveCallHandler::InvokeViewParamsLambda {
                                             call_site: iid,
                                             caller_ctx: ctx,
                                         },

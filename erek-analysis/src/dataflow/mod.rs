@@ -17,9 +17,12 @@
 //!   two-half delta worklist propagation, on-the-fly call-graph
 //!   co-evolution, and lexical-environment stack identity
 //!   ([`pta::Rung2AliasOracle`]).
+//! - [`const_strings`] — whole-module static constant-string carrier and
+//!   pure-primitive value analysis ([`ConstStringAnalysis`]).
 
 pub mod alias;
 pub mod callable;
+pub mod const_strings;
 pub mod heap;
 pub mod ifds;
 pub mod lex_env;
@@ -31,6 +34,7 @@ pub use callable::{
     FuncBitSet, ParamBinding, call_base_value, classify_dyn_prop_key, const_string_sym,
     definitely_not_callable, is_any_index_compatible_prop_str, param_binding,
 };
+pub use const_strings::{ConstStringAnalysis, is_definitely_pure_primitive_val};
 pub use heap::{
     AliasOracle, AllocSiteSet, FieldChain, FieldKey, HeapRef, Rung0AliasOracle,
     SingletonSiteClassifier, SiteInfo, Tribool, UpdateKind, is_concrete_singleton_site,

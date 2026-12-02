@@ -244,7 +244,7 @@ impl<'m> TaintProblem<'m> {
         source_id: FactId,
         source: &Fact,
     ) -> bool {
-        if call_site.is_some_and(|cs| self.arkui.is_specialized_thin_storage_call(cs)) {
+        if call_site.is_some_and(|cs| self.reactive.is_specialized_thin_channel_call(cs)) {
             return false;
         }
         if !self.in_path_replay
@@ -560,7 +560,7 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
-    /// Subtree pruning across `__erek_ohos_harness__`'s balanced binary dispatch
+    /// Subtree pruning across the synthetic lifecycle harness's balanced binary dispatch
     /// tree and teardown block (`hfd.blocks[2..]`; `#99`).
     pub(super) fn can_harness_branch_observe_fact(
         &self,
@@ -797,7 +797,7 @@ impl<'m> TaintProblem<'m> {
         self.harness_call_accepts_state(h_call, fact_id, tf)
     }
 
-    /// Lazily build and cache the sorted set of accepted `__erek_ohos_harness__`
+    /// Lazily build and cache the sorted set of accepted lifecycle harness
     /// calls for Rung-2 `Heap(sites)` (`HeapConeKey`; `#99`).
     pub(super) fn ensure_comp_accepted_calls(
         &self,
@@ -854,7 +854,7 @@ impl<'m> TaintProblem<'m> {
         Some(rc)
     }
 
-    /// Compute and memoize the exact sorted set of `__erek_ohos_harness__` call
+    /// Compute and memoize the exact sorted set of lifecycle harness call
     /// instructions across which Rung-2 exiting site `site` may enter a callee
     /// under [`Self::allow_state_across_harness`] (`#99`).
     pub(super) fn site_allowed_harness_calls_rung2(&self, site: InstId) -> Rc<[InstId]> {
@@ -1818,7 +1818,7 @@ impl<'m> TaintProblem<'m> {
         }
 
         // Under `follow_returns_past_seeds`, any `v ∈ V` that has at least one
-        // corridor-allowed caller NOT covered by `G_Z` (such as a `__erek_ohos_harness__`
+        // corridor-allowed caller NOT covered by `G_Z` (such as a lifecycle harness
         // call site where `Zero -> Zero` is suppressed) must also be seeded so
         // `IfdsSolver`'s `seeded_or_unbalanced[v]` bit allows Phase-2 unbalanced exits.
         if self.config.follow_returns_past_seeds {
@@ -1867,7 +1867,7 @@ impl<'m> TaintProblem<'m> {
 
     #[inline]
     pub(super) fn should_propagate_zero_to_callee(&self, call: InstId, callee: FuncId) -> bool {
-        if self.arkui.is_specialized_thin_storage_call(call) {
+        if self.reactive.is_specialized_thin_channel_call(call) {
             return false;
         }
         if self.config.seed_all_functions && self.config.follow_returns_past_seeds {

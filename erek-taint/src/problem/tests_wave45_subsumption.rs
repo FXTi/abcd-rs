@@ -9,7 +9,7 @@
 //!    `[AnyDynamic, secret]` from `dst[dynKey] = src[dynKey]` is never widened to
 //!    `[AnyDynamic]`: `dst["nested"].clean` stays clean while `dst["nested"].secret` hits);
 //! 4. `cand_uc_bits` epoch invalidation & dynamic `UserCall` root reopening parity,
-//!    plus `CallSparseInfo::arkui_mask` exactness across `@Watch`, `ForEach`,
+//!    plus `CallSparseInfo::reactive_mask` exactness across `@Watch`, `ForEach`,
 //!    `StorageLink`, and `observeComponentCreation2`.
 
 use std::borrow::Cow;
@@ -45,8 +45,8 @@ use super::channel_subsumption::{
 };
 use super::lex_env::{PRIVATE_SYM_TAG, lex_slot_sym};
 use super::sparse::{
-    ARKUI_CHANNEL_READ, ARKUI_CHANNEL_WRITE, ARKUI_DECLARE_WATCH, ARKUI_FOREACH_UPDATE,
-    ARKUI_WRAPPER_INIT_OR_RAW_OR_GET, CALL_ARKUI,
+    CALL_REACTIVE, REACTIVE_CHANNEL_READ, REACTIVE_CHANNEL_WRITE, REACTIVE_DECLARE_WATCH,
+    REACTIVE_FOREACH_UPDATE, REACTIVE_WRAPPER_INIT_OR_RAW_OR_GET,
 };
 
 fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
@@ -78,7 +78,7 @@ fn add_fn_in(
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
     if name == "func_main_0" {
         fd.role = erek_ir::FuncRole::ModuleInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = erek_ir::FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -162,8 +162,16 @@ fn build_rung2_problem<'m>(
 ) -> TaintProblem<'m> {
     let links = ModuleLinkTable::build_with_harness(m, harness_func);
     let prop_stores = ClassPropStores::build(m);
-    let base_cg = CallGraph::build_with_links(m, &links);
+    let rm = cfg
+        .platform_model
+        .as_ref()
+        .map(|pm| std::sync::Arc::new(pm.build_reactive_model(m, &links)));
+    let base_cg = match &rm {
+        Some(r) => CallGraph::build_with_reactive(m, &links, r),
+        None => CallGraph::build_with_links(m, &links),
+    };
     let pta_cfg = PtaConfig {
+        reactive_model: rm.clone(),
         harness_func,
         ..PtaConfig::default()
     };
@@ -171,7 +179,7 @@ fn build_rung2_problem<'m>(
         analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let cg_box = Box::leak(Box::new(cg));
-    TaintProblem::new_with_indexed(
+    TaintProblem::new_with_indexed_and_reactive(
         m,
         Cow::Owned(links),
         prop_stores,
@@ -180,6 +188,7 @@ fn build_rung2_problem<'m>(
         reg,
         cfg,
         harness_func,
+        rm,
     )
 }
 
@@ -1466,16 +1475,16 @@ fn cand_uc_bits_memoizes_per_epoch_and_invalidates_on_user_call_root_activation(
     }
 }
 
-/// Suite 4B: `CallSparseInfo::arkui_mask` exactness across `@Watch` (`declareWatch`),
-/// `ForEach` (`forEachUpdateFunction`), `StorageLink` (`AppStorage.setAndLink`),
-/// and `observeComponentCreation2` (`arkui_mask == 0` with zero `HashMap` probes).
+/// Suite 4B: `CallSparseInfo::reactive_mask` exactness across `@Watch` (`declareWatch`),
+/// `ForEach` (`forEachUpdateFunction`), `StorageLink` (`GlobalStore.setAndLink`),
+/// and `observeComponentCreation2` (`reactive_mask == 0` with zero `HashMap` probes).
 #[test]
-fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_closure() {
-    let (mut m, cid) = mk_esm_module("Lwave45/ArkUiMask;");
-    let s_src = m.sym.intern("SRC_W45_ARKUI");
-    let s_view_pu = m.sym.intern("ViewPU");
+fn call_sparse_info_reactive_mask_classifies_watch_foreach_storagelink_and_render_closure() {
+    let (mut m, cid) = mk_esm_module("Lwave45/ReactiveMask;");
+    let s_src = m.sym.intern("SRC_W45_REACTIVE");
+    let s_view_pu = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_and_link = m.sym.intern("setAndLink");
     let s_get = m.sym.intern("get");
     let s_decl_watch = m.sym.intern("declareWatch");
@@ -1491,8 +1500,9 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     let s_sink_storage = m.sym.intern("sink_w45_storage");
     let s_sink_render = m.sym.intern("sink_w45_render");
 
+    let s_tok_key = m.sym.intern("w45_tok");
     let c_prop_item = m.consts.push(Const::String(s_item));
-    let c_tok_key = m.consts.push(Const::String(m.sym.intern("w45_tok")));
+    let c_tok_key = m.consts.push(Const::String(s_tok_key));
     let c_elmt_0 = m.consts.push(Const::Int32(1));
     let c_idx_0 = m.consts.push(Const::Int32(0));
     let arr_shape = m.consts.push_array(Vec::new());
@@ -1512,7 +1522,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     let _ = call_sink(&mut m, b_watch, s_sink_watch, v_w_item);
     let _ = push_op(&mut m, b_watch, Op::Return { value: None }, false);
 
-    // `observeComponentCreation2` render closure: reads `SRC_W45_ARKUI` -> `sink_w45_render`.
+    // `observeComponentCreation2` render closure: reads `SRC_W45_REACTIVE` -> `sink_w45_render`.
     let (f_rcb, b_rcb) = add_fn_in(&mut m, cid, "render_elmt_cb", FunctionKind::Arrow, 5);
     let v_rsrc = get_global(&mut m, b_rcb, s_src);
     let _ = call_sink(&mut m, b_rcb, s_sink_render, v_rsrc);
@@ -1525,9 +1535,9 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     let _ = push_op(&mut m, b_feg, Op::Return { value: None }, false);
 
     // `MaskView` constructor:
-    // - sets `this.item = SRC_W45_ARKUI` and `this.items = [SRC_W45_ARKUI]`
+    // - sets `this.item = SRC_W45_REACTIVE` and `this.items = [SRC_W45_REACTIVE]`
     // - calls `this.declareWatch("item", this.onWatchProp)`
-    // - calls `let h = AppStorage.setAndLink("w45_tok", SRC_W45_ARKUI); sink_w45_storage(h.get())`
+    // - calls `let h = GlobalStore.setAndLink("w45_tok", SRC_W45_REACTIVE); sink_w45_storage(h.get())`
     let (f_ctor, b_ctor) = add_fn_in(&mut m, cid, "MaskView", FunctionKind::Constructor, 3);
     let p_c_this = m.functions[f_ctor.index()].params[2];
     let v_sec = get_global(&mut m, b_ctor, s_src);
@@ -1633,7 +1643,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
         },
         true,
     );
-    let (_, v_h_val) = push_op(
+    let (h_get_iid, v_h_val) = push_op(
         &mut m,
         b_ctor,
         Op::Call {
@@ -1727,7 +1737,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     );
     let _ = push_op(&mut m, b_ren, Op::Return { value: None }, false);
 
-    // `func_main_0`: defines `MaskView extends ViewPU` and calls `ViewPU.create(new MaskView())`.
+    // `func_main_0`: defines `MaskView extends BaseView` and calls `BaseView.create(new MaskView())`.
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let v_vpu = get_global(&mut m, b_main, s_view_pu);
     let c_ow_n = m.consts.push(Const::String(s_on_watch));
@@ -1784,9 +1794,115 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     );
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
+    let tok_chan =
+        crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_tok_key);
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use crate::platform::test_support::channel_wrapper_site;
+            use erek_analysis::callgraph::reactive::{
+                ChannelApiCall, DeclareWatchCall, ViewRenderCall,
+            };
+            rm.declare_watch_calls.insert(
+                watch_call_iid,
+                DeclareWatchCall {
+                    recv: p_c_this,
+                    cb: v_on_w,
+                },
+            );
+            rm.wrapper_calls.insert(
+                storage_link_iid,
+                channel_wrapper_site(
+                    f_ctor,
+                    crate::reactive::ChannelDomain::DOMAIN_0,
+                    Some(s_tok_key),
+                    Some(v_sec),
+                    true,
+                ),
+            );
+            rm.channel_api_calls.insert(
+                storage_link_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_tok_key),
+                    value: v_sec,
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_ctor]);
+            rm.channel_writer_funcs_by_key[0].insert(s_tok_key, Box::new([f_ctor]));
+            rm.channel_write_site_count[0] = 1;
+            rm.view_render_calls.insert(
+                obs2_call_iid,
+                ViewRenderCall::ObserveComponent {
+                    cb: v_rcb,
+                    view_class: Some(v_text),
+                },
+            );
+            rm.view_render_calls.insert(
+                foreach_call_iid,
+                ViewRenderCall::ForEachUpdate {
+                    arr: v_items,
+                    generators: Box::new([v_feg]),
+                },
+            );
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.insert(storage_link_iid);
+            idx.wrapper_val_sites.insert(v_link_handle);
+            idx.wrapper_init_args.insert(storage_link_iid, v_sec);
+            idx.channel_handles.insert(
+                storage_link_iid,
+                crate::reactive::ChannelHandleInfo {
+                    channel_sym: tok_chan,
+                    is_two_way: true,
+                },
+            );
+            idx.channel_read_calls.insert(storage_link_iid, tok_chan);
+            idx.channel_write_calls
+                .insert(storage_link_iid, vec![(tok_chan, v_sec)]);
+            idx.channel_value_operands
+                .push((tok_chan, storage_link_iid, v_sec));
+            idx.handle_get_calls
+                .insert(h_get_iid, vec![storage_link_iid]);
+            idx.wrapper_get_calls.insert(h_get_iid, v_link_handle);
+            idx.readable_wrapper_vals
+                .insert(v_link_handle, vec![tok_chan]);
+            idx.channel_global_readers.push((tok_chan, f_ctor));
+        })
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            idx.declare_watch_calls.insert(
+                watch_call_iid,
+                crate::reactive::DeclareWatchInfo {
+                    recv_this: p_c_this,
+                    prop_arg: v_prop_s,
+                    watch_funcs: vec![f_watch],
+                },
+            );
+            idx.render_closure_calls.insert(
+                obs2_call_iid,
+                crate::reactive::RenderClosureInfo {
+                    kind: crate::reactive::RenderClosureKind::ObserveComponent,
+                    cb_funcs: vec![f_rcb],
+                },
+            );
+            idx.foreach_update_calls.insert(
+                foreach_call_iid,
+                crate::reactive::ForEachUpdateInfo {
+                    arr: v_items,
+                    gen_funcs: vec![f_fe_gen],
+                },
+            );
+            gap_edges.entry(watch_call_iid).or_default().push(f_watch);
+            gap_edges.entry(obs2_call_iid).or_default().push(f_rcb);
+            gap_edges
+                .entry(foreach_call_iid)
+                .or_default()
+                .push(f_fe_gen);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
-            name: "SRC_W45_ARKUI".to_owned(),
+            name: "SRC_W45_REACTIVE".to_owned(),
         }],
         sinks: vec![
             SinkSpec::Call {
@@ -1802,6 +1918,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
                 name: "sink_w45_render".to_owned(),
             },
         ],
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
 
@@ -1814,18 +1931,22 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
     ] {
         assert!(
             sparse_rep.hits.iter().any(|h| h.sink == expected),
-            "expected ArkUI sink {expected} hit: {:?}",
+            "expected reactive sink {expected} hit: {:?}",
             sparse_rep.hits
         );
     }
 
-    // White-box check of `CallSparseInfo::arkui_mask` bits on the synthesized OHOS module.
-    let (aug, harness_fid) = erek_analysis::ohos_lifecycle::synthesize_ohos_harness(&m, None)
-        .expect("ViewPU harness must synthesize");
+    // White-box check of `CallSparseInfo::reactive_mask` bits on the synthesized module.
+    let prep = crate::driver::PreparedModule::borrowed(&m, &cfg);
+    let aug = prep.module();
+    let harness_fid = prep
+        .harness()
+        .and_then(|h| h.func)
+        .expect("BaseView harness must synthesize");
     let reg = SummaryRegistry::with_builtins();
-    let prob = build_rung2_problem(&aug, &reg, &cfg, Some(harness_fid));
-    prob.ensure_func_sparse_index(&aug, f_ctor);
-    prob.ensure_func_sparse_index(&aug, f_render);
+    let prob = build_rung2_problem(aug, &reg, &cfg, Some(harness_fid));
+    prob.ensure_func_sparse_index(aug, f_ctor);
+    prob.ensure_func_sparse_index(aug, f_render);
 
     let fidx_b = prob.func_sparse_index.borrow();
     let ctor_idx = fidx_b[f_ctor.index()]
@@ -1835,17 +1956,17 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
         .call_info
         .get(&watch_call_iid)
         .expect("declareWatch call_info");
-    assert_ne!(watch_ci.flags & CALL_ARKUI, 0);
-    assert_eq!(watch_ci.arkui_mask, ARKUI_DECLARE_WATCH);
+    assert_ne!(watch_ci.flags & CALL_REACTIVE, 0);
+    assert_eq!(watch_ci.reactive_mask, REACTIVE_DECLARE_WATCH);
 
     let sl_ci = ctor_idx
         .call_info
         .get(&storage_link_iid)
-        .expect("AppStorage.setAndLink call_info");
-    assert_ne!(sl_ci.flags & CALL_ARKUI, 0);
+        .expect("GlobalStore.setAndLink call_info");
+    assert_ne!(sl_ci.flags & CALL_REACTIVE, 0);
     assert_eq!(
-        sl_ci.arkui_mask,
-        ARKUI_WRAPPER_INIT_OR_RAW_OR_GET | ARKUI_CHANNEL_READ | ARKUI_CHANNEL_WRITE
+        sl_ci.reactive_mask,
+        REACTIVE_WRAPPER_INIT_OR_RAW_OR_GET | REACTIVE_CHANNEL_READ | REACTIVE_CHANNEL_WRITE
     );
 
     let ren_idx = fidx_b[f_render.index()]
@@ -1855,16 +1976,16 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
         .call_info
         .get(&obs2_call_iid)
         .expect("observeComponentCreation2 call_info");
-    assert_ne!(obs2_ci.flags & CALL_ARKUI, 0);
+    assert_ne!(obs2_ci.flags & CALL_REACTIVE, 0);
     assert_eq!(
-        obs2_ci.arkui_mask, 0,
-        "pure render closure observeComponentCreation2 must precompute arkui_mask == 0"
+        obs2_ci.reactive_mask, 0,
+        "pure render closure observeComponentCreation2 must precompute reactive_mask == 0"
     );
 
     let fe_ci = ren_idx
         .call_info
         .get(&foreach_call_iid)
         .expect("forEachUpdateFunction call_info");
-    assert_ne!(fe_ci.flags & CALL_ARKUI, 0);
-    assert_eq!(fe_ci.arkui_mask, ARKUI_FOREACH_UPDATE);
+    assert_ne!(fe_ci.flags & CALL_REACTIVE, 0);
+    assert_eq!(fe_ci.reactive_mask, REACTIVE_FOREACH_UPDATE);
 }

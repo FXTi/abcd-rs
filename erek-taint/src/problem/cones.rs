@@ -12,11 +12,11 @@ use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, Value
 
 use crate::names::{call_base_value, resolve_namespace_classes_cached};
 use crate::oracle::Oracle;
-
-use super::arkui::{
-    APP_STORAGE_ANY_SYM, LOCAL_STORAGE_ANY_SYM, PROVIDE_ANY_SYM, is_app_storage_sym,
-    is_local_storage_sym, is_provide_sym, is_storage_sym,
+use crate::reactive::{
+    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, is_context_sym, is_domain_0_sym,
+    is_domain_1_sym, is_storage_channel_sym,
 };
+
 use super::escape::LocalSiteEscape;
 use super::indexes::{
     collect_class_static_method_sites, is_any_index_compatible_prop_str, is_global_object,
@@ -36,7 +36,7 @@ pub(super) struct HeapSiteIndex {
     pub(super) by_site: HashMap<InstId, Vec<FuncId>>,
     pub(super) sink_or_sum_by_site: HashMap<InstId, Vec<FuncId>>,
     /// Public container edges plus closure `[[Environment]]` capture edges for
-    /// cross-phase `OhosHarness` reachability (`HarnessHeapEscape`).
+    /// cross-phase lifecycle harness reachability (`HarnessHeapEscape`).
     pub(super) harness_store_edges: HashMap<InstId, Vec<InstId>>,
     pub(super) summary_elem_edges: HashMap<InstId, Box<[InstId]>>,
     pub(super) summary_elem_reach_memo: RefCell<HashMap<InstId, AllocSiteSet>>,
@@ -278,7 +278,7 @@ impl<'m> TaintProblem<'m> {
                 dyn_global_readers.push(fid);
             }
         }
-        for &(psym, rfid) in self.arkui.provide_global_readers() {
+        for &(psym, rfid) in self.reactive.channel_global_readers() {
             if Some(rfid) != self.harness.fid {
                 push_sym_fn(&mut by_sym, psym, rfid);
             }
@@ -302,7 +302,7 @@ impl<'m> TaintProblem<'m> {
             if let Some(idx) = idx_borrow.as_ref() {
                 if sym == DYN_GLOBAL_ANY_SYM {
                     for (&ksym, funcs) in &idx.by_sym {
-                        if is_provide_sym(ksym) || is_storage_sym(ksym) {
+                        if is_context_sym(ksym) || is_storage_channel_sym(ksym) {
                             continue;
                         }
                         for &fid in funcs {
@@ -318,8 +318,8 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                if is_provide_sym(sym) {
-                    for &fid in self.arkui.dynamic_consumer_funcs() {
+                if is_context_sym(sym) {
+                    for &fid in self.reactive.dynamic_context_reader_funcs() {
                         if Some(fid) != self.harness.fid
                             && fid.index() < n_funcs
                             && reach.set(fid.index())
@@ -327,9 +327,9 @@ impl<'m> TaintProblem<'m> {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if sym == PROVIDE_ANY_SYM {
-                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
-                            if is_provide_sym(rsym)
+                    if sym == CONTEXT_ANY_SYM {
+                        for &(rsym, rfid) in self.reactive.channel_global_readers() {
+                            if is_context_sym(rsym)
                                 && Some(rfid) != self.harness.fid
                                 && rfid.index() < n_funcs
                                 && reach.set(rfid.index())
@@ -338,8 +338,8 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                     }
-                } else if is_app_storage_sym(sym) {
-                    for &fid in self.arkui.dynamic_app_storage_reader_funcs() {
+                } else if is_domain_0_sym(sym) {
+                    for &fid in self.reactive.dynamic_domain_0_reader_funcs() {
                         if Some(fid) != self.harness.fid
                             && fid.index() < n_funcs
                             && reach.set(fid.index())
@@ -347,9 +347,9 @@ impl<'m> TaintProblem<'m> {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if sym == APP_STORAGE_ANY_SYM {
-                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
-                            if is_app_storage_sym(rsym)
+                    if sym == DOMAIN_0_ANY_SYM {
+                        for &(rsym, rfid) in self.reactive.channel_global_readers() {
+                            if is_domain_0_sym(rsym)
                                 && Some(rfid) != self.harness.fid
                                 && rfid.index() < n_funcs
                                 && reach.set(rfid.index())
@@ -358,8 +358,8 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                     }
-                } else if is_local_storage_sym(sym) {
-                    for &fid in self.arkui.dynamic_local_storage_reader_funcs() {
+                } else if is_domain_1_sym(sym) {
+                    for &fid in self.reactive.dynamic_domain_1_reader_funcs() {
                         if Some(fid) != self.harness.fid
                             && fid.index() < n_funcs
                             && reach.set(fid.index())
@@ -367,9 +367,9 @@ impl<'m> TaintProblem<'m> {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if sym == LOCAL_STORAGE_ANY_SYM {
-                        for &(rsym, rfid) in self.arkui.provide_global_readers() {
-                            if is_local_storage_sym(rsym)
+                    if sym == DOMAIN_1_ANY_SYM {
+                        for &(rsym, rfid) in self.reactive.channel_global_readers() {
+                            if is_domain_1_sym(rsym)
                                 && Some(rfid) != self.harness.fid
                                 && rfid.index() < n_funcs
                                 && reach.set(rfid.index())
@@ -427,7 +427,7 @@ impl<'m> TaintProblem<'m> {
         ans
     }
 
-    pub(super) fn call_has_body_callee(&self, call: InstId) -> bool {
+    pub(crate) fn call_has_body_callee(&self, call: InstId) -> bool {
         self.callgraph
             .callees_of_call_at(call)
             .iter()
@@ -449,13 +449,13 @@ impl<'m> TaintProblem<'m> {
         }
         let built = {
             let oracle_ref = self.oracle.borrow();
-            if let Some(arkui_idx) = self.arkui.prop_index() {
-                ClosedDispatchIndex::build_with_arkui(
+            if let Some(reactive_idx) = self.reactive_model.as_deref() {
+                ClosedDispatchIndex::build_with_reactive(
                     self.module,
                     &self.links,
                     &self.static_lex_env,
                     &self.coroutine_idx,
-                    arkui_idx,
+                    reactive_idx,
                     self.callgraph,
                     &*oracle_ref,
                     self.harness.fid,
@@ -788,7 +788,8 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     | Op::CreateObjectWithExcludedKeys { .. }
                             ))
-                        && !self.arkui.is_local_storage_new_call(iid)
+                        && !self.reactive.is_domain_1_handle_new_call(iid)
+                        && !self.reactive.handle_new_inits.contains_key(&iid)
                         && !self.oracle.borrow().is_analyzed_alloc_site(iid, res_v)
                         && self.classify_local_site_escape(iid) != LocalSiteEscape::DirectOnly
                         && escaped_sites.insert(iid)
@@ -1118,20 +1119,20 @@ impl<'m> TaintProblem<'m> {
                             kind,
                         } => {
                             if is_rung2_oracle {
-                                self.record_arkui_call_store_edges(
+                                self.record_reactive_call_store_edges(
                                     iid,
                                     &mut store_edges,
                                     &mut escaped_sites,
                                     &mut esc_queue,
                                 );
                             }
-                            if let Some(h_sites) = self.arkui.handle_get_sites_at(iid) {
+                            if let Some(h_sites) = self.reactive.handle_get_sites_at(iid) {
                                 for &hs in h_sites {
                                     push_fn(&mut by_site, hs, fid);
                                     push_fn(&mut sink_or_sum_by_site, hs, fid);
                                 }
                             }
-                            if let Some((h_sites, _)) = self.arkui.handle_set_call(iid) {
+                            if let Some((h_sites, _)) = self.reactive.handle_set_call(iid) {
                                 for &hs in h_sites {
                                     push_fn(&mut by_site, hs, fid);
                                 }
@@ -1157,13 +1158,20 @@ impl<'m> TaintProblem<'m> {
                                 summary_has_transfer,
                                 summary_mutates_elems,
                             ) = match self.compute_class(iid, true).0 {
-                                SiteClass::Summary { name, .. } => {
+                                SiteClass::Summary {
+                                    name,
+                                    returns_primitive,
+                                    json_stringify_like,
+                                    ..
+                                } => {
                                     let is_obj_assign = name.as_ref() == "Object.assign";
-                                    let is_jstr = Self::is_json_stringify_summary(&name);
-                                    let is_prim = Self::is_primitive_or_fresh_summary(&name);
-                                    let is_ui_non_store =
-                                        Self::is_non_storing_ui_summary_name(&name)
-                                            || self.arkui.is_non_storing_view_call(iid);
+                                    let is_jstr = json_stringify_like;
+                                    let is_prim =
+                                        returns_primitive || name.as_ref() == "Object.keys";
+                                    let is_ui_non_store = self
+                                        .name_rules()
+                                        .is_some_and(|r| r.is_non_storing_ui_callee(&name))
+                                        || self.reactive.is_non_storing_view_call(iid);
                                     let leaf = name.rsplit('.').next().unwrap_or(&name);
                                     let sum_opt = self.registry.peek(&name, args.len());
                                     let has_transfer = sum_opt.is_some_and(|s| {
@@ -1201,7 +1209,7 @@ impl<'m> TaintProblem<'m> {
                                     false,
                                     false,
                                     false,
-                                    self.arkui.is_non_storing_view_call(iid),
+                                    self.reactive.is_non_storing_view_call(iid),
                                     false,
                                     false,
                                 ),
@@ -1244,7 +1252,7 @@ impl<'m> TaintProblem<'m> {
                             let unmodeled_ext = (!self.call_has_body_callee(iid)
                                 || self.call_resolution_incomplete(iid))
                                 && !is_summary
-                                && !self.arkui.is_non_host_escaping_call(iid);
+                                && !self.reactive.is_non_host_escaping_call(iid);
                             let has_variadic_callee = self
                                 .callgraph
                                 .callees_of_call_at(iid)
@@ -1408,7 +1416,7 @@ impl<'m> TaintProblem<'m> {
                                 || has_variadic_callee
                                 || matches_sink_leaf
                                 || self.gap_edges.contains_key(&iid)
-                                || self.arkui.is_modeled_arkui_call(iid)
+                                || self.reactive.is_modeled_reactive_call(iid)
                             {
                                 record_val_sites(*callee, &mut by_site);
                                 if let Some(t) = this {
@@ -1425,7 +1433,7 @@ impl<'m> TaintProblem<'m> {
                                 || matches_sink_leaf
                                 || has_variadic_callee
                                 || self.gap_edges.contains_key(&iid)
-                                || self.arkui.is_modeled_arkui_call(iid)
+                                || self.reactive.is_modeled_reactive_call(iid)
                             {
                                 record_val_sites(*callee, &mut sink_or_sum_by_site);
                                 if let Some(t) = this {
@@ -1636,7 +1644,7 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        for &(csym, wiid, wval) in self.arkui.channel_value_operands() {
+        for &(csym, wiid, wval) in self.reactive.channel_value_operands() {
             let mut w_sites = {
                 let oracle = self.oracle.borrow();
                 let mut s = oracle.known_sites_at(wval, wiid);
@@ -1652,7 +1660,7 @@ impl<'m> TaintProblem<'m> {
             if w_sites.is_empty() {
                 continue;
             }
-            let readers = self.arkui.readers_of_channel(csym);
+            let readers = self.reactive.readers_of_channel(csym);
             for rfid in readers {
                 if Some(rfid) == self.harness.fid || !self.active_funcs.get(rfid.index()) {
                     continue;
@@ -1664,12 +1672,12 @@ impl<'m> TaintProblem<'m> {
             }
         }
         if is_rung2_oracle {
-            self.record_arkui_handle_prop_store_edges(&mut store_edges);
+            self.record_reactive_handle_prop_store_edges(&mut store_edges);
         }
 
         let mut summary_elem_edges: HashMap<InstId, Box<[InstId]>> = HashMap::new();
         if is_rung2_oracle {
-            for &(cons_iid, prov_iid, prov_val) in self.arkui.consume_provider_links() {
+            for &(cons_iid, prov_iid, prov_val) in self.reactive.context_provider_links() {
                 let val_known = self.oracle.borrow().known_sites_at(prov_val, prov_iid);
                 {
                     let clist = store_edges.entry(cons_iid).or_default();
@@ -1692,7 +1700,7 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
             }
-            for &(child_w_site, init_v) in self.arkui.synched_two_way_inits() {
+            for &(child_w_site, init_v) in self.reactive.synched_two_way_inits() {
                 let p_known = self.oracle.borrow().known_sites_at(init_v, child_w_site);
                 for pw in p_known.iter() {
                     store_edges.entry(pw).or_default().push(child_w_site);
@@ -1923,7 +1931,7 @@ impl<'m> TaintProblem<'m> {
                                     let unmod_ext = (!self.call_has_body_callee(eiid)
                                         || self.call_resolution_incomplete(eiid))
                                         && !is_sum
-                                        && !self.arkui.is_non_host_escaping_call(eiid);
+                                        && !self.reactive.is_non_host_escaping_call(eiid);
                                     if unmod_ext {
                                         mark_val_escaped(
                                             *callee,

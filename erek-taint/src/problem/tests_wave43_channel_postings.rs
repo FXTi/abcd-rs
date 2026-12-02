@@ -74,7 +74,7 @@ fn add_fn_in(
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
     if name == "func_main_0" {
         fd.role = erek_ir::FuncRole::ModuleInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = erek_ir::FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -180,17 +180,27 @@ fn build_rung2_problem<'m>(
     m: &'m Module,
     reg: &'m SummaryRegistry,
     cfg: &'m TaintConfig,
-    pta_cfg: PtaConfig,
+    mut pta_cfg: PtaConfig,
 ) -> (CallGraph, ModuleLinkTable, TaintProblem<'m>) {
     let links = ModuleLinkTable::build(m);
     let prop_stores = ClassPropStores::build(m);
-    let base_cg = CallGraph::build_with_links(m, &links);
+    let rm = cfg
+        .platform_model
+        .as_ref()
+        .map(|pm| std::sync::Arc::new(pm.build_reactive_model(m, &links)));
+    let base_cg = match &rm {
+        Some(r) => CallGraph::build_with_reactive(m, &links, r),
+        None => CallGraph::build_with_links(m, &links),
+    };
+    if pta_cfg.reactive_model.is_none() {
+        pta_cfg.reactive_model = rm.clone();
+    }
     let (cg, tables, stats) =
         analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let cg_box = Box::leak(Box::new(cg));
     let links_clone = links.clone();
-    let prob = TaintProblem::new_with_indexed(
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         m,
         Cow::Owned(links_clone),
         prop_stores,
@@ -199,6 +209,7 @@ fn build_rung2_problem<'m>(
         reg,
         cfg,
         None,
+        rm,
     );
     (cg_box.clone(), links, prob)
 }
@@ -239,8 +250,8 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
     let s_secret = m.sym.intern("secret");
     let s_idx0 = m.sym.intern("0");
     let s_box = m.sym.intern("box");
-    let s_viewpu = m.sym.intern("ViewPU");
-    let s_obs_cls = m.sym.intern("ObservedPropertySimplePU");
+    let s_viewpu = m.sym.intern("BaseView");
+    let s_obs_cls = m.sym.intern("StateCell");
     let s_get = m.sym.intern("get");
     let s_set = m.sym.intern("set");
     let s_state = m.sym.intern("localState");
@@ -288,12 +299,12 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
     let _ = call_sink(&mut m, b_scb, s_sink, p_scb_data);
     let _ = push_op(&mut m, b_scb, Op::Return { value: None }, false);
 
-    // ArkUI `ViewPU` component with `@State localState` <-> `__localState` bridged peers.
+    // Reactive `BaseView` component with state `localState` <-> `__localState` bridged peers.
     let (f_v_ctor, b_vc) = add_fn_in(&mut m, cid, "Comp_ctor", FunctionKind::Constructor, 3);
     let p_vc_this = m.functions[f_v_ctor.index()].params[2];
     let v_obs = get_global(&mut m, b_vc, s_obs_cls);
     let v_e = load_const(&mut m, b_vc, c_empty);
-    let (_, v_wrap) = push_op(
+    let (w_iid, v_wrap) = push_op(
         &mut m,
         b_vc,
         Op::Call {
@@ -304,7 +315,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         },
         true,
     );
-    let _ = push_op(
+    let (v_store_iid, _) = push_op(
         &mut m,
         b_vc,
         Op::StoreProp {
@@ -334,7 +345,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         },
         true,
     );
-    let (_, v_vg_val) = call_method(&mut m, b_vg, v_vg_w, s_get, Vec::new(), true);
+    let (vg_get_iid, v_vg_val) = call_method(&mut m, b_vg, v_vg_w, s_get, Vec::new(), true);
     let _ = push_op(
         &mut m,
         b_vg,
@@ -356,7 +367,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         },
         true,
     );
-    let _ = call_method(&mut m, b_vs, v_vs_w, s_set, vec![p_vs_val], false);
+    let (vs_set_iid, _) = call_method(&mut m, b_vs, v_vs_w, s_set, vec![p_vs_val], false);
     let _ = push_op(&mut m, b_vs, Op::Return { value: None }, false);
 
     let (f_v_rr, b_vrr) = add_fn_in(&mut m, cid, "Comp_rerender", FunctionKind::Function, 3);
@@ -629,6 +640,29 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
     let _ = call_method(&mut m, b_main, v_comp, s_rerender, Vec::new(), false);
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            rm.wrapper_calls.insert(
+                w_iid,
+                crate::platform::test_support::observed_wrapper_site(f_v_ctor, Some(v_e)),
+            );
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.insert(w_iid);
+            idx.wrapper_val_sites.extend([v_wrap, v_vg_w, v_vs_w]);
+            idx.wrapper_init_args.insert(w_iid, v_e);
+            idx.wrapper_owner_props.insert(
+                w_iid,
+                vec![
+                    (v_store_iid, p_vc_this, s_bstate),
+                    (v_store_iid, p_vc_this, s_state),
+                ],
+            );
+            idx.wrapper_get_calls.insert(vg_get_iid, v_vg_w);
+            idx.wrapper_set_calls.insert(vs_set_iid, (v_vs_w, p_vs_val));
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![
             SourceSpec::GlobalLoad {
@@ -641,7 +675,8 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         sinks: vec![SinkSpec::Call {
             name: "sink_w43".to_owned(),
         }],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
 
@@ -936,7 +971,7 @@ fn overflow_260_user_call_roots_factors_proj_case3_base_and_memoizes_base_pids()
         sinks: vec![SinkSpec::Call {
             name: "sink_overflow_proj".to_owned(),
         }],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -1266,7 +1301,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         sinks: vec![SinkSpec::Call {
             name: "sink_logger_out".to_owned(),
         }],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -1437,12 +1472,12 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
     let _ = call_sink(&mut m, b_p2, s_sink, v_gp2);
     let _ = push_op(&mut m, b_p2, Op::Return { value: None }, false);
 
-    // Synthetic `__erek_ohos_harness__`: acyclic `h_entry` (`f_e0` at pos 0, `f_e1` at pos 1,
+    // Synthetic `__erek_lifecycle_harness__`: acyclic `h_entry` (`f_e0` at pos 0, `f_e1` at pos 1,
     // `f_e2` at pos 2) followed by loop `h_loop` (`f_post1`, `f_post2` at `POST_ENTRY_POS`).
     let (h_fid, h_entry) = add_fn_in(
         &mut m,
         cid0,
-        "__erek_ohos_harness__",
+        "__erek_lifecycle_harness__",
         FunctionKind::Function,
         3,
     );
@@ -1513,7 +1548,7 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
     });
 
     let cfg = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_W44".to_owned(),
         }],

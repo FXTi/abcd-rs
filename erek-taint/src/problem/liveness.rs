@@ -1,5 +1,5 @@
 //! Per-function backward SSA local liveness (`LocalLiveness`), aliasing property-load
-//! reachability (`FuncAliasLoads`), and OHOS JSBridge proxy seed discovery.
+//! reachability (`FuncAliasLoads`), and proxy bridge seed discovery.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,10 +12,10 @@ use erek_ir::{
 use crate::gap;
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::oracle::Oracle;
+use crate::reactive::{ReactiveTaintIndex, is_context_sym};
 
-use super::arkui::ArkUiTaintIndex;
 use super::indexes::{ctor_this_of_module, is_global_object};
-use super::{DetHashMap, JsBridgePropIndex, ParamBinding, param_binding};
+use super::{DetHashMap, ParamBinding, ProxyBridgePropIndex, param_binding};
 
 const UNUSED_BLOCK: u32 = u32::MAX;
 const MULTI_USE_BLOCK: u32 = u32::MAX - 1;
@@ -86,7 +86,7 @@ fn compute_dead_load_props(
     await_resume: &HashMap<InstId, Vec<ValueId>>,
     extra_inst_uses: &HashMap<InstId, Vec<ValueId>>,
     incomplete_coro_vals: &[ValueId],
-    arkui_opt: Option<&ArkUiTaintIndex>,
+    reactive_opt: Option<&ReactiveTaintIndex>,
     skip_call_callee_this: &dyn Fn(InstId) -> bool,
     has_sites: &dyn Fn(ValueId) -> bool,
 ) -> HashSet<InstId> {
@@ -110,13 +110,13 @@ fn compute_dead_load_props(
                 load_prop_defs.insert(res, (iid, *object));
             }
             for_each_local_taint_operand(module, iid, inst, skip_call_callee_this, &mut bump);
-            if let Some(arkui) = arkui_opt
+            if let Some(reactive) = reactive_opt
                 && matches!(inst.op, Op::Call { .. })
             {
-                if let Some(ot) = arkui.sdk_super_ctor_this(iid) {
+                if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                     bump(ot);
                 }
-                if let Some(fe) = arkui.foreach_update_at(iid) {
+                if let Some(fe) = reactive.foreach_update_at(iid) {
                     bump(fe.arr);
                 }
             }
@@ -260,7 +260,7 @@ impl FuncLiveness {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal per-function builder borrowing taint liveness & ArkUI tables"
+        reason = "internal per-function builder borrowing taint liveness & reactive tables"
     )]
     fn build(
         module: &Module,
@@ -268,7 +268,7 @@ impl FuncLiveness {
         await_resume: &HashMap<InstId, Vec<ValueId>>,
         extra_inst_uses: &HashMap<InstId, Vec<ValueId>>,
         incomplete_coro_vals: &[ValueId],
-        arkui_opt: Option<&ArkUiTaintIndex>,
+        reactive_opt: Option<&ReactiveTaintIndex>,
         skip_call_callee_this: &dyn Fn(InstId) -> bool,
         has_sites: &dyn Fn(ValueId) -> bool,
     ) -> Self {
@@ -335,13 +335,13 @@ impl FuncLiveness {
                         intern_val(eu);
                     }
                 }
-                if let Some(arkui) = arkui_opt
+                if let Some(reactive) = reactive_opt
                     && matches!(inst.op, Op::Call { .. })
                 {
-                    if let Some(ot) = arkui.sdk_super_ctor_this(iid) {
+                    if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                         intern_val(ot);
                     }
-                    if let Some(fe) = arkui.foreach_update_at(iid) {
+                    if let Some(fe) = reactive.foreach_update_at(iid) {
                         intern_val(fe.arr);
                     }
                 }
@@ -410,7 +410,7 @@ impl FuncLiveness {
             await_resume,
             extra_inst_uses,
             incomplete_coro_vals,
-            arkui_opt,
+            reactive_opt,
             skip_call_callee_this,
             has_sites,
         );
@@ -472,13 +472,13 @@ impl FuncLiveness {
                 for_each_local_taint_operand(module, iid, inst, skip_call_callee_this, |u| {
                     record_use(u, pos_u32, gen_slice, kill_slice);
                 });
-                if let Some(arkui) = arkui_opt
+                if let Some(reactive) = reactive_opt
                     && matches!(inst.op, Op::Call { .. })
                 {
-                    if let Some(ot) = arkui.sdk_super_ctor_this(iid) {
+                    if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                         record_use(ot, pos_u32, gen_slice, kill_slice);
                     }
-                    if let Some(fe) = arkui.foreach_update_at(iid) {
+                    if let Some(fe) = reactive.foreach_update_at(iid) {
                         record_use(fe.arr, pos_u32, gen_slice, kill_slice);
                     }
                 }
@@ -637,7 +637,7 @@ impl LocalLiveness {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "borrows TaintProblem liveness & ArkUI tables lazily without wrapper allocation"
+        reason = "borrows TaintProblem liveness & reactive tables lazily without wrapper allocation"
     )]
     pub(super) fn resolve_loc_and_live(
         &self,
@@ -646,7 +646,7 @@ impl LocalLiveness {
         await_resume: &HashMap<InstId, Vec<ValueId>>,
         extra_inst_uses: &HashMap<InstId, Vec<ValueId>>,
         incomplete_coro_vals: &[ValueId],
-        arkui_opt: Option<&ArkUiTaintIndex>,
+        reactive_opt: Option<&ReactiveTaintIndex>,
         skip_call_callee_this: &dyn Fn(InstId) -> bool,
         has_sites: &dyn Fn(ValueId) -> bool,
         at_inst: InstId,
@@ -666,7 +666,7 @@ impl LocalLiveness {
                 await_resume,
                 extra_inst_uses,
                 incomplete_coro_vals,
-                arkui_opt,
+                reactive_opt,
                 skip_call_callee_this,
                 has_sites,
             );
@@ -749,7 +749,7 @@ impl FuncAliasLoads {
         module: &Module,
         fid: FuncId,
         oracle: &Oracle,
-        arkui: &ArkUiTaintIndex,
+        reactive: &ReactiveTaintIndex,
         await_resume: &HashMap<InstId, Vec<ValueId>>,
         incomplete_coro_vals: &[ValueId],
         skip_call_callee_this: &dyn Fn(InstId) -> bool,
@@ -809,9 +809,9 @@ impl FuncAliasLoads {
             &local_blocks,
             ctor_this,
             await_resume,
-            arkui.lazy_pop_uses(),
+            reactive.lazy_pop_uses(),
             incomplete_coro_vals,
-            Some(arkui),
+            Some(reactive),
             skip_call_callee_this,
             &|v| !oracle.site_info_at(v, InstId::new(0)).sites.is_empty(),
         );
@@ -854,14 +854,14 @@ impl FuncAliasLoads {
                         for &a in args {
                             local_mutated_roots.insert(peel_movs_fast(module, a));
                         }
-                        if let Some((recv_w, _)) = arkui.wrapper_set_call(iid) {
+                        if let Some((recv_w, _)) = reactive.wrapper_set_call(iid) {
                             local_mutated_roots.insert(peel_movs_fast(module, recv_w));
                         }
-                        if let Some(dw) = arkui.declare_watch_at(iid) {
+                        if let Some(dw) = reactive.declare_watch_at(iid) {
                             local_mutated_roots.insert(peel_movs_fast(module, dw.recv_this));
                             local_mutated_roots.insert(peel_movs_fast(module, dw.prop_arg));
                         }
-                        if let Some(ps) = arkui.param_sync_call(iid) {
+                        if let Some(ps) = reactive.param_sync_call(iid) {
                             local_mutated_roots.insert(peel_movs_fast(module, ps.recv_this));
                         }
                     }
@@ -900,7 +900,7 @@ impl FuncAliasLoads {
         for &mr in &local_mutated_roots {
             disqualified.insert(mr);
         }
-        for eus in arkui.lazy_pop_uses().values() {
+        for eus in reactive.lazy_pop_uses().values() {
             for &eu in eus {
                 disqualified.insert(eu);
             }
@@ -965,7 +965,7 @@ impl FuncAliasLoads {
                     Op::LoadProp { object, name } if !is_global_object(module, *object) => {
                         let syms = load_prop_syms.entry(*object).or_default();
                         syms.push(*name);
-                        syms.extend_from_slice(arkui.bridged_peers_of(*name));
+                        syms.extend_from_slice(reactive.bridged_peers_of(*name));
                     }
                     _ => {
                         for_each_local_taint_operand(
@@ -1009,21 +1009,21 @@ impl FuncAliasLoads {
                         record_obj_use(b_local, pos, iid, *obj);
                     }
                     Op::Call { .. } => {
-                        if let Some(ot) = arkui.sdk_super_ctor_this(iid) {
+                        if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                             disqualified.insert(ot);
                         }
-                        if let Some(dw) = arkui.declare_watch_at(iid) {
+                        if let Some(dw) = reactive.declare_watch_at(iid) {
                             disqualified.insert(dw.recv_this);
                             disqualified.insert(dw.prop_arg);
                             record_obj_use(b_local, pos, iid, dw.recv_this);
                         }
-                        if let Some(fe) = arkui.foreach_update_at(iid) {
+                        if let Some(fe) = reactive.foreach_update_at(iid) {
                             disqualified.insert(fe.arr);
                             record_obj_use(b_local, pos, iid, fe.arr);
                         }
-                        if let Some(writes) = arkui.channel_write_calls.get(&iid) {
+                        if let Some(writes) = reactive.channel_write_calls.get(&iid) {
                             for &(csym, val_v) in writes {
-                                if super::arkui::is_provide_sym(csym) {
+                                if is_context_sym(csym) {
                                     let pv = peel_movs_fast(module, val_v);
                                     if let Some(ValueDef::Inst(liid)) =
                                         module.value(pv).map(|v| v.def)
@@ -1240,8 +1240,8 @@ impl FuncAliasLoads {
     }
 }
 
-pub(super) fn build_jsbridge_prop_index(module: &Module) -> JsBridgePropIndex {
-    let mut index: JsBridgePropIndex = HashMap::new();
+pub(super) fn build_proxy_bridge_prop_index(module: &Module) -> ProxyBridgePropIndex {
+    let mut index: ProxyBridgePropIndex = HashMap::new();
     for inst in &module.insts {
         match &inst.op {
             Op::StoreProp {
@@ -1268,13 +1268,12 @@ pub(super) fn build_jsbridge_prop_index(module: &Module) -> JsBridgePropIndex {
     index
 }
 
-/// Discover methods exposed on `proxy_obj` via
-/// `WebviewController.registerJavaScriptProxy(proxy_obj, name, methodList)`
-/// and seed their formal parameters as untrusted JSBridge inputs.
-pub(super) fn collect_jsbridge_seeds(
+/// Discover methods exposed on `proxy_obj` via a registered proxy bridge API
+/// (`JsBridgeRegistrationSpec`) and seed their formal parameters as untrusted inputs.
+pub(super) fn collect_proxy_bridge_seeds(
     module: &Module,
     oracle: &Oracle,
-    prop_index: &JsBridgePropIndex,
+    prop_index: &ProxyBridgePropIndex,
     proxy_obj: ValueId,
     method_list: Option<ValueId>,
     at: InstId,

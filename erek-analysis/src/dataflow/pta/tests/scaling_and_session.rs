@@ -4,8 +4,8 @@
 //! - Adaptive `1-CFA -> 0-CFA` collapsing (`PackedCtx::COLLAPSED`) with lossless
 //!   retroactive call-edge replay;
 //! - Resumable `PtaSession` multi-wave root expansion without `> 128`-root hop cliff;
-//! - External base `super(...)` constructor return (`ViewPU` / `UIAbility`) and
-//!   `OhosHarness` `CallKind::New`.
+//! - External base `super(...)` constructor return and `LifecycleHarness`
+//!   `CallKind::New`.
 
 use super::*;
 
@@ -487,17 +487,22 @@ fn pta_session_multi_wave_expansion_matches_combined_roots_and_no_128_hop_cliff(
 }
 
 #[test]
-fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
-    use crate::ohos_lifecycle::synthesize_ohos_harness;
+fn external_base_view_super_call_and_lifecycle_harness_new_preserve_this_fields() {
+    use crate::callgraph::ReactiveModelIndex;
+    use crate::lifecycle::{
+        EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig,
+        LifecycleHookCall,
+    };
     use erek_ir::module::ClassData;
+    use std::sync::Arc;
 
     let mut m = Module::new();
-    let d0 = m.sym.intern("L@bundle:app/entry/ets/pages/AlbumView;");
-    let n0 = m.sym.intern("@bundle:app/entry/ets/pages/AlbumView");
+    let d0 = m.sym.intern("Lapp/entry/ets/pages/AlbumView;");
+    let n0 = m.sym.intern("app/entry/ets/pages/AlbumView");
     m.classes.push(ClassData::new(d0, n0));
     let cid = ClassId::new(0);
 
-    let viewpu_sym = intern(&mut m, "ViewPU");
+    let base_view_sym = intern(&mut m, "BaseView");
     let more_albums_sym = intern(&mut m, "__moreAlbums");
     let init_render_sym = intern(&mut m, "initialRender");
     let rerender_sym = intern(&mut m, "rerender");
@@ -507,6 +512,7 @@ fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
     let (ctor, ctor_b, ctor_p) = add_record_fn(&mut m, cid, "AlbumView", 2);
     m.func_mut(ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     let fn_self = emit(&mut m, ctor_b, Op::LoadFunction);
+    let super_call_iid = InstId::new(m.insts.len() as u32);
     let this_after_super = emit(
         &mut m,
         ctor_b,
@@ -550,12 +556,12 @@ fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
     let (rerender, rer_b, _) = add_record_fn(&mut m, cid, "rerender", 0);
     emit_void(&mut m, rer_b, Op::Return { value: None });
 
-    let (_, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+    let (main_fid, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
     let vp_heritage = emit(
         &mut m,
         main_b,
         Op::TryGetGlobal {
-            name: viewpu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
@@ -565,6 +571,7 @@ fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
     let c_rer = m.consts.intern(Const::method_ref(rerender));
     let c_two = m.consts.intern(Const::number(2.0));
     let members = m.consts.push_array(vec![c_ir, c_ren, c_rr, c_rer, c_two]);
+    let cls_site = InstId::new(m.insts.len() as u32);
     let _ = emit(
         &mut m,
         main_b,
@@ -578,15 +585,47 @@ fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
     );
     emit_void(&mut m, main_b, Op::Return { value: None });
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let mut aug = m;
+    let harness_fid = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fid],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid,
+            ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: render,
+                args: Vec::new(),
+            }],
+            steady_calls: vec![LifecycleHookCall {
+                func: rerender,
+                args: Vec::new(),
+            }],
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
-    let base = CallGraph::build_with_links(&aug, &links);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&aug);
+    reactive.reactive_view_classes.insert(cls_site);
+    let _ = super_call_iid;
+    let base = CallGraph::build_with_reactive(&aug, &links, &reactive);
     let out = analyze_with_links_and_roots(
         &aug,
         &links,
         &base,
         &PtaConfig {
             harness_func: Some(harness_fid),
+            reactive_model: Some(Arc::new(reactive)),
             ..PtaConfig::default()
         },
         None,
@@ -686,30 +725,38 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
 
 #[test]
 fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
-    use crate::ohos_lifecycle::synthesize_ohos_harness;
+    use crate::callgraph::{
+        ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM, ReactiveModelIndex, ReactiveWrapperKind,
+        WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
+    };
+    use crate::lifecycle::{
+        EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig,
+        LifecycleHookCall,
+    };
     use erek_ir::module::ClassData;
+    use std::sync::Arc;
 
     let mut m = Module::new();
-    let d0 = m.sym.intern("L@bundle:app/entry/ets/pages/ProvideConsume;");
-    let n0 = m.sym.intern("@bundle:app/entry/ets/pages/ProvideConsume");
+    let d0 = m.sym.intern("Lapp/entry/ets/pages/ProvideConsume;");
+    let n0 = m.sym.intern("app/entry/ets/pages/ProvideConsume");
     m.classes.push(ClassData::new(d0, n0));
     let cid = ClassId::new(0);
 
-    let viewpu_sym = intern(&mut m, "ViewPU");
-    let obs_obj_sym = intern(&mut m, "ObservedPropertyObjectPU");
+    let base_view_sym = intern(&mut m, "BaseView");
+    let cell_box_sym = intern(&mut m, "CellBox");
     let add_prov_sym = intern(&mut m, "addProvidedVar");
     let init_cons_sym = intern(&mut m, "initializeConsume");
     let get_sym = intern(&mut m, "get");
     let clean_prop_sym = intern(&mut m, "__clean");
     let dyn_prop_sym = intern(&mut m, "__dyn");
     let init_render_sym = intern(&mut m, "initialRender");
+    let clean_alias_sym = intern(&mut m, "cleanAlias");
+    let dyn_only_alias_sym = intern(&mut m, "dynOnlyAlias");
 
-    // ProviderView constructor:
-    // 1. Static `@Provide("cleanAlias")` wrapping `clean_obj`;
-    // 2. Dynamic `this.addProvidedVar(dynKeyParam, dyn_wrapper)` wrapping `dyn_obj`.
     let (prov_ctor, p_cb, p_cp) = add_record_fn(&mut m, cid, "ProviderView", 2);
     m.func_mut(prov_ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     let p_self = emit(&mut m, p_cb, Op::LoadFunction);
+    let p_super_iid = InstId::new(m.insts.len() as u32);
     let p_this = emit(
         &mut m,
         p_cb,
@@ -726,11 +773,12 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
         &mut m,
         p_cb,
         Op::TryGetGlobal {
-            name: obs_obj_sym,
+            name: cell_box_sym,
             default: None,
         },
     );
     let clean_alias_s = load_string(&mut m, p_cb, "cleanAlias");
+    let w_clean_iid = InstId::new(m.insts.len() as u32);
     let w_clean = emit(
         &mut m,
         p_cb,
@@ -749,6 +797,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: add_prov_sym,
         },
     );
+    let prov1_iid = InstId::new(m.insts.len() as u32);
     let _ = emit(
         &mut m,
         p_cb,
@@ -761,6 +810,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
     );
 
     let dyn_name_s = load_string(&mut m, p_cb, "dynProp");
+    let w_dyn_iid = InstId::new(m.insts.len() as u32);
     let w_dyn = emit(
         &mut m,
         p_cb,
@@ -771,7 +821,6 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             kind: CallKind::New,
         },
     );
-    // Non-constant key (`LoadProp` on `params`) triggers `has_dynamic_provide_alias`.
     let dyn_key = emit(
         &mut m,
         p_cb,
@@ -788,6 +837,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: add_prov_sym,
         },
     );
+    let prov2_iid = InstId::new(m.insts.len() as u32);
     let _ = emit(
         &mut m,
         p_cb,
@@ -808,10 +858,10 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
     let (prov_ir, pir_b, _) = add_record_fn(&mut m, cid, "provRender", 0);
     emit_void(&mut m, pir_b, Op::Return { value: None });
 
-    // ConsumerView: `@Consume("cleanAlias")` + `@Consume("dynOnlyAlias")`
     let (cons_ctor, c_cb, c_cp) = add_record_fn(&mut m, cid, "ConsumerView", 2);
     m.func_mut(cons_ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     let c_self = emit(&mut m, c_cb, Op::LoadFunction);
+    let c_super_iid = InstId::new(m.insts.len() as u32);
     let c_this = emit(
         &mut m,
         c_cb,
@@ -831,6 +881,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
         },
     );
     let ca_str = load_string(&mut m, c_cb, "cleanAlias");
+    let cw_clean_iid = InstId::new(m.insts.len() as u32);
     let cw_clean = emit(
         &mut m,
         c_cb,
@@ -860,6 +911,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
         },
     );
     let da_str = load_string(&mut m, c_cb, "dynOnlyAlias");
+    let cw_dyn_iid = InstId::new(m.insts.len() as u32);
     let cw_dyn = emit(
         &mut m,
         c_cb,
@@ -896,6 +948,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: clean_prop_sym,
         },
     );
+    let get_c_load_iid = InstId::new(m.insts.len() as u32);
     let get_c = emit(
         &mut m,
         cir_b,
@@ -904,6 +957,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: get_sym,
         },
     );
+    let read_clean_iid = InstId::new(m.insts.len() as u32);
     let read_clean = emit(
         &mut m,
         cir_b,
@@ -922,6 +976,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: dyn_prop_sym,
         },
     );
+    let get_d_load_iid = InstId::new(m.insts.len() as u32);
     let get_d = emit(
         &mut m,
         cir_b,
@@ -930,6 +985,7 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
             name: get_sym,
         },
     );
+    let read_dyn_iid = InstId::new(m.insts.len() as u32);
     let read_dyn = emit(
         &mut m,
         cir_b,
@@ -942,20 +998,22 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
     );
     let cir_ret = emit_void(&mut m, cir_b, Op::Return { value: None });
 
-    let (_, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+    let (main_fid, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
     let vp_h = emit(
         &mut m,
         main_b,
         Op::TryGetGlobal {
-            name: viewpu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
     let c_ir = m.consts.intern(Const::String(init_render_sym));
     let c_one = m.consts.intern(Const::number(1.0));
+    let mut cls_sites = Vec::new();
     for (ctor, ir_fn) in [(prov_ctor, prov_ir), (cons_ctor, cons_ir)] {
         let c_m = m.consts.intern(Const::method_ref(ir_fn));
         let mem = m.consts.push_array(vec![c_ir, c_m, c_one]);
+        let csite = InstId::new(m.insts.len() as u32);
         let _ = emit(
             &mut m,
             main_b,
@@ -967,18 +1025,157 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
                 count: 1,
             })),
         );
+        cls_sites.push(csite);
     }
     emit_void(&mut m, main_b, Op::Return { value: None });
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let mut aug = m;
+    let harness_fid = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fid],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![
+            LifecycleComponentSpec {
+                class_id: cid,
+                ctor: prov_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: prov_ir,
+                    args: Vec::new(),
+                }],
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: cid,
+                ctor: cons_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: cons_ir,
+                    args: Vec::new(),
+                }],
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+        ],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
-    let base = CallGraph::build_with_links(&aug, &links);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&aug);
+    for csite in cls_sites {
+        reactive.reactive_view_classes.insert(csite);
+    }
+    let _ = (p_super_iid, c_super_iid);
+    reactive.wrapper_calls.insert(
+        w_clean_iid,
+        WrapperCallSite {
+            func: prov_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(clean_obj),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        w_dyn_iid,
+        WrapperCallSite {
+            func: prov_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(dyn_obj),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.provide_calls_by_inst.insert(
+        prov1_iid,
+        ContextProvideSite {
+            call_inst: prov1_iid,
+            func: prov_ctor,
+            alias: clean_alias_sym,
+            value: w_clean,
+        },
+    );
+    reactive.provide_calls_by_inst.insert(
+        prov2_iid,
+        ContextProvideSite {
+            call_inst: prov2_iid,
+            func: prov_ctor,
+            alias: DYNAMIC_CONTEXT_CHANNEL_SYM,
+            value: w_dyn,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        cw_clean_iid,
+        WrapperCallSite {
+            func: cons_ctor,
+            kind: ReactiveWrapperKind::ContextConsume {
+                alias: clean_alias_sym,
+            },
+            init_arg: None,
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        cw_dyn_iid,
+        WrapperCallSite {
+            func: cons_ctor,
+            kind: ReactiveWrapperKind::ContextConsume {
+                alias: dyn_only_alias_sym,
+            },
+            init_arg: None,
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_method_calls.insert(
+        read_clean_iid,
+        WrapperMethodSite {
+            func: cons_ir,
+            load_inst: get_c_load_iid,
+            recv: lw_clean,
+            op: WrapperMethodOp::Get,
+        },
+    );
+    reactive.wrapper_method_calls.insert(
+        read_dyn_iid,
+        WrapperMethodSite {
+            func: cons_ir,
+            load_inst: get_d_load_iid,
+            recv: lw_dyn,
+            op: WrapperMethodOp::Get,
+        },
+    );
+    reactive.rebuild_derived_tables();
+
+    let base = CallGraph::build_with_reactive(&aug, &links, &reactive);
     let (_, tables, stats) = analyze_with_links_and_roots(
         &aug,
         &links,
         &base,
         &PtaConfig {
             harness_func: Some(harness_fid),
+            reactive_model: Some(Arc::new(reactive)),
             ..PtaConfig::default()
         },
         None,
@@ -1005,27 +1202,29 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
 
 #[test]
 fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion() {
-    use crate::ohos_lifecycle::synthesize_ohos_harness;
+    use crate::callgraph::ReactiveModelIndex;
+    use crate::lifecycle::{
+        EntryPlan, LifecycleComponentSpec, LifecycleHarnessConfig, LifecycleHookCall,
+        SharedPreambleInit,
+    };
     use erek_ir::module::ClassData;
+    use std::sync::Arc;
 
     let mut m = Module::new();
-    let d0 = m
-        .sym
-        .intern("L@bundle:app/entry/ets/entryability/EntryAbility;");
-    let n0 = m
-        .sym
-        .intern("@bundle:app/entry/ets/entryability/EntryAbility");
+    let d0 = m.sym.intern("Lapp/entry/ets/stage/EntryStage;");
+    let n0 = m.sym.intern("app/entry/ets/stage/EntryStage");
     m.classes.push(ClassData::new(d0, n0));
     let cid = ClassId::new(0);
 
-    let uiability_sym = intern(&mut m, "UIAbility");
+    let base_stage_sym = intern(&mut m, "BaseStage");
     let on_fg_sym = intern(&mut m, "onForeground");
     let on_bg_sym = intern(&mut m, "onBackground");
     let state_sym = intern(&mut m, "statePayload");
 
-    let (ctor, cb, cp) = add_record_fn(&mut m, cid, "EntryAbility", 0);
+    let (ctor, cb, cp) = add_record_fn(&mut m, cid, "EntryStage", 0);
     m.func_mut(ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     let fn_self = emit(&mut m, cb, Op::LoadFunction);
+    let super_iid = InstId::new(m.insts.len() as u32);
     let this_after_super = emit(
         &mut m,
         cb,
@@ -1045,8 +1244,6 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
         },
     );
 
-    // 0-arg `onForeground` stores `fresh_payload` onto `this.statePayload`;
-    // 0-arg `onBackground` reads `this.statePayload`.
     let (on_fg, fg_b, fg_p) = add_record_fn(&mut m, cid, "onForeground", 0);
     let fresh_payload = alloc_object(&mut m, fg_b);
     emit_void(
@@ -1071,12 +1268,12 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
     );
     let bg_ret = emit_void(&mut m, bg_b, Op::Return { value: None });
 
-    let (_, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+    let (main_fid, main_b, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
     let ui_h = emit(
         &mut m,
         main_b,
         Op::TryGetGlobal {
-            name: uiability_sym,
+            name: base_stage_sym,
             default: None,
         },
     );
@@ -1086,6 +1283,7 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
     let c_bg_m = m.consts.intern(Const::method_ref(on_bg));
     let c_two = m.consts.intern(Const::number(2.0));
     let mem = m.consts.push_array(vec![c_fg, c_fg_m, c_bg, c_bg_m, c_two]);
+    let cls_site = InstId::new(m.insts.len() as u32);
     let _ = emit(
         &mut m,
         main_b,
@@ -1099,15 +1297,49 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
     );
     emit_void(&mut m, main_b, Op::Return { value: None });
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let mut aug = m;
+    let harness_fid = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fid],
+        shared_preamble: vec![
+            SharedPreambleInit::GlobalLoad("__test_input__"),
+            SharedPreambleInit::EmptyObject,
+        ],
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid,
+            ctor,
+            ctor_args: Vec::new(),
+            context_prop: None,
+            creation_calls: Vec::new(),
+            steady_calls: vec![
+                LifecycleHookCall {
+                    func: on_fg,
+                    args: Vec::new(),
+                },
+                LifecycleHookCall {
+                    func: on_bg,
+                    args: Vec::new(),
+                },
+            ],
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
-    let base = CallGraph::build_with_links(&aug, &links);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&aug);
+    reactive.sdk_lifecycle_classes.insert(cls_site);
+    let _ = super_iid;
+    let base = CallGraph::build_with_reactive(&aug, &links, &reactive);
     let cfg = PtaConfig {
         harness_func: Some(harness_fid),
+        reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
 
-    // Direct whole-module PTA (`roots = None`) vs `expand_roots(Some) -> expand_roots(None)`:
     let whole_out = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None);
     let mut session = PtaSession::new(&aug, &links, &base, &cfg);
     session.expand_roots(Some(&[on_bg]));
@@ -1130,17 +1362,21 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
 
 #[test]
 fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_escapes() {
-    use crate::callgraph::ClosedDispatchIndex;
+    use crate::callgraph::{ClosedDispatchIndex, ReactiveModelIndex};
+    use crate::lifecycle::{
+        EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig,
+        LifecycleHookCall,
+    };
     use crate::module_link::ModuleSlotRef;
-    use crate::ohos_lifecycle::synthesize_ohos_harness;
     use erek_ir::ModuleVarKind;
     use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
+    use std::sync::Arc;
 
     let mut m = Module::new();
     for path in [
-        "@bundle:app/entry/ets/pages/Index",
-        "@bundle:app/entry/ets/pages/InternalSvc",
-        "@bundle:app/entry/ets/pages/LazyPlugin",
+        "app/entry/ets/pages/Index",
+        "app/entry/ets/pages/InternalSvc",
+        "app/entry/ets/pages/LazyPlugin",
     ] {
         let d = m.sym.intern(&format!("L{path};"));
         let n = m.sym.intern(path);
@@ -1150,7 +1386,7 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
     let cid_internal = ClassId::new(1);
     let cid_lazy = ClassId::new(2);
 
-    let viewpu_sym = intern(&mut m, "ViewPU");
+    let base_view_sym = intern(&mut m, "BaseView");
     let init_render_sym = intern(&mut m, "initialRender");
     let compute_sym = intern(&mut m, "compute");
     let run_sym = intern(&mut m, "run");
@@ -1214,7 +1450,6 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
         },
     );
 
-    // Record 1: `export class InternalSvc { compute() { return this; } }`
     let (svc_ctor, sc_b, sc_p) = add_record_fn(&mut m, cid_internal, "InternalSvc", 0);
     m.func_mut(svc_ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     emit_void(
@@ -1258,7 +1493,6 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
     );
     emit_void(&mut m, s_main_b, Op::Return { value: None });
 
-    // Record 2: `export class LazyPlugin { run() { return this; } }`
     let (lazy_ctor, lc_b, lc_p) = add_record_fn(&mut m, cid_lazy, "LazyPlugin", 0);
     m.func_mut(lazy_ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     emit_void(
@@ -1301,11 +1535,10 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
     );
     emit_void(&mut m, l_main_b, Op::Return { value: None });
 
-    // Record 0: `IndexPage extends ViewPU` instantiates `new InternalSvc()`, calls
-    // `svc.compute()`, and triggers `import("./LazyPlugin")` (`Op::DynamicImport`).
     let (idx_ctor, ic_b, ic_p) = add_record_fn(&mut m, cid_index, "IndexPage", 2);
     m.func_mut(idx_ctor).unwrap().kind = erek_ir::FunctionKind::Constructor;
     let i_self = emit(&mut m, ic_b, Op::LoadFunction);
+    let i_super_iid = InstId::new(m.insts.len() as u32);
     let i_this = emit(
         &mut m,
         ic_b,
@@ -1420,13 +1653,14 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
         &mut m,
         i_main_b,
         Op::TryGetGlobal {
-            name: viewpu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
     let c_ir = m.consts.intern(Const::String(init_render_sym));
     let c_ir_m = m.consts.intern(Const::method_ref(idx_render));
     let i_mem = m.consts.push_array(vec![c_ir, c_ir_m, c_one]);
+    let idx_cls_site = InstId::new(m.insts.len() as u32);
     let _ = emit(
         &mut m,
         i_main_b,
@@ -1440,7 +1674,34 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
     );
     emit_void(&mut m, i_main_b, Op::Return { value: None });
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let pre_links = ModuleLinkTable::build(&m);
+    let init_funcs = pre_links.init_order().to_vec();
+    let mut aug = m;
+    let harness_fid = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs,
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid_index,
+            ctor: idx_ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: idx_render,
+                args: Vec::new(),
+            }],
+            steady_calls: Vec::new(),
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
     assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
         class_id: cid_internal,
@@ -1451,23 +1712,33 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
         slot: 0,
     }));
 
-    let base = CallGraph::build_with_links(&aug, &links);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&aug);
+    reactive.reactive_view_classes.insert(idx_cls_site);
+    let _ = i_super_iid;
+    let base = CallGraph::build_with_reactive(&aug, &links, &reactive);
+    let reactive_arc = Arc::new(reactive);
     let out = analyze_with_links_and_roots(
         &aug,
         &links,
         &base,
         &PtaConfig {
             harness_func: Some(harness_fid),
+            reactive_model: Some(Arc::clone(&reactive_arc)),
             ..PtaConfig::default()
         },
         None,
     );
     let (graph, tables, stats) = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
-    let closed =
-        ClosedDispatchIndex::build_default(&aug, &links, &base, &oracle, Some(harness_fid));
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        &aug,
+        &links,
+        &reactive_arc,
+        &base,
+        &oracle,
+        Some(harness_fid),
+    );
 
-    // Internal `StoreModuleVar`-exported `InternalSvc` stays sealed in whole-module app mode!
     let svc_this_ans = oracle.query(sm_p[2], svc_compute_ret);
     assert!(
         !svc_this_ans.has_unknown,
@@ -1485,8 +1756,6 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
         Some([svc_compute].as_slice())
     );
 
-    // Dynamically imported `LazyPlugin` remains externally invocable (`has_unknown` on `this`)
-    // and is NOT falsely sealed in `ClosedDispatchIndex`!
     let lazy_this_ans = oracle.query(lm_p[2], lazy_run_ret);
     assert!(
         lazy_this_ans.has_unknown,
@@ -1820,12 +2089,12 @@ fn namespace_reexport_and_sliced_non_call_hop_cut_replay_in_pta_session() {
     use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
 
     let mut m = Module::new();
-    let d_leaf = m.sym.intern("L@bundle:app/entry/ets/Leaf;");
-    let n_leaf = m.sym.intern("@bundle:app/entry/ets/Leaf");
-    let d_mid = m.sym.intern("L@bundle:app/entry/ets/Mid;");
-    let n_mid = m.sym.intern("@bundle:app/entry/ets/Mid");
-    let d_top = m.sym.intern("L@bundle:app/entry/ets/Top;");
-    let n_top = m.sym.intern("@bundle:app/entry/ets/Top");
+    let d_leaf = m.sym.intern("Lapp/entry/ets/Leaf;");
+    let n_leaf = m.sym.intern("app/entry/ets/Leaf");
+    let d_mid = m.sym.intern("Lapp/entry/ets/Mid;");
+    let n_mid = m.sym.intern("app/entry/ets/Mid");
+    let d_top = m.sym.intern("Lapp/entry/ets/Top;");
+    let n_top = m.sym.intern("app/entry/ets/Top");
 
     let sym_make = m.sym.intern("make");
     let sym_leaf_ns = m.sym.intern("leafNs");

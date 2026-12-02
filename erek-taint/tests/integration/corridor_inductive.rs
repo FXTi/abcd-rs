@@ -3,7 +3,7 @@
 //!   -> `CompC` reads `S2` -> `sink`).
 //! - Constructor-to-method `this` instance relay (`WriterPage::ctor { this.local = TAINT }`
 //!   -> `WriterPage::aboutToAppear { S1.fromCtor = this.local }` -> `CompC` `sink`).
-//! - Exclusion of unrelated `ViewPU` pages (`this.title = TAINT`, `@State` `.set(TAINT)`,
+//! - Exclusion of unrelated `BaseView` pages (`this.title = TAINT`, `@State` `.set(TAINT)`,
 //!   `Text.create(TAINT)`, escaped `PutLexVar` closure) and unimported `StoreModuleVar`
 //!   module initializers from `corridor_safe` (`Zero` unseeded).
 
@@ -492,7 +492,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
         emit_void(&mut m, b_cc_ren, Op::Return { value: None });
     }
 
-    // `DecoyPage` (unrelated `ViewPU` page with `TAINT` source + `this.title = TAINT`,
+    // `DecoyPage` (unrelated `BaseView` page with `TAINT` source + `this.title = TAINT`,
     // `@State` `.set(TAINT)`, `Text.create(TAINT)`, and escaped `PutLexVar` closure!).
     let (dp_clos, b_dp_clos, _, _) =
         add_static_method(&mut m, cid_pages, "dp_clos", FunctionKind::Function, 0);
@@ -516,6 +516,9 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
     let (dp_ctor, b_dp_ctor, dp_c_this, _) =
         add_static_method(&mut m, cid_pages, "DecoyPage", FunctionKind::Constructor, 0);
     let dp_ctor_entry: InstId;
+    let dp_w_site: InstId;
+    let dp_w_val: ValueId;
+    let dp_init_t: ValueId;
     {
         let t = try_get_global(&mut m, b_dp_ctor, "TAINT");
         dp_ctor_entry = m.block(b_dp_ctor).unwrap().insts[0];
@@ -528,7 +531,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
                 value: t,
             },
         );
-        let obs_cls = try_get_global(&mut m, b_dp_ctor, "ObservedPropertySimplePU");
+        let obs_cls = try_get_global(&mut m, b_dp_ctor, "StateCell");
         let st_str = load_string(&mut m, b_dp_ctor, "st");
         let w = emit(
             &mut m,
@@ -540,6 +543,12 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
                 kind: CallKind::New,
             },
         );
+        dp_w_val = w;
+        dp_w_site = match m.value(w).unwrap().def {
+            erek_ir::ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
+        dp_init_t = t;
         emit_void(
             &mut m,
             b_dp_ctor,
@@ -561,6 +570,9 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
         add_static_method(&mut m, cid_pages, "dp_render", FunctionKind::Function, 0);
     m.func_mut(dp_render).unwrap().name = render_sym;
     let dp_ren_entry: InstId;
+    let dp_ren_w: ValueId;
+    let dp_ren_t: ValueId;
+    let dp_set_iid: InstId;
     {
         let _ = emit(
             &mut m,
@@ -581,6 +593,8 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
                 name: back_st_sym,
             },
         );
+        dp_ren_w = w;
+        dp_ren_t = t;
         let set_fn = emit(
             &mut m,
             b_dp_ren,
@@ -589,7 +603,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
                 name: set_sym,
             },
         );
-        let _ = emit(
+        dp_set_iid = emit_inst(
             &mut m,
             b_dp_ren,
             Op::Call {
@@ -653,7 +667,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
     let (_, b_main_pg, _, _) =
         add_static_method(&mut m, cid_pages, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_pg, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_pg, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_pg,
@@ -694,6 +708,35 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
 
     assert!(erek_ir::verify_module(&m).is_ok());
 
+    #[derive(Debug)]
+    struct CorridorViewRules;
+    impl erek_taint::platform::PlatformNameRules for CorridorViewRules {
+        fn is_non_escaping_call(
+            &self,
+            cand: &str,
+            _arg_count: usize,
+            _arg0_non_heap: bool,
+        ) -> bool {
+            cand == "Text.create"
+        }
+    }
+    let model = crate::common::TestHostModel::new()
+        .with_name_rules(std::sync::Arc::new(CorridorViewRules))
+        .with_reactive_model(move |_m, _links, rm| {
+            rm.wrapper_calls.insert(
+                dp_w_site,
+                crate::common::observed_wrapper_site(dp_ctor, Some(dp_init_t)),
+            );
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.insert(dp_w_site);
+            idx.wrapper_val_sites.extend([dp_w_val, dp_ren_w]);
+            idx.wrapper_init_args.insert(dp_w_site, dp_init_t);
+            idx.wrapper_set_calls
+                .insert(dp_set_iid, (dp_ren_w, dp_ren_t));
+        })
+        .into_arc();
+
     for follow_returns in [true, false] {
         let cfg = TaintConfig {
             sources: vec![SourceSpec::GlobalLoad {
@@ -702,8 +745,9 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             sinks: vec![SinkSpec::Call {
                 name: "print".to_owned(),
             }],
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
             follow_returns_past_seeds: follow_returns,
+            platform_model: Some(std::sync::Arc::clone(&model)),
             ..TaintConfig::default()
         };
         let prepared = PreparedModule::borrowed(&m, &cfg);
@@ -810,7 +854,7 @@ fn shared_base_view_helper_in_t_cone_excludes_decoy_page_while_inducting_relay_p
 
     // Shared sink-free `BaseView::sharedHelper` (`sharedHelper ∈ t_cone \ down`):
     // - Called directly by `SinkPage::initialRender` (so `sharedHelper ∈ t_cone`),
-    // - Dispatched on all three component instances in `__erek_ohos_harness__` (as an
+    // - Dispatched on all three component instances in `__erek_lifecycle_harness__` (as an
     //   inherited `@Builder` method reading `observeComponentCreation2`),
     // - Contains zero sinks and writes zero cross-harness channels (`sharedHelper ∉ down`).
     let (shared_helper, b_helper, h_this, _) = add_static_method(
@@ -1002,7 +1046,7 @@ fn shared_base_view_helper_in_t_cone_excludes_decoy_page_while_inducting_relay_p
     let (_, b_main_pg, _, _) =
         add_static_method(&mut m, cid_pages, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_pg, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_pg, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_pg,
@@ -1049,8 +1093,9 @@ fn shared_base_view_helper_in_t_cone_excludes_decoy_page_while_inducting_relay_p
             sinks: vec![SinkSpec::Call {
                 name: "print".to_owned(),
             }],
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
             follow_returns_past_seeds: follow_returns,
+            platform_model: Some(crate::common::TestHostModel::arc()),
             ..TaintConfig::default()
         };
         let prepared = PreparedModule::borrowed(&m, &cfg);

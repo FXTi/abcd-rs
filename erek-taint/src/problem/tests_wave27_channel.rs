@@ -4,8 +4,8 @@
 //!    vs `weak: true` multi-site atom survival (`let x = cond ? a : b; x.p = src; a.p = clean`);
 //! 2. Conduit frame elimination (`writer()` + `c1 -> c2 -> c3 -> reader()` -> `0` state
 //!    vertices in `c1`/`c2`/`c3`, unbalanced return, and `[source, store, load, sink]` path);
-//! 3. Cross-harness OHOS component isolation (`Heap` local, `LexVar`, `HeapKey::Unknown`
-//!    never leak across `__erek_ohos_harness__` to sibling `ViewPU`, while escaped/global
+//! 3. Cross-harness component isolation (`Heap` local, `LexVar`, `HeapKey::Unknown`
+//!    never leak across `__erek_lifecycle_harness__` to sibling `BaseView`, while escaped/global
 //!    channels cross steady-state and respect module-init entry order);
 //! 4. Large cyclic store SCC (`300 > 256` concrete sites across 3 tiers `a.f = b; b.g = c; c.h = a`)
 //!    collapsing cyclic chains to `[key, FieldKey::AnyDynamic]` (`fields.len() <= 2`).
@@ -75,7 +75,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -212,7 +212,7 @@ fn call_direct(
     push_op(m, bid, call_op, with_res)
 }
 
-fn mk_cfg(sources: &[&str], sinks: &[&str], ohos_lifecycle: bool) -> TaintConfig {
+fn mk_cfg(sources: &[&str], sinks: &[&str], lifecycle_harness: bool) -> TaintConfig {
     TaintConfig {
         sources: sources
             .iter()
@@ -223,7 +223,8 @@ fn mk_cfg(sources: &[&str], sinks: &[&str], ohos_lifecycle: bool) -> TaintConfig
             .map(|&s| SinkSpec::Call { name: s.to_owned() })
             .collect(),
         alias_rung: 2,
-        ohos_lifecycle,
+        lifecycle_harness,
+        platform_model: lifecycle_harness.then(crate::platform::test_support::TestHostModel::arc),
         ..TaintConfig::default()
     }
 }
@@ -245,7 +246,7 @@ fn with_prob(m: &Module, cfg: &TaintConfig, f: impl FnOnce(&TaintProblem<'_>)) {
 /// vs `weak: true` multi-site atom survival (`let x = cond ? a : b; x.p = src; a.p = "clean"; sink(a.p)`).
 #[test]
 fn d5_singleton_strong_kill_vs_weak_multi_site_survival() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave27D5StrongVsWeak;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave27D5StrongVsWeak;");
     let s_src = m.sym.intern("TAINT_D5_SRC");
     let s_cond = m.sym.intern("D5_COND");
     let s_p = m.sym.intern("p");
@@ -345,7 +346,7 @@ fn d5_singleton_strong_kill_vs_weak_multi_site_survival() {
 /// across `Heap`, `Global`, and `ModuleVar` channels.
 #[test]
 fn conduit_frame_elimination_unbalanced_return_and_witness_replay() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave27ConduitChannel;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave27ConduitChannel;");
     let s_src = m.sym.intern("TAINT_CONDUIT_SRC");
     let s_secret = m.sym.intern("secret");
     let s_gchan = m.sym.intern("G_CONDUIT_CHAN");
@@ -468,14 +469,14 @@ fn conduit_frame_elimination_unbalanced_return_and_witness_replay() {
     );
 }
 
-/// Test 3: Cross-harness OHOS component isolation (`Heap` local, `LexVar`, and
-/// `HeapKey::Unknown` do NOT leak across `__erek_ohos_harness__` to unrelated `ViewPU`
+/// Test 3: Cross-harness component isolation (`Heap` local, `LexVar`, and
+/// `HeapKey::Unknown` do NOT leak across `__erek_lifecycle_harness__` to unrelated `BaseView`
 /// components) + steady-state global crossing + `b_entry` module-init ordering.
 #[test]
-fn cross_harness_ohos_isolation_and_module_init_order() {
+fn cross_harness_component_isolation_and_module_init_order() {
     let mut m = Module::new();
     let cid_a = ClassId::new(0);
-    let d_a = m.sym.intern("Lentry/src/main/ets/pages/CompA;");
+    let d_a = m.sym.intern("Lentry/src/app/pages/CompA;");
     let mut ca = ClassData::new(d_a, d_a);
     ca.role = ClassRole::ModuleRecord;
     m.classes.push(ca);
@@ -487,7 +488,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
     });
 
     let cid_b = ClassId::new(1);
-    let d_b = m.sym.intern("Lentry/src/main/ets/pages/CompB;");
+    let d_b = m.sym.intern("Lentry/src/app/pages/CompB;");
     let mut cb = ClassData::new(d_b, d_b);
     cb.role = ClassRole::ModuleRecord;
     m.classes.push(cb);
@@ -505,7 +506,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
     let s_shared_g = m.sym.intern("SHARED_STEADY_GLOBAL");
     let s_early_g = m.sym.intern("EARLY_TO_LATE_GLOBAL");
     let s_late_g = m.sym.intern("LATE_TO_EARLY_GLOBAL");
-    let s_view_pu = m.sym.intern("ViewPU");
+    let s_view_pu = m.sym.intern("BaseView");
     let s_init_render = m.sym.intern("initialRender");
 
     let s_sink_a_own = m.sym.intern("sink_comp_a_own");
@@ -666,7 +667,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
 #[test]
 fn large_cyclic_store_scc_over_256_sites_collapses_chains() {
     const TIER: usize = 100;
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave27Large300SiteCycle;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave27Large300SiteCycle;");
     let s_src = m.sym.intern("TAINT_300_SRC");
     let s_f = m.sym.intern("f");
     let s_g = m.sym.intern("g");
@@ -784,17 +785,17 @@ fn large_cyclic_store_scc_over_256_sites_collapses_chains() {
     }
 }
 
-/// Test 5 (Wave 28): `ViewPU` `declareWatch` / `ForEach` / `observeComponentCreation2`
+/// Test 5 (Wave 28): `BaseView` `declareWatch` / `ForEach` / `observeComponentCreation2`
 /// custom-call gating (verifying `observeComponentCreation2` is NOT falsely seeded as a
-/// direct heap observer), `AppStorage` heap-object channel reads via
+/// direct heap observer), `GlobalStore` heap-object channel reads via
 /// `for_each_channel_write_heap_site`, and `FieldKey::AnyIndex` unknown-escaped array
 /// reader separation (`unk[0]` / `unk."0"` hit while `unk.unrelatedMeta` stays clean).
 #[test]
-fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/pages/Wave28ArkUiChannel;");
+fn reactive_custom_calls_global_store_heap_and_any_index_channel() {
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/Wave28ReactiveChannel;");
     let s_src = m.sym.intern("TAINT_WAVE28");
-    let s_view_pu = m.sym.intern("ViewPU");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_view_pu = m.sym.intern("BaseView");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
     let s_foreach_upd = m.sym.intern("forEachUpdateFunction");
@@ -885,7 +886,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         true,
     );
     let (_, fn_fe_upd) = load_prop(&mut m, b_rc, v_rc_this, s_foreach_upd);
-    let _ = push_op(
+    let (fe_upd_iid, _) = push_op(
         &mut m,
         b_rc,
         Op::Call {
@@ -898,7 +899,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     );
     ret(&mut m, b_rc, None);
 
-    // `ViewPU` constructor registering `this.declareWatch("item", this.onItemWatch)`.
+    // `BaseView` constructor registering `this.declareWatch("item", this.onItemWatch)`.
     let (f_ctor, b_ctor) = add_fn_in(&mut m, cid, "Wave28Comp", FunctionKind::Constructor, 3);
     m.functions[f_ctor.index()].modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
     let p_c_this = m.functions[f_ctor.index()].params[2];
@@ -909,7 +910,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     let (_, fn_dw) = load_prop(&mut m, b_ctor, p_c_this, s_decl_watch);
     let (_, v_item_k) = push_op(&mut m, b_ctor, Op::LoadConst(c_item_s), true);
     let (_, fn_ow) = load_prop(&mut m, b_ctor, p_c_this, s_on_watch);
-    let _ = push_op(
+    let (dw_iid, _) = push_op(
         &mut m,
         b_ctor,
         Op::Call {
@@ -922,7 +923,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     );
     ret(&mut m, b_ctor, None);
 
-    // `initialRender(this)`: captures `this` into lex slot 0 and calls `this.observeComponentCreation2(renderRow, ViewPU)`.
+    // `initialRender(this)`: captures `this` into lex slot 0 and calls `this.observeComponentCreation2(renderRow, BaseView)`.
     let (f_render, b_r) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
     let p_r_this = m.functions[f_render.index()].params[2];
     let _ = push_op(
@@ -974,10 +975,10 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     .0;
     ret(&mut m, b_r, None);
 
-    // `func_main_0`: Define & mount `Wave28Comp extends ViewPU`, test `AppStorage` heap-object read
-    // (`obj = {}; AppStorage.setOrCreate("sharedCard", obj); obj.secret = TAINT; got = AppStorage.get("sharedCard"); sink(got.secret)`),
+    // `func_main_0`: Define & mount `Wave28Comp extends BaseView`, test `GlobalStore` heap-object read
+    // (`obj = {}; GlobalStore.setOrCreate("sharedCard", obj); obj.secret = TAINT; got = GlobalStore.get("sharedCard"); sink(got.secret)`),
     // and test escaped `AnyIndex` array (`esc = []; esc[0] = TAINT; hostEscape(esc); unk = getHostArr()`).
-    let (_, b_m) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let (f_main_m, b_m) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_vp) = get_global(&mut m, b_m, s_view_pu);
     let c_w_ref = m.consts.push(Const::method_ref(f_watch));
     let c_r_ref = m.consts.push(Const::method_ref(f_render));
@@ -1025,7 +1026,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     let (_, v_as) = get_global(&mut m, b_m, s_app_storage);
     let (_, fn_soc) = load_prop(&mut m, b_m, v_as, s_set_or_create);
     let (_, v_sk) = push_op(&mut m, b_m, Op::LoadConst(c_shared_s), true);
-    let _ = push_op(
+    let (soc_iid, _) = push_op(
         &mut m,
         b_m,
         Op::Call {
@@ -1037,10 +1038,10 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         false,
     );
     // Post-registration heap mutation on `v_card`: routed via `Heap(card_site).[secret]`
-    // and matched at `AppStorage.get("sharedCard")` via `for_each_channel_write_heap_site`!
+    // and matched at `GlobalStore.get("sharedCard")` via `for_each_channel_write_heap_site`!
     let _ = store_prop(&mut m, b_m, v_card, s_secret, v_tm);
     let (_, fn_get) = load_prop(&mut m, b_m, v_as, s_get);
-    let (_, v_got_card) = push_op(
+    let (get_card_iid, v_got_card) = push_op(
         &mut m,
         b_m,
         Op::Call {
@@ -1116,7 +1117,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
 
     assert!(erek_ir::verify_module(&m).is_ok());
 
-    let cfg = mk_cfg(
+    let mut cfg = mk_cfg(
         &["TAINT_WAVE28"],
         &[
             "sink_w28_watch",
@@ -1127,6 +1128,90 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
             "sink_w28_unrel",
         ],
         true,
+    );
+    let card_sym =
+        crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_shared_k);
+    cfg.platform_model = Some(
+        crate::platform::test_support::TestHostModel::new()
+            .with_reactive_model(move |_m, _links, rm| {
+                use erek_analysis::callgraph::reactive::{
+                    ChannelApiCall, DeclareWatchCall, ViewRenderCall,
+                };
+                rm.declare_watch_calls.insert(
+                    dw_iid,
+                    DeclareWatchCall {
+                        recv: p_c_this,
+                        cb: fn_ow,
+                    },
+                );
+                rm.view_render_calls.insert(
+                    occ_call_iid,
+                    ViewRenderCall::ObserveComponent {
+                        cb: v_rc_clo,
+                        view_class: Some(v_vp_dummy),
+                    },
+                );
+                rm.view_render_calls.insert(
+                    fe_upd_iid,
+                    ViewRenderCall::ForEachUpdate {
+                        arr: rc_arr,
+                        generators: Box::new([v_fg_clo]),
+                    },
+                );
+                rm.channel_api_calls.insert(
+                    soc_iid,
+                    ChannelApiCall::Write {
+                        domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                        key: Some(s_shared_k),
+                        value: v_card,
+                    },
+                );
+                rm.channel_api_calls.insert(
+                    get_card_iid,
+                    ChannelApiCall::Read {
+                        domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                        key: Some(s_shared_k),
+                    },
+                );
+                rm.all_channel_writer_funcs[0] = Box::new([f_main_m]);
+                rm.channel_writer_funcs_by_key[0].insert(s_shared_k, Box::new([f_main_m]));
+                rm.channel_write_site_count[0] = 1;
+            })
+            .with_taint(move |_ctx, idx| {
+                idx.channel_write_calls
+                    .insert(soc_iid, vec![(card_sym, v_card)]);
+                idx.channel_value_operands.push((card_sym, soc_iid, v_card));
+                idx.channel_read_calls.insert(get_card_iid, card_sym);
+                idx.channel_global_readers.push((card_sym, f_main_m));
+            })
+            .with_view_edges(move |_ctx, idx, gap_edges| {
+                idx.declare_watch_calls.insert(
+                    dw_iid,
+                    crate::reactive::DeclareWatchInfo {
+                        recv_this: p_c_this,
+                        prop_arg: v_item_k,
+                        watch_funcs: vec![f_watch],
+                    },
+                );
+                idx.render_closure_calls.insert(
+                    occ_call_iid,
+                    crate::reactive::RenderClosureInfo {
+                        kind: crate::reactive::RenderClosureKind::ObserveComponent,
+                        cb_funcs: vec![f_rc],
+                    },
+                );
+                idx.foreach_update_calls.insert(
+                    fe_upd_iid,
+                    crate::reactive::ForEachUpdateInfo {
+                        arr: rc_arr,
+                        gen_funcs: vec![f_fe_gen],
+                    },
+                );
+                gap_edges.entry(dw_iid).or_default().push(f_watch);
+                gap_edges.entry(occ_call_iid).or_default().push(f_rc);
+                gap_edges.entry(fe_upd_iid).or_default().push(f_fe_gen);
+            })
+            .into_arc(),
     );
 
     let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
@@ -1180,7 +1265,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
 
 #[test]
 fn escaped_site_wildcard_projection_deduplicates_unknown_readers_and_preserves_replay() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave29WildcardProjection;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave29WildcardProjection;");
     let s_src = m.sym.intern("TAINT_W29_SRC");
     let s_secret = m.sym.intern("secret");
     let s_host_esc = m.sym.intern("hostEscape");
@@ -1290,9 +1375,9 @@ struct Wave35Fixture {
 fn build_wave35_multi_root_fixture() -> Wave35Fixture {
     let mut m = Module::new();
     for desc in [
-        "Lentry/src/main/ets/pages/W35CompA;",
-        "Lentry/src/main/ets/pages/W35CompB;",
-        "Lentry/src/main/ets/pages/W35CompC;",
+        "Lentry/src/app/pages/W35CompA;",
+        "Lentry/src/app/pages/W35CompB;",
+        "Lentry/src/app/pages/W35CompC;",
     ] {
         let d = m.sym.intern(desc);
         let cid = ClassId::new(m.classes.len() as u32);
@@ -1315,7 +1400,7 @@ fn build_wave35_multi_root_fixture() -> Wave35Fixture {
     let s_secret = m.sym.intern("secret");
     let s_host_esc = m.sym.intern("hostEscape");
     let s_get_unk = m.sym.intern("getHostObj");
-    let s_view_pu = m.sym.intern("ViewPU");
+    let s_view_pu = m.sym.intern("BaseView");
     let s_init_render = m.sym.intern("initialRender");
     let s_sink_early = m.sym.intern("sink_w35_early_unbal");
     let s_sink_unk = m.sym.intern("sink_w35_unk_wild");
@@ -1491,7 +1576,7 @@ fn build_wave35_multi_root_fixture() -> Wave35Fixture {
 
 #[test]
 fn u_unk_cyclic_store_chain_canonicalizes_unknown_and_concrete_cycles() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave29UnkCycle;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave29UnkCycle;");
     let s_src = m.sym.intern("TAINT_W29_CYC");
     let s_cond = m.sym.intern("W29_CYC_COND");
     let s_host_esc = m.sym.intern("hostEscape");
@@ -1755,7 +1840,7 @@ fn fact_channel_delivery_deduplicates_readers_and_lowers_min_seeded_pos() {
 /// `sparse_fact_class` encodes `TaintBase::Local` (`TAG_LOCAL`) and both wildcards.
 #[test]
 fn downward_cone_postings_confine_owner_wildcard_and_encode_sparse_classes() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave36ConePostings;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave36ConePostings;");
     let s_src = m.sym.intern("TAINT_W36_SRC");
     let s_secret = m.sym.intern("secret");
     let s_pub_secret = m.sym.intern("pubSecret");

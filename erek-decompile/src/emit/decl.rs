@@ -139,11 +139,11 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
-        if self.opts.arkui
+        if self.opts.extension.is_some()
             && !sendable
             && !self.hoisted.contains(name)
             && let Some((rendered, delta_stats, had_fb)) = self
-                .arkui_components
+                .sugar_components
                 .get(&(ctor, name.to_string()))
                 .cloned()
         {
@@ -295,7 +295,9 @@ impl<'m> Emitter<'m> {
         });
     }
 
-    pub(crate) fn emit_class_method(
+    /// Emit a single class method declaration (`[static] [async|get|set|*] name(...) { ... }`)
+    /// at indentation prefix `pad` (`indent` 2-space levels) into `out`.
+    pub fn emit_class_method(
         &mut self,
         pad: &str,
         indent: usize,

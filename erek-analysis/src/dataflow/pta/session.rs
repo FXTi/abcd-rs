@@ -46,7 +46,7 @@ impl<'m> PtaSession<'m> {
         base: &'m CallGraph,
         config: &PtaConfig,
     ) -> Self {
-        let mut cfg = *config;
+        let mut cfg = config.clone();
         if cfg.harness_func.is_none() {
             cfg.harness_func = module.functions.iter().enumerate().find_map(|(fi, fd)| {
                 (fd.role == erek_ir::FuncRole::SyntheticHarness).then_some(FuncId::new(fi as u32))
@@ -61,12 +61,13 @@ impl<'m> PtaSession<'m> {
             capped: env_capped,
         } = env_analysis(module, cfg.max_env_depth, cfg.step_budget, &mut steps);
 
+        let engine_cfg = cfg.clone();
         let engine = (!env_capped).then(|| {
             Pta::new(
                 module,
                 links,
                 base,
-                cfg,
+                engine_cfg,
                 env_stack_at,
                 None,
                 const_method_refs,
@@ -128,7 +129,7 @@ impl<'m> PtaSession<'m> {
                     self.module,
                     self.links,
                     self.base,
-                    &engine.arkui,
+                    &engine.reactive,
                     &engine.env_stack_at,
                     &all_roots,
                     &self.accumulated_roots,

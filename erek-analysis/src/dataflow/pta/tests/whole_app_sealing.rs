@@ -1,16 +1,87 @@
-//! Whole-app `OhosHarness` demand-driven `PackedCtx::NONE` activation and
+//! Whole-app lifecycle harness demand-driven `PackedCtx::NONE` activation and
 //! PTA-backed `ClosedDispatchIndex` singleton sealing regression tests.
 
 use super::*;
-use crate::ohos_lifecycle::synthesize_ohos_harness;
+use crate::lifecycle::{
+    EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig, LifecycleHookCall,
+    SharedPreambleInit,
+};
+use crate::module_link::SpecifierPolicy;
 use erek_ir::ModuleVarKind;
 use erek_ir::function::{Block, FunctionData, Value};
 use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest};
 use erek_ir::ty::Ty;
 
+fn test_seal_is_external_sdk(raw: &str) -> bool {
+    let s = raw
+        .strip_prefix('L')
+        .and_then(|r| r.strip_suffix(';'))
+        .unwrap_or(raw);
+    s.starts_with("@ext.sdk:") || s.starts_with("@ext.sdk/")
+}
+
+fn test_seal_extract_pkg_subpath(norm: &str) -> Option<&str> {
+    if !(norm.starts_with("vendor_modules/.store/") || norm.contains("/vendor_modules/.store/")) {
+        return None;
+    }
+    let (_, after) = norm.rsplit_once("/vendor_modules/")?;
+    (!after.is_empty()).then_some(after)
+}
+
+fn test_seal_collapse_pkg_subpath(path: &str) -> Option<String> {
+    let (prefix, tail) = path.split_once("/src/lib/")?;
+    (!prefix.is_empty() && !tail.is_empty()).then(|| format!("{prefix}/{tail}"))
+}
+
+const TEST_SEAL_SPEC_POLICY: SpecifierPolicy = SpecifierPolicy {
+    is_external_sdk: test_seal_is_external_sdk,
+    extract_package_subpath: test_seal_extract_pkg_subpath,
+    collapse_package_subpath: test_seal_collapse_pkg_subpath,
+    ..SpecifierPolicy::STANDARD
+};
+
+fn append_stage_harness(
+    mut m: Module,
+    cid: ClassId,
+    ctor: FuncId,
+    on_create_fn: FuncId,
+) -> (Module, FuncId) {
+    let pre_links = ModuleLinkTable::build_with_policy(&m, None, TEST_SEAL_SPEC_POLICY);
+    let init_funcs = pre_links.init_order().to_vec();
+    let harness_fid = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs,
+        shared_preamble: vec![
+            SharedPreambleInit::GlobalLoad("__test_input__"),
+            SharedPreambleInit::EmptyObject,
+        ],
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid,
+            ctor,
+            ctor_args: Vec::new(),
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: on_create_fn,
+                args: vec![
+                    LifecycleArgSpec::SharedPreamble(0),
+                    LifecycleArgSpec::SharedPreamble(1),
+                ],
+            }],
+            steady_calls: Vec::new(),
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut m)
+    .func
+    .expect("harness");
+    (m, harness_fid)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SingletonMutatorScenario {
-    /// Unrelated `Object.assign(dst, src)` + external `@ohos:web.webview` & OHPM `@network/grs/index`
+    /// Unrelated `Object.assign(dst, src)` + external `@ext.sdk:web.webview` & bundled `@network/grs/index`
     /// `DynamicImport`s + dead `deadMerge(a, b)`: `getMgr().run()` MUST certify closed!
     UnrelatedMutatorAndExternalDynImport,
     /// `Object.assign(getMgr(), evil)` directly monkey-patches singleton -> MUST stay open!
@@ -20,7 +91,7 @@ enum SingletonMutatorScenario {
 }
 
 #[test]
-fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
+fn lifecycle_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
     for scenario in [
         SingletonMutatorScenario::UnrelatedMutatorAndExternalDynImport,
         SingletonMutatorScenario::DirectObjectAssignOnSingleton,
@@ -28,17 +99,11 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
     ] {
         let mut m = Module::new();
         for (desc, name) in [
+            ("Lapp/entry/src/pages/Index;", "app/entry/src/pages/Index"),
+            ("Lapp/entry/src/service/Mgr;", "app/entry/src/service/Mgr"),
             (
-                "L@bundle:app/entry/ets/pages/Index;",
-                "@bundle:app/entry/ets/pages/Index",
-            ),
-            (
-                "L@bundle:app/entry/ets/service/Mgr;",
-                "@bundle:app/entry/ets/service/Mgr",
-            ),
-            (
-                "Lpkg_modules/.ohpm/@network+grs@1.0.0/pkg_modules/@network/grs/src/main/ets/Index;",
-                "pkg_modules/.ohpm/@network+grs@1.0.0/pkg_modules/@network/grs/src/main/ets/Index",
+                "Lvendor_modules/.store/@network+grs@1.0.0/vendor_modules/@network/grs/src/lib/Index;",
+                "vendor_modules/.store/@network+grs@1.0.0/vendor_modules/@network/grs/src/lib/Index",
             ),
         ] {
             let d = m.sym.intern(desc);
@@ -50,7 +115,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
         let cid_grs = ClassId::new(2);
 
         let get_mgr_sym = m.sym.intern("getMgr");
-        let mgr_req_sym = m.sym.intern("@bundle:app/entry/ets/service/Mgr");
+        let mgr_req_sym = m.sym.intern("app/entry/src/service/Mgr");
         let grs_boot_sym = m.sym.intern("grsBoot");
         set_class_es_module(
             &mut m,
@@ -323,7 +388,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
         );
         emit_void(&mut m, mm_b, Op::Return { value: None });
 
-        // OHPM `@network/grs` record dynamically imported via `"@network/grs/index"`:
+        // Bundled `@network/grs` record dynamically imported via `"@network/grs/index"`:
         // its exported `grsBoot` function MUST be activated at `PackedCtx::NONE`!
         let (grs_boot_fn, gb_b, _) =
             add_rec_fn(&mut m, cid_grs, "grsBoot", FunctionKind::Function, 0);
@@ -350,11 +415,11 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
         );
         emit_void(&mut m, gm2_b, Op::Return { value: None });
 
-        // `Index` record: `EntryAbility extends UIAbility` with `onCreate` & uncalled `customAction`.
+        // `Index` record: `EntryStage extends BaseStage` with `onCreate` & uncalled `customAction`.
         let (ab_ctor, ac_b, ac_p) = add_rec_fn(
             &mut m,
             cid_index,
-            "EntryAbility",
+            "EntryStage",
             FunctionKind::Constructor,
             0,
         );
@@ -368,7 +433,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
 
         let (on_create_fn, oc_b, oc_p) =
             add_rec_fn(&mut m, cid_index, "onCreate", FunctionKind::Function, 1);
-        for spec in ["@ohos:web.webview", "@network/grs/index"] {
+        for spec in ["@ext.sdk:web.webview", "@network/grs/index"] {
             let s = m.sym.intern(spec);
             let c = m.consts.intern(Const::String(s));
             let v = emit(&mut m, oc_b, Op::LoadConst(c));
@@ -527,12 +592,12 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
 
         let (_idx_main, im_b, _) =
             add_rec_fn(&mut m, cid_index, "func_main_0", FunctionKind::Function, 0);
-        let s_uiab = m.sym.intern("UIAbility");
+        let s_stage = m.sym.intern("BaseStage");
         let uiab_g = emit(
             &mut m,
             im_b,
             Op::TryGetGlobal {
-                name: s_uiab,
+                name: s_stage,
                 default: None,
             },
         );
@@ -557,8 +622,9 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
         );
         emit_void(&mut m, im_b, Op::Return { value: None });
 
-        let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
-        let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
+        let (aug, harness_fid) = append_stage_harness(m, cid_index, ab_ctor, on_create_fn);
+        let links =
+            ModuleLinkTable::build_with_policy(&aug, Some(harness_fid), TEST_SEAL_SPEC_POLICY);
         let base = CallGraph::build_with_links(&aug, &links);
         let cfg = PtaConfig {
             harness_func: Some(harness_fid),
@@ -572,11 +638,11 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             .closed_dispatch()
             .expect("whole-module closed dispatch");
 
-        // Dynamically imported OHPM `grsBoot` MUST be externally invocable (`NONE` activated),
+        // Dynamically imported bundled `grsBoot` MUST be externally invocable (`NONE` activated),
         // while internal `getMgr` is sealed when not escaped!
         assert!(
             oracle.is_func_externally_invocable(grs_boot_fn),
-            "OHPM DynamicImport('@network/grs/index') must activate grsBoot at NONE"
+            "bundled DynamicImport('@network/grs/index') must activate grsBoot at NONE"
         );
         assert!(
             !oracle.is_func_externally_invocable(get_mgr_fn),
@@ -610,7 +676,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             SingletonMutatorScenario::UnrelatedMutatorAndExternalDynImport => {
                 assert!(
                     closed.is_call_closed(run_call_iid),
-                    "unrelated Object.assign + external/OHPM DynamicImport must keep Mgr sealed"
+                    "unrelated Object.assign + external/bundled DynamicImport must keep Mgr sealed"
                 );
                 assert_eq!(edge.targets, CallTargets::Resolved(vec![mgr_run]));
                 assert!(edge.resolution_complete);
@@ -651,13 +717,10 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
     ] {
         let mut m = Module::new();
         for (desc, name) in [
+            ("Lapp/entry/ets/pages/Index;", "app/entry/ets/pages/Index"),
             (
-                "L@bundle:app/entry/ets/pages/Index;",
-                "@bundle:app/entry/ets/pages/Index",
-            ),
-            (
-                "L@bundle:app/entry/ets/service/LockedScreen;",
-                "@bundle:app/entry/ets/service/LockedScreen",
+                "Lapp/entry/ets/service/LockedScreen;",
+                "app/entry/ets/service/LockedScreen",
             ),
         ] {
             let d = m.sym.intern(desc);
@@ -668,7 +731,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
         let cid_ls = ClassId::new(1);
 
         let ls_mgr_sym = m.sym.intern("lockedScreenMgr");
-        let ls_req_sym = m.sym.intern("@bundle:app/entry/ets/service/LockedScreen");
+        let ls_req_sym = m.sym.intern("app/entry/ets/service/LockedScreen");
         set_class_es_module(
             &mut m,
             cid_index,
@@ -1125,12 +1188,12 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
         );
         emit_void(&mut m, lsm_b, Op::Return { value: None });
 
-        // `EntryAbility` in `Index`: `onCreate` calls `lockedScreenMgr().onExit()` + an unrelated `Object.assign`,
+        // `EntryStage` in `Index`: `onCreate` calls `lockedScreenMgr().onExit()` + an unrelated `Object.assign`,
         // and uncalled `onBack()` also calls `lockedScreenMgr().onExit()`.
         let (ab_ctor, ac_b, ac_p) = add_rec_fn(
             &mut m,
             cid_index,
-            "EntryAbility",
+            "EntryStage",
             FunctionKind::Constructor,
             0,
         );
@@ -1259,12 +1322,12 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
 
         let (_idx_main, im_b, _) =
             add_rec_fn(&mut m, cid_index, "func_main_0", FunctionKind::Function, 0);
-        let s_uiab = m.sym.intern("UIAbility");
+        let s_stage = m.sym.intern("BaseStage");
         let uiab_g = emit(
             &mut m,
             im_b,
             Op::TryGetGlobal {
-                name: s_uiab,
+                name: s_stage,
                 default: None,
             },
         );
@@ -1289,7 +1352,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
         );
         emit_void(&mut m, im_b, Op::Return { value: None });
 
-        let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+        let (aug, harness_fid) = append_stage_harness(m, cid_index, ab_ctor, on_create_fn);
         let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
         let base = CallGraph::build_with_links(&aug, &links);
         let cfg = PtaConfig {
@@ -1339,10 +1402,10 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
 }
 
 #[test]
-fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal_on_active() {
+fn lifecycle_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal_on_active() {
     let mut m = Module::new();
-    let d_idx = m.sym.intern("L@bundle:app/entry/ets/pages/Index;");
-    let n_idx = m.sym.intern("@bundle:app/entry/ets/pages/Index");
+    let d_idx = m.sym.intern("Lapp/entry/ets/pages/Index;");
+    let n_idx = m.sym.intern("app/entry/ets/pages/Index");
     m.classes.push(ClassData::new(d_idx, n_idx));
     let cid = ClassId::new(0);
     set_class_es_module(
@@ -1910,12 +1973,12 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         })),
     );
 
-    let s_uiab = m.sym.intern("UIAbility");
+    let s_stage = m.sym.intern("BaseStage");
     let uiab_g = emit(
         &mut m,
         mm_b,
         Op::TryGetGlobal {
-            name: s_uiab,
+            name: s_stage,
             default: None,
         },
     );
@@ -1939,7 +2002,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
     );
     emit_void(&mut m, mm_b, Op::Return { value: None });
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
+    let (aug, harness_fid) = append_stage_harness(m, cid, ab_ctor, on_create_fn);
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
     let base = CallGraph::build_with_links(&aug, &links);
     let cfg = PtaConfig {

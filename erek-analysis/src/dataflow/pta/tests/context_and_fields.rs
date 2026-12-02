@@ -615,11 +615,11 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
         }
     }
 
-    // 2. Decoy user function named `"__erek_ohos_harness__"` (`#75`):
+    // 2. Decoy user function named `"__erek_lifecycle_harness__"` (`#75`):
     //    When `PtaConfig { harness_func: None, .. }` runs in root-sliced mode
     //    with `[decoy_fn]` as root, `decoy_fn` MUST be treated as an ordinary
     //    user function (its zero-arg `LoadConst(MethodRef)` helper call IS wired
-    //    and NOT filtered out as an inactive ViewPU harness call!).
+    //    and NOT filtered out as an inactive harness call!).
     let mut m = mk_module();
     let helper = add_func_named(&mut m, "zero_arg_helper");
     let bh = entry_of(&m, helper);
@@ -633,7 +633,7 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
         },
     );
 
-    let decoy = add_func_named(&mut m, crate::ohos_lifecycle::OHOS_HARNESS_FUNC);
+    let decoy = add_func_named(&mut m, crate::lifecycle::DEFAULT_LIFECYCLE_HARNESS_FUNC);
     let bd = entry_of(&m, decoy);
     let href = load_method_ref(&mut m, bd, helper);
     let call_res = emit(
@@ -687,7 +687,7 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
     let decoy_ans = oracle.query(call_res, ret_iid);
     assert!(
         !decoy_ans.has_unknown,
-        "decoy user function named __erek_ohos_harness__ must not be filtered as OHOS harness: {decoy_ans:?}"
+        "decoy user function named __erek_lifecycle_harness__ must not be filtered as lifecycle harness: {decoy_ans:?}"
     );
     assert_eq!(decoy_ans.sites, AllocSiteSet::one(helper_site));
 

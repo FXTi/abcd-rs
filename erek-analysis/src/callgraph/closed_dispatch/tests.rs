@@ -1,6 +1,9 @@
-//! L1 synthetic unit tests for [`ArkUiPropertyIndex`], [`ClosedDispatchIndex`],
-//! [`CallGraph::refine_with_closed_dispatch`], and Rung-2 PTA reactive `ViewPU`
-//! state resolution (`#97`).
+//! L1 synthetic unit tests for [`ReactiveModelIndex`], [`ClosedDispatchIndex`],
+//! [`CallGraph::refine_with_closed_dispatch`], and Rung-2 PTA reactive state
+//! resolution (`#97`, `ADR-26` §3).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use erek_ir::op::{CmpOp, LexEnvKind, MemberAttrs};
 use erek_ir::{
@@ -8,15 +11,130 @@ use erek_ir::{
     Modifiers, Module, Op, ValueDef, ValueId,
 };
 
+use crate::callgraph::reactive::{recognize_reactive_getter_body, recognize_reactive_setter_body};
 use crate::callgraph::{
-    ArkUiPropertyIndex, ArkUiWrapperKind, CallGraph, CallTargets, ClosedDispatchIndex,
-    NoAliasOracle,
+    CallGraph, CallTargets, ChannelDomain, ClosedDispatchIndex, ContextProvideSite, NoAliasOracle,
+    ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind, WrapperCallSite,
+    WrapperMethodOp, WrapperMethodSite,
 };
 use crate::dataflow::ifds::CallGraphOracle;
+use crate::dataflow::lex_env::StaticLexEnvIndex;
 use crate::dataflow::pta::{PtaConfig, PtaSession, Rung2AliasOracle, analyze_with_links_and_roots};
+use crate::lifecycle::{
+    EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarness, LifecycleHarnessConfig,
+    LifecycleHookCall, SharedPreambleInit,
+};
 use crate::module_link::ModuleLinkTable;
-use crate::ohos_lifecycle::EntryModel;
 use crate::testutil::*;
+
+fn def_inst(m: &Module, v: ValueId) -> InstId {
+    let ValueDef::Inst(iid) = m.value(v).unwrap().def else {
+        panic!("expected ValueDef::Inst");
+    };
+    iid
+}
+
+/// Auto-detect reactive prototype/class getter & setter bridges over `reactive.class_accessors`.
+fn populate_reactive_bridges(
+    m: &Module,
+    reactive: &mut ReactiveModelIndex,
+    get_raw_object_calls: &BTreeMap<InstId, ValueId>,
+) {
+    let mut grouped: BTreeMap<(InstId, erek_ir::Sym), (Option<FuncId>, Option<FuncId>)> =
+        BTreeMap::new();
+    for acc in &reactive.class_accessors {
+        if acc.is_static {
+            continue;
+        }
+        let entry = grouped.entry((acc.class_site, acc.prop)).or_default();
+        if let Some(g) = acc.getter {
+            entry.0 = Some(g);
+        }
+        if let Some(s) = acc.setter {
+            entry.1 = Some(s);
+        }
+    }
+    for ((cls_site, prop_sym), (getter, setter)) in grouped {
+        let Some(gf) = getter else {
+            continue;
+        };
+        let Some((gbp, unwraps_observed)) =
+            recognize_reactive_getter_body(m, gf, get_raw_object_calls)
+        else {
+            continue;
+        };
+        if let Some(sf) = setter
+            && !recognize_reactive_setter_body(m, sf, gbp)
+        {
+            continue;
+        }
+        let bridge = ReactiveAccessorBridge {
+            class_site: cls_site,
+            prop: prop_sym,
+            backing_prop: gbp,
+            getter: gf,
+            setter,
+            unwraps_observed,
+        };
+        reactive
+            .bridges_by_class_prop
+            .insert((cls_site, prop_sym), bridge);
+        reactive
+            .bridges_by_class
+            .entry(cls_site)
+            .or_default()
+            .push(bridge);
+        for afid in [Some(gf), setter].into_iter().flatten() {
+            if let Some(fd) = m.func(afid) {
+                for &b in &fd.blocks {
+                    if let Some(bb) = m.block(b) {
+                        for &iid in &bb.insts {
+                            if let Some(Op::Call { callee, args, .. }) = m.inst(iid).map(|i| &i.op)
+                                && let Some(ValueDef::Inst(load_iid)) =
+                                    m.value(*callee).map(|v| v.def)
+                                && let Some(Op::LoadProp { object, name }) =
+                                    m.inst(load_iid).map(|i| &i.op)
+                            {
+                                let op = match m.sym.resolve(*name) {
+                                    Some("get" | "getUnmonitored") if args.is_empty() => {
+                                        Some(WrapperMethodOp::Get)
+                                    }
+                                    Some("set" | "reset") if args.len() == 1 => {
+                                        Some(WrapperMethodOp::Set(args[0]))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(op) = op {
+                                    reactive.wrapper_method_calls.insert(
+                                        iid,
+                                        WrapperMethodSite {
+                                            func: afid,
+                                            load_inst: load_iid,
+                                            recv: *object,
+                                            op,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn new_reactive_for(
+    m: &Module,
+    links: &ModuleLinkTable,
+    get_raw_object_calls: &BTreeMap<InstId, ValueId>,
+) -> ReactiveModelIndex {
+    let lex = StaticLexEnvIndex::build(m, links);
+    let mut reactive = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(m, links, &lex);
+    populate_reactive_bridges(m, &mut reactive, get_raw_object_calls);
+    reactive.get_raw_object_calls = get_raw_object_calls.clone();
+    reactive
+}
 
 /// Create a Panda-convention function (`Modifiers::PUBLIC | STATIC`, `0xF` default
 /// `[func, newTarget, this, formals...]`).
@@ -65,10 +183,7 @@ fn emit_call(
             kind,
         },
     );
-    let ValueDef::Inst(iid) = m.value(v).unwrap().def else {
-        unreachable!();
-    };
-    (iid, v)
+    (def_inst(m, v), v)
 }
 
 fn load_undef(m: &mut Module, b: BlockId) -> ValueId {
@@ -166,23 +281,25 @@ fn attach_reactive_bridge(
     prop: &str,
     backing_prop: &str,
     unwrap_raw_object: bool,
-) {
+) -> Option<(InstId, ValueId)> {
     let (gfid, gbb, gp) = add_fn(m, &format!("get_{prop}"), FunctionKind::Getter, 0);
     let w_val = load_prop(m, gbb, gp[2], backing_prop);
     let get_fn = load_prop(m, gbb, w_val, "get");
     let (_, got_val) = emit_call(m, gbb, get_fn, Some(w_val), vec![], CallKind::Dynamic);
+    let mut raw_call_entry = None;
     let ret_val = if unwrap_raw_object {
-        let obs_obj = try_global(m, gbb, "ObservedObject");
+        let obs_obj = try_global(m, gbb, "RawUnwrapper");
         let raw_fn = load_prop(m, gbb, obs_obj, "GetRawObject");
-        emit_call(
+        let (raw_iid, unwrapped) = emit_call(
             m,
             gbb,
             raw_fn,
             Some(obs_obj),
             vec![got_val],
             CallKind::Dynamic,
-        )
-        .1
+        );
+        raw_call_entry = Some((raw_iid, got_val));
+        unwrapped
     } else {
         got_val
     };
@@ -215,6 +332,7 @@ fn attach_reactive_bridge(
             set_name,
         },
     );
+    raw_call_entry
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,6 +344,14 @@ enum PageRegistration {
 
 struct AlbumPageFixture {
     module: Module,
+    main_fn: FuncId,
+    page_ctor: FuncId,
+    page_cls_site: InstId,
+    super_call_iid: InstId,
+    wrapper_call_iid: InstId,
+    ds_inst: ValueId,
+    reg_call_iid: Option<InstId>,
+    route_fn: Option<FuncId>,
     ds_load_data: FuncId,
     other_load_data: FuncId,
     on_show_fn: FuncId,
@@ -238,7 +364,6 @@ struct AlbumPageFixture {
 fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     let mut m = mk_module();
 
-    // `class MoreAlbumsDataSource { loadData() {} }`
     let (ds_ctor, ds_ctor_bb, ds_cp) =
         add_fn(&mut m, "MoreAlbumsDataSource", FunctionKind::Constructor, 0);
     emit_void(
@@ -251,7 +376,6 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     let (ds_load_data, ds_ld_bb, _) = add_fn(&mut m, "loadData", FunctionKind::Function, 0);
     emit_void(&mut m, ds_ld_bb, Op::Return { value: None });
 
-    // Uninstantiated sibling `class OtherDataSource { loadData() {} }`
     let (other_ctor, other_cbb, other_cp) =
         add_fn(&mut m, "OtherDataSource", FunctionKind::Constructor, 0);
     emit_void(
@@ -264,8 +388,6 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     let (other_load_data, other_ld_bb, _) = add_fn(&mut m, "loadData", FunctionKind::Function, 0);
     emit_void(&mut m, other_ld_bb, Op::Return { value: None });
 
-    // `AlbumSetPage` methods: `constructor(parent, params)`, `setInitiallyProvidedValue(params)`,
-    // `onPageShow()`, and custom non-lifecycle `onActive()`.
     let (page_ctor, ctor_bb, ctor_p) = add_fn(&mut m, "AlbumSetPage", FunctionKind::Constructor, 2);
     let (set_init_fn, set_init_bb, set_init_p) = add_fn(
         &mut m,
@@ -276,7 +398,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     let (on_show_fn, show_bb, show_p) = add_fn(&mut m, "onPageShow", FunctionKind::Function, 0);
     let (on_active_fn, active_bb, active_p) = add_fn(&mut m, "onActive", FunctionKind::Function, 0);
 
-    let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+    let (main_fn, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
 
     let ds_cls_val = define_class(
         &mut m,
@@ -314,12 +436,12 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         },
     );
 
-    let view_pu_val = try_global(&mut m, main_bb, "ViewPU");
+    let base_view_val = try_global(&mut m, main_bb, "BaseView");
     let page_cls_val = define_class(
         &mut m,
         main_bb,
         page_ctor,
-        Some(view_pu_val),
+        Some(base_view_val),
         &[
             (
                 "setInitiallyProvidedValue",
@@ -331,6 +453,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
             ("onActive", on_active_fn, FunctionKind::Function, false),
         ],
     );
+    let page_cls_site = def_inst(&m, page_cls_val);
     emit_void(
         &mut m,
         main_bb,
@@ -343,7 +466,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         },
     );
     let page_proto = load_prop(&mut m, main_bb, page_cls_val, "prototype");
-    attach_reactive_bridge(
+    let _ = attach_reactive_bridge(
         &mut m,
         main_bb,
         page_proto,
@@ -352,8 +475,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         false,
     );
 
-    // `AlbumSetPage::constructor(parent, params)`
-    let (_, super_this) = emit_call(
+    let (super_call_iid, super_this) = emit_call(
         &mut m,
         ctor_bb,
         ctor_p[0],
@@ -373,9 +495,9 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     );
     let (ds_alloc_call, ds_inst) =
         emit_call(&mut m, ctor_bb, ds_ctor_ref, None, vec![], CallKind::New);
-    let obs_ctor = try_global(&mut m, ctor_bb, "ObservedPropertyObjectPU");
+    let obs_ctor = try_global(&mut m, ctor_bb, "CellBox");
     let prop_str = load_string(&mut m, ctor_bb, "moreAlbums");
-    let (_, wrapper_inst) = emit_call(
+    let (wrapper_call_iid, wrapper_inst) = emit_call(
         &mut m,
         ctor_bb,
         obs_ctor,
@@ -401,8 +523,6 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         },
     );
 
-    // `setInitiallyProvidedValue(params)`:
-    // `if (params.moreAlbums !== undefined) { this.moreAlbums = params.moreAlbums; }`
     let p_more = load_prop(&mut m, set_init_bb, set_init_p[3], "moreAlbums");
     let si_undef = load_undef(&mut m, set_init_bb);
     let cond = emit(
@@ -432,7 +552,6 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     emit_void(&mut m, then_bb, Op::Branch { dest: exit_bb });
     emit_void(&mut m, exit_bb, Op::Return { value: None });
 
-    // `onPageShow() { this.moreAlbums.loadData(); }`
     let on_page_show_more_albums_val = load_prop(&mut m, show_bb, show_p[2], "moreAlbums");
     let show_callee = load_prop(&mut m, show_bb, on_page_show_more_albums_val, "loadData");
     let (on_page_show_call, show_res) = emit_call(
@@ -451,7 +570,6 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         },
     );
 
-    // `onActive() { this.moreAlbums.loadData(); }` (custom non-lifecycle method)
     let active_more = load_prop(&mut m, active_bb, active_p[2], "moreAlbums");
     let active_callee = load_prop(&mut m, active_bb, active_more, "loadData");
     let (on_active_call, active_res) = emit_call(
@@ -470,6 +588,8 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         },
     );
 
+    let mut reg_call_iid = None;
+    let mut route_fn_out = None;
     match reg {
         PageRegistration::LoadDocument => {
             let m_undef = load_undef(&mut m, main_bb);
@@ -483,7 +603,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
                 CallKind::New,
             );
             let ld_fn = try_global(&mut m, main_bb, "loadDocument");
-            let _ = emit_call(
+            let (riid, _) = emit_call(
                 &mut m,
                 main_bb,
                 ld_fn,
@@ -491,6 +611,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
                 vec![root_page],
                 CallKind::Dynamic,
             );
+            reg_call_iid = Some(riid);
         }
         PageRegistration::NamedRoute => {
             let (route_fn, route_bb, _) =
@@ -525,7 +646,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
 
             let rf_clos = make_closure(&mut m, main_bb, route_fn, 0);
             let rnr_fn = try_global(&mut m, main_bb, "registerNamedRoute");
-            let _ = emit_call(
+            let (riid, _) = emit_call(
                 &mut m,
                 main_bb,
                 rnr_fn,
@@ -533,6 +654,8 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
                 vec![rf_clos],
                 CallKind::Dynamic,
             );
+            reg_call_iid = Some(riid);
+            route_fn_out = Some(route_fn);
         }
         PageRegistration::EscapeToGlobal => {
             let exp_sym = intern(&mut m, "ExportedPage");
@@ -550,6 +673,14 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
 
     AlbumPageFixture {
         module: m,
+        main_fn,
+        page_ctor,
+        page_cls_site,
+        super_call_iid,
+        wrapper_call_iid,
+        ds_inst,
+        reg_call_iid,
+        route_fn: route_fn_out,
         ds_load_data,
         other_load_data,
         on_show_fn,
@@ -560,31 +691,90 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
     }
 }
 
+fn prepare_album_fixture(
+    mut fix: AlbumPageFixture,
+) -> (
+    AlbumPageFixture,
+    LifecycleHarness,
+    ModuleLinkTable,
+    Arc<ReactiveModelIndex>,
+) {
+    let entry = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![fix.main_fn],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: ClassId::new(0),
+            ctor: fix.page_ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: Vec::new(),
+            steady_calls: vec![LifecycleHookCall {
+                func: fix.on_show_fn,
+                args: Vec::new(),
+            }],
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut fix.module);
+    let links = ModuleLinkTable::build_with_harness(&fix.module, entry.func);
+    let mut reactive = new_reactive_for(&fix.module, &links, &BTreeMap::new());
+    reactive.reactive_view_classes.insert(fix.page_cls_site);
+    let _ = fix.super_call_iid;
+    reactive.wrapper_calls.insert(
+        fix.wrapper_call_iid,
+        WrapperCallSite {
+            func: fix.page_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(fix.ds_inst),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    if let Some(riid) = fix.reg_call_iid {
+        reactive.root_registration_calls.insert(riid);
+        if let Some(rf) = fix.route_fn {
+            reactive.route_factory_funcs.insert(rf);
+        }
+    }
+    reactive.rebuild_derived_tables();
+    (fix, entry, links, Arc::new(reactive))
+}
+
 #[test]
-fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
+fn album_set_page_reactive_state_resolves_in_pta_and_closed_dispatch() {
     for reg in [PageRegistration::LoadDocument, PageRegistration::NamedRoute] {
-        let fix = build_album_set_page_fixture(reg);
-        let entry = EntryModel::build(&fix.module, None);
-        let m = entry.active_module(&fix.module);
-        let harness = entry.harness_func;
-        let links_val = ModuleLinkTable::build_with_harness(m, harness);
+        let (fix, entry, links_val, reactive) =
+            prepare_album_fixture(build_album_set_page_fixture(reg));
+        let m = &fix.module;
+        let harness = entry.func;
         let links = &links_val;
 
-        // 1. Base CallGraph + CHA + ArkUiPropertyIndex discovers candidate `loadData`.
-        let base_cg = CallGraph::build_with_links(m, links);
+        let base_cg = CallGraph::build_with_reactive(m, links, &reactive);
         for call_iid in [fix.on_page_show_call, fix.on_active_call] {
             let edge = base_cg.edge_at(call_iid).expect("call edge exists");
             let CallTargets::Resolved(ts) = &edge.targets else {
-                panic!("expected CHA + ArkUiPropertyIndex to find MoreAlbumsDataSource::loadData");
+                panic!("expected CHA + ReactiveModelIndex to find MoreAlbumsDataSource::loadData");
             };
             assert!(ts.contains(&fix.ds_load_data));
             assert!(!ts.contains(&fix.other_load_data));
         }
 
-        // 2. ClosedDispatchIndex + CallGraph::refine_with_closed_dispatch certifies BOTH
-        //    `onPageShow()` and custom `onActive()` with `resolution_complete == true`.
-        let closed =
-            ClosedDispatchIndex::build_default(m, links, &base_cg, &NoAliasOracle, harness);
+        let closed = ClosedDispatchIndex::build_default_with_reactive(
+            m,
+            links,
+            &reactive,
+            &base_cg,
+            &NoAliasOracle,
+            harness,
+        );
         let refined_cg = CallGraph::refine_with_closed_dispatch(m, links, &base_cg, &closed);
         for call_iid in [fix.on_page_show_call, fix.on_active_call] {
             assert!(closed.is_call_closed(call_iid));
@@ -593,11 +783,9 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
             assert!(edge.resolution_complete);
         }
 
-        // 3. Whole-module Rung-2 PTA resolves BOTH `onPageShow()` and `onActive()` with
-        //    `resolution_complete == true`, and `Rung2AliasOracle` resolves `this.moreAlbums`
-        //    with `has_unknown == false`.
         let cfg = PtaConfig {
             harness_func: harness,
+            reactive_model: Some(Arc::clone(&reactive)),
             ..PtaConfig::default()
         };
         let (pta_cg, tables, stats) =
@@ -613,7 +801,6 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
         assert!(!q.has_unknown);
         assert_eq!(q.sites.iter().collect::<Vec<_>>(), vec![fix.ds_alloc_call]);
 
-        // 4. Root-sliced `PtaSession` from `entry.entry_funcs + onPageShow` resolves `onPageShow()`.
         let mut roots: Vec<FuncId> = entry.entry_funcs.clone();
         roots.push(fix.on_show_fn);
         let mut session = PtaSession::new(m, links, &base_cg, &cfg);
@@ -627,21 +814,27 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
         assert!(show_edge.resolution_complete);
     }
 
-    // 5. Escaped `ViewPU` (`globalThis.ExportedPage = AlbumSetPage`) opens `params` in
-    //    `setInitiallyProvidedValue(params)`, so `this.moreAlbums` stays open.
-    let esc_fix = build_album_set_page_fixture(PageRegistration::EscapeToGlobal);
-    let esc_entry = EntryModel::build(&esc_fix.module, None);
-    let em = esc_entry.active_module(&esc_fix.module);
-    let eharness = esc_entry.harness_func;
-    let elinks_val = ModuleLinkTable::build_with_harness(em, eharness);
+    let (esc_fix, esc_entry, elinks_val, ereactive) = prepare_album_fixture(
+        build_album_set_page_fixture(PageRegistration::EscapeToGlobal),
+    );
+    let em = &esc_fix.module;
+    let eharness = esc_entry.func;
     let elinks = &elinks_val;
-    let ebase = CallGraph::build_with_links(em, elinks);
-    let eclosed = ClosedDispatchIndex::build_default(em, elinks, &ebase, &NoAliasOracle, eharness);
+    let ebase = CallGraph::build_with_reactive(em, elinks, &ereactive);
+    let eclosed = ClosedDispatchIndex::build_default_with_reactive(
+        em,
+        elinks,
+        &ereactive,
+        &ebase,
+        &NoAliasOracle,
+        eharness,
+    );
     assert!(!eclosed.is_call_closed(esc_fix.on_page_show_call));
     assert!(!eclosed.is_call_closed(esc_fix.on_active_call));
 
     let ecfg = PtaConfig {
         harness_func: eharness,
+        reactive_model: Some(ereactive),
         ..PtaConfig::default()
     };
     let (ep_cg, etables, estats) =
@@ -670,7 +863,7 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
 }
 
 #[test]
-fn arkui_provide_consume_and_storage_link_soundness() {
+fn reactive_provide_consume_and_channel_link_soundness() {
     let mut m = mk_module();
 
     let (ds_ctor, ds_cbb, ds_cp) = add_fn(&mut m, "AlbumSrc", FunctionKind::Constructor, 0);
@@ -687,7 +880,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     let (parent_ctor, p_cbb, p_cp) = add_fn(&mut m, "ParentView", FunctionKind::Constructor, 2);
     let (child_ctor, c_cbb, c_cp) = add_fn(&mut m, "ChildView", FunctionKind::Constructor, 2);
     let (child_show, cs_bb, cs_p) = add_fn(&mut m, "onPageShow", FunctionKind::Function, 0);
-    let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+    let (main_fn, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
 
     let ds_cls = define_class(
         &mut m,
@@ -717,8 +910,9 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         },
     );
 
-    let vpu = try_global(&mut m, main_bb, "ViewPU");
-    let _parent_cls = define_class(&mut m, main_bb, parent_ctor, Some(vpu), &[]);
+    let vpu = try_global(&mut m, main_bb, "BaseView");
+    let parent_cls = define_class(&mut m, main_bb, parent_ctor, Some(vpu), &[]);
+    let parent_cls_site = def_inst(&m, parent_cls);
     let child_cls = define_class(
         &mut m,
         main_bb,
@@ -726,8 +920,9 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         Some(vpu),
         &[("onPageShow", child_show, FunctionKind::Function, false)],
     );
+    let child_cls_site = def_inst(&m, child_cls);
     let child_proto = load_prop(&mut m, main_bb, child_cls, "prototype");
-    attach_reactive_bridge(
+    let _ = attach_reactive_bridge(
         &mut m,
         main_bb,
         child_proto,
@@ -735,11 +930,10 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         "__consumed",
         false,
     );
-    attach_reactive_bridge(&mut m, main_bb, child_proto, "missing", "__missing", false);
-    attach_reactive_bridge(&mut m, main_bb, child_proto, "storage", "__storage", false);
+    let _ = attach_reactive_bridge(&mut m, main_bb, child_proto, "missing", "__missing", false);
+    let _ = attach_reactive_bridge(&mut m, main_bb, child_proto, "storage", "__storage", false);
 
-    // ParentView constructor: `@Provide("albumSrc") src = new AlbumSrc()`
-    let (_, p_this) = emit_call(
+    let (p_super_iid, p_this) = emit_call(
         &mut m,
         p_cbb,
         p_cp[0],
@@ -759,9 +953,9 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     );
     let (prov_ds_alloc, p_ds_inst) =
         emit_call(&mut m, p_cbb, p_ds_cls, None, vec![], CallKind::New);
-    let obs_ctor = try_global(&mut m, p_cbb, "ObservedPropertyObjectPU");
+    let obs_ctor = try_global(&mut m, p_cbb, "CellBox");
     let p_name = load_string(&mut m, p_cbb, "src");
-    let (_, p_wrapper) = emit_call(
+    let (p_wrap_iid, p_wrapper) = emit_call(
         &mut m,
         p_cbb,
         obs_ctor,
@@ -771,8 +965,9 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     );
     store_prop(&mut m, p_cbb, p_this, "__src", p_wrapper);
     let add_prov_fn = load_prop(&mut m, p_cbb, p_this, "addProvidedVar");
+    let alias_sym = intern(&mut m, "albumSrc");
     let alias_str = load_string(&mut m, p_cbb, "albumSrc");
-    let _ = emit_call(
+    let (prov_iid, _) = emit_call(
         &mut m,
         p_cbb,
         add_prov_fn,
@@ -788,9 +983,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         },
     );
 
-    // ChildView constructor: initializeConsume("albumSrc"), initializeConsume("missing"),
-    // and createLocalStorageLink("shared", new AlbumSrc(), "storage")
-    let (_, c_this) = emit_call(
+    let (c_super_iid, c_this) = emit_call(
         &mut m,
         c_cbb,
         c_cp[0],
@@ -801,7 +994,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     let ic_fn1 = load_prop(&mut m, c_cbb, c_this, "initializeConsume");
     let a1 = load_string(&mut m, c_cbb, "albumSrc");
     let pn1 = load_string(&mut m, c_cbb, "consumed");
-    let (_, w_cons) = emit_call(
+    let (cons1_iid, w_cons) = emit_call(
         &mut m,
         c_cbb,
         ic_fn1,
@@ -812,9 +1005,10 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     store_prop(&mut m, c_cbb, c_this, "__consumed", w_cons);
 
     let ic_fn2 = load_prop(&mut m, c_cbb, c_this, "initializeConsume");
+    let missing_sym = intern(&mut m, "missing");
     let a2 = load_string(&mut m, c_cbb, "missing");
     let pn2 = load_string(&mut m, c_cbb, "missing");
-    let (_, w_miss) = emit_call(
+    let (cons2_iid, w_miss) = emit_call(
         &mut m,
         c_cbb,
         ic_fn2,
@@ -836,7 +1030,8 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     );
     let (st_default_alloc, st_default) =
         emit_call(&mut m, c_cbb, c_ds_cls, None, vec![], CallKind::New);
-    let st_fn = load_prop(&mut m, c_cbb, c_this, "createLocalStorageLink");
+    let st_fn = load_prop(&mut m, c_cbb, c_this, "createChannelLink");
+    let shared_sym = intern(&mut m, "shared");
     let skey = load_string(&mut m, c_cbb, "shared");
     let spn = load_string(&mut m, c_cbb, "storage");
     let (st_call_iid, w_stor) = emit_call(
@@ -856,7 +1051,6 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         },
     );
 
-    // ChildView::onPageShow calls loadData() on `this.consumed`, `this.missing`, `this.storage`
     let v_cons = load_prop(&mut m, cs_bb, cs_p[2], "consumed");
     let cal_cons = load_prop(&mut m, cs_bb, v_cons, "loadData");
     let (call_cons, _) = emit_call(
@@ -898,20 +1092,125 @@ fn arkui_provide_consume_and_storage_link_soundness() {
     );
     emit_void(&mut m, main_bb, Op::Return { value: None });
 
-    let entry = EntryModel::build(&m, None);
-    let em = entry.active_module(&m);
-    let harness = entry.harness_func;
+    let harness = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fn],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: parent_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: Vec::new(),
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: child_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: Vec::new(),
+                steady_calls: vec![LifecycleHookCall {
+                    func: child_show,
+                    args: Vec::new(),
+                }],
+                teardown_calls: Vec::new(),
+            },
+        ],
+        has_classes: true,
+    }
+    .append(&mut m)
+    .func;
+    let em = &m;
     let links_val = ModuleLinkTable::build_with_harness(em, harness);
     let links = &links_val;
 
-    let arkui_idx = ArkUiPropertyIndex::build(em, links);
+    let mut reactive = new_reactive_for(em, links, &BTreeMap::new());
+    reactive
+        .reactive_view_classes
+        .extend([parent_cls_site, child_cls_site]);
+    let _ = (p_super_iid, c_super_iid);
+    reactive.wrapper_calls.insert(
+        p_wrap_iid,
+        WrapperCallSite {
+            func: parent_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(p_ds_inst),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.provide_calls_by_inst.insert(
+        prov_iid,
+        ContextProvideSite {
+            call_inst: prov_iid,
+            func: parent_ctor,
+            alias: alias_sym,
+            value: p_wrapper,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        cons1_iid,
+        WrapperCallSite {
+            func: child_ctor,
+            kind: ReactiveWrapperKind::ContextConsume { alias: alias_sym },
+            init_arg: None,
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        cons2_iid,
+        WrapperCallSite {
+            func: child_ctor,
+            kind: ReactiveWrapperKind::ContextConsume { alias: missing_sym },
+            init_arg: None,
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        st_call_iid,
+        WrapperCallSite {
+            func: child_ctor,
+            kind: ReactiveWrapperKind::ChannelBacked,
+            init_arg: Some(st_default),
+            channel_domain: Some(ChannelDomain::DOMAIN_1),
+            channel_key_val: Some(skey),
+            channel_key: Some(shared_sym),
+            channel_two_way: true,
+        },
+    );
+    reactive.rebuild_derived_tables();
     assert_eq!(
-        arkui_idx.wrapper_kind(st_call_iid),
-        Some(ArkUiWrapperKind::StorageBacked)
+        reactive.wrapper_kind(st_call_iid),
+        Some(ReactiveWrapperKind::ChannelBacked)
     );
 
-    let base_cg = CallGraph::build_with_links(em, links);
-    let closed = ClosedDispatchIndex::build_default(em, links, &base_cg, &NoAliasOracle, harness);
+    let base_cg = CallGraph::build_with_reactive(em, links, &reactive);
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        em,
+        links,
+        &reactive,
+        &base_cg,
+        &NoAliasOracle,
+        harness,
+    );
     let ref_cg = CallGraph::refine_with_closed_dispatch(em, links, &base_cg, &closed);
 
     assert!(ref_cg.edge_at(call_cons).unwrap().resolution_complete);
@@ -924,6 +1223,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
 
     let cfg = PtaConfig {
         harness_func: harness,
+        reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
     let (pta_cg, tables, stats) =
@@ -946,7 +1246,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
 }
 
 #[test]
-fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
+fn reactive_nested_object_link_get_raw_object_and_two_way_link() {
     let mut m = mk_module();
 
     let (ctor_a, cbb_a, cp_a) = add_fn(&mut m, "ItemA", FunctionKind::Constructor, 0);
@@ -984,7 +1284,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         add_fn(&mut m, "initialRender", FunctionKind::Function, 0);
     let (parent_show, ps_bb, ps_p) = add_fn(&mut m, "onPageShow", FunctionKind::Function, 0);
 
-    let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+    let (main_fn, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
     let raw_cls_a = define_class(
         &mut m,
         main_bb,
@@ -992,8 +1292,9 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         None,
         &[("renderItem", render_a, FunctionKind::Function, false)],
     );
+    let raw_cls_a_site = def_inst(&m, raw_cls_a);
     let obs_dec_fn = try_global(&mut m, main_bb, "Observed");
-    let (_, dec_cls_a) = emit_call(
+    let (obs_dec_iid, dec_cls_a) = emit_call(
         &mut m,
         main_bb,
         obs_dec_fn,
@@ -1032,7 +1333,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         );
     }
 
-    let vpu = try_global(&mut m, main_bb, "ViewPU");
+    let vpu = try_global(&mut m, main_bb, "BaseView");
     let oc_cls = define_class(
         &mut m,
         main_bb,
@@ -1040,6 +1341,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         Some(vpu),
         &[("build", obj_child_build, FunctionKind::Function, false)],
     );
+    let oc_cls_site = def_inst(&m, oc_cls);
     let lc_cls = define_class(
         &mut m,
         main_bb,
@@ -1047,6 +1349,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         Some(vpu),
         &[("build", link_child_build, FunctionKind::Function, false)],
     );
+    let lc_cls_site = def_inst(&m, lc_cls);
     let p_cls = define_class(
         &mut m,
         main_bb,
@@ -1062,6 +1365,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
             ("onPageShow", parent_show, FunctionKind::Function, false),
         ],
     );
+    let p_cls_site = def_inst(&m, p_cls);
     for (slot, val) in [(2, oc_cls), (3, lc_cls)] {
         emit_void(
             &mut m,
@@ -1076,15 +1380,19 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         );
     }
 
+    let mut raw_calls = BTreeMap::new();
     let oc_proto = load_prop(&mut m, main_bb, oc_cls, "prototype");
-    attach_reactive_bridge(&mut m, main_bb, oc_proto, "objItem", "__objItem", true);
+    if let Some((riid, rarg)) =
+        attach_reactive_bridge(&mut m, main_bb, oc_proto, "objItem", "__objItem", true)
+    {
+        raw_calls.insert(riid, rarg);
+    }
     let lc_proto = load_prop(&mut m, main_bb, lc_cls, "prototype");
-    attach_reactive_bridge(&mut m, main_bb, lc_proto, "linkItem", "__linkItem", false);
+    let _ = attach_reactive_bridge(&mut m, main_bb, lc_proto, "linkItem", "__linkItem", false);
     let p_proto = load_prop(&mut m, main_bb, p_cls, "prototype");
-    attach_reactive_bridge(&mut m, main_bb, p_proto, "stateItem", "__stateItem", false);
+    let _ = attach_reactive_bridge(&mut m, main_bb, p_proto, "stateItem", "__stateItem", false);
 
-    // ObjLinkChild constructor (`SynchedPropertyNesedObjectPU` — ets_loader spelling!)
-    let (_, oc_this) = emit_call(
+    let (oc_sup_iid, oc_this) = emit_call(
         &mut m,
         oc_cbb,
         oc_cp[0],
@@ -1093,7 +1401,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         CallKind::Super,
     );
     let oc_init = load_prop(&mut m, oc_cbb, oc_cp[4], "objItem");
-    let nesed_ctor = try_global(&mut m, oc_cbb, "SynchedPropertyNesedObjectPU");
+    let nesed_ctor = try_global(&mut m, oc_cbb, "NestedObjBox");
     let oc_pn = load_string(&mut m, oc_cbb, "objItem");
     let (nesed_call_iid, oc_w) = emit_call(
         &mut m,
@@ -1130,8 +1438,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         },
     );
 
-    // TwoWayChild constructor (`SynchedPropertyObjectTwoWayPU`) + `this.linkItem = new ItemB()`
-    let (_, lc_this) = emit_call(
+    let (lc_sup_iid, lc_this) = emit_call(
         &mut m,
         lc_cbb,
         lc_cp[0],
@@ -1140,9 +1447,9 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         CallKind::Super,
     );
     let lc_init = load_prop(&mut m, lc_cbb, lc_cp[4], "linkItem");
-    let tw_ctor = try_global(&mut m, lc_cbb, "SynchedPropertyObjectTwoWayPU");
+    let tw_ctor = try_global(&mut m, lc_cbb, "SyncTwoWayBox");
     let lc_pn = load_string(&mut m, lc_cbb, "linkItem");
-    let (_, lc_w) = emit_call(
+    let (tw_call_iid, lc_w) = emit_call(
         &mut m,
         lc_cbb,
         tw_ctor,
@@ -1173,8 +1480,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
     store_prop(&mut m, lc_bbb, lc_bp[2], "linkItem", new_b);
     emit_void(&mut m, lc_bbb, Op::Return { value: None });
 
-    // ParentView constructor + initialRender + onPageShow
-    let (_, p_this) = emit_call(
+    let (p_sup_iid, p_this) = emit_call(
         &mut m,
         p_cbb,
         p_cp[0],
@@ -1193,9 +1499,9 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         },
     );
     let (_, new_a) = emit_call(&mut m, p_cbb, a_cls_ref, None, vec![], CallKind::New);
-    let obs_ctor = try_global(&mut m, p_cbb, "ObservedPropertyObjectPU");
+    let obs_ctor = try_global(&mut m, p_cbb, "CellBox");
     let st_pn = load_string(&mut m, p_cbb, "stateItem");
-    let (_, st_w) = emit_call(
+    let (st_call_iid, st_w) = emit_call(
         &mut m,
         p_cbb,
         obs_ctor,
@@ -1276,23 +1582,146 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
     );
     emit_void(&mut m, main_bb, Op::Return { value: None });
 
-    let entry = EntryModel::build(&m, None);
-    let em = entry.active_module(&m);
-    let harness = entry.harness_func;
+    let build_sym = intern(&mut m, "build");
+    let init_render_sym = intern(&mut m, "initialRender");
+    let show_sym = intern(&mut m, "onPageShow");
+    let harness = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fn],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: obj_child_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: Vec::new(),
+                steady_calls: vec![LifecycleHookCall {
+                    func: obj_child_build,
+                    args: Vec::new(),
+                }],
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: link_child_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: Vec::new(),
+                steady_calls: vec![LifecycleHookCall {
+                    func: link_child_build,
+                    args: Vec::new(),
+                }],
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: parent_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: parent_init_render,
+                    args: Vec::new(),
+                }],
+                steady_calls: vec![LifecycleHookCall {
+                    func: parent_show,
+                    args: Vec::new(),
+                }],
+                teardown_calls: Vec::new(),
+            },
+        ],
+        has_classes: true,
+    }
+    .append(&mut m)
+    .func;
+    let em = &m;
     let links_val = ModuleLinkTable::build_with_harness(em, harness);
     let links = &links_val;
 
-    let arkui_idx = ArkUiPropertyIndex::build(em, links);
+    let mut reactive = new_reactive_for(em, links, &raw_calls);
+    reactive.observed_classes.insert(raw_cls_a_site);
+    reactive.observed_decorator_calls.insert(obs_dec_iid);
+    reactive
+        .reactive_view_classes
+        .extend([oc_cls_site, lc_cls_site, p_cls_site]);
+    reactive
+        .view_lifecycle_methods
+        .insert(oc_cls_site, vec![(build_sym, obj_child_build, false)]);
+    reactive
+        .view_lifecycle_methods
+        .insert(lc_cls_site, vec![(build_sym, link_child_build, false)]);
+    reactive.view_lifecycle_methods.insert(
+        p_cls_site,
+        vec![
+            (init_render_sym, parent_init_render, false),
+            (show_sym, parent_show, false),
+        ],
+    );
+    let _ = (oc_sup_iid, lc_sup_iid, p_sup_iid);
+    reactive.wrapper_calls.insert(
+        nesed_call_iid,
+        WrapperCallSite {
+            func: obj_child_ctor,
+            kind: ReactiveWrapperKind::SynchedObjectLink,
+            init_arg: Some(oc_init),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        tw_call_iid,
+        WrapperCallSite {
+            func: link_child_ctor,
+            kind: ReactiveWrapperKind::SynchedTwoWay,
+            init_arg: Some(lc_init),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        st_call_iid,
+        WrapperCallSite {
+            func: parent_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(new_a),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.rebuild_derived_tables();
     assert_eq!(
-        arkui_idx.wrapper_kind(nesed_call_iid),
-        Some(ArkUiWrapperKind::SynchedObjectLink)
+        reactive.wrapper_kind(nesed_call_iid),
+        Some(ReactiveWrapperKind::SynchedObjectLink)
     );
 
     let mut expected = vec![render_a, render_b];
     expected.sort();
 
-    let base_cg = CallGraph::build_with_links(em, links);
-    let closed = ClosedDispatchIndex::build_default(em, links, &base_cg, &NoAliasOracle, harness);
+    let base_cg = CallGraph::build_with_reactive(em, links, &reactive);
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        em,
+        links,
+        &reactive,
+        &base_cg,
+        &NoAliasOracle,
+        harness,
+    );
     let ref_cg = CallGraph::refine_with_closed_dispatch(em, links, &base_cg, &closed);
     for call_iid in [parent_render_call, oc_render_call] {
         let edge = ref_cg.edge_at(call_iid).unwrap();
@@ -1302,6 +1731,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
 
     let cfg = PtaConfig {
         harness_func: harness,
+        reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
     let (pta_cg, _, _) = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
@@ -1314,7 +1744,6 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
 
 #[test]
 fn setter_multi_target_prototype_mutation_and_apply_soundness() {
-    // Part A: Setter writing `{ DataSourceA, DataSourceB }` vs prototype mutation.
     for mutate_proto in [false, true] {
         let mut m = mk_module();
         let (ctor_a, cb_a, cp_a) = add_fn(&mut m, "DataSourceA", FunctionKind::Constructor, 0);
@@ -1342,7 +1771,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
         let (page_ctor, p_cb, p_cp) = add_fn(&mut m, "Page", FunctionKind::Constructor, 2);
         let (page_swap, sw_bb, sw_p) = add_fn(&mut m, "aboutToAppear", FunctionKind::Function, 0);
         let (page_show, sh_bb, sh_p) = add_fn(&mut m, "onPageShow", FunctionKind::Function, 0);
-        let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+        let (main_fn, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
 
         let cls_a = define_class(
             &mut m,
@@ -1381,7 +1810,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             );
         }
 
-        let vpu = try_global(&mut m, main_bb, "ViewPU");
+        let vpu = try_global(&mut m, main_bb, "BaseView");
         let page_cls = define_class(
             &mut m,
             main_bb,
@@ -1392,8 +1821,9 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
                 ("onPageShow", page_show, FunctionKind::Function, false),
             ],
         );
+        let page_cls_site = def_inst(&m, page_cls);
         let page_proto = load_prop(&mut m, main_bb, page_cls, "prototype");
-        attach_reactive_bridge(
+        let _ = attach_reactive_bridge(
             &mut m,
             main_bb,
             page_proto,
@@ -1417,7 +1847,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             );
         }
 
-        let (_, p_this) = emit_call(
+        let (p_sup_iid, p_this) = emit_call(
             &mut m,
             p_cb,
             p_cp[0],
@@ -1436,9 +1866,9 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             },
         );
         let (_, inst_a) = emit_call(&mut m, p_cb, a_ref, None, vec![], CallKind::New);
-        let obs_ctor = try_global(&mut m, p_cb, "ObservedPropertyObjectPU");
+        let obs_ctor = try_global(&mut m, p_cb, "CellBox");
         let pn = load_string(&mut m, p_cb, "moreAlbums");
-        let (_, w_inst) = emit_call(
+        let (w_iid, w_inst) = emit_call(
             &mut m,
             p_cb,
             obs_ctor,
@@ -1488,14 +1918,62 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
         );
         emit_void(&mut m, main_bb, Op::Return { value: None });
 
-        let entry = EntryModel::build(&m, None);
-        let em = entry.active_module(&m);
-        let harness = entry.harness_func;
+        let harness = EntryPlan {
+            config: LifecycleHarnessConfig::default(),
+            init_funcs: vec![main_fn],
+            shared_preamble: Vec::new(),
+            pre_intern_syms: Vec::new(),
+            components: vec![LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: page_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: page_swap,
+                    args: Vec::new(),
+                }],
+                steady_calls: vec![LifecycleHookCall {
+                    func: page_show,
+                    args: Vec::new(),
+                }],
+                teardown_calls: Vec::new(),
+            }],
+            has_classes: true,
+        }
+        .append(&mut m)
+        .func;
+        let em = &m;
         let links_val = ModuleLinkTable::build_with_harness(em, harness);
         let links = &links_val;
-        let base_cg = CallGraph::build_with_links(em, links);
-        let closed =
-            ClosedDispatchIndex::build_default(em, links, &base_cg, &NoAliasOracle, harness);
+        let mut reactive = new_reactive_for(em, links, &BTreeMap::new());
+        reactive.reactive_view_classes.insert(page_cls_site);
+        let _ = p_sup_iid;
+        reactive.wrapper_calls.insert(
+            w_iid,
+            WrapperCallSite {
+                func: page_ctor,
+                kind: ReactiveWrapperKind::ObservedLocal,
+                init_arg: Some(inst_a),
+                channel_domain: None,
+                channel_key_val: None,
+                channel_key: None,
+                channel_two_way: false,
+            },
+        );
+        reactive.rebuild_derived_tables();
+
+        let base_cg = CallGraph::build_with_reactive(em, links, &reactive);
+        let closed = ClosedDispatchIndex::build_default_with_reactive(
+            em,
+            links,
+            &reactive,
+            &base_cg,
+            &NoAliasOracle,
+            harness,
+        );
         let ref_cg = CallGraph::refine_with_closed_dispatch(em, links, &base_cg, &closed);
 
         let mut expected = vec![load_a, load_b];
@@ -1508,6 +1986,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
 
             let cfg = PtaConfig {
                 harness_func: harness,
+                reactive_model: Some(Arc::new(reactive)),
                 ..PtaConfig::default()
             };
             let (pta_cg, _, _) =
@@ -1522,9 +2001,6 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
     }
 
     // Part B: Closed vs rebound `CallKind::Apply` (`#97(b)`):
-    // - Matching receiver (`m.apply(boxInst, args)`) certifies `Apply` closed AND keeps `this` inside `m` closed.
-    // - Rebound receiver (`m.apply(wrongObj, args)`) refuses to certify `Apply` AND marks `method_this_open`
-    //   so `this.svc.ping()` inside `m` is NOT unsoundly certified closed!
     for rebound_this in [false, true] {
         let mut m = mk_module();
         let (svc_ctor, sc_bb, sc_p) = add_fn(&mut m, "Svc", FunctionKind::Constructor, 0);
@@ -1628,10 +2104,6 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
 
 #[test]
 fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst() {
-    // Regression test for `S2`: when the module has an instance mutator, escaping `new Victim()`
-    // through (0) an unresolved callback `cb(v)`, (1) a field store `holder.v = v`, or
-    // (2) a lexical store `PutLexVar(v)` MUST unseal `Victim` instances, whereas (3) passing
-    // `v` only to clean `console.log(v)` keeps `v.ping()` certified closed!
     for mode in 0..4u8 {
         let mut m = mk_module();
         let (mut_fn, mut_bb, mut_p) = add_fn(&mut m, "mutator", FunctionKind::Function, 3);
@@ -1679,7 +2151,6 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
 
         match mode {
             0 => {
-                // Unresolved callback `main_p[3](v_inst)`.
                 let _ = emit_call(
                     &mut m,
                     main_bb,
@@ -1690,11 +2161,9 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
                 );
             }
             1 => {
-                // Store onto non-fresh parameter object `main_p[4].item = v_inst`.
                 store_prop(&mut m, main_bb, main_p[4], "item", v_inst);
             }
             2 => {
-                // Store into lexical variable `PutLexVar`.
                 emit_void(
                     &mut m,
                     main_bb,
@@ -1708,7 +2177,6 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
                 );
             }
             _ => {
-                // Clean non-mutating builtin `console.log(v_inst)`.
                 let console_sym = m.sym.intern("console");
                 let console_obj = emit(
                     &mut m,
@@ -1759,14 +2227,12 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
 }
 
 #[test]
-fn external_base_partial_override_and_ability_want_param_stay_open() {
-    // Part 1 (`S8`): `BaseView extends ViewPU` (no `hook()`), `SubView extends BaseView` (`hook()`).
-    // Inside `BaseView.initialRender`, `this.hook()` (`ClassInstSubtree(BaseView)`) MUST stay open!
+fn external_base_partial_override_and_harness_input_param_stay_open() {
     let mut m = mk_module();
-    let viewpu_sym = m.sym.intern("ViewPU");
-    let (base_ctor, bc_bb, bc_p) = add_fn(&mut m, "BaseView", FunctionKind::Constructor, 2);
+    let base_view_sym = m.sym.intern("BaseView");
+    let (base_ctor, bc_bb, bc_p) = add_fn(&mut m, "MidView", FunctionKind::Constructor, 2);
     let b_self = emit(&mut m, bc_bb, Op::LoadFunction);
-    let (_, b_this) = emit_call(
+    let (b_sup_iid, b_this) = emit_call(
         &mut m,
         bc_bb,
         b_self,
@@ -1796,7 +2262,7 @@ fn external_base_partial_override_and_ability_want_param_stay_open() {
 
     let (sub_ctor, sc_bb, sc_p) = add_fn(&mut m, "SubView", FunctionKind::Constructor, 2);
     let s_self = emit(&mut m, sc_bb, Op::LoadFunction);
-    let (_, s_this) = emit_call(
+    let (s_sup_iid, s_this) = emit_call(
         &mut m,
         sc_bb,
         s_self,
@@ -1814,13 +2280,10 @@ fn external_base_partial_override_and_ability_want_param_stay_open() {
     let (sub_hook, sh_bb, _) = add_fn(&mut m, "hook", FunctionKind::Function, 0);
     emit_void(&mut m, sh_bb, Op::Return { value: None });
 
-    // Part 2 (`S7`): `EntryAbility extends UIAbility` with `onCreate(want)`:
-    // `want` from `OhosHarness` is an external host `Want`, NOT an empty sealed literal!
-    let uiab_sym = m.sym.intern("UIAbility");
-    let (ab_ctor, ac_bb, ac_p) = add_fn(&mut m, "EntryAbility", FunctionKind::Constructor, 0);
+    let stage_sym = m.sym.intern("BaseStage");
+    let (ab_ctor, ac_bb, _ac_p) = add_fn(&mut m, "EntryStage", FunctionKind::Constructor, 0);
     let a_self = emit(&mut m, ac_bb, Op::LoadFunction);
-    let (_, a_this) = emit_call(&mut m, ac_bb, a_self, None, vec![], CallKind::Super);
-    let _ = ac_p;
+    let (a_sup_iid, a_this) = emit_call(&mut m, ac_bb, a_self, None, vec![], CallKind::Super);
     emit_void(
         &mut m,
         ac_bb,
@@ -1841,12 +2304,12 @@ fn external_base_partial_override_and_ability_want_param_stay_open() {
     );
     emit_void(&mut m, oc_bb, Op::Return { value: None });
 
-    let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+    let (main_fn, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
     let vp_global = emit(
         &mut m,
         main_bb,
         Op::TryGetGlobal {
-            name: viewpu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
@@ -1857,6 +2320,7 @@ fn external_base_partial_override_and_ability_want_param_stay_open() {
         Some(vp_global),
         &[("initialRender", base_ir, FunctionKind::Function, false)],
     );
+    let base_cls_site = def_inst(&m, base_cls);
     let sub_cls = define_class(
         &mut m,
         main_bb,
@@ -1864,55 +2328,115 @@ fn external_base_partial_override_and_ability_want_param_stay_open() {
         Some(base_cls),
         &[("hook", sub_hook, FunctionKind::Function, false)],
     );
+    let sub_cls_site = def_inst(&m, sub_cls);
     let _ = emit_call(&mut m, main_bb, sub_cls, None, vec![], CallKind::New);
 
     let ua_global = emit(
         &mut m,
         main_bb,
         Op::TryGetGlobal {
-            name: uiab_sym,
+            name: stage_sym,
             default: None,
         },
     );
-    let _ = define_class(
+    let ab_cls = define_class(
         &mut m,
         main_bb,
         ab_ctor,
         Some(ua_global),
         &[("onCreate", on_create, FunctionKind::Function, false)],
     );
+    let ab_cls_site = def_inst(&m, ab_cls);
     emit_void(&mut m, main_bb, Op::Return { value: None });
 
-    let entry = EntryModel::build(&m, None);
-    let em = entry.active_module(&m);
-    let links = ModuleLinkTable::build_with_harness(em, entry.harness_func);
-    let base_cg = CallGraph::build_with_links(em, &links);
-    let closed = ClosedDispatchIndex::build_default(
-        em,
+    let harness = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fn],
+        shared_preamble: vec![
+            SharedPreambleInit::GlobalLoad("__test_input__"),
+            SharedPreambleInit::EmptyObject,
+        ],
+        pre_intern_syms: Vec::new(),
+        components: vec![
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: base_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: base_ir,
+                    args: Vec::new(),
+                }],
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: sub_ctor,
+                ctor_args: vec![
+                    LifecycleArgSpec::Undefined,
+                    LifecycleArgSpec::FreshEmptyObject,
+                ],
+                context_prop: None,
+                creation_calls: Vec::new(),
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+            LifecycleComponentSpec {
+                class_id: ClassId::new(0),
+                ctor: ab_ctor,
+                ctor_args: Vec::new(),
+                context_prop: None,
+                creation_calls: vec![LifecycleHookCall {
+                    func: on_create,
+                    args: vec![
+                        LifecycleArgSpec::SharedPreamble(0),
+                        LifecycleArgSpec::SharedPreamble(1),
+                    ],
+                }],
+                steady_calls: Vec::new(),
+                teardown_calls: Vec::new(),
+            },
+        ],
+        has_classes: true,
+    }
+    .append(&mut m)
+    .func;
+    let links = ModuleLinkTable::build_with_harness(&m, harness);
+    let mut reactive = new_reactive_for(&m, &links, &BTreeMap::new());
+    reactive
+        .reactive_view_classes
+        .extend([base_cls_site, sub_cls_site]);
+    reactive.sdk_lifecycle_classes.insert(ab_cls_site);
+    let _ = (b_sup_iid, s_sup_iid, a_sup_iid);
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        &m,
         &links,
+        &reactive,
         &base_cg,
         &NoAliasOracle,
-        entry.harness_func,
+        harness,
     );
 
     assert!(
         !closed.is_call_closed(hook_call),
-        "`this.hook()` on BaseView extending external ViewPU must remain open when BaseView lacks `hook`"
+        "`this.hook()` on MidView extending external BaseView must remain open when MidView lacks `hook`"
     );
     assert!(
         !closed.is_call_closed(want_call),
-        "`want.cb()` in UIAbility.onCreate must not treat harness `want` placeholder as a sealed empty literal"
+        "`input.cb()` in EntryStage.onCreate must not treat harness input placeholder as a sealed empty literal"
     );
 }
 
 #[test]
-fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() {
-    // Covers `S10` (non-View `initializeConsume` / `setAndLink` NOT hijacked),
-    // `S10.5` (`@Consume` write propagates back to `@Provide` reader), and
-    // `S11` (subclass custom getter overrides superclass `@State` reactive bridge).
+fn reactive_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() {
     let mut m = mk_module();
-    let viewpu_sym = m.sym.intern("ViewPU");
-    let obs_sym = m.sym.intern("ObservedPropertyObjectPU");
+    let base_view_sym = m.sym.intern("BaseView");
+    let obs_sym = m.sym.intern("CellBox");
 
     let (fn_init, fi_bb, _) = add_fn(&mut m, "fnInit", FunctionKind::Function, 0);
     emit_void(&mut m, fi_bb, Op::Return { value: None });
@@ -1921,7 +2445,6 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     let (fn_sub_custom, fs_bb, _) = add_fn(&mut m, "fnSubCustom", FunctionKind::Function, 0);
     emit_void(&mut m, fs_bb, Op::Return { value: None });
 
-    // 1. Non-View user class with methods named `initializeConsume` and `setAndLink` (`S10`).
     let (plain_ctor, pc_bb, pc_p) = add_fn(&mut m, "PlainStore", FunctionKind::Constructor, 0);
     emit_void(
         &mut m,
@@ -1935,10 +2458,9 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     let (plain_sal, psal_bb, _) = add_fn(&mut m, "setAndLink", FunctionKind::Function, 2);
     emit_void(&mut m, psal_bb, Op::Return { value: None });
 
-    // 2. `ParentView extends ViewPU`: `@State action` (`__action` bridge) + `@Provide("shared")`.
     let (p_ctor, pvc_bb, pvc_p) = add_fn(&mut m, "ParentView", FunctionKind::Constructor, 2);
     let pv_self = emit(&mut m, pvc_bb, Op::LoadFunction);
-    let (_, pv_this) = emit_call(
+    let (pv_sup_iid, pv_this) = emit_call(
         &mut m,
         pvc_bb,
         pv_self,
@@ -1956,7 +2478,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     );
     let fn_init_ref = load_method_ref(&mut m, pvc_bb, fn_init);
     let act_str = load_string(&mut m, pvc_bb, "action");
-    let (_, w_act) = emit_call(
+    let (w_act_iid, w_act) = emit_call(
         &mut m,
         pvc_bb,
         obs_ctor,
@@ -1965,8 +2487,9 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
         CallKind::New,
     );
     store_prop(&mut m, pvc_bb, pv_this, "__action", w_act);
+    let shared_sym = intern(&mut m, "shared");
     let sh_str = load_string(&mut m, pvc_bb, "shared");
-    let (_, w_sh) = emit_call(
+    let (w_sh_iid, w_sh) = emit_call(
         &mut m,
         pvc_bb,
         obs_ctor,
@@ -1976,7 +2499,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     );
     store_prop(&mut m, pvc_bb, pv_this, "__shared", w_sh);
     let add_prov_cal = load_prop(&mut m, pvc_bb, pv_this, "addProvidedVar");
-    let _ = emit_call(
+    let (prov_sh_iid, _) = emit_call(
         &mut m,
         pvc_bb,
         add_prov_cal,
@@ -1992,7 +2515,6 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
         },
     );
 
-    // `ParentView` reactive bridges `get action()` & `get shared()`, `set shared(v)`.
     let (p_get_act, pga_bb, pga_p) = add_fn(&mut m, "get_action", FunctionKind::Getter, 0);
     let b_act = load_prop(&mut m, pga_bb, pga_p[2], "__action");
     let b_act_get = load_prop(&mut m, pga_bb, b_act, "get");
@@ -2037,11 +2559,9 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
         emit_call(&mut m, pir_bb, sh_read, None, vec![], CallKind::Dynamic);
     emit_void(&mut m, pir_bb, Op::Return { value: None });
 
-    // 3. `SubView extends ParentView`: overrides `get action()` with a custom non-bridge getter (`S11`),
-    //    and `@Consume("shared")` writes `fn_cons_write` via `.set(fn_cons_write)` (`S10.5`).
     let (s_ctor, svc_bb, svc_p) = add_fn(&mut m, "SubView", FunctionKind::Constructor, 2);
     let sv_self = emit(&mut m, svc_bb, Op::LoadFunction);
-    let (_, sv_this) = emit_call(
+    let (sv_sup_iid, sv_this) = emit_call(
         &mut m,
         svc_bb,
         sv_self,
@@ -2051,7 +2571,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     );
     let ic_cal = load_prop(&mut m, svc_bb, sv_this, "initializeConsume");
     let sh_str_s = load_string(&mut m, svc_bb, "shared");
-    let (_, cw_sh) = emit_call(
+    let (cw_sh_iid, cw_sh) = emit_call(
         &mut m,
         svc_bb,
         ic_cal,
@@ -2081,8 +2601,9 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     let (s_ir, sir_bb, sir_p) = add_fn(&mut m, "subRender", FunctionKind::Function, 0);
     let cw_loaded = load_prop(&mut m, sir_bb, sir_p[2], "__cons_sh");
     let cw_set = load_prop(&mut m, sir_bb, cw_loaded, "set");
+    let cw_set_load_iid = def_inst(&m, cw_set);
     let write_ref = load_method_ref(&mut m, sir_bb, fn_cons_write);
-    let _ = emit_call(
+    let (cw_set_call_iid, _) = emit_call(
         &mut m,
         sir_bb,
         cw_set,
@@ -2130,7 +2651,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
         &mut m,
         main_bb,
         Op::TryGetGlobal {
-            name: viewpu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
@@ -2145,6 +2666,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
             ("initialRender", p_ir, FunctionKind::Function, false),
         ],
     );
+    let parent_cls_site = def_inst(&m, parent_cls);
     let sub_cls = define_class(
         &mut m,
         main_bb,
@@ -2155,6 +2677,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
             ("initialRender", s_ir, FunctionKind::Function, false),
         ],
     );
+    let sub_cls_site = def_inst(&m, sub_cls);
     let undef_cid = m.consts.intern(Const::Undefined);
     let undef_v = emit(&mut m, main_bb, Op::LoadConst(undef_cid));
     let empty_o = alloc_object(&mut m, main_bb);
@@ -2196,13 +2719,89 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
     emit_void(&mut m, main_bb, Op::Return { value: None });
 
     let links = ModuleLinkTable::build(&m);
-    let base_cg = CallGraph::build_with_links(&m, &links);
-    let (pta_cg, _, _) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
-    let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
+    let mut reactive = new_reactive_for(&m, &links, &BTreeMap::new());
+    reactive
+        .reactive_view_classes
+        .extend([parent_cls_site, sub_cls_site]);
+    let _ = (pv_sup_iid, sv_sup_iid);
+    reactive.wrapper_calls.insert(
+        w_act_iid,
+        WrapperCallSite {
+            func: p_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(fn_init_ref),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        w_sh_iid,
+        WrapperCallSite {
+            func: p_ctor,
+            kind: ReactiveWrapperKind::ObservedLocal,
+            init_arg: Some(fn_init_ref),
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.provide_calls_by_inst.insert(
+        prov_sh_iid,
+        ContextProvideSite {
+            call_inst: prov_sh_iid,
+            func: p_ctor,
+            alias: shared_sym,
+            value: w_sh,
+        },
+    );
+    reactive.wrapper_calls.insert(
+        cw_sh_iid,
+        WrapperCallSite {
+            func: s_ctor,
+            kind: ReactiveWrapperKind::ContextConsume { alias: shared_sym },
+            init_arg: None,
+            channel_domain: None,
+            channel_key_val: None,
+            channel_key: None,
+            channel_two_way: false,
+        },
+    );
+    reactive.wrapper_method_calls.insert(
+        cw_set_call_iid,
+        WrapperMethodSite {
+            func: s_ir,
+            load_inst: cw_set_load_iid,
+            recv: cw_loaded,
+            op: WrapperMethodOp::Set(write_ref),
+        },
+    );
+    reactive.rebuild_derived_tables();
 
-    // `S10`: Non-View `PlainStore` methods resolve normally in both PTA and ClosedDispatch!
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let reactive_arc = Arc::new(reactive);
+    let (pta_cg, _, _) = analyze_with_links_and_roots(
+        &m,
+        &links,
+        &base_cg,
+        &PtaConfig {
+            reactive_model: Some(Arc::clone(&reactive_arc)),
+            ..PtaConfig::default()
+        },
+        None,
+    )
+    .into_parts();
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        &m,
+        &links,
+        &reactive_arc,
+        &base_cg,
+        &NoAliasOracle,
+        None,
+    );
+
     assert_eq!(pta_cg.callees_of_call_at(plain_ic_call), &[plain_ic]);
     assert_eq!(pta_cg.callees_of_call_at(plain_sal_call), &[plain_sal]);
     assert_eq!(
@@ -2214,14 +2813,12 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
         Some([plain_sal].as_slice())
     );
 
-    // `S11`: `SubView` custom getter `get action()` shadows `ParentView`'s `@State` bridge!
     assert_eq!(pta_cg.callees_of_call_at(sub_act_call), &[fn_sub_custom]);
     assert_eq!(
         closed.resolved_callees(sub_act_call),
         Some([fn_sub_custom].as_slice())
     );
 
-    // `S10.5`: `@Consume("shared")` write `fn_cons_write` flows back to `ParentView`'s `@Provide("shared")`!
     let mut expected_shared = vec![fn_init, fn_cons_write];
     expected_shared.sort();
     assert_eq!(
@@ -2235,7 +2832,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
 }
 
 #[test]
-fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() {
+fn root_registration_call_keeps_page_sealed_under_mutator_presence() {
     let mut m = mk_module();
 
     let (my_ctor, my_cbb, my_cp) = add_fn(&mut m, "MyPage", FunctionKind::Constructor, 0);
@@ -2249,7 +2846,6 @@ fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() 
     let (my_helper, my_hbb, _) = add_fn(&mut m, "cleanHelper", FunctionKind::Function, 0);
     emit_void(&mut m, my_hbb, Op::Return { value: None });
 
-    // Uninstantiated `OtherPage` with same method name so `base_cg` has >1 candidate.
     let (other_ctor, other_cbb, other_cp) =
         add_fn(&mut m, "OtherPage", FunctionKind::Constructor, 0);
     emit_void(
@@ -2263,14 +2859,15 @@ fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() 
     emit_void(&mut m, other_hbb, Op::Return { value: None });
 
     let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
-    let viewpu_base = try_global(&mut m, main_bb, "ViewPU");
+    let base_view = try_global(&mut m, main_bb, "BaseView");
     let my_page_cls = define_class(
         &mut m,
         main_bb,
         my_ctor,
-        Some(viewpu_base),
+        Some(base_view),
         &[("cleanHelper", my_helper, FunctionKind::Function, false)],
     );
+    let my_page_cls_site = def_inst(&m, my_page_cls);
     let _other_cls = define_class(
         &mut m,
         main_bb,
@@ -2290,7 +2887,6 @@ fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() 
         CallKind::New,
     );
 
-    // Ensure `inst_mutator_funcs` is active AND `arr[dynIdx] = page` is present in `func_main_0`.
     let ext_obj = try_global(&mut m, main_bb, "extMutTarget");
     let dyn_idx = try_global(&mut m, main_bb, "dynIdx");
     let clos_fn = make_closure(&mut m, main_bb, other_helper, 0);
@@ -2321,13 +2917,12 @@ fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() 
         },
     );
 
-    // `ViewPU.create(page)` must be recognized as a root registration call!
-    let create_fn = load_prop(&mut m, main_bb, viewpu_base, "create");
+    let create_fn = load_prop(&mut m, main_bb, base_view, "create");
     let (create_call, _) = emit_call(
         &mut m,
         main_bb,
         create_fn,
-        Some(viewpu_base),
+        Some(base_view),
         vec![page],
         CallKind::Dynamic,
     );
@@ -2344,13 +2939,22 @@ fn viewpu_create_member_registration_keeps_page_sealed_under_mutator_presence() 
     emit_void(&mut m, main_bb, Op::Return { value: None });
 
     let links = ModuleLinkTable::build(&m);
-    let arkui = ArkUiPropertyIndex::build(&m, &links);
-    assert!(arkui.is_root_registration_call(create_call));
+    let mut reactive = new_reactive_for(&m, &links, &BTreeMap::new());
+    reactive.reactive_view_classes.insert(my_page_cls_site);
+    reactive.root_registration_calls.insert(create_call);
+    assert!(reactive.is_root_registration_call(create_call));
 
-    let base_cg = CallGraph::build_with_links(&m, &links);
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
     assert!(!base_cg.edge_at(helper_call).unwrap().resolution_complete);
 
-    let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        &m,
+        &links,
+        &reactive,
+        &base_cg,
+        &NoAliasOracle,
+        None,
+    );
     assert!(closed.is_call_closed(helper_call));
     assert_eq!(
         closed.resolved_callees(helper_call),

@@ -13,7 +13,7 @@ use erek_ir::{
 use super::ClosedDispatchOracle;
 use super::harvest::ClosedHarvest;
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::{ArkUiPropertyIndex, ArkUiWrapperKind, WrapperMethodOp};
+use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
 use crate::control::CoroutineIndex;
 use crate::dataflow::callable::{classify_dyn_prop_key, is_any_index_compatible_prop_str};
 use crate::dataflow::heap::{FieldKey, peel_movs};
@@ -29,13 +29,13 @@ pub(super) enum ClosedProvItem {
     ClassInstSubtree(u32),
     ObjLit(InstId),
     ModuleNs(ClassId),
-    ArkUiWrapper(InstId),
+    ReactiveWrapper(InstId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SdkBaseKind {
-    ArkUiView,
-    OhosLifecycle,
+    ReactiveView,
+    HostLifecycle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub(super) struct ClosedEvalCtx<'a> {
     pub(super) links: &'a ModuleLinkTable,
     pub(super) static_lex_env: &'a StaticLexEnvIndex,
     pub(super) coroutines: &'a CoroutineIndex,
-    pub(super) arkui: &'a ArkUiPropertyIndex,
+    pub(super) reactive: &'a ReactiveModelIndex,
     pub(super) callgraph: &'a CallGraph,
     pub(super) oracle: &'a dyn ClosedDispatchOracle,
     pub(super) harness_fid: Option<FuncId>,
@@ -274,22 +274,7 @@ pub(super) fn is_numeric_or_obj_proto_sym(module: &Module, sym: Sym) -> bool {
     if is_any_index_compatible_prop_str(s) {
         return true;
     }
-    matches!(
-        s,
-        "toString"
-            | "valueOf"
-            | "toLocaleString"
-            | "hasOwnProperty"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "constructor"
-            | "prototype"
-            | "__proto__"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-    )
+    crate::builtins::is_object_proto_builtin_prop(s)
 }
 
 pub(super) fn is_clean_external_base_val(
@@ -540,77 +525,20 @@ pub(super) fn lookup_closed_static_method(
     None
 }
 
-/// Whether known SDK base class `kind` may define prototype member `prop_name`.
-fn sdk_base_may_define_prop(kind: SdkBaseKind, prop_name: &str) -> bool {
+fn sdk_base_may_define_prop(reactive: &ReactiveModelIndex, kind: SdkBaseKind, prop: Sym) -> bool {
     match kind {
-        SdkBaseKind::ArkUiView => true,
-        SdkBaseKind::OhosLifecycle => matches!(
-            prop_name,
-            "context"
-                | "launchWant"
-                | "lastRequestWant"
-                | "callee"
-                | "onCreate"
-                | "onDestroy"
-                | "onDestroyAsync"
-                | "onWindowStageCreate"
-                | "onWindowStageWillDestroy"
-                | "onWindowStageDestroy"
-                | "onWindowStageRestore"
-                | "onForeground"
-                | "onBackground"
-                | "onNewWant"
-                | "onContinue"
-                | "onSaveState"
-                | "onSaveStateAsync"
-                | "onShare"
-                | "onPrepareToTerminate"
-                | "onPrepareToTerminateAsync"
-                | "onBackPressed"
-                | "onSessionCreate"
-                | "onSessionDestroy"
-                | "onDump"
-                | "onConfigurationUpdate"
-                | "onConfigurationUpdated"
-                | "onMemoryLevel"
-                | "onAcceptWant"
-                | "onAcceptWantAsync"
-                | "onNewProcessRequest"
-                | "onNewProcessRequestAsync"
-                | "onConnect"
-                | "onConnectAsync"
-                | "onDisconnect"
-                | "onDisconnectAsync"
-                | "onRequest"
-                | "onReconnect"
-                | "onAddForm"
-                | "onCastToNormalForm"
-                | "onUpdateForm"
-                | "onChangeFormVisibility"
-                | "onFormEvent"
-                | "onRemoveForm"
-                | "onAcquireFormState"
-                | "onShareForm"
-                | "onAcquireFormData"
-                | "onStopForm"
-                | "onFormLocationChanged"
-                | "onSizeChanged"
-                | "onBackup"
-                | "onBackupEx"
-                | "onRestore"
-                | "onRestoreEx"
-                | "onProcess"
-                | "onRelease"
-                | "onWorkStart"
-                | "onWorkStop"
-                | "onStartContentEditing"
-                | "onCollaborate"
-        ),
+        SdkBaseKind::ReactiveView => true,
+        SdkBaseKind::HostLifecycle => reactive.is_host_lifecycle_base_prop(prop),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows independent class/callable-write tables during pre-context and eval passes"
+)]
 pub(super) fn lookup_closed_inst_method(
     module: &Module,
+    reactive: &ReactiveModelIndex,
     classes: &[ClosedClassInfo],
     open_callable_written: &HashSet<Sym>,
     inst_callable_written: &[HashSet<Sym>],
@@ -680,8 +608,8 @@ pub(super) fn lookup_closed_inst_method(
                     break;
                 }
                 ClosedSuperRef::KnownSdkBase(kind) => {
-                    let prop_str = module.sym.resolve(prop)?;
-                    if !include_subs || sdk_base_may_define_prop(kind, prop_str) {
+                    let _ = module.sym.resolve(prop)?;
+                    if !include_subs || sdk_base_may_define_prop(reactive, kind, prop) {
                         return None;
                     }
                     break;
@@ -789,12 +717,12 @@ fn lookup_closed_inst_getter(
             }
             // Fast reactive-bridge resolution (`this.<backing_prop>` -> `wrapper_prov`)
             // plus general closed getter return provenance.
-            if let Some(bridge) = ctx.arkui.bridge_for(cls.def_inst, prop)
+            if let Some(bridge) = ctx.reactive.bridge_for(cls.def_inst, prop)
                 && bridge.class_site == cls.def_inst
             {
                 let backing_set = ctx.inst_field_prov.get(&(cur, bridge.backing_prop))?;
                 for bitem in backing_set {
-                    let ClosedProvItem::ArkUiWrapper(w_iid) = *bitem else {
+                    let ClosedProvItem::ReactiveWrapper(w_iid) = *bitem else {
                         return None;
                     };
                     let wp = ctx.wrapper_prov.get(&w_iid)?;
@@ -841,13 +769,13 @@ fn map_precise_sites_to_closed_prov(
     }
     let mut out = BTreeSet::new();
     for site_iid in sites.iter() {
-        if let Some(wcall) = ctx.arkui.wrapper_call(site_iid) {
-            if wcall.kind == ArkUiWrapperKind::StorageBacked
+        if let Some(wcall) = ctx.reactive.wrapper_call(site_iid) {
+            if wcall.kind == ReactiveWrapperKind::ChannelBacked
                 || ctx.harvest.unsealed_wrappers.contains(&site_iid)
             {
                 return None;
             }
-            out.insert(ClosedProvItem::ArkUiWrapper(site_iid));
+            out.insert(ClosedProvItem::ReactiveWrapper(site_iid));
             continue;
         }
         if let Some(cidx) = ctx
@@ -1031,7 +959,7 @@ fn eval_closed_prov_uncached(
                     }
                     let parent = accum_stack.last_mut()?;
                     for item in w_set {
-                        let ClosedProvItem::ArkUiWrapper(w_iid) = item else {
+                        let ClosedProvItem::ReactiveWrapper(w_iid) = item else {
                             return None;
                         };
                         let wp = ctx.wrapper_prov.get(&w_iid)?;
@@ -1098,6 +1026,7 @@ fn eval_closed_prov_uncached(
                             ClosedProvItem::ClassInstExact(cidx) => {
                                 if let Some(mset) = lookup_closed_inst_method(
                                     module,
+                                    ctx.reactive,
                                     ctx.classes,
                                     ctx.open_callable_written,
                                     ctx.inst_callable_written,
@@ -1118,6 +1047,7 @@ fn eval_closed_prov_uncached(
                             ClosedProvItem::ClassInstSubtree(cidx) => {
                                 if let Some(mset) = lookup_closed_inst_method(
                                     module,
+                                    ctx.reactive,
                                     ctx.classes,
                                     ctx.open_callable_written,
                                     ctx.inst_callable_written,
@@ -1161,7 +1091,7 @@ fn eval_closed_prov_uncached(
                                     hit_clean_nullish = true;
                                 }
                             }
-                            ClosedProvItem::Callable(_) | ClosedProvItem::ArkUiWrapper(_) => {
+                            ClosedProvItem::Callable(_) | ClosedProvItem::ReactiveWrapper(_) => {
                                 return None;
                             }
                         }
@@ -1470,6 +1400,7 @@ fn eval_closed_prov_uncached(
                             } else {
                                 let mset = lookup_closed_inst_method(
                                     module,
+                                    ctx.reactive,
                                     ctx.classes,
                                     ctx.open_callable_written,
                                     ctx.inst_callable_written,
@@ -1483,22 +1414,22 @@ fn eval_closed_prov_uncached(
                         Some(Op::Call {
                             kind, callee, args, ..
                         }) => {
-                            if let Some(wcall) = ctx.arkui.wrapper_call(iid) {
-                                if wcall.kind == ArkUiWrapperKind::StorageBacked
+                            if let Some(wcall) = ctx.reactive.wrapper_call(iid) {
+                                if wcall.kind == ReactiveWrapperKind::ChannelBacked
                                     || ctx.harvest.unsealed_wrappers.contains(&iid)
                                 {
                                     return None;
                                 }
                                 accum_stack
                                     .last_mut()?
-                                    .insert(ClosedProvItem::ArkUiWrapper(iid));
+                                    .insert(ClosedProvItem::ReactiveWrapper(iid));
                                 continue;
                             }
-                            if let Some(raw_arg) = ctx.arkui.get_raw_object_arg(iid) {
+                            if let Some(raw_arg) = ctx.reactive.get_raw_object_arg(iid) {
                                 steps.push(ClosedEvalStep::EnterVal { func, val: raw_arg });
                                 continue;
                             }
-                            if ctx.arkui.is_observed_decorator_call(iid)
+                            if ctx.reactive.is_observed_decorator_call(iid)
                                 && let [arg0] = args.as_slice()
                             {
                                 steps.push(ClosedEvalStep::EnterVal { func, val: *arg0 });
@@ -1540,7 +1471,7 @@ fn eval_closed_prov_uncached(
                                 | CallKind::Dynamic
                                 | CallKind::SuperArrow
                                 | CallKind::Apply => {
-                                    if !ctx.arkui.is_indirect_callback_call(iid)
+                                    if !ctx.reactive.is_indirect_callback_call(iid)
                                         && let Some(callees) = ctx.call_closed_callees.get(&iid)
                                     {
                                         if callees.is_empty() {
@@ -1567,7 +1498,8 @@ fn eval_closed_prov_uncached(
                                                 return None;
                                             }
                                         }
-                                    } else if let Some(wsite) = ctx.arkui.wrapper_method_call(iid)
+                                    } else if let Some(wsite) =
+                                        ctx.reactive.wrapper_method_call(iid)
                                         && wsite.op == WrapperMethodOp::Get
                                     {
                                         accum_stack.push(BTreeSet::new());

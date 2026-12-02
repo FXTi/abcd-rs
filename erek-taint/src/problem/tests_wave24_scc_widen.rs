@@ -1,6 +1,6 @@
 //! Wave 24–26 (`#98`, `#99`, `N20`) unit tests for single-graph `G_store_all`
 //! iterative Tarjan SCC + per-`(c_all, prop_sym)` Rung-2 store-heap widening:
-//! 1. `AppStorage` mega-canary (`70 > 64` `setOrCreate`) + `1 ⊂ 2 ⊂ 4 ⊂ 7`
+//! 1. `GlobalStore` mega-canary (`70 > 64` `setOrCreate`) + `1 ⊂ 2 ⊂ 4 ⊂ 7`
 //!    cyclic `AlbumInfo.count` ladder + one-way upward DAG container isolation
 //!    (`PhotoBrowserView.album = album`, `Page.view = view`, `views[0] = view`);
 //! 2. Cross-property (`.albums`) + dynamic map (`map[dynKey]`) + indexed array
@@ -82,7 +82,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -375,17 +375,40 @@ fn mk_cfg(sources: &[&str], sinks: &[&str], max_field_chain: usize) -> TaintConf
             .collect(),
         alias_rung: 2,
         max_field_chain,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     }
 }
 
-fn build_rung2_oracle<'m>(m: &'m Module, links: &ModuleLinkTable) -> (CallGraph, Oracle<'m>) {
-    let base_cg = CallGraph::build_with_links(m, links);
+fn build_rung2_oracle<'m>(
+    m: &'m Module,
+    links: &ModuleLinkTable,
+    cfg: &TaintConfig,
+) -> (
+    CallGraph,
+    Oracle<'m>,
+    Option<std::sync::Arc<erek_analysis::callgraph::ReactiveModelIndex>>,
+) {
+    let rm = cfg
+        .platform_model
+        .as_ref()
+        .map(|pm| std::sync::Arc::new(pm.build_reactive_model(m, links)));
+    let base_cg = match &rm {
+        Some(r) => CallGraph::build_with_reactive(m, links, r),
+        None => CallGraph::build_with_links(m, links),
+    };
+    let pta_cfg = PtaConfig {
+        reactive_model: rm.clone(),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, links, &base_cg, &PtaConfig::default(), None).into_parts();
+        analyze_with_links_and_roots(m, links, &base_cg, &pta_cfg, None).into_parts();
     assert!(!stats.capped && !stats.root_sliced);
-    (cg, Oracle::rung2(Rung2AliasOracle::new(m, tables, stats)))
+    (
+        cg,
+        Oracle::rung2(Rung2AliasOracle::new(m, tables, stats)),
+        rm,
+    )
 }
 
 fn call_fn(m: &mut Module, bid: BlockId, body: FuncId, length: u16, args: Vec<ValueId>) {
@@ -396,10 +419,19 @@ fn call_fn(m: &mut Module, bid: BlockId, body: FuncId, length: u16, args: Vec<Va
 fn with_prob(m: &Module, cfg: &TaintConfig, f: impl FnOnce(&Oracle<'_>, &TaintProblem<'_>)) {
     let links = ModuleLinkTable::build(m);
     let ps = ClassPropStores::build(m);
-    let (cg, oracle) = build_rung2_oracle(m, &links);
+    let (cg, oracle, rm) = build_rung2_oracle(m, &links, cfg);
     let reg = SummaryRegistry::with_builtins();
-    let prob =
-        TaintProblem::new_with_indexed(m, Cow::Borrowed(&links), ps, &cg, oracle, &reg, cfg, None);
+    let prob = TaintProblem::new_with_indexed_and_reactive(
+        m,
+        Cow::Borrowed(&links),
+        ps,
+        &cg,
+        oracle,
+        &reg,
+        cfg,
+        None,
+        rm,
+    );
     let o_ref = prob.oracle.borrow();
     f(&o_ref, &prob);
 }
@@ -475,9 +507,9 @@ fn assert_count_cap_and_disjoint(res: &IfdsResult<Fact>, s_count: Sym, forbidden
 
 #[test]
 fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave24AlbumInfoSccWiden;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave24AlbumInfoSccWiden;");
     let [s_app_storage, s_set_or_create, s_get] =
-        syms(&mut m, ["AppStorage", "setOrCreate", "get"]);
+        syms(&mut m, ["GlobalStore", "setOrCreate", "get"]);
     let [s_dyn_storage_key, s_taint_start] = syms(&mut m, ["DYN_STORAGE_KEY", "TAINT_ALBUM_START"]);
     let [s_taint_leaf, s_ext_recv] = syms(&mut m, ["TAINT_COUNT_LEAF", "EXT_UNKNOWN_ALBUM"]);
     let [s_loop_cond, s_json, s_stringify] = syms(&mut m, ["LOOP_COND", "JSON", "stringify"]);
@@ -615,10 +647,11 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
     );
     let empty_members = m.consts.push_array(vec![c_zero]);
 
-    let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_undef) = push_op(&mut m, b_main, Op::LoadConst(c_undef), true);
     let (_, v_zero) = push_op(&mut m, b_main, Op::LoadConst(c_zero), true);
 
+    let mut mega_writes: Vec<(InstId, Sym, ValueId)> = Vec::with_capacity(70);
     for i in 0..70 {
         let k_sym = m.sym.intern(&format!("mega_k_{i}"));
         let k_cid = m.consts.push(Const::String(k_sym));
@@ -626,18 +659,29 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
         let (_, st_obj) = alloc_obj(&mut m, b_main, c_shape);
         let _ = store_prop(&mut m, b_main, st_obj, s_title, v_zero);
         let v_app_st = get_global_or(&mut m, b_main, s_app_storage, v_undef);
-        call_m0(
+        let fn_soc = load_prop(&mut m, b_main, v_app_st, s_set_or_create);
+        let (w_iid, _) = call_dyn(
             &mut m,
             b_main,
-            v_app_st,
-            s_set_or_create,
+            fn_soc,
+            Some(v_app_st),
             vec![k_val, st_obj],
+            false,
         );
+        mega_writes.push((w_iid, k_sym, st_obj));
     }
 
     let v_dyn_k = get_global(&mut m, b_main, s_dyn_storage_key);
     let v_app_st_r = get_global_or(&mut m, b_main, s_app_storage, v_undef);
-    let v_dyn_info = call_m1(&mut m, b_main, v_app_st_r, s_get, vec![v_dyn_k]);
+    let fn_get_r = load_prop(&mut m, b_main, v_app_st_r, s_get);
+    let (dyn_get_iid, v_dyn_info) = call_dyn(
+        &mut m,
+        b_main,
+        fn_get_r,
+        Some(v_app_st_r),
+        vec![v_dyn_k],
+        true,
+    );
 
     let v_album_cls = def_cls(&mut m, b_main, f_album_ctor, album_members, 4);
     let v_view_cls = def_cls(&mut m, b_main, f_view_ctor, empty_members, 0);
@@ -695,11 +739,52 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
         "sink_view_json",
         "sink_page_view_json",
     ];
-    let cfg = mk_cfg(
+    let mega_writes_taint = mega_writes.clone();
+    let mega_model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ChannelApiCall;
+            for &(wiid, k_sym, st_obj) in &mega_writes {
+                rm.channel_api_calls.insert(
+                    wiid,
+                    ChannelApiCall::Write {
+                        domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                        key: Some(k_sym),
+                        value: st_obj,
+                    },
+                );
+                rm.channel_writer_funcs_by_key[0].insert(k_sym, Box::new([f_main]));
+            }
+            rm.channel_api_calls.insert(
+                dyn_get_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: None,
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_main]);
+            rm.has_any_dyn_channel_read[0] = true;
+            rm.channel_write_site_count[0] = mega_writes.len();
+        })
+        .with_taint(move |_ctx, idx| {
+            let d0 = crate::reactive::ChannelDomain::DOMAIN_0;
+            for &(wiid, k_sym, st_obj) in &mega_writes_taint {
+                let csym = crate::reactive::channel_sym(d0, k_sym);
+                idx.channel_write_calls.insert(wiid, vec![(csym, st_obj)]);
+                idx.channel_value_operands.push((csym, wiid, st_obj));
+            }
+            idx.channel_read_calls
+                .insert(dyn_get_iid, crate::reactive::DOMAIN_0_ANY_SYM);
+            idx.channel_global_readers
+                .push((crate::reactive::DOMAIN_0_ANY_SYM, f_main));
+        })
+        .into_arc();
+
+    let mut cfg = mk_cfg(
         &["TAINT_ALBUM_START", "TAINT_COUNT_LEAF"],
         &expected_sinks,
         7,
     );
+    cfg.platform_model = Some(std::sync::Arc::clone(&mega_model));
     let s1 = AllocSiteSet::one(album_sites[0]);
     let s2 = AllocSiteSet::from_iter(album_sites[..2].iter().copied());
     let fk_count = FieldKey::Named(s_count);
@@ -780,7 +865,8 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
     }
     assert!(saw_view_heap && saw_page_heap);
 
-    let cfg_leaf = mk_cfg(&["TAINT_COUNT_LEAF"], &expected_sinks, 7);
+    let mut cfg_leaf = mk_cfg(&["TAINT_COUNT_LEAF"], &expected_sinks, 7);
+    cfg_leaf.platform_model = Some(mega_model);
     let (dense_lf, _) = run_taint_with_sparse_for_test(&m, &cfg_leaf, false);
     let (sparse_lf, _) = run_taint_with_sparse_for_test(&m, &cfg_leaf, true);
     assert_report_telemetry_equiv(&dense_lf, &sparse_lf);
@@ -812,7 +898,7 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
 /// and cross-property `.albums` (`holder.albums = map[dynKey]`).
 #[test]
 fn cross_prop_dyn_map_and_new_ctor_return_cycle_widens_first_hop() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave26AlbumInfoCrossPropDynCycle;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave26AlbumInfoCrossPropDynCycle;");
     let [s_taint, s_dyn_k] = syms(&mut m, ["TAINT_AI_COUNT_LEAF", "DYN_ALBUM_KEY"]);
     let [s_cond, s_json, s_stringify] = syms(&mut m, ["AI_COND", "JSON", "stringify"]);
     let [s_count, s_albums, s_leaf] = syms(&mut m, ["count", "albums", "leaf"]);
@@ -944,7 +1030,7 @@ fn cross_prop_dyn_map_and_new_ctor_return_cycle_widens_first_hop() {
 /// `(c_all, "count")` contains `0` UI/controller/datasource sites.
 #[test]
 fn oo_backpointer_cycle_does_not_pollute_album_count_scc() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave26BackpointerIsolation;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave26BackpointerIsolation;");
     let [s_taint, s_cond] = syms(&mut m, ["TAINT_BP_LEAF", "BP_LOOP_COND"]);
     let [s_json, s_stringify] = syms(&mut m, ["JSON", "stringify"]);
     let [s_ctrl, s_view, s_ds] = syms(&mut m, ["ctrl", "view", "ds"]);
@@ -1046,7 +1132,7 @@ fn oo_backpointer_cycle_does_not_pollute_album_count_scc() {
 /// repeated `b.g = a; a.f = b` chains collapse at `len <= 4` under `max_field_chain = 8`.
 #[test]
 fn multi_property_cycle_fg_collapses() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave26MultiPropCycleFG;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave26MultiPropCycleFG;");
     let [s_taint, s_cond] = syms(&mut m, ["TAINT_FG_LEAF", "FG_COND"]);
     let [s_json, s_stringify] = syms(&mut m, ["JSON", "stringify"]);
     let [s_f, s_g, s_cur_a, s_cur_b, s_leaf] = syms(&mut m, ["f", "g", "curA", "curB", "leaf"]);

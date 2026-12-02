@@ -10,7 +10,7 @@
 //!   - (b) Memoized transitive `this` return (`helper() -> this.id() -> this`) &
 //!     polymorphic `[A.m, B.m]` `defer_to_callee` preservation;
 //!   - (c) `LocalLiveness` `Mov`-alias retention & `FuncAliasLoads` container ops;
-//!   - (d) Narrow `ext_void` non-escape (`customStorage.putSync` vs `@ohos.hilog.info`);
+//!   - (d) Narrow `ext_void` non-escape (`customStorage.putSync` vs `@ext.logger.info`);
 //!   - (e) Signed & special canonical numeric property keys (`-1`, `NaN`, `Infinity`, `-Infinity`);
 //!   - (f) `PreparedModule` after `drop_index()` running cleanly at `--alias-rung 0/1/2`.
 
@@ -25,7 +25,7 @@ use erek_ir::{
 };
 use erek_taint::summary::{Endpoint, Summary};
 use erek_taint::{
-    PreparedModule, SinkSpec, SourceSpec, TaintConfig, ohos_preset, run_taint, run_taint_prepared,
+    PreparedModule, SinkSpec, SourceSpec, TaintConfig, run_taint, run_taint_prepared,
 };
 
 fn cfg_at_rung(rung: u8) -> TaintConfig {
@@ -1460,12 +1460,25 @@ fn p3_taint_4c_mov_aliased_local_liveness_and_func_alias_loads_containers() {
 /// `P3-TAINT-4(d)`: Under Rung 2 on a multi-record ESM module, passing a local
 /// allocation `box` to an unmodeled external void call (`customStorage.putSync("k", box)`)
 /// MUST mark `box` as escaped so `got = customStorage.getSync("k"); sink(got.secret)` hits,
-/// whereas passing `cleanLoggedBox` only to `@ohos.hilog.info` does NOT escape it!
+/// whereas passing `cleanLoggedBox` only to `@ext.logger.info` does NOT escape it!
 #[test]
-fn p3_taint_4d_narrow_ext_void_custom_storage_escapes_while_hilog_does_not() {
+fn p3_taint_4d_narrow_ext_void_custom_storage_escapes_while_logger_does_not() {
+    #[derive(Debug)]
+    struct LogRules;
+    impl erek_taint::platform::PlatformNameRules for LogRules {
+        fn is_non_escaping_call(
+            &self,
+            cand: &str,
+            _arg_count: usize,
+            _arg0_non_heap: bool,
+        ) -> bool {
+            cand == "@ext.logger.info"
+        }
+    }
+
     let mut m = Module::new();
     let sym_storage_req = m.sym.intern("@my/customStorage");
-    let sym_hilog_req = m.sym.intern("@ohos.hilog");
+    let sym_hilog_req = m.sym.intern("@ext.logger");
     let sym_default = m.sym.intern("default");
     let sym_storage = m.sym.intern("customStorage");
     let sym_hilog = m.sym.intern("hilog");
@@ -1653,7 +1666,7 @@ fn p3_taint_4d_narrow_ext_void_custom_storage_escapes_while_hilog_does_not() {
             },
         );
 
-        // `logged_box` passed ONLY to `@ohos.hilog.info(...)` (non-escaping logging sink!).
+        // `logged_box` passed ONLY to `@ext.logger.info(...)` (non-escaping logging sink!).
         let logged_box = alloc_object(&mut m, b);
         emit_void(
             &mut m,
@@ -1740,6 +1753,11 @@ fn p3_taint_4d_narrow_ext_void_custom_storage_escapes_while_hilog_does_not() {
         }],
         builtin_summaries: false,
         alias_rung: 2,
+        platform_model: Some(
+            crate::common::TestHostModel::new()
+                .with_name_rules(std::sync::Arc::new(LogRules))
+                .into_arc(),
+        ),
         ..TaintConfig::default()
     };
     let report = run_taint(&m, &cfg);
@@ -1750,7 +1768,7 @@ fn p3_taint_4d_narrow_ext_void_custom_storage_escapes_while_hilog_does_not() {
     );
     assert!(
         !hit_calls.contains(&sink_logged_only),
-        "Rung 2: `@ohos.hilog.info` must NOT mark `logged_box` as escaped into `customStorage`: {hit_calls:?}"
+        "Rung 2: `@ext.logger.info` must NOT mark `logged_box` as escaped into `customStorage`: {hit_calls:?}"
     );
 }
 
@@ -1901,14 +1919,14 @@ fn p3_taint_4e_signed_and_special_numeric_property_keys() {
 /// `P3-TAINT-4(f)`: `PreparedModule::owned` (which calls `module.sym.drop_index()`
 /// and `module.consts.drop_index()`) runs cleanly at `--alias-rung 0`, `1`, and `2`
 /// without rebuilding `ModuleLinkTable` over a dropped-index `SymbolTable` and
-/// honoring `harness_fid` across multi-record ESM + OHOS Ability lifecycle!
+/// honoring `harness_fid` across multi-record ESM + `HostAbility` lifecycle!
 #[test]
 fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
     let mut m = Module::new();
-    let sym_ability_kit = m.sym.intern("@kit.AbilityKit");
-    let sym_hilog_req = m.sym.intern("@ohos.hilog");
+    let sym_ability_kit = m.sym.intern("@ext.ability");
+    let sym_hilog_req = m.sym.intern("@ext.logger");
     let sym_helper_req = m.sym.intern("./helper");
-    let sym_ui_ability = m.sym.intern("UIAbility");
+    let sym_ui_ability = m.sym.intern("HostAbility");
     let sym_default = m.sym.intern("default");
     let sym_hilog = m.sym.intern("hilog");
     let sym_forward = m.sym.intern("forwardUri");
@@ -1918,7 +1936,7 @@ fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
     let sym_info = m.sym.intern("info");
 
     // Record 0 (`Lhelper;`): exports `forwardUri(want)` which stores into a concrete
-    // singleton object, reads back, and logs via `@ohos.hilog.info` (exercising
+    // singleton object, reads back, and logs via `@ext.logger.info` (exercising
     // `SingletonSiteClassifier` + witness-path replay at Rungs 0, 1, 2!).
     let helper_cid = add_esm_record(
         &mut m,
@@ -2124,11 +2142,22 @@ fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
         emit_void(&mut m, b, Op::Return { value: None });
     }
 
-    let base_cfg = ohos_preset();
+    let mk_preset = || TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: crate::common::TEST_HOST_INTENT_GLOBAL.to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "@ext.logger.info".to_owned(),
+        }],
+        lifecycle_harness: true,
+        platform_model: Some(crate::common::TestHostModel::arc()),
+        ..TaintConfig::default()
+    };
+    let base_cfg = mk_preset();
     let prepared = PreparedModule::owned(m, &base_cfg);
 
     for rung in [0u8, 1, 2] {
-        let mut cfg = ohos_preset();
+        let mut cfg = mk_preset();
         cfg.alias_rung = rung;
         cfg.pta_step_budget = Some(100_000);
         let report = run_taint_prepared(&prepared, &cfg);
@@ -2139,7 +2168,7 @@ fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
             .find(|h| h.call == sink_hilog)
             .unwrap_or_else(|| {
                 panic!(
-                    "rung {rung}: PreparedModule after drop_index() must resolve cross-module ESM + OHOS harness flow: {:?}",
+                    "rung {rung}: PreparedModule after drop_index() must resolve cross-module ESM + lifecycle harness flow: {:?}",
                     report.hits
                 )
             });

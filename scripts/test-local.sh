@@ -110,9 +110,13 @@ run_full() {
     echo "==> [Lint] fmt + clippy + zero-C/C++ check + rustdoc + vendor-verify"
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p erek-model-ohos --all-targets --no-default-features -- -D warnings
     cargo check --workspace --all-targets --no-default-features
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     python3 scripts/vendor-gen.py verify
+    EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
+        cargo test -p erek-model-ohos --no-default-features
     run_fast
 }
 

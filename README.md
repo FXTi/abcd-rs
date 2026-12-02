@@ -14,10 +14,10 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
   - Byte-identical `.pa` disassembler (`erek dis`, `5,517/5,517` vs. upstream `ark_disasm`) and semantic `.pa` assembler (`erek asm`).
 - **Frontend-Neutral `97`-Op SSA IR & Rewriter (`erek-ir`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool`, bit-identical parallel Braun SSA lifting, `Effects`-driven optimization (`Peephole`, `SCCP`, `ADCE` + `CfgSimplify`, `CopyProp`, intra-module `inline`), Hack–Grund–Goos dominance-tree SSA coloring + Boissinot CSSA coalescing, streaming batched `rewrite_file_owned`, and per-method `u16` entity compaction.
-- **Interprocedural Static & Taint Analysis (`erek-analysis`, `erek-taint`)**:
-  - Iterative Semi-NCA dominators, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`) with sparse `Rung2Tables` and on-the-fly call-graph co-evolution, zero-clone `PreparedModule` + steady-state `while (*)` Stage/FA/ArkUI lifecycle synthesis, and curated `@ohos.*` / `@kit.*` security rules.
-- **JS / TS & ArkUI Decompiler (`erek-decompile`)**:
-  - Three-stage expression, control-flow, and state-machine (`function*`, `async`, `async*`, `yield*`, `for await..of`) recovery (`1,149/1,149` corpus dream gate, `2,680/2,685` `test262` dream gate) with deduplicated instruction-weight batching, `--split-modules` multi-file bundle recovery, and `--arkui` `@Component struct` reconstruction.
+- **Interprocedural Static & Taint Analysis (`erek-analysis`, `erek-taint`, `erek-model-ohos`)**:
+  - Engine-neutral iterative Semi-NCA dominators, ECMA-262 builtin fact registry, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`) with sparse `Rung2Tables` and monomorphic `ReactiveModelIndex` / `ReactiveTaintIndex` tables, paired with pluggable OpenHarmony (`erek-model-ohos`) `OhmUrl`/OHPM linking, `UIAbility` / ArkUI steady-state `while (*)` lifecycle synthesis, and curated `@ohos.*` / `@kit.*` security rules.
+- **JS / TS & ArkUI Decompiler (`erek-decompile`, `erek-model-ohos/decompile`)**:
+  - Three-stage expression, control-flow, and state-machine (`function*`, `async`, `async*`, `yield*`, `for await..of`) recovery (`1,149/1,149` corpus dream gate, `2,680/2,685` `test262` dream gate) with deduplicated instruction-weight batching, `--split-modules` multi-file bundle recovery (`SplitPathPolicy`), and pluggable `--arkui` `@Component struct` reconstruction (`DecompileExtension`).
 
 ---
 
@@ -33,9 +33,10 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 | [`erek-abc-lift`](erek-abc-lift/README.md) | `erek_abc_file::File` → `erek_ir::Module` lifter |
 | [`erek-opt`](erek-opt/README.md) | SSA optimization passes (`Peephole`, `SCCP`, `ADCE`, `CopyProp`, `inline`) |
 | [`erek-abc-lower`](erek-abc-lower/README.md) | `erek_ir::Module` → `erek_abc_file::File` dominance-tree CSSA register allocator & bytecode lowerer |
-| [`erek-analysis`](erek-analysis/README.md) | IFDS solver, Rung `0`–`2` alias/PTA, call graph, class hierarchy, and OHOS module/lifecycle linker |
-| [`erek-taint`](erek-taint/README.md) | Access-path IFDS taint analyzer, callback-gap summaries, and OpenHarmony (`ohos`) preset |
-| [`erek-decompile`](erek-decompile/README.md) | Bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `--split-modules`, `--arkui`) |
+| [`erek-analysis`](erek-analysis/README.md) | Engine-neutral IFDS solver, ECMA-262 builtin facts, Rung `0`–`2` alias/PTA, call graph, `ModuleLinkTable` (`SpecifierPolicy`), `EntryPlan`, and `ReactiveModelIndex` |
+| [`erek-taint`](erek-taint/README.md) | Engine-neutral access-path IFDS taint analyzer, ECMA-262 callback-gap summaries, `TaintPlatformModel`, and `ReactiveTaintIndex` |
+| [`erek-decompile`](erek-decompile/README.md) | Engine-neutral bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `SplitPathPolicy`, `DecompileExtension`) |
+| [`erek-model-ohos`](erek-model-ohos/README.md) | OpenHarmony / HarmonyOS NEXT domain pack: `OhmUrl`/OHPM policy, `UIAbility` lifecycle harness, ArkUI V1/V2 reactive model, `ohos` taint preset, and optional `--arkui` decompile sugar |
 | [`erek-cli`](erek-cli/README.md) | Unified `erek` command-line binary |
 
 ---

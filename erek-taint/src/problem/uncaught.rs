@@ -7,7 +7,7 @@
 //! to `caller_fid`'s own callers. Precomputing the exact set of functions whose
 //! uncaught exits can transitively reach at least one catching call site eliminates
 //! vacuous uncaught-exit propagation across the non-catching majority of large
-//! OpenHarmony bundles (`modules.abc`).
+//! multi-module bundles.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +25,7 @@ pub(super) struct UncaughtState {
     /// Functions whose uncaught `Op::Throw` / `Op::Call` exits can transitively
     /// reach an `Op::Call` protected by an in-function `TryRegion` with a catch handler.
     observer_cone: FuncBitSet,
-    /// Whether synthetic `__erek_ohos_harness__` itself contains any `TryRegion`s.
+    /// Whether the synthetic lifecycle harness itself contains any `TryRegion`s.
     pub(super) harness_has_try_regions: bool,
     /// Per-function suspended/awaited operand values when any `Op::ResumeGenerator`
     /// in that function has `CoroutineIndex::is_pairing_incomplete == true`.

@@ -1662,7 +1662,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             ..EmitOptions::default()
         },
         EmitOptions {
-            arkui: true,
+            extension: Some(std::sync::Arc::new(MockWidgetExtension)),
             ..EmitOptions::default()
         },
     ] {
@@ -1675,6 +1675,286 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
     }
 }
 
+#[derive(Debug)]
+struct MockWidgetExtension;
+
+impl DecompileExtension for MockWidgetExtension {
+    fn default_split_ext(&self) -> Option<&'static str> {
+        Some("ui")
+    }
+
+    fn suppress_split_preamble(&self) -> bool {
+        true
+    }
+
+    fn retain_inline_prepared(&self) -> bool {
+        true
+    }
+
+    fn main_suppressed_let_names(&self, pre: &PreparedFunc) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for node in pre.body() {
+            if let SNode::Stmts(leaves) = node {
+                for leaf in leaves {
+                    if let Leaf::Raw(Stmt::Declare {
+                        name,
+                        value:
+                            Expr::Class {
+                                heritage: Some(h),
+                                sendable: false,
+                                ..
+                            },
+                        ..
+                    }) = leaf
+                        && matches!(h.as_ref(), Expr::Ident(s) | Expr::Temp { name: s, .. } if s.starts_with("BaseWidget"))
+                    {
+                        let clean = name
+                            .split_once('$')
+                            .map_or_else(|| name.clone(), |(base, _)| base.to_string());
+                        names.insert(clean);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn precompute_components(&self, em: &mut Emitter<'_>, func: FuncId) {
+        if em.module().func(func).is_none() {
+            return;
+        }
+        let body = em.peek_prepared(func, true).body().to_vec();
+        let mut cands = Vec::new();
+        for node in &body {
+            if let SNode::Stmts(leaves) = node {
+                for leaf in leaves {
+                    if let Leaf::Raw(Stmt::Declare {
+                        name,
+                        value:
+                            Expr::Class {
+                                ctor,
+                                heritage: Some(h),
+                                members,
+                                sendable: false,
+                                ..
+                            },
+                        ..
+                    }) = leaf
+                        && matches!(h.as_ref(), Expr::Ident(s) | Expr::Temp { name: s, .. } if s.starts_with("BaseWidget"))
+                    {
+                        cands.push((name.clone(), *ctor, *members));
+                    }
+                }
+            }
+        }
+        for (name, ctor, members) in cands {
+            if em.has_sugar_component(ctor, &name) {
+                continue;
+            }
+            let saved_stats = std::mem::take(em.stats_mut());
+            let saved_fb = em.current_fn_has_fallback();
+            let saved_kind = em.current_kind();
+            let saved_depth = em.class_depth();
+            let saved_hoisted = std::mem::take(em.hoisted_mut());
+
+            em.stats_mut().classes += 1;
+            em.set_class_depth(saved_depth + 1);
+            let mut rendered = format!("@Widget\ncomponent {name} {{\n");
+            let (_ctor_rf, ctor_body) = em.func_nodes(ctor, false);
+            for n in &ctor_body {
+                em.emit_node(n, 2, &mut rendered);
+            }
+            if let Some(items) =
+                crate::consts::lit_of(em.module(), members).and_then(Lit::into_array)
+            {
+                let mut pending = None;
+                for item in &items {
+                    match item {
+                        Lit::String(s) => pending = Some(s.clone()),
+                        Lit::MethodRef(mfid) => {
+                            let mname = pending.take().unwrap_or_else(|| "method".to_string());
+                            em.emit_class_method("  ", 1, &mname, *mfid, None, &mut rendered);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            rendered.push_str("}\n");
+
+            let delta_stats = std::mem::replace(em.stats_mut(), saved_stats);
+            let had_fb = em.current_fn_has_fallback();
+            em.set_current_fn_has_fallback(saved_fb);
+            em.set_current_kind(saved_kind);
+            em.set_class_depth(saved_depth);
+            *em.hoisted_mut() = saved_hoisted;
+
+            em.insert_sugar_component(ctor, name, rendered, delta_stats, had_fb);
+        }
+    }
+
+    fn try_emit_module_init(&self, em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> bool {
+        let pre = em.peek_prepared(func, true);
+        if self.main_suppressed_let_names(&pre).is_empty() {
+            return false;
+        }
+        let (rf, body) = em.func_nodes(func, true);
+        em.stats_mut().functions += 1;
+        em.set_current_fn_has_fallback(false);
+        em.set_current_kind(rf.kind);
+        for n in &body {
+            em.emit_node(n, 0, out);
+        }
+        if em.current_fn_has_fallback() {
+            em.stats_mut().functions_with_fallbacks += 1;
+        }
+        true
+    }
+}
+
+fn mock_widget_strip_desc(raw: &str) -> &str {
+    raw.strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(raw)
+}
+
+fn mock_widget_is_sdk(raw: &str) -> bool {
+    raw.starts_with("sdk:")
+}
+
+fn mock_widget_peel_path(raw: &str) -> &str {
+    raw.strip_prefix("pkg://").unwrap_or(raw)
+}
+
+fn mock_widget_extra_keys(_record_name: &str, _out: &mut Vec<String>) {}
+
+fn mock_widget_lookup_keys(raw_spec: &str) -> Option<Vec<String>> {
+    let rest = raw_spec.strip_prefix("pkg://")?;
+    Some(vec![rest.to_string()])
+}
+
+const MOCK_WIDGET_POLICY: crate::split::SplitPathPolicy = crate::split::SplitPathPolicy {
+    strip_descriptor: mock_widget_strip_desc,
+    is_external_sdk: mock_widget_is_sdk,
+    peel_logical_path: mock_widget_peel_path,
+    extra_record_keys: mock_widget_extra_keys,
+    internal_bundle_lookup_keys: mock_widget_lookup_keys,
+};
+
+#[test]
+fn decompile_extension_lifecycle_and_batch_sugar_cleanup() {
+    let mut m = mk_module();
+
+    let ctor_a = add_fn(&mut m, "CardWidget");
+    m.func_mut(ctor_a).unwrap().kind = FunctionKind::Constructor;
+    {
+        let _fn_obj = add_param(&mut m, ctor_a);
+        let _nt = add_param(&mut m, ctor_a);
+        let this = add_param(&mut m, ctor_a);
+        let b = entry_of(&m, ctor_a);
+        push_inst(&mut m, b, Op::Return { value: Some(this) });
+    }
+    let meth_a = add_fn(&mut m, "renderBody");
+    {
+        let _fn_obj = add_param(&mut m, meth_a);
+        let _nt = add_param(&mut m, meth_a);
+        let _this = add_param(&mut m, meth_a);
+        let b = entry_of(&m, meth_a);
+        let c = m.consts.push(Const::number(42.0));
+        let v = emit_val(&mut m, b, Op::LoadConst(c));
+        push_inst(&mut m, b, Op::Return { value: Some(v) });
+    }
+
+    // Top-level 0: `func_main_0` declaring `CardWidget extends BaseWidget`.
+    let f_main = add_fn(&mut m, "func_main_0");
+    {
+        let _this = add_param(&mut m, f_main);
+        let b = entry_of(&m, f_main);
+        let bw_sym = m.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let msym = m.sym.intern("renderBody");
+        let ck = m.consts.intern(Const::String(msym));
+        let cm = m.consts.intern(Const::method_ref(meth_a));
+        let members = m.consts.push_array(vec![ck, cm]);
+        let cls = emit_val(
+            &mut m,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor_a,
+                heritage: Some(bw),
+                members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(cls) });
+    }
+
+    // Top-level 1: plain function declaring a `DefineSendableClass` sharing `ctor_a` —
+    // must NOT splice cached widget sugar across batches or onto sendable classes!
+    let f_second = add_fn(&mut m, "plain_factory");
+    {
+        let _this = add_param(&mut m, f_second);
+        let b = entry_of(&m, f_second);
+        let empty_members = m.consts.push_array(vec![]);
+        let scls = emit_val(
+            &mut m,
+            b,
+            Op::DefineSendableClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor_a,
+                heritage: None,
+                members: empty_members,
+                member_attrs: vec![],
+                count: 0,
+            })),
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(scls) });
+    }
+    m.classes[0].methods.extend([f_main, f_second]);
+
+    let ext_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        ..EmitOptions::default()
+    };
+    let single = decompile_module_with_limits(
+        &m,
+        &ext_opts,
+        BatchLimits {
+            max_insts: 1,
+            max_funcs: 1,
+        },
+    );
+    assert!(
+        single.text.contains("@Widget\ncomponent CardWidget {"),
+        "extension must splice precomputed widget component:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("DefineSendableClass"),
+        "sendable class in next batch must stay raw class:\n{}",
+        single.text
+    );
+
+    // `call_entry: true` bypasses `try_emit_module_init` so script entry executes.
+    let call_opts = EmitOptions {
+        call_entry: true,
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        ..EmitOptions::default()
+    };
+    let with_call = decompile_module(&m, &call_opts);
+    assert!(
+        with_call.text.contains("func_main_0.call(this);"),
+        "call_entry must emit entry invocation:\n{}",
+        with_call.text
+    );
+}
+
 #[test]
 fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     use erek_ir::function::{Catch, Edge, EdgeKind, TryRegion};
@@ -1684,10 +1964,10 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     let mut m = Module::new();
 
     // Record 0: Deep CFG diamonds + loop + try/catch + 1,000-deep expression + large function.
-    let r0_sym = m.sym.intern("Lcom.demo/app/ets/DeepCore;");
+    let r0_sym = m.sym.intern("Lcom.demo/app/src/DeepCore;");
     let r0_cid = ClassId::new(0);
     m.classes.push(ClassData::new(r0_sym, r0_sym));
-    let req_ui = m.sym.intern("@bundle:com.demo/app/ets/pages/UiPage");
+    let req_ui = m.sym.intern("pkg://com.demo/app/src/pages/UiPage");
     let s_page = m.sym.intern("UiPage");
     let s_run = m.sym.intern("runDeep");
     let _ = m.add_module_record(erek_ir::ModuleRecord {
@@ -1922,8 +2202,8 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
         push_inst(&mut m, b, Op::Return { value: Some(res) });
     }
 
-    // Record 1: ArkUI `ViewPU` component record to exercise `arkui.rs` + `split.rs` on 256 KiB stack.
-    let r1_sym = m.sym.intern("Lcom.demo/app/ets/pages/UiPage;");
+    // Record 1: Widget component record to exercise `DecompileExtension` + `SplitPathPolicy` on 256 KiB stack.
+    let r1_sym = m.sym.intern("Lcom.demo/app/src/pages/UiPage;");
     let r1_cid = ClassId::new(1);
     m.classes.push(ClassData::new(r1_sym, r1_sym));
     let _ = m.add_module_record(erek_ir::ModuleRecord {
@@ -1943,12 +2223,12 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     {
         let this = m.func(ui_ctor).unwrap().params[2];
         let b = entry_of(&m, ui_ctor);
-        let obs_sym = m.sym.intern("ObservedPropertySimplePU");
-        let obs_cls = emit_val(
+        let box_sym = m.sym.intern("ReactiveBox");
+        let box_cls = emit_val(
             &mut m,
             b,
             Op::TryGetGlobal {
-                name: obs_sym,
+                name: box_sym,
                 default: None,
             },
         );
@@ -1957,11 +2237,11 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
         let n_sym = m.sym.intern("n");
         let n_c = m.consts.push(Const::String(n_sym));
         let n_str = emit_val(&mut m, b, Op::LoadConst(n_c));
-        let obs = emit_val(
+        let cell = emit_val(
             &mut m,
             b,
             Op::Call {
-                callee: obs_cls,
+                callee: box_cls,
                 this: None,
                 args: vec![zero, this, n_str],
                 kind: CallKind::New,
@@ -1974,7 +2254,7 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
             Op::StoreProp {
                 object: this,
                 name: k_n,
-                value: obs,
+                value: cell,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(this) });
@@ -1987,12 +2267,12 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     let ui_main = add_cls_fn(&mut m, r1_cid, "func_main_0", FunctionKind::Function);
     {
         let b = entry_of(&m, ui_main);
-        let vpu_sym = m.sym.intern("ViewPU");
-        let vpu = emit_val(
+        let bw_sym = m.sym.intern("BaseWidget");
+        let bw = emit_val(
             &mut m,
             b,
             Op::TryGetGlobal {
-                name: vpu_sym,
+                name: bw_sym,
                 default: None,
             },
         );
@@ -2005,7 +2285,7 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
             b,
             Op::DefineClass(Box::new(erek_ir::DefineClassData {
                 ctor: ui_ctor,
-                heritage: Some(vpu),
+                heritage: Some(bw),
                 members,
                 member_attrs: vec![],
                 count: 1,
@@ -2023,14 +2303,15 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     }
 
     let js_opts = EmitOptions::default();
-    let ark_opts = EmitOptions {
-        arkui: true,
+    let ext_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        split_policy: Some(MOCK_WIDGET_POLICY),
         ..EmitOptions::default()
     };
     let expected_single_js = decompile_module(&m, &js_opts);
-    let expected_single_ark = decompile_module(&m, &ark_opts);
+    let expected_single_ext = decompile_module(&m, &ext_opts);
     let expected_split_js = crate::split::decompile_module_split(&m, &js_opts);
-    let expected_split_ark = crate::split::decompile_module_split(&m, &ark_opts);
+    let expected_split_ext = crate::split::decompile_module_split(&m, &ext_opts);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -2046,7 +2327,7 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
                 pool.install(|| {
                     for (opts, exp_single, exp_split) in [
                         (&js_opts, &expected_single_js, &expected_split_js),
-                        (&ark_opts, &expected_single_ark, &expected_split_ark),
+                        (&ext_opts, &expected_single_ext, &expected_split_ext),
                     ] {
                         let mut buf = Vec::new();
                         let stats = decompile_module_to_writer(&m, opts, &mut buf)
@@ -2066,4 +2347,207 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
             .join()
             .expect("256 KiB caller + Rayon worker threads must not stack-overflow");
     });
+}
+
+#[test]
+fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
+    use erek_ir::module::FuncRole;
+
+    // 1. Single-initializer module with `local_slots` non-empty: `func_main_0`
+    //    must be prepared once (not twice) across all batch budgets.
+    let mut single_mod = mk_module();
+    let ctor = add_fn(&mut single_mod, "CardWidget");
+    single_mod.func_mut(ctor).unwrap().kind = FunctionKind::Constructor;
+    {
+        let _fn_obj = add_param(&mut single_mod, ctor);
+        let _nt = add_param(&mut single_mod, ctor);
+        let this = add_param(&mut single_mod, ctor);
+        let b = entry_of(&single_mod, ctor);
+        push_inst(&mut single_mod, b, Op::Return { value: Some(this) });
+    }
+    let meth = add_fn(&mut single_mod, "renderBody");
+    {
+        let _fn_obj = add_param(&mut single_mod, meth);
+        let _nt = add_param(&mut single_mod, meth);
+        let _this = add_param(&mut single_mod, meth);
+        let b = entry_of(&single_mod, meth);
+        let c = single_mod.consts.push(Const::number(7.0));
+        let v = emit_val(&mut single_mod, b, Op::LoadConst(c));
+        push_inst(&mut single_mod, b, Op::Return { value: Some(v) });
+    }
+    let f_main = add_fn(&mut single_mod, "func_main_0");
+    {
+        let _this = add_param(&mut single_mod, f_main);
+        let b = entry_of(&single_mod, f_main);
+        let bw_sym = single_mod.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut single_mod,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let msym = single_mod.sym.intern("renderBody");
+        let ck = single_mod.consts.intern(Const::String(msym));
+        let cm = single_mod.consts.intern(Const::method_ref(meth));
+        let members = single_mod.consts.push_array(vec![ck, cm]);
+        let cls = emit_val(
+            &mut single_mod,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor,
+                heritage: Some(bw),
+                members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut single_mod,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls,
+            },
+        );
+        let c_extra = single_mod.consts.push(Const::number(99.0));
+        let v_extra = emit_val(&mut single_mod, b, Op::LoadConst(c_extra));
+        push_inst(
+            &mut single_mod,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_extra,
+            },
+        );
+        push_inst(&mut single_mod, b, Op::Return { value: None });
+    }
+    let helper = add_fn(&mut single_mod, "helper_fn");
+    {
+        let _this = add_param(&mut single_mod, helper);
+        let b = entry_of(&single_mod, helper);
+        let v = emit_val(
+            &mut single_mod,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: erek_ir::ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut single_mod, b, Op::Return { value: Some(v) });
+    }
+    single_mod.classes[0].methods.extend([f_main, helper]);
+    let exp_widget = single_mod.sym.intern("CardWidget");
+    let exp_slot = single_mod.sym.intern("extraVal");
+    single_mod.exports.push(ExportDecl::Local {
+        local_name: exp_widget,
+        export_name: exp_widget,
+    });
+    single_mod.exports.push(ExportDecl::Local {
+        local_name: exp_slot,
+        export_name: exp_slot,
+    });
+
+    let ext_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        ..EmitOptions::default()
+    };
+    let (baseline, default_counts) =
+        crate::emit::prepare_count_tracker::measure(&single_mod, || {
+            decompile_module(&single_mod, &ext_opts)
+        });
+    assert_eq!(
+        default_counts.get(&(f_main, true)),
+        Some(&1),
+        "func_main_0 must be prepared once in single-file extension mode: {default_counts:?}"
+    );
+    assert_eq!(default_counts.get(&(helper, true)), Some(&1));
+    assert_eq!(default_counts.get(&(meth, false)), Some(&1));
+    assert!(
+        !baseline.text.contains("let CardWidget;"),
+        "suppressed widget slot must stay suppressed:\n{}",
+        baseline.text
+    );
+    assert!(
+        baseline.text.contains("let extraVal;"),
+        "non-widget local module slot must still predeclare:\n{}",
+        baseline.text
+    );
+
+    let (tight, tight_counts) = crate::emit::prepare_count_tracker::measure(&single_mod, || {
+        decompile_module_with_limits(
+            &single_mod,
+            &ext_opts,
+            BatchLimits {
+                max_insts: 1,
+                max_funcs: 1,
+            },
+        )
+    });
+    assert_eq!(tight.text, baseline.text);
+    assert_eq!(tight.stats, baseline.stats);
+    assert_eq!(
+        tight_counts.get(&(f_main, true)),
+        Some(&1),
+        "func_main_0 must still be prepared once under 1-func batch limits: {tight_counts:?}"
+    );
+
+    // 2. Multi-initializer module (`func_main_0` handled by extension + a second
+    //    `FuncRole::ModuleInit` initializer where `try_emit_module_init` returns
+    //    `false` and falls back to `emit_top_level_function`): both initializers
+    //    must be prepared exactly once.
+    let mut multi_mod = single_mod.clone();
+    let plain_init = add_fn(&mut multi_mod, "module_boot");
+    multi_mod.func_mut(plain_init).unwrap().role = FuncRole::ModuleInit;
+    {
+        let _this = add_param(&mut multi_mod, plain_init);
+        let b = entry_of(&multi_mod, plain_init);
+        let v = emit_val(
+            &mut multi_mod,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: erek_ir::ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut multi_mod, b, Op::Return { value: Some(v) });
+    }
+    multi_mod.classes[0].methods.push(plain_init);
+
+    let (multi_default, multi_counts) =
+        crate::emit::prepare_count_tracker::measure(&multi_mod, || {
+            decompile_module(&multi_mod, &ext_opts)
+        });
+    assert_eq!(
+        multi_counts.get(&(f_main, true)),
+        Some(&1),
+        "handled init must be prepared once: {multi_counts:?}"
+    );
+    assert_eq!(
+        multi_counts.get(&(plain_init, true)),
+        Some(&1),
+        "fallback ModuleInit must also reuse cached PreparedFunc once: {multi_counts:?}"
+    );
+    assert!(
+        multi_default.text.contains("function module_boot("),
+        "unhandled ModuleInit must emit standard top-level function:\n{}",
+        multi_default.text
+    );
+
+    let (multi_tight, multi_tight_counts) =
+        crate::emit::prepare_count_tracker::measure(&multi_mod, || {
+            decompile_module_with_limits(
+                &multi_mod,
+                &ext_opts,
+                BatchLimits {
+                    max_insts: 1,
+                    max_funcs: 1,
+                },
+            )
+        });
+    assert_eq!(multi_tight.text, multi_default.text);
+    assert_eq!(multi_tight.stats, multi_default.stats);
+    assert_eq!(multi_tight_counts.get(&(f_main, true)), Some(&1));
+    assert_eq!(multi_tight_counts.get(&(plain_init, true)), Some(&1));
 }

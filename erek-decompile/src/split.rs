@@ -2,15 +2,14 @@
 //!
 //! Partitions a lifted [`erek_ir::Module`] by its owning record classes
 //! ([`erek_ir::ClassData`]) into safe relative file paths (`.js` / `.ts` /
-//! `.ets` and `.json`), resolving per-record ES module slots (`RegularImport`,
-//! `NamespaceImport`, and `LocalExport`) without cross-record slot collisions
-//! and rewriting internal OHMUrl (`@bundle:`, `@package:`, `@normalized:`)
-//! specifiers into navigable POSIX relative imports.
+//! custom extension and `.json`), resolving per-record ES module slots
+//! (`RegularImport`, `NamespaceImport`, and `LocalExport`) without cross-record
+//! slot collisions and rewriting internal bundle specifiers into navigable
+//! POSIX relative imports via [`SplitPathPolicy`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
-use erek_analysis::OhmUrl;
 use erek_ir::consts::Const;
 use erek_ir::id::{ClassId, FuncId};
 use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, Module};
@@ -19,15 +18,79 @@ use rayon::prelude::*;
 
 use crate::consts::{render_pool_string, render_sym_string, sym_str};
 use crate::emit::{
-    BatchLimits, DecompileStats, EmitOptions, Emitter, ExportLocalIndex, ORPHAN_SCAN_BATCH,
-    PreparedFunc, accumulate_decompile_stats, collect_orphans_for_funcs, consumed_functions_cached,
-    emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
-    module_facing_name, next_bounded_top_batch_cached, orphan_lexenv_names_in_func,
-    precompute_func_inst_weights, prepare_func, prepare_func_only, try_extend_batch_funcs_cached,
+    BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
+    ORPHAN_SCAN_BATCH, PreparedFunc, accumulate_decompile_stats, collect_orphans_for_funcs,
+    consumed_functions_cached, emit_esm_imports, func_may_have_orphan_lexenv,
+    index_has_fallback_module_slot, module_facing_name, next_bounded_top_batch_cached,
+    orphan_lexenv_names_in_func, precompute_func_inst_weights, prepare_func, prepare_func_only,
+    try_extend_batch_funcs_cached,
 };
 use crate::legalize::{Legalizer, sanitize};
 use crate::names::{DecompileIndex, module_slot_fallback};
 use crate::recover::recover_func_with_index;
+
+/// Pluggable path-peeling, external-SDK filtering, and intra-bundle specifier
+/// resolution policy for `--split-modules` (`ADR-26` §3).
+#[derive(Clone, Copy, Debug)]
+pub struct SplitPathPolicy {
+    /// Strip surrounding class-descriptor delimiters (default: peels outer
+    /// `L...;`).
+    pub strip_descriptor: fn(&str) -> &str,
+    /// Return `true` when a stripped descriptor designates an external
+    /// platform/SDK stub rather than a bundled user source file (default:
+    /// `false`).
+    pub is_external_sdk: fn(&str) -> bool,
+    /// Peel any container/bundle scheme prefix down to the logical relative
+    /// path (default: peels outer `L...;`).
+    pub peel_logical_path: fn(&str) -> &str,
+    /// Append policy-specific alias lookup keys for `record_name` into `out`
+    /// (default: no-op).
+    pub extra_record_keys: fn(record_name: &str, out: &mut Vec<String>),
+    /// Parse a non-relative import specifier (`raw_spec`) as an internal
+    /// bundle reference and return ordered lookup candidate keys into the
+    /// planned record table, or `None` when `raw_spec` is external/opaque
+    /// (default: `None`).
+    pub internal_bundle_lookup_keys: fn(raw_spec: &str) -> Option<Vec<String>>,
+}
+
+fn default_strip_descriptor(raw: &str) -> &str {
+    raw.strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(raw)
+}
+
+fn default_is_external_sdk(_raw: &str) -> bool {
+    false
+}
+
+fn default_peel_logical_path(raw: &str) -> &str {
+    default_strip_descriptor(raw)
+}
+
+fn default_extra_record_keys(_record_name: &str, _out: &mut Vec<String>) {}
+
+fn default_internal_bundle_lookup_keys(_raw_spec: &str) -> Option<Vec<String>> {
+    None
+}
+
+impl SplitPathPolicy {
+    /// Standard container-neutral split policy: strips outer `L...;`
+    /// descriptors, treats no descriptor as an external SDK stub, and performs
+    /// only relative `./` / `../` JSON specifier completion.
+    pub const STANDARD: Self = Self {
+        strip_descriptor: default_strip_descriptor,
+        is_external_sdk: default_is_external_sdk,
+        peel_logical_path: default_peel_logical_path,
+        extra_record_keys: default_extra_record_keys,
+        internal_bundle_lookup_keys: default_internal_bundle_lookup_keys,
+    };
+}
+
+impl Default for SplitPathPolicy {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
 
 /// Kind of a split output file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,29 +149,43 @@ const WINDOWS_RESERVED: &[&str] = &[
     "LPT7", "LPT8", "LPT9",
 ];
 
-/// Normalize an `.abc` class descriptor or OHMUrl record identifier into a
-/// safe relative file path with extension `ext` (e.g. `"js"`, `"ts"`, `"ets"`,
-/// or `"json"` when `is_json` is `true`).
+/// Normalize a class descriptor or record identifier into a safe relative file
+/// path with extension `ext` (or `"json"` when `is_json` is `true`) using
+/// [`SplitPathPolicy::STANDARD`].
 ///
 /// Returns `None` for compiler-internal metadata records (`L_ESModuleRecord;`,
-/// `L_ESSlotNumberAnnotation;`, etc.) and external `@ohos.*` / `@system.*`
-/// SDK stub records.
+/// `L_ESSlotNumberAnnotation;`, etc.).
+#[must_use]
 pub fn normalize_record_path(descriptor: &str, is_json: bool, ext: &str) -> Option<String> {
+    normalize_record_path_with_policy(descriptor, is_json, ext, &SplitPathPolicy::STANDARD)
+}
+
+/// Normalize a class descriptor or record identifier into a safe relative file
+/// path with extension `ext` (or `"json"` when `is_json` is `true`) under
+/// `policy`.
+///
+/// Returns `None` for compiler-internal metadata records (`L_ESModuleRecord;`,
+/// `L_ESSlotNumberAnnotation;`, etc.) and any descriptor rejected by
+/// `policy.is_external_sdk`.
+#[must_use]
+pub fn normalize_record_path_with_policy(
+    descriptor: &str,
+    is_json: bool,
+    ext: &str,
+    policy: &SplitPathPolicy,
+) -> Option<String> {
     if SYNTHETIC_DESCRIPTORS.contains(&descriptor) {
         return None;
     }
-    let raw = OhmUrl::strip_descriptor(descriptor);
+    let raw = (policy.strip_descriptor)(descriptor);
     if raw.is_empty() {
         return None;
     }
-    // External system/SDK/native stub descriptors (`@ohos.*`, `@hms:*`, `@kit.*`,
-    // `@arkts.*`, `@system.*`, `@native:*`, `@normalized:Y&...`) are foreign
-    // references, not bundled user files.
-    if OhmUrl::is_sdk_specifier(raw) {
+    if (policy.is_external_sdk)(raw) {
         return None;
     }
 
-    let logical = OhmUrl::peel_import_path(raw);
+    let logical = (policy.peel_logical_path)(raw);
     let mut segments = Vec::new();
     for part in logical.split(['/', '\\']) {
         let trimmed = part.trim();
@@ -128,7 +205,7 @@ pub fn normalize_record_path(descriptor: &str, is_json: bool, ext: &str) -> Opti
     if let Some(last) = segments.last_mut() {
         // Strip existing matching source extension before appending `target_ext`.
         for known in [
-            ".d.ets", ".d.ts", ".ets", ".ts", ".mjs", ".cjs", ".js", ".json",
+            ".d.ets", ".d.ts", ".ets", ".tsx", ".ts", ".mjs", ".cjs", ".jsx", ".js", ".json",
         ] {
             if last.len() > known.len() && last.ends_with(known) {
                 last.truncate(last.len() - known.len());
@@ -220,10 +297,11 @@ fn json_content_of(module: &Module, cls: &ClassData) -> Option<String> {
 
 /// Partition and decompile `module` into a multi-file directory tree.
 ///
-/// - On `--merge-abc` bundles, emits one `.js`/`.ts`/`.ets` or `.json` file per
-///   bundled record class, isolating per-record `EsModule` slot bindings and
-///   rewriting internal OHMUrl module specifiers into relative POSIX imports.
-/// - On standalone single-module `.abc` files (`L_GLOBAL;`), emits a single
+/// - On multi-record bundles, emits one source (`.js`/`.ts`/extension) or
+///   `.json` file per bundled record class, isolating per-record `EsModule`
+///   slot bindings and rewriting internal bundle specifiers configured by
+///   [`EmitOptions::split_policy`] into relative POSIX imports.
+/// - On standalone single-module containers (`L_GLOBAL;`), emits a single
 ///   file named after `L_GLOBAL;`'s `source_file` (or `index.<ext>`).
 pub fn decompile_module_split(module: &Module, opts: &EmitOptions) -> SplitDecompiledModule {
     let mut files = Vec::new();
@@ -290,13 +368,15 @@ pub(crate) fn decompile_module_split_each_with_limits<F, E>(
 where
     F: FnMut(SplitFile) -> Result<(), E>,
 {
-    let ext = if opts.arkui {
-        "ets"
-    } else if opts.ts {
-        "ts"
-    } else {
-        "js"
-    };
+    let policy = opts
+        .split_policy
+        .as_ref()
+        .unwrap_or(&SplitPathPolicy::STANDARD);
+    let ext = opts
+        .extension
+        .as_deref()
+        .and_then(DecompileExtension::default_split_ext)
+        .unwrap_or(if opts.ts { "ts" } else { "js" });
 
     let index = DecompileIndex::build_split(module);
     let consumed = consumed_functions_cached(module, &index.const_method_refs);
@@ -315,7 +395,7 @@ where
     }
 
     // Plan output paths for all non-synthetic records first so cross-record
-    // OHMUrl imports can resolve to exact relative paths.
+    // internal imports can resolve to exact relative paths.
     let is_standalone = is_standalone_single_module(module);
     let mut planned: Vec<PlannedRecord> = Vec::new();
     let mut used_paths: BTreeSet<String> = BTreeSet::new();
@@ -342,17 +422,17 @@ where
         let base_path = if is_standalone && is_global_cls {
             cls.source_file
                 .map(|sf| sym_str(module, sf))
-                .and_then(|sf| normalize_record_path(&sf, false, ext))
+                .and_then(|sf| normalize_record_path_with_policy(&sf, false, ext, policy))
                 .unwrap_or_else(|| format!("index.{ext}"))
         } else {
-            match normalize_record_path(&desc, is_json, ext) {
+            match normalize_record_path_with_policy(&desc, is_json, ext, policy) {
                 Some(p) => p,
                 None => continue,
             }
         };
 
         let rel_path = disambiguate_path(base_path, &mut used_paths);
-        let record_name = OhmUrl::strip_descriptor(&desc).to_string();
+        let record_name = (policy.strip_descriptor)(&desc).to_string();
         let kind = if is_json {
             SplitFileKind::Json
         } else if has_esm {
@@ -368,10 +448,10 @@ where
         });
     }
 
-    // Build specifier → planned-index lookup table for internal OHMUrl & JSON resolution.
+    // Build specifier → planned-index lookup table for internal bundle & JSON resolution.
     let mut spec_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, p) in planned.iter().enumerate() {
-        for key in candidate_record_keys(&p.record_name, &p.rel_path) {
+        for key in candidate_record_keys(&p.record_name, &p.rel_path, ext, policy) {
             spec_to_idx.entry(key).or_insert(idx);
         }
     }
@@ -572,7 +652,7 @@ where
                 hoisted: BTreeSet::new(),
                 prepared: std::mem::take(&mut batch_prepared),
                 emitting_funcs: HashSet::new(),
-                arkui_components: HashMap::new(),
+                sugar_components: HashMap::new(),
             };
 
             let text = emit_single_record(
@@ -590,6 +670,8 @@ where
                 &planned,
                 &spec_to_idx,
                 my_idx,
+                ext,
+                policy,
             );
             batch_prepared = std::mem::take(&mut em.prepared);
             let file_stats = em.stats;
@@ -651,35 +733,49 @@ fn disambiguate_path(base: String, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn candidate_record_keys(record_name: &str, rel_path: &str) -> Vec<String> {
+fn candidate_record_keys(
+    record_name: &str,
+    rel_path: &str,
+    active_ext: &str,
+    policy: &SplitPathPolicy,
+) -> Vec<String> {
     let mut keys = vec![record_name.to_string()];
-    let no_ext = strip_known_ext(rel_path);
+    let no_ext = strip_ext_with_active(rel_path, active_ext);
     keys.push(no_ext.to_string());
-    // OHMUrl `@bundle:bundleName/moduleName/ets/...`: note `hvigor` often emits
-    // record descriptors like `bundleName/moduleName/ets/...` (with `.` or `/`)
-    // while `MODULE_REQUEST_ARRAY` writes `@bundle:bundleName/moduleName@har/ets/...`.
-    if let Some((left, right)) = record_name.split_once("@") {
+    if let Some((left, right)) = record_name.split_once('@') {
         keys.push(format!("{left}/{right}"));
     }
-    // Dotted hvigor package descriptor (`com.example.app.entry.ets.pages.Index`
-    // or `pkg_modules..ohpm...`): normalize `.` runs into `/` paths when
-    // unambiguous for `@package:` / `@bundle:` matching.
-    keys.push(OhmUrl::peel_import_path(record_name).to_string());
-    if let Some(u) = OhmUrl::parse(record_name)
-        && !u.bundle_name.is_empty()
-    {
-        keys.push(format!("{}/{}", u.bundle_name, u.import_path));
+    let peeled = (policy.peel_logical_path)(record_name);
+    if peeled != record_name {
+        keys.push(peeled.to_string());
     }
+    (policy.extra_record_keys)(record_name, &mut keys);
     keys
 }
 
-fn strip_known_ext(path: &str) -> &str {
-    for ext in [".ets", ".ts", ".js", ".json"] {
+/// Strip a known source/JSON file suffix (`.d.ets`, `.d.ts`, `.ets`, `.tsx`,
+/// `.ts`, `.mjs`, `.cjs`, `.jsx`, `.js`, `.json`) when present, returning
+/// `path` unchanged otherwise.
+#[must_use]
+pub fn strip_known_ext(path: &str) -> &str {
+    for ext in [
+        ".d.ets", ".d.ts", ".ets", ".tsx", ".ts", ".mjs", ".cjs", ".jsx", ".js", ".json",
+    ] {
         if let Some(s) = path.strip_suffix(ext) {
             return s;
         }
     }
     path
+}
+
+fn strip_ext_with_active<'a>(path: &'a str, active_ext: &str) -> &'a str {
+    if !active_ext.is_empty()
+        && let Some(stem) = path.strip_suffix(active_ext)
+        && let Some(without_dot) = stem.strip_suffix('.')
+    {
+        return without_dot;
+    }
+    strip_known_ext(path)
 }
 
 struct PlannedRecord {
@@ -691,7 +787,7 @@ struct PlannedRecord {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "per-record split emitter threads record metadata, ESM tables, function slices, batch limits, and specifier maps"
+    reason = "per-record split emitter threads record metadata, ESM tables, function slices, batch limits, specifier maps, and split policy"
 )]
 fn emit_single_record(
     em: &mut Emitter<'_>,
@@ -708,11 +804,17 @@ fn emit_single_record(
     planned: &[PlannedRecord],
     spec_to_idx: &HashMap<String, usize>,
     my_idx: usize,
+    active_ext: &str,
+    policy: &SplitPathPolicy,
 ) -> String {
     let module = em.module;
     let opts = em.opts;
     let mut out = String::new();
-    if !opts.arkui {
+    let suppress_preamble = opts
+        .extension
+        .as_deref()
+        .is_some_and(DecompileExtension::suppress_split_preamble);
+    if !suppress_preamble {
         out.push_str("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n");
         out.push_str("// Fallback honesty: `/* fallback Op … */` marks unrecoverable ops; `/* elided … */` marks deliberately dropped compiler guards.\n");
         if opts.ts {
@@ -722,8 +824,15 @@ fn emit_single_record(
 
     let resolve_spec = |spec_sym: erek_ir::Sym| -> String {
         let raw = sym_str(module, spec_sym);
-        if let Some(rewritten) = rewrite_specifier(&raw, my_rel_path, planned, spec_to_idx, my_idx)
-        {
+        if let Some(rewritten) = rewrite_specifier(
+            &raw,
+            my_rel_path,
+            planned,
+            spec_to_idx,
+            my_idx,
+            active_ext,
+            policy,
+        ) {
             render_pool_string(module, &rewritten)
         } else {
             render_sym_string(module, spec_sym)
@@ -801,26 +910,28 @@ fn emit_single_record(
     }
 
     // 3. Per-record local module-slot predeclarations (never duplicating `import` locals
-    //    or top-level `--arkui` `struct` declarations!).
-    let mut arkui_structs = BTreeSet::new();
-    if opts.arkui && !opts.call_entry {
+    //    or top-level extension declarations!).
+    let mut suppressed_lets = BTreeSet::new();
+    if !opts.call_entry
+        && let Some(ext) = opts.extension.as_deref()
+    {
         for &f in top_funcs {
             if module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             }) {
                 let pre = em.peek_prepared(f, true);
-                arkui_structs.extend(crate::arkui::arkui_main_struct_names(&pre));
+                suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
             }
         }
         if chunk_top_funcs {
             em.prepared.clear();
         }
     }
-    for sname in &arkui_structs {
+    for sname in &suppressed_lets {
         em.fn_names.reserve(sname);
     }
 
-    let mut declared_locals = arkui_structs;
+    let mut declared_locals = suppressed_lets;
     for s in &local_slots {
         let name = record_env
             .and_then(|env| env.local_slots.get(s))
@@ -895,53 +1006,57 @@ fn emit_single_record(
             em.prepared = prepared_batch.into_iter().collect();
 
             for &f in chunk {
-                if opts.arkui {
-                    crate::arkui::precompute_arkui_components(em, f);
+                if let Some(ext) = opts.extension.as_deref() {
+                    ext.precompute_components(em, f);
                 }
                 let is_module_init = module.func(f).is_some_and(|fd| {
                     fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
                 });
-                if opts.arkui
-                    && !opts.call_entry
+                if !opts.call_entry
                     && is_module_init
-                    && crate::arkui::try_emit_arkui_main(em, f, &mut out)
+                    && opts
+                        .extension
+                        .as_deref()
+                        .is_some_and(|ext| ext.try_emit_module_init(em, f, &mut out))
                 {
-                    em.arkui_components.clear();
+                    em.sugar_components.clear();
                     continue;
                 }
                 let emitted = em.emit_top_level_function(f, &mut out);
                 if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                     entry_call = Some(emitted.0);
                 }
-                if opts.arkui {
-                    em.arkui_components.clear();
+                if opts.extension.is_some() {
+                    em.sugar_components.clear();
                 }
             }
             em.prepared.clear();
-            em.arkui_components.clear();
+            em.sugar_components.clear();
         }
     } else {
         for &f in top_funcs {
-            if opts.arkui {
-                crate::arkui::precompute_arkui_components(em, f);
+            if let Some(ext) = opts.extension.as_deref() {
+                ext.precompute_components(em, f);
             }
             let is_module_init = module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             });
-            if opts.arkui
-                && !opts.call_entry
+            if !opts.call_entry
                 && is_module_init
-                && crate::arkui::try_emit_arkui_main(em, f, &mut out)
+                && opts
+                    .extension
+                    .as_deref()
+                    .is_some_and(|ext| ext.try_emit_module_init(em, f, &mut out))
             {
-                em.arkui_components.clear();
+                em.sugar_components.clear();
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut out);
             if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
-            if opts.arkui {
-                em.arkui_components.clear();
+            if opts.extension.is_some() {
+                em.sugar_components.clear();
             }
         }
     }
@@ -986,7 +1101,7 @@ fn emit_single_record(
     out
 }
 
-/// Rewrite internal OHMUrl specifiers (`@bundle:...`, `@package:...`, `@normalized:...`)
+/// Rewrite internal bundle specifiers (via `policy.internal_bundle_lookup_keys`)
 /// or extensionless JSON relative imports (`./cfg` → `./cfg.json`) when the
 /// target record exists in `planned`.
 fn rewrite_specifier(
@@ -995,12 +1110,14 @@ fn rewrite_specifier(
     planned: &[PlannedRecord],
     spec_to_idx: &HashMap<String, usize>,
     my_idx: usize,
+    active_ext: &str,
+    policy: &SplitPathPolicy,
 ) -> Option<String> {
     if raw.starts_with("./") || raw.starts_with("../") {
         // Resolve relative to `from_rel_path`: if it resolves to a JSON record
         // without `.json`, append `.json`; otherwise keep the author's relative specifier.
         let resolved = resolve_posix_relative(from_rel_path, raw)?;
-        let stripped = strip_known_ext(&resolved);
+        let stripped = strip_ext_with_active(&resolved, active_ext);
         if let Some(&target_idx) = spec_to_idx.get(stripped)
             && planned[target_idx].kind == SplitFileKind::Json
             && !raw.ends_with(".json")
@@ -1010,30 +1127,17 @@ fn rewrite_specifier(
         return None;
     }
 
-    let parsed_ohm = OhmUrl::parse(raw)?;
-    if !parsed_ohm.is_internal_bundle_url() {
-        return None;
-    }
-
-    let peeled = parsed_ohm.import_path;
-    let mut lookup_candidates = vec![
-        peeled.to_string(),
-        peeled.replace('@', "/"),
-        strip_known_ext(peeled).to_string(),
-    ];
-    if !parsed_ohm.bundle_name.is_empty() {
-        let with_bundle = format!("{}/{}", parsed_ohm.bundle_name, peeled);
-        lookup_candidates.push(strip_known_ext(&with_bundle).to_string());
-        lookup_candidates.push(with_bundle);
-    }
-    if !parsed_ohm.module_name.is_empty() && !peeled.starts_with(parsed_ohm.module_name) {
-        let with_mod = format!("{}/{}", parsed_ohm.module_name, peeled);
-        lookup_candidates.push(strip_known_ext(&with_mod).to_string());
-        lookup_candidates.push(with_mod);
-    }
+    let lookup_candidates = (policy.internal_bundle_lookup_keys)(raw)?;
     let target_idx = lookup_candidates
         .iter()
-        .find_map(|k| spec_to_idx.get(k).copied())?;
+        .find_map(|k| spec_to_idx.get(k.as_str()).copied())
+        .or_else(|| {
+            lookup_candidates.iter().find_map(|k| {
+                spec_to_idx
+                    .get(strip_ext_with_active(k, active_ext))
+                    .copied()
+            })
+        })?;
     if target_idx == my_idx {
         return None;
     }
@@ -1041,7 +1145,7 @@ fn rewrite_specifier(
     let target_rel = if target.kind == SplitFileKind::Json {
         target.rel_path.clone()
     } else {
-        strip_known_ext(&target.rel_path).to_string()
+        strip_ext_with_active(&target.rel_path, active_ext).to_string()
     };
     Some(relative_posix_path(from_rel_path, &target_rel))
 }
@@ -1174,13 +1278,83 @@ mod tests {
         });
     }
 
+    #[derive(Debug)]
+    struct MockSplitExt;
+
+    impl DecompileExtension for MockSplitExt {
+        fn default_split_ext(&self) -> Option<&'static str> {
+            Some("ui")
+        }
+
+        fn suppress_split_preamble(&self) -> bool {
+            true
+        }
+
+        fn retain_inline_prepared(&self) -> bool {
+            true
+        }
+    }
+
+    fn mock_peel_path(raw: &str) -> &str {
+        raw.strip_prefix("pkg://").unwrap_or(raw)
+    }
+
+    fn mock_is_sdk(raw: &str) -> bool {
+        raw.starts_with("sdk:")
+    }
+
+    fn mock_extra_keys(record_name: &str, out: &mut Vec<String>) {
+        if let Some(tail) = record_name.strip_prefix("com.demo/app/") {
+            out.push(format!("alias/{tail}"));
+        }
+    }
+
+    fn mock_bundle_lookup(raw_spec: &str) -> Option<Vec<String>> {
+        let rest = raw_spec.strip_prefix("pkg://")?;
+        Some(vec![rest.to_string(), strip_known_ext(rest).to_string()])
+    }
+
+    const MOCK_POLICY: SplitPathPolicy = SplitPathPolicy {
+        strip_descriptor: default_strip_descriptor,
+        is_external_sdk: mock_is_sdk,
+        peel_logical_path: mock_peel_path,
+        extra_record_keys: mock_extra_keys,
+        internal_bundle_lookup_keys: mock_bundle_lookup,
+    };
+
+    #[test]
+    fn split_path_policy_standard_and_custom_hooks() {
+        assert_eq!(
+            normalize_record_path("Lcom/demo/util/Math;", false, "js"),
+            Some("com/demo/util/Math.js".to_string())
+        );
+        assert_eq!(
+            normalize_record_path("L_ESModuleRecord;", false, "js"),
+            None
+        );
+        assert_eq!(
+            normalize_record_path_with_policy("Lsdk:runtime.net;", false, "js", &MOCK_POLICY),
+            None
+        );
+        assert_eq!(
+            normalize_record_path_with_policy(
+                "Lpkg://com.demo/app/src/Main;",
+                false,
+                "ui",
+                &MOCK_POLICY,
+            ),
+            Some("com.demo/app/src/Main.ui".to_string())
+        );
+    }
+
     #[test]
     fn split_with_limits_matches_byte_for_byte_across_budgets_and_oversized_records() {
         let mut m = Module::with_dialect(Dialect::DynamicEcma);
         let _synth = add_cls(&mut m, "L_ESModuleRecord;");
+        let _sdk_stub = add_cls(&mut m, "Lsdk:platform.core;");
 
         // Shared inline closure referenced across multiple records and functions.
-        let cid_shared_owner = add_cls(&mut m, "Lcom.demo/app/ets/util/Shared;");
+        let cid_shared_owner = add_cls(&mut m, "Lcom.demo/app/src/util/Shared;");
         let s_shared = m.sym.intern("sharedAdd");
         set_es_module(
             &mut m,
@@ -1255,7 +1429,7 @@ mod tests {
         }
 
         // JSON asset record.
-        let cid_json = add_cls(&mut m, "Lcom.demo/app/ets/config;");
+        let cid_json = add_cls(&mut m, "Lcom.demo/app/src/config;");
         {
             let jf_name = m.sym.intern("jsonFileContent");
             let jf_val = m.sym.intern("{\"env\":\"prod\"}");
@@ -1271,8 +1445,8 @@ mod tests {
 
         // Record with multiple top-level functions whose combined instruction weight (> 100)
         // exceeds `max_insts = 32` (exercises `single_oversized = true` + `chunk_top_funcs`).
-        let cid_heavy_record = add_cls(&mut m, "Lcom.demo/app/ets/service/HeavyRecord;");
-        m.classes[cid_heavy_record.index()].source_lang = SourceLang::ArkTS;
+        let cid_heavy_record = add_cls(&mut m, "Lcom.demo/app/src/service/HeavyRecord;");
+        m.classes[cid_heavy_record.index()].source_lang = SourceLang::TypeScript;
         for m_idx in 0..8 {
             let fn_name = if m_idx == 7 {
                 "func_main_0".to_string()
@@ -1321,9 +1495,9 @@ mod tests {
         }
 
         // Record with an oversized SINGLE top-level function (> 80 instructions) + cross-record
-        // OHMUrl & JSON imports.
-        let cid_giant_fn = add_cls(&mut m, "Lcom.demo/app/ets/Entry;");
-        let req_shared = m.sym.intern("@bundle:com.demo/app/ets/util/Shared");
+        // custom-scheme & JSON imports.
+        let cid_giant_fn = add_cls(&mut m, "Lcom.demo/app/src/Entry;");
+        let req_shared = m.sym.intern("pkg://alias/src/util/Shared");
         let req_cfg = m.sym.intern("./config");
         let s_cfg = m.sym.intern("cfg");
         let s_def = m.sym.intern("default");
@@ -1436,12 +1610,30 @@ mod tests {
                 ..EmitOptions::default()
             },
             EmitOptions {
-                arkui: true,
+                extension: Some(std::sync::Arc::new(MockSplitExt)),
+                split_policy: Some(MOCK_POLICY),
                 ..EmitOptions::default()
             },
         ] {
             let baseline = decompile_module_split(&m, &opts);
             assert_eq!(baseline.files.len(), 4);
+            if opts.extension.is_some() {
+                assert_eq!(baseline.files[3].rel_path, "com.demo/app/src/Entry.ui");
+                assert!(
+                    !baseline.files[3]
+                        .text
+                        .starts_with("// Decompiled by erek-decompile"),
+                    "suppress_split_preamble must omit preamble:\n{}",
+                    baseline.files[3].text
+                );
+                assert!(
+                    baseline.files[3]
+                        .text
+                        .contains("import { sharedAdd } from \"./util/Shared\";"),
+                    "custom policy must rewrite internal specifier:\n{}",
+                    baseline.files[3].text
+                );
+            }
             for lim in budgets {
                 let got = split_with_limits(&m, &opts, lim);
                 assert_eq!(got.files, baseline.files, "files mismatch at {lim:?}");

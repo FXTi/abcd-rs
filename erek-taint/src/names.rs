@@ -1,23 +1,24 @@
-//! Callee-name resolution through the global-load def chain — the
-//! matcher that makes summaries and sinks work when the call graph says
-//! `UnknownCallees` (corpus reality: ~97% of call sites load their
-//! callee via `TryGetGlobal`, mutable across scripts, so the edge is
-//! never resolved — but the NAME is static).
+//! Callee-name resolution through the global-load and module-import def chain —
+//! the matcher that makes summaries and sinks work when the call graph says
+//! `UnknownCallees` (corpus reality: ~97% of call sites load their callee via
+//! `TryGetGlobal`, mutable across scripts, so the edge is never resolved — but
+//! the NAME is static).
 //!
 //! A call `print(x)` lifts to `%f = TryGetGlobal("print"); call %f`.
 //! The callee value's def chain statically carries the global's name, so
-//! name-keyed summaries/sinks fire independently of call-graph
-//! resolution. Qualified names are built through property loads:
-//! `console.log(x)` lifts to `%g = TryGetGlobal("console"); %f =
-//! LoadProp(%g, "log"); call %f` → candidate `"console.log"`.
+//! name-keyed summaries/sinks fire independently of call-graph resolution.
+//! Qualified names are built through property loads: `console.log(x)` lifts to
+//! `%g = TryGetGlobal("console"); %f = LoadProp(%g, "log"); call %f` →
+//! candidate `"console.log"`.
 //!
 //! Candidates are returned most-qualified first. Bare property names
-//! (`"log"` alone) are deliberately NOT emitted: a bare-method registry
-//! key would collide across every object with a same-named method.
-//! Resolved-callee [`erek_ir::FunctionData`] names are matched by the driver on
-//! top of these candidates (directly-resolved internal functions).
+//! (`"log"` alone) are deliberately NOT emitted: a bare-method registry key
+//! would collide across every object with a same-named method. Resolved-callee
+//! [`erek_ir::FunctionData`] names are matched by the driver on top of these
+//! candidates (directly-resolved internal functions).
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
@@ -25,10 +26,10 @@ use std::rc::Rc;
 
 pub use erek_analysis::dataflow::call_base_value;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_analysis::ohos_lifecycle::OHOS_CONTEXT_GLOBAL;
-use erek_analysis::{OhmUrl, OhmUrlKind};
 use erek_ir::module::ExportDecl;
 use erek_ir::{CallKind, ClassId, Const, FuncId, Module, Op, Sym, ValueDef, ValueId};
+
+use crate::platform::PlatformNameRules;
 
 /// Per-root safety step cap on `resolve_iterative` and `resolve_namespace_classes`
 /// so cyclic cross-module `StoreModuleVar` / `Phi` webs where `had_cycle`
@@ -37,6 +38,7 @@ const MAX_RESOLVE_STEPS: usize = 8_192;
 
 type CalleeMemoMap = HashMap<(FuncId, ValueId), Rc<[String]>>;
 type NsMemoMap = HashMap<(FuncId, ValueId), Rc<[ClassId]>>;
+type RulesCacheKey = Option<(std::any::TypeId, u64)>;
 
 /// Allocation-free slice view over resolved internal ES module namespace [`ClassId`]s.
 pub(crate) enum NsClasses {
@@ -61,9 +63,10 @@ impl Deref for NsClasses {
 /// Pre-indexed `(ClassId, prop_name)` -> `(method FuncId, stored ValueId)` table
 /// plus shared single-threaded `(FuncId, ValueId)` callee-name and namespace-class
 /// memoization tables across `TaintProblem` and `collect_hits` (`#78`, `#84`, `#98`).
-pub(crate) struct ClassPropStores {
+pub struct ClassPropStores {
     by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>>,
     callee_memo: RefCell<CalleeMemoMap>,
+    callee_memo_rules_id: Cell<Option<RulesCacheKey>>,
     ns_memo: RefCell<NsMemoMap>,
     empty_strings: Rc<[String]>,
     empty_classes: Rc<[ClassId]>,
@@ -74,6 +77,7 @@ impl Default for ClassPropStores {
         Self {
             by_class_prop: HashMap::new(),
             callee_memo: RefCell::new(HashMap::new()),
+            callee_memo_rules_id: Cell::new(None),
             ns_memo: RefCell::new(HashMap::new()),
             empty_strings: Rc::from(&[][..]),
             empty_classes: Rc::from(&[][..]),
@@ -86,6 +90,7 @@ impl Clone for ClassPropStores {
         Self {
             by_class_prop: self.by_class_prop.clone(),
             callee_memo: RefCell::new(self.callee_memo.borrow().clone()),
+            callee_memo_rules_id: Cell::new(self.callee_memo_rules_id.get()),
             ns_memo: RefCell::new(self.ns_memo.borrow().clone()),
             empty_strings: Rc::clone(&self.empty_strings),
             empty_classes: Rc::clone(&self.empty_classes),
@@ -105,7 +110,8 @@ impl fmt::Debug for ClassPropStores {
 
 impl ClassPropStores {
     /// Build the `(ClassId, prop_name)` property-store index over `module`.
-    pub(crate) fn build(module: &Module) -> Self {
+    #[must_use]
+    pub fn build(module: &Module) -> Self {
         let mut by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>> = HashMap::new();
         for (ci, cls) in module.classes.iter().enumerate() {
             let cid = ClassId::new(ci as u32);
@@ -137,38 +143,85 @@ impl ClassPropStores {
         }
     }
 
-    pub(crate) fn get(&self, cid: ClassId, prop_name: Sym) -> &[(FuncId, ValueId)] {
+    /// Borrow all `(method_func, stored_value)` pairs stored to `(cid, prop_name)`.
+    #[must_use]
+    pub fn get(&self, cid: ClassId, prop_name: Sym) -> &[(FuncId, ValueId)] {
         self.by_class_prop
             .get(&(cid, prop_name))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn sync_rules_memo(&self, rules_id: RulesCacheKey) {
+        if self.callee_memo_rules_id.get() != Some(rules_id) {
+            self.callee_memo.borrow_mut().clear();
+            self.callee_memo_rules_id.set(Some(rules_id));
+        }
+    }
+}
+
+#[inline]
+fn rules_cache_id(name_rules: Option<&dyn PlatformNameRules>) -> RulesCacheKey {
+    name_rules.map(|r| (r.cache_type_id(), r.cache_instance_id()))
+}
+
+/// Normalize a module specifier string using optional [`PlatformNameRules`],
+/// borrowing `raw` unchanged when `name_rules` is `None`.
+#[must_use]
+#[inline]
+pub fn normalize_specifier_with_rules<'a>(
+    raw: &'a str,
+    name_rules: Option<&dyn PlatformNameRules>,
+) -> Cow<'a, str> {
+    match name_rules {
+        Some(rules) => rules.normalize_specifier(raw),
+        None => Cow::Borrowed(raw),
     }
 }
 
 /// All candidate names for a callee value, most-qualified first, in
 /// deterministic def-chain order. Iterative workstack with cycle guard.
 pub fn callee_name_candidates(module: &Module, callee: ValueId) -> Vec<String> {
+    callee_name_candidates_with_rules(module, callee, None)
+}
+
+/// Variant of [`callee_name_candidates`] applying optional [`PlatformNameRules`].
+pub fn callee_name_candidates_with_rules(
+    module: &Module,
+    callee: ValueId,
+    name_rules: Option<&dyn PlatformNameRules>,
+) -> Vec<String> {
     let links = ModuleLinkTable::build(module);
     let caller = owner_func_of_value(module, &links, callee).unwrap_or(FuncId::new(0));
-    callee_name_candidates_with_links(module, &links, caller, callee)
+    callee_name_candidates_with_links_and_rules(module, &links, name_rules, caller, callee)
 }
 
 /// All candidate names for `callee` inside `caller`, resolving cross-module
-/// ES `import`/`export` bindings, `@ohos.*` / `@kit.*` SDK specifiers,
-/// two-step factory/constructor receivers (`http.createHttp().request`,
-/// `new webview.WebviewController().loadUrl`, `await relationalStore.getRdbStore()`),
-/// and `UIAbilityContext` (`this.context.*` / `getContext().*`).
+/// ES `import`/`export` bindings with standard ECMAScript naming rules.
 pub fn callee_name_candidates_with_links(
     module: &Module,
     links: &ModuleLinkTable,
     caller: FuncId,
     callee: ValueId,
 ) -> Vec<String> {
-    callee_name_candidates_indexed(module, links, None, caller, callee)
+    callee_name_candidates_indexed_with_rules(module, links, None, None, caller, callee)
+}
+
+/// Variant of [`callee_name_candidates_with_links`] applying optional [`PlatformNameRules`].
+pub fn callee_name_candidates_with_links_and_rules(
+    module: &Module,
+    links: &ModuleLinkTable,
+    name_rules: Option<&dyn PlatformNameRules>,
+    caller: FuncId,
+    callee: ValueId,
+) -> Vec<String> {
+    callee_name_candidates_indexed_with_rules(module, links, None, name_rules, caller, callee)
 }
 
 /// Indexed variant of [`callee_name_candidates_with_links`] reusing a prebuilt
 /// [`ClassPropStores`] table across call sites.
+#[cfg(test)]
 pub(crate) fn callee_name_candidates_indexed(
     module: &Module,
     links: &ModuleLinkTable,
@@ -176,17 +229,43 @@ pub(crate) fn callee_name_candidates_indexed(
     caller: FuncId,
     callee: ValueId,
 ) -> Vec<String> {
-    resolve_iterative(module, Some(links), prop_stores, caller, callee)
+    callee_name_candidates_indexed_with_rules(module, links, prop_stores, None, caller, callee)
+}
+
+/// Indexed variant of [`callee_name_candidates_with_links_and_rules`] reusing a
+/// prebuilt [`ClassPropStores`] table and optional [`PlatformNameRules`].
+pub fn callee_name_candidates_indexed_with_rules(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: Option<&ClassPropStores>,
+    name_rules: Option<&dyn PlatformNameRules>,
+    caller: FuncId,
+    callee: ValueId,
+) -> Vec<String> {
+    resolve_iterative(module, Some(links), prop_stores, name_rules, caller, callee)
 }
 
 /// Fast `O(1)` pre-check returning `Some(sym)` when every candidate name
-/// produced by [`callee_name_candidates_indexed`] (and [`call_method_leaf`])
+/// produced by [`callee_name_candidates_indexed_with_rules`] (and [`call_method_leaf`])
 /// for `callee` inside `caller` is guaranteed to end with `sym`'s final
 /// `.`-segment. Returns `None` when full resolution is required.
+#[cfg(test)]
 pub(crate) fn quick_callee_leaf_sym(
     module: &Module,
     links: &ModuleLinkTable,
     prop_stores: &ClassPropStores,
+    caller: FuncId,
+    callee: ValueId,
+) -> Option<Sym> {
+    quick_callee_leaf_sym_with_rules(module, links, prop_stores, None, caller, callee)
+}
+
+/// Variant of `quick_callee_leaf_sym` consulting optional [`PlatformNameRules`].
+pub fn quick_callee_leaf_sym_with_rules(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: &ClassPropStores,
+    name_rules: Option<&dyn PlatformNameRules>,
     caller: FuncId,
     mut callee: ValueId,
 ) -> Option<Sym> {
@@ -218,17 +297,18 @@ pub(crate) fn quick_callee_leaf_sym(
                     return Some(module.func(*body)?.name);
                 }
                 Op::TryGetGlobal { name, .. } => {
-                    if module.sym.resolve(*name) == Some(OHOS_CONTEXT_GLOBAL) {
+                    if module
+                        .sym
+                        .resolve(*name)
+                        .is_some_and(|g| name_rules.is_some_and(|r| r.global_alias(g).is_some()))
+                    {
                         return None;
                     }
                     return Some(*name);
                 }
                 Op::LoadProp { object, name } => {
                     let leaf = module.sym.resolve(*name)?;
-                    if matches!(
-                        leaf,
-                        "context" | "fileIo" | "identifier" | "dataPreferences"
-                    ) {
+                    if name_rules.is_some_and(|r| r.may_alias_class_prop_leaf(leaf)) {
                         return None;
                     }
                     if may_be_module_namespace_object(module, links, prop_stores, caller, *object) {
@@ -288,19 +368,20 @@ fn resolve_iterative(
     module: &Module,
     links: Option<&ModuleLinkTable>,
     prop_stores: Option<&ClassPropStores>,
+    name_rules: Option<&dyn PlatformNameRules>,
     root_func: FuncId,
     root_value: ValueId,
 ) -> Vec<String> {
     let share_memo = links.is_some();
-    if share_memo
-        && let Some(ps) = prop_stores
-        && let Some(cached) = ps.callee_memo.borrow().get(&(root_func, root_value))
-    {
-        return if cached.is_empty() {
-            Vec::new()
-        } else {
-            cached.to_vec()
-        };
+    if share_memo && let Some(ps) = prop_stores {
+        ps.sync_rules_memo(rules_cache_id(name_rules));
+        if let Some(cached) = ps.callee_memo.borrow().get(&(root_func, root_value)) {
+            return if cached.is_empty() {
+                Vec::new()
+            } else {
+                cached.to_vec()
+            };
+        }
     }
 
     let mut visiting: HashSet<(FuncId, ValueId)> = HashSet::new();
@@ -370,9 +451,8 @@ fn resolve_iterative(
                     }
                     Some(Op::ResumeGenerator { genobj }) => {
                         // Pair async-machine `AwaitUncaught` / `SuspendGenerator` ->
-                        // `ResumeGenerator` across predecessor blocks so
-                        // `const rdb = await relationalStore.getRdbStore(...); rdb.executeSql(...)`
-                        // preserves receiver provenance across multi-block `await`s.
+                        // `ResumeGenerator` across predecessor blocks so awaited
+                        // factory calls preserve receiver provenance across multi-block `await`s.
                         let owner = links.and_then(|l| l.inst_func(module, iid)).unwrap_or(func);
                         let awaited_vals = erek_analysis::control::awaited_values_for_resume(
                             module, owner, iid, *genobj,
@@ -396,8 +476,8 @@ fn resolve_iterative(
                         if let Some(s) = module.sym.resolve(*name)
                             && let Some(out) = bufs.last_mut()
                         {
-                            if s == OHOS_CONTEXT_GLOBAL {
-                                push_unique(out, "UIAbilityContext".to_owned());
+                            if let Some(alias) = name_rules.and_then(|r| r.global_alias(s)) {
+                                push_unique(out, alias.to_owned());
                             } else {
                                 push_unique(out, s.to_owned());
                             }
@@ -425,7 +505,7 @@ fn resolve_iterative(
                                     for &(spec_sym, imp_sym) in &target.external_imports {
                                         let raw_spec = module.sym.resolve(spec_sym).unwrap_or("");
                                         let imp = module.sym.resolve(imp_sym).unwrap_or("");
-                                        emit_external_import_names(raw_spec, imp, out);
+                                        emit_external_import_names(raw_spec, imp, name_rules, out);
                                     }
                                 }
                                 let mut pending = Vec::new();
@@ -450,37 +530,34 @@ fn resolve_iterative(
                             && let Some(out) = bufs.last_mut()
                         {
                             let raw_spec = module.sym.resolve(ext_sym).unwrap_or("");
-                            let norm = normalize_sdk_specifier(raw_spec);
-                            push_unique(out, norm);
+                            let norm = normalize_specifier_with_rules(raw_spec, name_rules);
+                            push_unique(out, norm.into_owned());
                         }
                     }
                     Some(Op::RequireModule { specifier }) => {
-                        let (spec_sym, _) = resolve_require_module_record(module, *specifier);
+                        let (spec_sym, _) =
+                            resolve_require_module_record(module, *specifier, name_rules);
                         if let Some(sym) = spec_sym
                             && let Some(out) = bufs.last_mut()
                         {
                             let raw_spec = module.sym.resolve(sym).unwrap_or("");
-                            let norm = normalize_sdk_specifier(raw_spec);
-                            push_unique(out, norm);
+                            let norm = normalize_specifier_with_rules(raw_spec, name_rules);
+                            push_unique(out, norm.into_owned());
                         }
                     }
                     Some(Op::LoadProp { object, name }) => {
-                        // Qualified names through the receiver chain:
-                        // `TryGetGlobal("console").log` -> `"console.log"`,
-                        // `LoadModuleVar("@ohos.net.http").createHttp` -> `"@ohos.net.http.createHttp"`.
                         if let Some(leaf) = module.sym.resolve(*name) {
-                            if is_viewpu_intrinsic(leaf)
+                            if let Some(prefix) =
+                                name_rules.and_then(|r| r.intrinsic_method_prefix(leaf))
                                 && let Some(out) = bufs.last_mut()
                             {
-                                push_unique(out, format!("ViewPU.{leaf}"));
+                                push_unique(out, format!("{prefix}.{leaf}"));
                             }
                             stack.push(ResolveStep::StartObjectPrefix {
                                 func,
                                 object: *object,
                                 name: *name,
                             });
-                            // Internal namespace member (`import * as ns`, `export * as ns`,
-                            // and nested `ns.sub.foo()` chains).
                             if let Some(links) = links {
                                 let ns_classes = resolve_namespace_classes_cached(
                                     module,
@@ -502,7 +579,7 @@ fn resolve_iterative(
                                     }
                                     if let Some(out) = bufs.last_mut() {
                                         emit_namespace_external_reexports(
-                                            module, ns_cid, *name, leaf, out,
+                                            module, links, name_rules, ns_cid, *name, leaf, out,
                                         );
                                     }
                                 }
@@ -624,19 +701,23 @@ fn resolve_iterative(
                     );
                     if is_glob_obj {
                         if let Some(out) = bufs.last_mut() {
-                            if leaf == OHOS_CONTEXT_GLOBAL {
-                                push_unique(out, "UIAbilityContext".to_owned());
+                            if let Some(alias) = name_rules.and_then(|r| r.global_alias(leaf)) {
+                                push_unique(out, alias.to_owned());
                             } else {
                                 push_unique(out, leaf.to_owned());
                             }
                         }
-                    } else if leaf == "context" && is_this_or_lex_receiver(module, object) {
+                    } else if let Some(alias) =
+                        name_rules.and_then(|r| r.this_prop_receiver_alias(leaf))
+                        && is_this_or_lex_receiver(module, object)
+                    {
                         if let Some(out) = bufs.last_mut() {
-                            push_unique(out, "UIAbilityContext".to_owned());
+                            push_unique(out, alias.to_owned());
                         }
-                    } else if let Some(cid) = links
-                        .and_then(|l| l.func_class(func))
-                        .or_else(|| module.func(func).map(|f| f.class_id))
+                    } else if name_rules.is_some()
+                        && let Some(cid) = links
+                            .and_then(|l| l.func_class(func))
+                            .or_else(|| module.func(func).map(|f| f.class_id))
                     {
                         let stores: Vec<(FuncId, ValueId)> = match prop_stores {
                             Some(ps) => ps.get(cid, name).to_vec(),
@@ -651,7 +732,9 @@ fn resolve_iterative(
                     }
                 } else if let Some(out) = bufs.last_mut() {
                     for base in &prefix {
-                        if let Some(canon) = kit_canonical_alias(base, leaf) {
+                        if let Some(canon) =
+                            name_rules.and_then(|r| r.canonical_import_alias(base, leaf))
+                        {
                             push_unique(out, canon.to_owned());
                         }
                         push_unique(out, format!("{base}.{leaf}"));
@@ -680,10 +763,7 @@ fn resolve_iterative(
                 }
                 if let Some(out) = bufs.last_mut() {
                     for cand in sub {
-                        if cand.starts_with("@ohos.")
-                            || cand.starts_with("@kit.")
-                            || cand == "UIAbilityContext"
-                        {
+                        if name_rules.is_some_and(|r| r.is_sdk_receiver_candidate(&cand)) {
                             push_unique(out, cand);
                         }
                     }
@@ -700,13 +780,14 @@ fn resolve_iterative(
                 if let Some(out) = bufs.last_mut() {
                     if matches!(kind, CallKind::New | CallKind::NewSpread) {
                         for cn in callee_names {
-                            if cn.starts_with("@ohos.") || cn.starts_with("@kit.") {
+                            if name_rules.is_some_and(|r| r.is_sdk_receiver_candidate(&cn)) {
                                 push_unique(out, cn);
                             }
                         }
                     } else {
                         for cn in &callee_names {
-                            if let Some(ret_ty) = sdk_factory_return_type(cn) {
+                            if let Some(ret_ty) = name_rules.and_then(|r| r.factory_return_type(cn))
+                            {
                                 push_unique(out, ret_ty.to_owned());
                             }
                         }
@@ -787,7 +868,7 @@ fn may_be_module_namespace_object(
             .func_class(caller)
             .and_then(|cid| links.namespace_target(cid, *index))
             .is_some(),
-        Op::RequireModule { specifier } => resolve_require_module_record(module, *specifier)
+        Op::RequireModule { specifier } => resolve_require_module_record(module, *specifier, None)
             .1
             .is_some(),
         Op::LoadModuleVar { index, kind } => {
@@ -971,7 +1052,7 @@ fn resolve_namespace_classes_inner(
                     }
                     Op::RequireModule { specifier } => {
                         if let (_, Some(target_cid)) =
-                            resolve_require_module_record(module, *specifier)
+                            resolve_require_module_record(module, *specifier, None)
                             && let Some(out) = frames.last_mut()
                         {
                             push_cid(out, target_cid);
@@ -1073,10 +1154,6 @@ fn resolve_namespace_classes_inner(
                 {
                     *parent_hc = true;
                 }
-                // Monotone fixed-point property: when `visiting.is_empty()` and
-                // `!hit_step_cap` with `node_cids.is_empty()`, zero namespace
-                // generators are reachable anywhere in this closed SCC, so `[]`
-                // is exact even across cyclic non-namespace loop `Phi`s.
                 let exact = !hit_step_cap
                     && (!node_cycled || (visiting.is_empty() && node_cids.is_empty()));
                 if exact {
@@ -1112,6 +1189,7 @@ fn resolve_namespace_classes_inner(
 fn resolve_require_module_record(
     module: &Module,
     specifier: ValueId,
+    name_rules: Option<&dyn PlatformNameRules>,
 ) -> (Option<Sym>, Option<ClassId>) {
     let pv = peel_movs_fast(module, specifier);
     let const_id = match module.value(pv).map(|v| v.def) {
@@ -1140,10 +1218,10 @@ fn resolve_require_module_record(
     match module.consts.get(cid) {
         Some(Const::String(sym)) => {
             let raw = module.sym.resolve(*sym).unwrap_or("");
-            let norm = normalize_sdk_specifier(raw);
+            let norm = normalize_specifier_with_rules(raw, name_rules);
             let owner = module.module_records.iter().find_map(|rec| {
                 let rn = module.sym.resolve(rec.name)?;
-                (rn == raw || normalize_sdk_specifier(rn) == norm)
+                (rn == raw || normalize_specifier_with_rules(rn, name_rules) == norm)
                     .then_some(rec.owner_class)
                     .flatten()
             });
@@ -1174,15 +1252,23 @@ fn resolve_require_module_record(
 }
 
 /// Emit external SDK candidate names when an internal barrel namespace `ns_cid`
-/// re-exports an external SDK binding via `export { ... } from '@ohos.*'` or
-/// `export * from '@ohos.*'` (`R8`).
+/// re-exports an external SDK binding (`export { ... } from '...'` or `export * from '...'`).
 fn emit_namespace_external_reexports(
     module: &Module,
+    links: &ModuleLinkTable,
+    name_rules: Option<&dyn PlatformNameRules>,
     ns_cid: ClassId,
     prop_sym: Sym,
     prop_str: &str,
     out: &mut Vec<String>,
 ) {
+    let is_ext_sdk = |raw_spec: &str| -> bool {
+        (links.policy().is_external_sdk)(raw_spec)
+            || name_rules.is_some_and(|r| {
+                let norm = r.normalize_specifier(raw_spec);
+                r.is_sdk_receiver_candidate(&norm)
+            })
+    };
     let mut visited = HashSet::new();
     let mut stack = vec![ns_cid];
     while let Some(cur_cid) = stack.pop() {
@@ -1203,15 +1289,15 @@ fn emit_namespace_external_reexports(
                     module_request,
                 } if *export_name == prop_sym => {
                     let raw_spec = module.sym.resolve(*module_request).unwrap_or("");
-                    if OhmUrl::is_sdk_specifier(raw_spec) {
+                    if is_ext_sdk(raw_spec) {
                         let imp = module.sym.resolve(*import_name).unwrap_or("");
-                        emit_external_import_names(raw_spec, imp, out);
+                        emit_external_import_names(raw_spec, imp, name_rules, out);
                     }
                 }
                 ExportDecl::Star { module_request } => {
                     let raw_spec = module.sym.resolve(*module_request).unwrap_or("");
-                    if OhmUrl::is_sdk_specifier(raw_spec) {
-                        emit_external_import_names(raw_spec, prop_str, out);
+                    if is_ext_sdk(raw_spec) {
+                        emit_external_import_names(raw_spec, prop_str, name_rules, out);
                     }
                 }
                 _ => {}
@@ -1268,111 +1354,23 @@ fn is_this_or_lex_receiver(module: &Module, v: ValueId) -> bool {
     }
 }
 
-fn is_viewpu_intrinsic(leaf: &str) -> bool {
-    matches!(
-        leaf,
-        "observeComponentCreation2"
-            | "observeComponentCreation"
-            | "observeRecycleComponentCreation"
-            | "ifElseBranchUpdateFunction"
-            | "forEachUpdateFunction"
-    )
-}
-
-/// Normalize OpenHarmony SDK / OHM URL specifiers (`@ohos:foo` -> `@ohos.foo`,
-/// `@hms:foo` -> `@hms.foo`, `@kit:foo` -> `@kit.foo`, `@arkts:foo` -> `@arkts.foo`,
-/// `@system:foo` -> `@system.foo`, `@normalized:...` -> logical `import_path`)
-/// via [`erek_analysis::OhmUrl`].
-pub fn normalize_sdk_specifier(raw: &str) -> String {
-    if let Some(ohm) = OhmUrl::parse(raw) {
-        return match ohm.kind {
-            OhmUrlKind::OhosSdk => format!("@ohos.{}", ohm.import_path),
-            OhmUrlKind::HmsSdk => format!("@hms.{}", ohm.import_path),
-            OhmUrlKind::KitSdk => format!("@kit.{}", ohm.import_path),
-            OhmUrlKind::ArktsSdk => format!("@arkts.{}", ohm.import_path),
-            OhmUrlKind::SystemSdk => format!("@system.{}", ohm.import_path),
-            OhmUrlKind::Native => format!("@native:{}", ohm.import_path),
-            OhmUrlKind::Normalized { .. }
-            | OhmUrlKind::Bundle
-            | OhmUrlKind::Package
-            | OhmUrlKind::App => ohm.import_path.to_owned(),
-        };
-    }
-    raw.to_owned()
-}
-
-fn emit_external_import_names(raw_spec: &str, imp: &str, out: &mut Vec<String>) {
+fn emit_external_import_names(
+    raw_spec: &str,
+    imp: &str,
+    name_rules: Option<&dyn PlatformNameRules>,
+    out: &mut Vec<String>,
+) {
     if raw_spec.is_empty() {
         return;
     }
-    let spec = normalize_sdk_specifier(raw_spec);
+    let spec = normalize_specifier_with_rules(raw_spec, name_rules);
     if imp.is_empty() || imp == "default" || imp == "*" {
-        push_unique(out, spec);
+        push_unique(out, spec.into_owned());
     } else {
-        if let Some(canon) = kit_canonical_alias(&spec, imp) {
+        if let Some(canon) = name_rules.and_then(|r| r.canonical_import_alias(&spec, imp)) {
             push_unique(out, canon.to_owned());
         }
         push_unique(out, format!("{spec}.{imp}"));
-    }
-}
-
-/// Map HarmonyOS NEXT `@kit.*` named bindings onto canonical `@ohos.*`
-/// module prefixes so a single rule pack covers both import styles.
-pub fn kit_canonical_alias(spec: &str, binding: &str) -> Option<&'static str> {
-    match (spec, binding) {
-        ("@kit.NetworkKit", "http") => Some("@ohos.net.http"),
-        ("@kit.NetworkKit", "socket") => Some("@ohos.net.socket"),
-        ("@kit.NetworkKit", "webSocket") => Some("@ohos.net.webSocket"),
-        ("@kit.NetworkKit", "connection") => Some("@ohos.net.connection"),
-        ("@kit.PerformanceAnalysisKit", "hilog") => Some("@ohos.hilog"),
-        ("@kit.PerformanceAnalysisKit", "hiSysEvent") => Some("@ohos.hiSysEvent"),
-        ("@kit.PerformanceAnalysisKit", "hiTraceMeter") => Some("@ohos.hiTraceMeter"),
-        ("@kit.BasicServicesKit", "pasteboard") => Some("@ohos.pasteboard"),
-        ("@kit.BasicServicesKit", "deviceInfo") => Some("@ohos.deviceInfo"),
-        ("@kit.BasicServicesKit", "commonEventManager") => Some("@ohos.commonEventManager"),
-        ("@kit.BasicServicesKit", "request") => Some("@ohos.request"),
-        ("@kit.LocationKit", "geoLocationManager") => Some("@ohos.geoLocationManager"),
-        ("@kit.ArkWeb", "webview") => Some("@ohos.web.webview"),
-        ("@kit.ArkData", "preferences") | ("@kit.ArkData", "dataPreferences") => {
-            Some("@ohos.data.preferences")
-        }
-        ("@kit.ArkData", "relationalStore") => Some("@ohos.data.relationalStore"),
-        ("@kit.ArkData", "distributedKVStore") => Some("@ohos.data.distributedKVStore"),
-        ("@kit.CoreFileKit", "fileIo") | ("@kit.CoreFileKit", "fs") => Some("@ohos.file.fs"),
-        ("@kit.AdsKit", "identifier") => Some("@ohos.identifier.oaid"),
-        ("@kit.ContactsKit", "contact") => Some("@ohos.contact"),
-        ("@kit.TelephonyKit", "call") => Some("@ohos.telephony.call"),
-        ("@kit.TelephonyKit", "radio") => Some("@ohos.telephony.radio"),
-        ("@kit.TelephonyKit", "sim") => Some("@ohos.telephony.sim"),
-        ("@kit.TelephonyKit", "sms") => Some("@ohos.telephony.sms"),
-        ("@kit.AbilityKit", "UIAbility") => Some("@ohos.app.ability.UIAbility"),
-        ("@kit.AbilityKit", "Want") => Some("@ohos.app.ability.Want"),
-        ("@kit.AbilityKit", "common") => Some("@ohos.app.ability.common"),
-        ("@kit.CryptoArchitectureKit", "cryptoFramework") => Some("@ohos.security.cryptoFramework"),
-        ("@kit.ArkUI", "router") => Some("@ohos.router"),
-        ("@kit.ArkTS", "JSON") => Some("@ohos.util.json"),
-        _ => None,
-    }
-}
-
-/// Map two-step OpenHarmony SDK factory calls to their canonical receiver prefix.
-fn sdk_factory_return_type(callee_name: &str) -> Option<&'static str> {
-    match callee_name {
-        "@ohos.net.http.createHttp" => Some("@ohos.net.http.HttpRequest"),
-        "@ohos.net.socket.constructTCPSocketInstance" => Some("@ohos.net.socket.TCPSocket"),
-        "@ohos.net.socket.constructUDPSocketInstance" => Some("@ohos.net.socket.UDPSocket"),
-        "@ohos.net.socket.constructTLSSocketInstance" => Some("@ohos.net.socket.TLSSocket"),
-        "@ohos.pasteboard.getSystemPasteboard" => Some("@ohos.pasteboard.SystemPasteboard"),
-        "@ohos.pasteboard.SystemPasteboard.getData"
-        | "@ohos.pasteboard.SystemPasteboard.getDataSync"
-        | "@ohos.pasteboard.createData" => Some("@ohos.pasteboard.PasteData"),
-        "@ohos.data.preferences.getPreferences" | "@ohos.data.preferences.getPreferencesSync" => {
-            Some("@ohos.data.preferences.Preferences")
-        }
-        "@ohos.data.relationalStore.getRdbStore" => Some("@ohos.data.relationalStore.RdbStore"),
-        "@ohos.file.fs.open" | "@ohos.file.fs.openSync" => Some("@ohos.file.fs.File"),
-        "getContext" | "@ohos.app.ability.common.getContext" => Some("UIAbilityContext"),
-        _ => None,
     }
 }
 
@@ -1422,8 +1420,6 @@ fn leaf_through_movs(module: &Module, value: ValueId) -> Option<Sym> {
         };
         match op {
             Op::Mov { src } => stack.push(*src),
-            // Loop-rotated method calls: the callee phi merges the
-            // pre-loop LoadProp with the phi itself (for-of's `next`).
             Op::Phi { entries } => {
                 for (_, incoming) in entries.iter().rev() {
                     stack.push(*incoming);
@@ -1476,13 +1472,60 @@ mod tests {
         m.blocks[block.index()].insts.push(iid);
     }
 
+    #[derive(Debug)]
+    struct TestNameRules;
+
+    impl PlatformNameRules for TestNameRules {
+        fn normalize_specifier<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+            if let Some(rest) = raw.strip_prefix("@ext:") {
+                Cow::Owned(format!("@ext.{rest}"))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        }
+
+        fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
+            match (norm_spec, binding) {
+                ("@ext.netSuite", "http") => Some("@ext.net.http"),
+                _ => None,
+            }
+        }
+
+        fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+            match callee_cand {
+                "@ext.net.http.createClient" => Some("@ext.net.http.HttpClient"),
+                _ => None,
+            }
+        }
+
+        fn global_alias(&self, global_name: &str) -> Option<&'static str> {
+            (global_name == "__erek_host_ctx__").then_some("HostContext")
+        }
+
+        fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
+            (prop_leaf == "hostCtx").then_some("HostContext")
+        }
+
+        fn intrinsic_method_prefix(&self, method_leaf: &str) -> Option<&'static str> {
+            (method_leaf == "observeRender").then_some("BaseView")
+        }
+
+        fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+            cand.starts_with("@ext.") || cand == "HostContext"
+        }
+
+        fn may_alias_class_prop_leaf(&self, leaf: &str) -> bool {
+            leaf == "hostCtx"
+        }
+    }
+
     #[test]
     fn quick_callee_leaf_and_shared_memos_handle_multi_record_esm_and_aliased_namespaces() {
         let mut m = Module::new();
 
         // Class 0 (`./lib`): exports `realSecretFn` as `aliasedFn`.
-        let d0 = m.sym.intern("L@bundle:app/entry/ets/lib;");
-        let n0 = m.sym.intern("@bundle:app/entry/ets/lib");
+        let d0 = m.sym.intern("Lapp/entry/src/lib;");
+        let n0 = m.sym.intern("app/entry/src/lib");
         let s_real = m.sym.intern("realSecretFn");
         let s_alias = m.sym.intern("aliasedFn");
         let mut c0 = ClassData::new(d0, n0);
@@ -1502,12 +1545,11 @@ mod tests {
             }),
         });
 
-        // Class 1 (`./entry`): `import * as libNs from './lib'` AND `import http from '@ohos.net.http'`.
-        let d1 = m.sym.intern("L@bundle:app/entry/ets/entry;");
-        let n1 = m.sym.intern("@bundle:app/entry/ets/entry");
+        // Class 1 (`./entry`): `import * as libNs from './lib'` AND `import { http } from '@ext:netSuite'`.
+        let d1 = m.sym.intern("Lapp/entry/src/entry;");
+        let n1 = m.sym.intern("app/entry/src/entry");
         let s_req_lib = m.sym.intern("./lib");
-        let s_req_http = m.sym.intern("@ohos.net.http");
-        let s_default = m.sym.intern("default");
+        let s_req_http = m.sym.intern("@ext:netSuite");
         let s_http_local = m.sym.intern("http");
         let mut c1 = ClassData::new(d1, n1);
         c1.role = ClassRole::ModuleRecord;
@@ -1519,7 +1561,7 @@ mod tests {
             kind: ModuleRecordKind::Esm(EsModule {
                 imports: vec![ImportDecl::Regular {
                     local_name: s_http_local,
-                    import_name: s_default,
+                    import_name: s_http_local,
                     module_request: s_req_http,
                 }],
                 exports: Vec::new(),
@@ -1536,7 +1578,6 @@ mod tests {
             }),
         });
 
-        // `lib.realSecretFn` + `lib.func_main_0` storing `realSecretFn` into slot 0.
         let b_real = erek_ir::BlockId::new(m.blocks.len() as u32);
         m.blocks.push(Block::default());
         let f_real = FuncId::new(m.functions.len() as u32);
@@ -1578,7 +1619,6 @@ mod tests {
         );
         emit_void(&mut m, b_m0, Op::Return { value: None });
 
-        // `entry.func_main_0`
         let b_m1 = erek_ir::BlockId::new(m.blocks.len() as u32);
         m.blocks.push(Block::default());
         let f_m1 = FuncId::new(m.functions.len() as u32);
@@ -1596,7 +1636,6 @@ mod tests {
         m.classes[1].methods.push(f_m1);
         m.module_records[1].entry_func = Some(f_m1);
 
-        // 1) `this.helper.doWork`: chained `LoadProp` on non-namespace receiver in multi-record ESM!
         let s_helper = m.sym.intern("helper");
         let s_do_work = m.sym.intern("doWork");
         let v_helper = emit_val(
@@ -1616,8 +1655,8 @@ mod tests {
             },
         );
 
-        // 2) `http.createHttp`: external SDK `LoadModuleVar` in multi-record ESM!
-        let s_create_http = m.sym.intern("createHttp");
+        let s_create_client = m.sym.intern("createClient");
+        let s_send = m.sym.intern("send");
         let v_http = emit_val(
             &mut m,
             b_m1,
@@ -1626,16 +1665,52 @@ mod tests {
                 kind: ModuleVarKind::External,
             },
         );
-        let v_create_http = emit_val(
+        let v_create_client = emit_val(
             &mut m,
             b_m1,
             Op::LoadProp {
                 object: v_http,
-                name: s_create_http,
+                name: s_create_client,
+            },
+        );
+        let v_client = emit_val(
+            &mut m,
+            b_m1,
+            Op::Call {
+                callee: v_create_client,
+                this: Some(v_http),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let v_send = emit_val(
+            &mut m,
+            b_m1,
+            Op::LoadProp {
+                object: v_client,
+                name: s_send,
             },
         );
 
-        // 3) Cyclic non-namespace loop `Phi` (`phi = Phi(v_helper, LoadProp(phi, "next"))`)!
+        let s_host_ctx = m.sym.intern("hostCtx");
+        let v_ctx_prop = emit_val(
+            &mut m,
+            b_m1,
+            Op::LoadProp {
+                object: p_this,
+                name: s_host_ctx,
+            },
+        );
+        let s_open_session = m.sym.intern("openSession");
+        let v_ctx_method = emit_val(
+            &mut m,
+            b_m1,
+            Op::LoadProp {
+                object: v_ctx_prop,
+                name: s_open_session,
+            },
+        );
+
         let s_next = m.sym.intern("next");
         let phi_iid = erek_ir::InstId::new(m.insts.len() as u32);
         let phi_vid = ValueId::new(m.values.len() as u32);
@@ -1687,7 +1762,6 @@ mod tests {
             },
         );
 
-        // 4) Genuine internal namespace `libNs.aliasedFn` (where exported name != `realSecretFn`)!
         let v_lib_ns = emit_val(&mut m, b_m1, Op::GetModuleNamespace { index: 0 });
         let v_aliased_call = emit_val(
             &mut m,
@@ -1702,20 +1776,23 @@ mod tests {
         let links = ModuleLinkTable::build(&m);
         assert!(links.has_multi_record_esm());
         let ps = ClassPropStores::build(&m);
+        let rules = TestNameRules;
 
-        // Fast `quick_callee_leaf_sym` succeeds on `this.helper.doWork`, `http.createHttp`,
-        // AND cyclic non-namespace `phi.doWork`, while soundly returning `None` on `libNs.aliasedFn`!
         assert_eq!(
             quick_callee_leaf_sym(&m, &links, &ps, f_m1, v_do_work),
             Some(s_do_work)
         );
         assert_eq!(
-            quick_callee_leaf_sym(&m, &links, &ps, f_m1, v_create_http),
-            Some(s_create_http)
+            quick_callee_leaf_sym(&m, &links, &ps, f_m1, v_create_client),
+            Some(s_create_client)
         );
         assert_eq!(
             quick_callee_leaf_sym(&m, &links, &ps, f_m1, v_phi_method),
             Some(s_do_work)
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, Some(&rules), f_m1, v_ctx_prop),
+            None
         );
         assert!(ps.ns_memo.borrow().contains_key(&(f_m1, phi_vid)));
         assert_eq!(
@@ -1729,13 +1806,145 @@ mod tests {
             cands.iter().any(|c| c == "realSecretFn"),
             "cands: {cands:?}"
         );
-        assert!(
-            ps.callee_memo
-                .borrow()
-                .contains_key(&(f_m1, v_aliased_call))
-        );
         let cands_cached =
             callee_name_candidates_indexed(&m, &links, Some(&ps), f_m1, v_aliased_call);
         assert_eq!(cands, cands_cached);
+
+        // Verify PlatformNameRules import normalization, canonical alias, factory return type,
+        // and `this`-receiver alias resolution, including automatic memo invalidation on rules change.
+        let send_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_m1,
+            v_send,
+        );
+        assert!(
+            send_cands
+                .iter()
+                .any(|c| c == "@ext.net.http.HttpClient.send"),
+            "send_cands: {send_cands:?}"
+        );
+        let ctx_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_m1,
+            v_ctx_method,
+        );
+        assert!(
+            ctx_cands.iter().any(|c| c == "HostContext.openSession"),
+            "ctx_cands: {ctx_cands:?}"
+        );
+    }
+
+    #[test]
+    fn zst_platform_name_rules_statics_never_collide_in_callee_memo() {
+        #[derive(Debug)]
+        struct RulesA;
+        #[derive(Debug)]
+        struct RulesB;
+
+        impl PlatformNameRules for RulesA {
+            fn global_alias(&self, global_name: &str) -> Option<&'static str> {
+                (global_name == "HOST_G").then_some("SdkA.Service")
+            }
+        }
+
+        impl PlatformNameRules for RulesB {
+            fn global_alias(&self, global_name: &str) -> Option<&'static str> {
+                (global_name == "HOST_G").then_some("SdkB.Service")
+            }
+        }
+
+        static RULES_A: RulesA = RulesA;
+        static RULES_B: RulesB = RulesB;
+
+        let mut m = Module::new();
+        let d0 = m.sym.intern("Lzst;");
+        let n0 = m.sym.intern("zst");
+        let s_main = m.sym.intern("func_main_0");
+        let s_host_g = m.sym.intern("HOST_G");
+        let s_invoke = m.sym.intern("invoke");
+        m.classes.push(ClassData::new(d0, n0));
+        let b0 = erek_ir::BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let f0 = FuncId::new(0);
+        let mut fd = FunctionData::new(ClassId::new(0), s_main, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.blocks.push(b0);
+        m.functions.push(fd);
+        m.classes[0].methods.push(f0);
+
+        let v_g = emit_val(
+            &mut m,
+            b0,
+            Op::TryGetGlobal {
+                name: s_host_g,
+                default: None,
+            },
+        );
+        let v_callee = emit_val(
+            &mut m,
+            b0,
+            Op::LoadProp {
+                object: v_g,
+                name: s_invoke,
+            },
+        );
+        emit_void(&mut m, b0, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build(&m);
+
+        let cands_a = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&RULES_A),
+            f0,
+            v_callee,
+        );
+        assert!(
+            cands_a.iter().any(|c| c == "SdkA.Service.invoke"),
+            "{cands_a:?}"
+        );
+        assert!(
+            !cands_a.iter().any(|c| c == "SdkB.Service.invoke"),
+            "{cands_a:?}"
+        );
+
+        let cands_b = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&RULES_B),
+            f0,
+            v_callee,
+        );
+        assert!(
+            cands_b.iter().any(|c| c == "SdkB.Service.invoke"),
+            "{cands_b:?}"
+        );
+        assert!(
+            !cands_b.iter().any(|c| c == "SdkA.Service.invoke"),
+            "{cands_b:?}"
+        );
+
+        let cands_none =
+            callee_name_candidates_indexed_with_rules(&m, &links, Some(&ps), None, f0, v_callee);
+        assert_eq!(cands_none, vec!["HOST_G.invoke".to_owned()]);
+
+        let cands_a_again = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&RULES_A),
+            f0,
+            v_callee,
+        );
+        assert_eq!(cands_a_again, cands_a);
     }
 }

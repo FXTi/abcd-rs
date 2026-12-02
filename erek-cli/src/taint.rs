@@ -248,11 +248,14 @@ fn run_single_with_cfg(
     name: String,
     provenance: String,
     abc: Arc<[u8]>,
-    run_cfg: TaintConfig,
+    mut run_cfg: TaintConfig,
     ctx: ExecContext,
 ) -> Result<TaintCliReport, CliError> {
+    if run_cfg.platform_model.is_none() {
+        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+    }
     let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: run_cfg.ohos_lifecycle,
+        retain_tail_capacity: run_cfg.lifecycle_harness,
         parallel: true,
     };
     let ir = crate::lift_abc_arc(abc, &name, &provenance, &lift_opts, ctx)?;
@@ -267,7 +270,7 @@ fn run_single_with_cfg(
 }
 
 /// Decode, lift, link all `modules` into one unified [`Module`] via
-/// [`erek_analysis::module_link::merge_ir_modules_owned`], and run
+/// [`erek_analysis::module_link::merge_ir_modules_owned_with_policy`], and run
 /// whole-application cross-module taint analysis.
 pub fn report_linked(
     modules: &[InputModule],
@@ -277,7 +280,7 @@ pub fn report_linked(
         return report(&modules[0], config);
     }
     let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: config.ohos_lifecycle,
+        retain_tail_capacity: config.lifecycle_harness,
         parallel: true,
     };
     let mut manifests = Vec::new();
@@ -308,11 +311,17 @@ pub fn report_linked(
             }
         }
     });
-    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned(stream);
+    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned_with_policy(
+        stream,
+        erek_model_ohos::OHOS_SPECIFIER_POLICY,
+    );
     if let Some(err) = first_err {
         return Err(err);
     }
     let mut run_cfg = config.clone();
+    if run_cfg.platform_model.is_none() {
+        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+    }
     if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
         run_cfg.manifest_json = Some(manifests.join("\n"));
     }
@@ -338,7 +347,7 @@ pub(crate) fn report_linked_owned(
         return report_owned(modules.swap_remove(0), config, ctx);
     }
     let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: config.ohos_lifecycle,
+        retain_tail_capacity: config.lifecycle_harness,
         parallel: true,
     };
     let mut manifests = Vec::new();
@@ -370,13 +379,19 @@ pub(crate) fn report_linked_owned(
             }
         }
     });
-    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned(stream);
+    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned_with_policy(
+        stream,
+        erek_model_ohos::OHOS_SPECIFIER_POLICY,
+    );
     if let Some(err) = first_err {
         return Err(err);
     }
     let linked_name = names.join("+");
     let linked_prov = provs.join(" + ");
     let mut run_cfg = config.clone();
+    if run_cfg.platform_model.is_none() {
+        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+    }
     if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
         run_cfg.manifest_json = Some(manifests.join("\n"));
     }
@@ -446,7 +461,7 @@ fn build_report(
             seed_all_functions: config.seed_all_functions,
             follow_returns_past_seeds: config.follow_returns_past_seeds,
             native_identity: config.native_identity,
-            ohos_lifecycle: config.ohos_lifecycle,
+            ohos_lifecycle: config.lifecycle_harness,
             max_field_chain: config.max_field_chain,
             alias_rung: config.alias_rung,
             pta_step_budget: config.pta_step_budget,

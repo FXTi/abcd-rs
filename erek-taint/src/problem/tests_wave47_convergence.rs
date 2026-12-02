@@ -2,7 +2,7 @@
 //! 1. Wrapper-only `@StorageLink` / `@Consume` (`createStorageLink`, `initializeConsume`,
 //!    `setAndLink`) pruning from `channel_read_calls` & storage `wrapper_init_args`,
 //!    with full sink parity across `this.prop`, `this.__prop.get()`, child `@Link`,
-//!    `setAndLink` defaults, and direct `return AppStorage.link(...)` / `AppStorage.get(...)`;
+//!    `setAndLink` defaults, and direct `return GlobalStore.link(...)` / `GlobalStore.get(...)`;
 //! 2. Rung-2 provably-primitive method return detection & `store_rule` suffix flattening
 //!    (`len == 1` `[lastTotalCount]`), plus Rung-2 subsumed container chain depth cap;
 //! 3. `Op::PutLexVar` Rung-2 heap subsumption avoiding redundant `Heap(env_site)` facts
@@ -70,7 +70,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -214,7 +214,7 @@ fn call_m_res(
 
 fn cfg_of(srcs: &[&str], sinks: &[&str]) -> TaintConfig {
     TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: srcs
             .iter()
             .map(|&n| SourceSpec::GlobalLoad { name: n.to_owned() })
@@ -257,8 +257,8 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         keys: Vec::new(),
         values: Vec::new(),
     });
-    let s_view_pu = m.sym.intern("ViewPU");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_view_pu = m.sym.intern("BaseView");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_set_and_link = m.sym.intern("setAndLink");
     let s_link = m.sym.intern("link");
@@ -266,8 +266,8 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let s_create_sl = m.sym.intern("createStorageLink");
     let s_init_cons = m.sym.intern("initializeConsume");
     let s_add_prov = m.sym.intern("addProvidedVar");
-    let s_synched_tw = m.sym.intern("SynchedPropertySimpleTwoWayPU");
-    let s_obs_simple = m.sym.intern("ObservedPropertySimplePU");
+    let s_synched_tw = m.sym.intern("TwoWayCell");
+    let s_obs_simple = m.sym.intern("StateCell");
     let s_sl_prop = m.sym.intern("slProp");
     let s_bsl_prop = m.sym.intern("__slProp");
     let s_cons_prop = m.sym.intern("consProp");
@@ -298,13 +298,13 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let c_undef = m.consts.push(Const::Undefined);
     let c_zero = m.consts.push(Const::Int32(0));
 
-    let mk_getter = |m: &mut Module, name: &str, backing: Sym| -> FuncId {
+    let mk_getter = |m: &mut Module, name: &str, backing: Sym| -> (FuncId, InstId, ValueId) {
         let (fg, bg) = add_fn_in(m, cid, name, FunctionKind::Getter, 3);
         let p_this = m.functions[fg.index()].params[2];
         let bw = lp(m, bg, p_this, backing);
-        let (_, val) = call_m_res(m, bg, bw, s_get, Vec::new());
+        let (giid, val) = call_m_res(m, bg, bw, s_get, Vec::new());
         let _ = ret_val(m, bg, Some(val));
-        fg
+        (fg, giid, bw)
     };
 
     let (f_prov_ctor, b_pc) = add_fn_in(&mut m, cid, "ProvView_ctor", FunctionKind::Constructor, 3);
@@ -313,22 +313,22 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let v_src_c = get_global(&mut m, b_pc, s_src_cons);
     let _ = sp(&mut m, b_pc, v_cons_box, s_sub, v_src_c);
     let v_obs_cls = get_global(&mut m, b_pc, s_obs_simple);
-    let (_, v_prov_w) = call_new(&mut m, b_pc, v_obs_cls, vec![v_cons_box, p_pc_this]);
-    let _ = sp(&mut m, b_pc, p_pc_this, s_bprov_prop, v_prov_w);
+    let (prov_w_iid, v_prov_w) = call_new(&mut m, b_pc, v_obs_cls, vec![v_cons_box, p_pc_this]);
+    let prov_store_iid = sp(&mut m, b_pc, p_pc_this, s_bprov_prop, v_prov_w);
     let v_ck0 = lc(&mut m, b_pc, c_cons_key);
-    let _ = call_m_res(&mut m, b_pc, p_pc_this, s_add_prov, vec![v_ck0, v_prov_w]);
+    let (add_prov_iid, _) = call_m_res(&mut m, b_pc, p_pc_this, s_add_prov, vec![v_ck0, v_prov_w]);
     let _ = ret_val(&mut m, b_pc, Some(p_pc_this));
-    let f_prov_get = mk_getter(&mut m, "ProvView_get", s_bprov_prop);
+    let (f_prov_get, prov_get_iid, bw_prov) = mk_getter(&mut m, "ProvView_get", s_bprov_prop);
 
     let (f_child_ctor, b_cc) =
         add_fn_in(&mut m, cid, "ChildLink_ctor", FunctionKind::Constructor, 4);
     let p_cc_this = m.functions[f_child_ctor.index()].params[2];
     let p_cc_init = m.functions[f_child_ctor.index()].params[3];
     let v_stw_cls = get_global(&mut m, b_cc, s_synched_tw);
-    let (_, v_child_w) = call_new(&mut m, b_cc, v_stw_cls, vec![p_cc_init, p_cc_this]);
-    let _ = sp(&mut m, b_cc, p_cc_this, s_bchild_prop, v_child_w);
+    let (child_w_iid, v_child_w) = call_new(&mut m, b_cc, v_stw_cls, vec![p_cc_init, p_cc_this]);
+    let child_store_iid = sp(&mut m, b_cc, p_cc_this, s_bchild_prop, v_child_w);
     let _ = ret_val(&mut m, b_cc, Some(p_cc_this));
-    let f_child_get = mk_getter(&mut m, "ChildLink_get", s_bchild_prop);
+    let (f_child_get, child_get_iid, bw_child) = mk_getter(&mut m, "ChildLink_get", s_bchild_prop);
 
     let (f_child_rr, b_cr) = add_fn_in(&mut m, cid, "ChildLink_rr", FunctionKind::Function, 3);
     let p_cr_this = m.functions[f_child_rr.index()].params[2];
@@ -349,8 +349,10 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         call_m_res(&mut m, b_phc, p_ph_this, s_init_cons, vec![v_u0, v_ck1]);
     let store_cons_iid = sp(&mut m, b_phc, p_ph_this, s_bcons_prop, v_cons_wrap);
     let ctor_ret_iid = ret_val(&mut m, b_phc, Some(p_ph_this));
-    let f_photo_get_sl = mk_getter(&mut m, "PhotoItem_get_sl", s_bsl_prop);
-    let f_photo_get_cons = mk_getter(&mut m, "PhotoItem_get_cons", s_bcons_prop);
+    let (f_photo_get_sl, photo_sl_get_iid, bw_psl) =
+        mk_getter(&mut m, "PhotoItem_get_sl", s_bsl_prop);
+    let (f_photo_get_cons, photo_cons_get_iid, bw_pcons) =
+        mk_getter(&mut m, "PhotoItem_get_cons", s_bcons_prop);
 
     let (f_photo_rr, b_prr) =
         add_fn_in(&mut m, cid, "PhotoItem_rerender", FunctionKind::Function, 4);
@@ -360,7 +362,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let v_r_sl_sub = lp(&mut m, b_prr, v_r_sl, s_sub);
     let _ = call_sink(&mut m, b_prr, s_sink_sl_prop, v_r_sl_sub);
     let v_r_bsl = lp(&mut m, b_prr, p_prr_this, s_bsl_prop);
-    let (_, v_r_bsl_g) = call_m_res(&mut m, b_prr, v_r_bsl, s_get, Vec::new());
+    let (prr_bsl_get_iid, v_r_bsl_g) = call_m_res(&mut m, b_prr, v_r_bsl, s_get, Vec::new());
     let v_r_bsl_sub = lp(&mut m, b_prr, v_r_bsl_g, s_sub);
     let _ = call_sink(&mut m, b_prr, s_sink_sl_get, v_r_bsl_sub);
     let v_r_cons = lp(&mut m, b_prr, p_prr_this, s_cons_prop);
@@ -377,41 +379,44 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let (direct_link_iid, v_direct_h) = call_m_res(&mut m, b_rl, v_as_rl, s_link, vec![v_k_rl]);
     let _ = ret_val(&mut m, b_rl, Some(v_direct_h));
 
-    let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let v_vpu = get_global(&mut m, b_main, s_view_pu);
-    let mk_cls =
-        |m: &mut Module, b: BlockId, ctor: FuncId, entries: &[(Sym, FuncId, bool)]| -> ValueId {
-            let mut arr = Vec::new();
-            for &(ps, mf, is_get) in entries {
-                arr.push(m.consts.push(Const::String(ps)));
-                arr.push(if is_get {
-                    m.consts.push(Const::MethodRef {
-                        func: mf,
-                        kind: LitMethodKind::Getter,
-                    })
-                } else {
-                    m.consts.push(Const::method_ref(mf))
-                });
-            }
-            arr.push(m.consts.push(Const::Int32(entries.len() as u32)));
-            let members = m.consts.push_array(arr);
-            let cls = DefineClassData {
-                ctor,
-                heritage: Some(v_vpu),
-                members,
-                member_attrs: Vec::new(),
-                count: entries.len() as u16,
-            };
-            push_op(m, b, Op::DefineClass(Box::new(cls)), true).1
+    let mk_cls = |m: &mut Module,
+                  b: BlockId,
+                  ctor: FuncId,
+                  entries: &[(Sym, FuncId, bool)]|
+     -> (InstId, ValueId) {
+        let mut arr = Vec::new();
+        for &(ps, mf, is_get) in entries {
+            arr.push(m.consts.push(Const::String(ps)));
+            arr.push(if is_get {
+                m.consts.push(Const::MethodRef {
+                    func: mf,
+                    kind: LitMethodKind::Getter,
+                })
+            } else {
+                m.consts.push(Const::method_ref(mf))
+            });
+        }
+        arr.push(m.consts.push(Const::Int32(entries.len() as u32)));
+        let members = m.consts.push_array(arr);
+        let cls = DefineClassData {
+            ctor,
+            heritage: Some(v_vpu),
+            members,
+            member_attrs: Vec::new(),
+            count: entries.len() as u16,
         };
+        push_op(m, b, Op::DefineClass(Box::new(cls)), true)
+    };
 
-    let v_prov_cls = mk_cls(
+    let (_prov_cls_iid, v_prov_cls) = mk_cls(
         &mut m,
         b_main,
         f_prov_ctor,
         &[(s_prov_prop, f_prov_get, true)],
     );
-    let v_child_cls = mk_cls(
+    let (_, v_child_cls) = mk_cls(
         &mut m,
         b_main,
         f_child_ctor,
@@ -420,7 +425,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
             (s_rerender, f_child_rr, false),
         ],
     );
-    let v_photo_cls = mk_cls(
+    let (photo_cls_iid, v_photo_cls) = mk_cls(
         &mut m,
         b_main,
         f_photo_ctor,
@@ -436,7 +441,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let v_src_s = get_global(&mut m, b_main, s_src_sl);
     let _ = sp(&mut m, b_main, v_sl_box, s_sub, v_src_s);
     let v_k_m = lc(&mut m, b_main, c_sl_key);
-    let _ = call_m_res(
+    let (soc_main_iid, _) = call_m_res(
         &mut m,
         b_main,
         v_as_m,
@@ -449,14 +454,14 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
 
     let v_dk_m = lc(&mut m, b_main, c_def_key);
     let v_src_d = get_global(&mut m, b_main, s_src_def);
-    let (sal_unused_iid, _) = call_m_res(
+    let (sal_unused_iid, v_sal_unused) = call_m_res(
         &mut m,
         b_main,
         v_as_m,
         s_set_and_link,
         vec![v_dk_m, v_src_d],
     );
-    let (_, v_got_def) = call_m_res(&mut m, b_main, v_as_m, s_get, vec![v_dk_m]);
+    let (get_def_iid, v_got_def) = call_m_res(&mut m, b_main, v_as_m, s_get, vec![v_dk_m]);
     let _ = call_sink(&mut m, b_main, s_sink_def, v_got_def);
 
     let (_, v_fn_rl) = push_op(
@@ -472,7 +477,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     );
     let (_, v_ret_h) = call_dir(&mut m, b_main, v_fn_rl, Vec::new(), true);
     let _ = call_sink(&mut m, b_main, s_sink_direct_link, v_ret_h);
-    let (_, v_got_sl) = call_m_res(&mut m, b_main, v_as_m, s_get, vec![v_k_m]);
+    let (get_sl_iid, v_got_sl) = call_m_res(&mut m, b_main, v_as_m, s_get, vec![v_k_m]);
     let v_got_sl_sub = lp(&mut m, b_main, v_got_sl, s_sub);
     let _ = call_sink(&mut m, b_main, s_sink_direct_get, v_got_sl_sub);
     let _ = ret_val(&mut m, b_main, None);
@@ -486,14 +491,288 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         "sink_w47_direct_link",
         "sink_w47_direct_get",
     ];
-    let cfg = cfg_of(&["SRC_W47_SL", "SRC_W47_CONS", "SRC_W47_DEF"], &sink_names);
+    let sl_chan = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_k1);
+    let cons_chan = crate::reactive::context_sym(s_k2);
+    let def_chan = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_k3);
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use crate::platform::test_support::{
+                channel_wrapper_site, consume_wrapper_site, observed_wrapper_site,
+                two_way_wrapper_site,
+            };
+            use erek_analysis::callgraph::reactive::{ChannelApiCall, ContextProvideSite};
+            rm.wrapper_calls.insert(
+                prov_w_iid,
+                observed_wrapper_site(f_prov_ctor, Some(v_cons_box)),
+            );
+            let prov_site = ContextProvideSite {
+                func: f_prov_ctor,
+                call_inst: add_prov_iid,
+                alias: s_k2,
+                value: v_prov_w,
+            };
+            rm.provide_calls_by_inst.insert(add_prov_iid, prov_site);
+            rm.providers_by_alias
+                .entry(s_k2)
+                .or_default()
+                .push(prov_site);
+            rm.wrapper_calls.insert(
+                child_w_iid,
+                two_way_wrapper_site(f_child_ctor, Some(p_cc_init)),
+            );
+            rm.wrapper_calls.insert(
+                create_sl_iid,
+                channel_wrapper_site(
+                    f_photo_ctor,
+                    crate::reactive::ChannelDomain::DOMAIN_0,
+                    Some(s_k1),
+                    Some(v_def0),
+                    true,
+                ),
+            );
+            rm.wrapper_calls
+                .insert(init_cons_iid, consume_wrapper_site(f_photo_ctor, s_k2));
+            rm.wrapper_calls.insert(
+                direct_link_iid,
+                channel_wrapper_site(
+                    f_ret_link,
+                    crate::reactive::ChannelDomain::DOMAIN_0,
+                    Some(s_k1),
+                    None,
+                    true,
+                ),
+            );
+            rm.wrapper_calls.insert(
+                sal_unused_iid,
+                channel_wrapper_site(
+                    f_main,
+                    crate::reactive::ChannelDomain::DOMAIN_0,
+                    Some(s_k3),
+                    Some(v_src_d),
+                    true,
+                ),
+            );
+            rm.channel_api_calls.insert(
+                soc_main_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_k1),
+                    value: v_sl_box,
+                },
+            );
+            rm.channel_api_calls.insert(
+                create_sl_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_k1),
+                    value: v_def0,
+                },
+            );
+            rm.channel_api_calls.insert(
+                sal_unused_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_k3),
+                    value: v_src_d,
+                },
+            );
+            rm.channel_api_calls.insert(
+                get_def_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_k3),
+                },
+            );
+            rm.channel_api_calls.insert(
+                get_sl_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_k1),
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_photo_ctor, f_main]);
+            rm.channel_writer_funcs_by_key[0].insert(s_k1, Box::new([f_photo_ctor, f_main]));
+            rm.channel_writer_funcs_by_key[0].insert(s_k3, Box::new([f_main]));
+            rm.channel_write_site_count[0] = 3;
+        })
+        .with_taint(move |ctx, idx| {
+            let mut context_provide_calls = std::collections::HashMap::new();
+            context_provide_calls.insert(add_prov_iid, (cons_chan, v_prov_w));
+
+            idx.wrapper_sites.extend([
+                prov_w_iid,
+                child_w_iid,
+                create_sl_iid,
+                init_cons_iid,
+                direct_link_iid,
+                sal_unused_iid,
+            ]);
+            idx.wrapper_val_sites.extend([
+                v_prov_w,
+                v_child_w,
+                v_sl_wrap,
+                v_cons_wrap,
+                v_direct_h,
+                v_sal_unused,
+                bw_prov,
+                bw_child,
+                bw_psl,
+                bw_pcons,
+                v_r_bsl,
+            ]);
+            idx.wrapper_init_args.insert(prov_w_iid, v_cons_box);
+            idx.wrapper_init_args.insert(child_w_iid, p_cc_init);
+            idx.wrapper_init_args.insert(create_sl_iid, v_def0);
+            idx.wrapper_init_args.insert(sal_unused_iid, v_src_d);
+            idx.synched_two_way_inits.push((child_w_iid, p_cc_init));
+            idx.wrapper_owner_props.insert(
+                prov_w_iid,
+                vec![
+                    (prov_store_iid, p_pc_this, s_bprov_prop),
+                    (prov_store_iid, p_pc_this, s_prov_prop),
+                ],
+            );
+            idx.wrapper_owner_props.insert(
+                child_w_iid,
+                vec![
+                    (child_store_iid, p_cc_this, s_bchild_prop),
+                    (child_store_iid, p_cc_this, s_child_prop),
+                ],
+            );
+            idx.wrapper_get_calls.insert(prov_get_iid, bw_prov);
+            idx.wrapper_get_calls.insert(child_get_iid, bw_child);
+            idx.wrapper_get_calls.insert(photo_sl_get_iid, bw_psl);
+            idx.wrapper_get_calls.insert(photo_cons_get_iid, bw_pcons);
+            idx.wrapper_get_calls.insert(prr_bsl_get_iid, v_r_bsl);
+            idx.bookkeeping_noop_calls.insert(add_prov_iid);
+
+            for hs in [create_sl_iid, direct_link_iid] {
+                idx.channel_handles.insert(
+                    hs,
+                    crate::reactive::ChannelHandleInfo {
+                        channel_sym: sl_chan,
+                        is_two_way: true,
+                    },
+                );
+            }
+            idx.channel_handles.insert(
+                sal_unused_iid,
+                crate::reactive::ChannelHandleInfo {
+                    channel_sym: def_chan,
+                    is_two_way: true,
+                },
+            );
+            idx.handle_get_calls
+                .insert(photo_sl_get_iid, vec![create_sl_iid]);
+            idx.handle_get_calls
+                .insert(prr_bsl_get_iid, vec![create_sl_iid]);
+
+            for prop in [s_sl_prop, s_bsl_prop] {
+                idx.readable_channel_props
+                    .insert((cid, Some(photo_cls_iid), prop), vec![sl_chan]);
+                idx.writable_channel_props
+                    .insert((cid, Some(photo_cls_iid), prop), vec![sl_chan]);
+            }
+            for prop in [s_cons_prop, s_bcons_prop] {
+                idx.readable_channel_props
+                    .insert((cid, Some(photo_cls_iid), prop), vec![cons_chan]);
+            }
+            idx.readable_wrapper_vals.insert(bw_psl, vec![sl_chan]);
+            idx.readable_wrapper_vals.insert(v_r_bsl, vec![sl_chan]);
+            idx.readable_wrapper_vals.insert(bw_pcons, vec![cons_chan]);
+            idx.context_provider_links
+                .push((init_cons_iid, add_prov_iid, v_prov_w));
+
+            idx.channel_write_calls
+                .insert(add_prov_iid, vec![(cons_chan, v_cons_box)]);
+            idx.channel_value_operands
+                .push((cons_chan, add_prov_iid, v_cons_box));
+            idx.channel_write_calls
+                .insert(soc_main_iid, vec![(sl_chan, v_sl_box)]);
+            idx.channel_value_operands
+                .push((sl_chan, soc_main_iid, v_sl_box));
+            idx.channel_write_calls
+                .insert(create_sl_iid, vec![(sl_chan, v_def0)]);
+            idx.channel_value_operands
+                .push((sl_chan, create_sl_iid, v_def0));
+            idx.channel_write_calls
+                .insert(sal_unused_iid, vec![(def_chan, v_src_d)]);
+            idx.channel_value_operands
+                .push((def_chan, sal_unused_iid, v_src_d));
+
+            // Initial unpruned channel_read_calls before `prune_pure_wrapper_channel_reads`:
+            idx.channel_read_calls.insert(create_sl_iid, sl_chan);
+            idx.channel_read_calls.insert(init_cons_iid, cons_chan);
+            idx.channel_read_calls.insert(direct_link_iid, sl_chan);
+            idx.channel_read_calls.insert(sal_unused_iid, def_chan);
+            idx.channel_read_calls.insert(get_def_iid, def_chan);
+            idx.channel_read_calls.insert(get_sl_iid, sl_chan);
+
+            idx.channel_global_readers.extend([
+                (sl_chan, f_photo_get_sl),
+                (sl_chan, f_photo_rr),
+                (sl_chan, f_ret_link),
+                (sl_chan, f_main),
+                (cons_chan, f_photo_get_cons),
+                (cons_chan, f_photo_rr),
+                (def_chan, f_main),
+            ]);
+
+            let (_, handle_prop_stores) =
+                idx.propagate_channel_handle_vals(ctx.module, ctx.links, ctx.static_lex_env);
+            idx.handle_prop_stores = handle_prop_stores;
+
+            let candidates = [
+                (f_photo_ctor, create_sl_iid, Some(v_sl_wrap)),
+                (f_photo_ctor, init_cons_iid, Some(v_cons_wrap)),
+                (f_ret_link, direct_link_iid, Some(v_direct_h)),
+                (f_main, sal_unused_iid, Some(v_sal_unused)),
+            ];
+            let mut read_calls = std::mem::take(&mut idx.channel_read_calls);
+            let mut init_args = std::mem::take(&mut idx.wrapper_init_args);
+            let pctx = crate::reactive::WrapperReadPruneCtx {
+                module: ctx.module,
+                links: ctx.links,
+                func_class_sites: &idx.func_class_sites,
+                readable_channel_props: &idx.readable_channel_props,
+                wrapper_get_calls: &idx.wrapper_get_calls,
+                wrapper_set_calls: &idx.wrapper_set_calls,
+                handle_get_calls: &idx.handle_get_calls,
+                handle_set_calls: &idx.handle_set_calls,
+                bookkeeping_noop_calls: &idx.bookkeeping_noop_calls,
+                context_provide_calls: &context_provide_calls,
+                channel_handles: &idx.channel_handles,
+                channel_write_calls: &idx.channel_write_calls,
+            };
+            crate::reactive::prune_pure_wrapper_channel_reads(
+                &pctx,
+                &candidates,
+                &mut read_calls,
+                &mut init_args,
+            );
+            idx.channel_read_calls = read_calls;
+            idx.wrapper_init_args = init_args;
+        })
+        .into_arc();
+
+    let mut cfg = cfg_of(&["SRC_W47_SL", "SRC_W47_CONS", "SRC_W47_DEF"], &sink_names);
+    cfg.platform_model = Some(model);
     let links = ModuleLinkTable::build(&m);
-    let base_cg = CallGraph::build_with_links(&m, &links);
+    let rm = std::sync::Arc::new(
+        cfg.platform_model
+            .as_ref()
+            .unwrap()
+            .build_reactive_model(&m, &links),
+    );
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &rm);
+    let pta_cfg = PtaConfig {
+        reactive_model: Some(std::sync::Arc::clone(&rm)),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
-    let prob = TaintProblem::new_with_indexed(
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
         Cow::Borrowed(&links),
         ClassPropStores::build(&m),
@@ -502,14 +781,39 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         &reg,
         &cfg,
         None,
+        Some(rm),
     );
 
-    assert!(!prob.arkui.channel_read_calls.contains_key(&create_sl_iid));
-    assert!(!prob.arkui.wrapper_init_args.contains_key(&create_sl_iid));
-    assert!(!prob.arkui.channel_read_calls.contains_key(&init_cons_iid));
-    assert!(!prob.arkui.channel_read_calls.contains_key(&sal_unused_iid));
-    assert!(!prob.arkui.wrapper_init_args.contains_key(&sal_unused_iid));
-    assert!(prob.arkui.channel_read_calls.contains_key(&direct_link_iid));
+    assert!(
+        !prob
+            .reactive
+            .channel_read_calls
+            .contains_key(&create_sl_iid)
+    );
+    assert!(!prob.reactive.wrapper_init_args.contains_key(&create_sl_iid));
+    assert!(
+        !prob
+            .reactive
+            .channel_read_calls
+            .contains_key(&init_cons_iid)
+    );
+    assert!(
+        !prob
+            .reactive
+            .channel_read_calls
+            .contains_key(&sal_unused_iid)
+    );
+    assert!(
+        !prob
+            .reactive
+            .wrapper_init_args
+            .contains_key(&sal_unused_iid)
+    );
+    assert!(
+        prob.reactive
+            .channel_read_calls
+            .contains_key(&direct_link_iid)
+    );
 
     let (sparse_rep, ifds_res) = assert_dense_vs_sparse_equiv(&m, &cfg);
     for check_iid in [store_cons_iid, ctor_ret_iid] {

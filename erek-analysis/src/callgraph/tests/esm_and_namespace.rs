@@ -1,4 +1,4 @@
-//! Cross-module `@bundle:` / dot-encoded ESM class resolution and `export * as ns`
+//! Cross-module POSIX-path / dot-encoded ESM class resolution and `export * as ns`
 //! namespace member call tests.
 
 use super::*;
@@ -10,11 +10,9 @@ fn cross_module_bundle_and_dot_encoded_imported_classes_resolve() {
 
     let mut m = Module::new();
 
-    // Record 0: `@bundle:` service record exporting `Auth`
-    let d0 = m
-        .sym
-        .intern("L@bundle:com.demo.app/entry/ets/service/Auth;");
-    let n0 = m.sym.intern("@bundle:com.demo.app/entry/ets/service/Auth");
+    // Record 0: POSIX-path service record exporting `Auth`
+    let d0 = m.sym.intern("Lpkg/com.demo.app/entry/ets/service/Auth;");
+    let n0 = m.sym.intern("pkg/com.demo.app/entry/ets/service/Auth");
     let cid0 = ClassId::new(0);
     let s_auth = m.sym.intern("Auth");
     m.classes.push(ClassData::new(d0, n0));
@@ -31,9 +29,9 @@ fn cross_module_bundle_and_dot_encoded_imported_classes_resolve() {
         },
     );
 
-    // Record 1: `@bundle:` page record importing `Auth` via `../service/Auth`
-    let d1 = m.sym.intern("L@bundle:com.demo.app/entry/ets/pages/Login;");
-    let n1 = m.sym.intern("@bundle:com.demo.app/entry/ets/pages/Login");
+    // Record 1: POSIX-path page record importing `Auth` via `../service/Auth`
+    let d1 = m.sym.intern("Lpkg/com.demo.app/entry/ets/pages/Login;");
+    let n1 = m.sym.intern("pkg/com.demo.app/entry/ets/pages/Login");
     let cid1 = ClassId::new(1);
     let s_req_auth = m.sym.intern("../service/Auth");
     m.classes.push(ClassData::new(d1, n1));
@@ -352,8 +350,8 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
 
     // Record 0: `./sub` exporting `ping`
     let cid_sub = ClassId::new(0);
-    let d_sub = m.sym.intern("L@bundle:com.demo/ets/sub;");
-    let n_sub = m.sym.intern("@bundle:com.demo/ets/sub");
+    let d_sub = m.sym.intern("Lpkg/com.demo/ets/sub;");
+    let n_sub = m.sym.intern("pkg/com.demo/ets/sub");
     m.classes.push(ClassData::new(d_sub, n_sub));
     set_class_es_module(
         &mut m,
@@ -370,8 +368,8 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
 
     // Record 1: `./barrel` doing `export * as ns from "./sub"`
     let cid_barrel = ClassId::new(1);
-    let d_barrel = m.sym.intern("L@bundle:com.demo/ets/barrel;");
-    let n_barrel = m.sym.intern("@bundle:com.demo/ets/barrel");
+    let d_barrel = m.sym.intern("Lpkg/com.demo/ets/barrel;");
+    let n_barrel = m.sym.intern("pkg/com.demo/ets/barrel");
     m.classes.push(ClassData::new(d_barrel, n_barrel));
     set_class_es_module(
         &mut m,
@@ -392,8 +390,8 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
 
     // Record 2: `./main` importing `{ ns } from "./barrel"`
     let cid_main = ClassId::new(2);
-    let d_main = m.sym.intern("L@bundle:com.demo/ets/main;");
-    let n_main = m.sym.intern("@bundle:com.demo/ets/main");
+    let d_main = m.sym.intern("Lpkg/com.demo/ets/main;");
+    let n_main = m.sym.intern("pkg/com.demo/ets/main");
     m.classes.push(ClassData::new(d_main, n_main));
     set_class_es_module(
         &mut m,

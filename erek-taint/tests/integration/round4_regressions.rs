@@ -16,7 +16,7 @@ fn base_config() -> TaintConfig {
             name: "print".to_owned(),
         }],
         builtin_summaries: true,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     }
 }

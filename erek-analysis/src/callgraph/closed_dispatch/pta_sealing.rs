@@ -9,7 +9,7 @@ use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 use super::ClosedDispatchOracle;
 use super::eval::{ClosedClassInfo, is_fresh_plain_alloc_val, is_object_or_reflect_global};
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::ArkUiPropertyIndex;
+use crate::callgraph::reactive::ReactiveModelIndex;
 use crate::dataflow::callable::{
     FuncBitSet, ParamBinding, classify_dyn_prop_key, definitely_not_callable, param_binding,
 };
@@ -100,7 +100,7 @@ pub(super) fn is_proxy_callee(module: &Module, object: ValueId, name: Sym) -> bo
 pub(super) fn compute_pta_mutated_sites(
     module: &Module,
     links: &ModuleLinkTable,
-    arkui: &ArkUiPropertyIndex,
+    reactive: &ReactiveModelIndex,
     callgraph: &CallGraph,
     oracle: &dyn ClosedDispatchOracle,
     class_attach_insts: &HashSet<InstId>,
@@ -144,7 +144,7 @@ pub(super) fn compute_pta_mutated_sites(
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
-                if class_attach_insts.contains(&iid) || arkui.is_polyfill_reflect_set(iid) {
+                if class_attach_insts.contains(&iid) || reactive.is_polyfill_reflect_set(iid) {
                     continue;
                 }
                 let Some(inst) = module.inst(iid) else {
@@ -199,7 +199,7 @@ pub(super) fn compute_pta_mutated_sites(
                         args,
                         kind,
                     } => {
-                        if let Some(psc) = arkui.view_param_sync_call(iid) {
+                        if let Some(psc) = reactive.view_param_sync_call(iid) {
                             if psc.prop.is_none()
                                 && !definitely_not_callable(module, psc.value)
                                 && !is_fresh_plain_alloc_val(module, psc.recv)
@@ -283,7 +283,7 @@ pub(super) fn compute_pta_mutated_sites(
     //   objects in `tainted_locs` (`site_may_escape_to_host == Some(true)`).
     // - If `sfid` was not scanned by PTA, unseal its backward caller cone.
     // - If `sfid` was scanned, also trace `GetUnmappedArgs` / `CopyRestArgs` /
-    //   `AllocArray` element origins as defense-in-depth (covering `OhosHarness`
+    //   `AllocArray` element origins as defense-in-depth (covering `LifecycleHarness`
     //   component `New` sites and uncalled methods calling scanned `__assign`).
     while let Some((sfid, siid, arr_val)) = spread_mutator_args.pop() {
         let Some(arr_sites) = oracle.known_sites_ignoring_unknown(arr_val, siid) else {
@@ -474,7 +474,7 @@ pub(super) fn compute_pta_mutated_sites(
             }
         } else {
             // `mut_fn` was not scanned by whole-module PTA (dead/uncalled function in
-            // `OhosHarness` mode): trace local/interprocedural origins to catch uncalled
+            // `LifecycleHarness` mode): trace local/interprocedural origins to catch uncalled
             // methods like `onActive()`, falling back to `unseal_caller_cone_classes`.
             trace_stack.push((mut_fn, target_val));
         }

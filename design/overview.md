@@ -6,23 +6,25 @@
 
 ## 1. Layered Workspace Architecture
 
-The default Cargo workspace comprises **12 pure-Rust crates** organized around a strict one-way dependency ring separating `.abc`/ISA container details from the semantic SSA IR (with vendored C++17 differential oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
+The default Cargo workspace comprises **13 pure-Rust crates** organized around a strict one-way dependency ring separating `.abc`/ISA container details and OS/framework model packs (`erek-model-ohos`) from the engine-neutral semantic SSA IR and core analysis/decompile engines (with vendored C++17 differential oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
 
 ```mermaid
 flowchart TD
     CLI["erek-cli (erek binary)"]
     HAP["erek-pkg (.hap/.hsp/.app/.hqf)"]
-    DEC["erek-decompile (JS/TS + ArkUI)"]
-    TNT["erek-taint (IFDS + OHOS rules)"]
-    ANA["erek-analysis (CFG / Dom / Regions / IFDS / PTA)"]
+    MOD["erek-model-ohos (OHOS/ArkUI/OhmUrl pack)"]
+    DEC["erek-decompile (JS/TS + DecompileExtension)"]
+    TNT["erek-taint (IFDS + ECMA-262 summaries)"]
+    ANA["erek-analysis (CFG / Dom / Builtins / IFDS / PTA)"]
     OPT["erek-opt (Peephole / SCCP / ADCE / CopyProp / Inline)"]
     LFT["erek-abc-lift (File → IR)"]
     LWR["erek-abc-lower (IR → File)"]
-    IR["erek-ir (94-op SSA IR + Verifier)"]
+    IR["erek-ir (97-op SSA IR + Verifier)"]
     FIL["erek-abc-file (.abc decode / encode / pandasm)"]
     ISA["erek-abc-isa (Bytecode decode / encode / legacy 0.0.0.2)"]
 
-    CLI --> HAP & FIL & ISA & IR & LFT & OPT & LWR & ANA & TNT & DEC
+    CLI --> HAP & FIL & ISA & IR & LFT & OPT & LWR & ANA & TNT & DEC & MOD
+    MOD --> IR & ANA & TNT & DEC
     DEC --> IR & ANA
     TNT --> IR & ANA
     ANA --> IR
@@ -41,13 +43,14 @@ flowchart TD
 | `erek-abc-file` | Pure Safe Rust `.abc` `decode` & `ItemContainer` `encode`, lossless MUTF-8 `StringPool`, structural relocation, and `pandasm` `.pa` disassembler/assembler |
 | `oracles/abc-cpp` | Excluded C++17 differential oracle workspace (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) |
 | `erek-pkg` | Pure-Rust, zero-C reader for `.hap`, `.hsp`, `.app`, and `.hqf` OpenHarmony packages |
-| `erek-ir` | Format-independent `94`-op SSA IR (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `frame::FrameSlots`, `verify_module`) |
+| `erek-ir` | Frontend-neutral `97`-op SSA IR (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `frame::FrameAbi`, `verify_module`) |
 | `erek-abc-lift` | `File → Module` converter: entity resolution, literal trees, ES module records, Braun SSA construction, and exception CFG |
 | `erek-opt` | `Module → Module` SSA passes: `Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, and opt-in intra-module `inline` |
-| `erek-abc-lower` | `Module → File` converter: chordal MCS register allocation, parallel-copy cycle breaking, `acc`-as-cache `isel`, RPO layout, IC-slot sync, and per-method `u16` entity compaction |
-| `erek-analysis` | Shared static analysis library: iterative CHK dominators, Euler dominance intervals, region structuring, monotone framework, IFDS solver, Rung `0`/`1`/`2` alias/PTA ladder, `CallGraph`, `ModuleLinkTable`, and `ohos_lifecycle` |
-| `erek-taint` | Access-path IFDS taint engine, builtin & callback-gap summary library, prototype family resolver, and `@ohos.*` / `@kit.*` security rule pack |
-| `erek-decompile` | Three-stage bytecode → JS/TS decompiler with async/generator folds, `--split-modules` tree recovery, and `--arkui` `@Component struct` sugar |
+| `erek-abc-lower` | `Module → File` converter: dominance-tree CSSA register allocation, parallel-copy cycle breaking, `acc`-as-cache `isel`, RPO layout, IC-slot sync, and per-method `u16` entity compaction |
+| `erek-analysis` | Engine-neutral static analysis library: Semi-NCA dominators, ECMA-262 `builtins`, `ConstStringAnalysis`, IFDS solver, Rung `0`/`1`/`2` alias/PTA ladder, `CallGraph`, `ModuleLinkTable` (`SpecifierPolicy`), `EntryPlan` (`lifecycle`), and monomorphic `ReactiveModelIndex` |
+| `erek-taint` | Engine-neutral access-path IFDS taint engine, ECMA-262 builtin & callback-gap summary library, prototype family resolver, `TaintPlatformModel` / `PlatformNameRules`, and monomorphic `ReactiveTaintIndex` |
+| `erek-decompile` | Engine-neutral three-stage bytecode → JS/TS decompiler with async/generator folds, `SplitPathPolicy` `--split-modules` tree recovery, and `DecompileExtension` syntax-sugar hooks |
+| `erek-model-ohos` | OpenHarmony / HarmonyOS NEXT model pack: `OhmUrl` (`OHOS_SPECIFIER_POLICY`), `UIAbility`/`ExtensionAbility` `plan_ohos_entry_model`, ArkUI V1/V2 `build_ohos_reactive_index`, `@ohos.*`/`@kit.*` `ohos_preset()`, and optional `decompile` `--arkui` `@Component struct` sugar |
 | `erek-cli` | End-user `erek` CLI (`extract`, `info`, `dis`, `asm`, `decompile`, `rewrite`, `analyze`, `taint`) |
 
 ---
