@@ -37,20 +37,20 @@ use erek_ir::Op;
 use erek_ir::{ClassId, FuncId, InstId, Module, Sym, ValueId};
 
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::StorageChannel;
+use crate::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
 use crate::module_link::ModuleLinkTable;
 #[cfg(doc)]
 use crate::module_link::ModuleSlotRef;
 
-mod arkui;
-mod arkui_storage;
-mod arkui_storage_canary;
 mod bitset;
+mod channel_canary;
+mod channel_storage;
 mod ctor_return;
 mod env;
 mod escape;
 mod graph;
 mod oracle;
+mod reactive;
 mod scan;
 mod session;
 mod solver;
@@ -58,8 +58,8 @@ mod solver;
 mod tests;
 mod this_filter;
 
-use arkui_storage_canary::StorageCanaryGroup;
 pub(crate) use bitset::{DeltaScratch, HybridBitSet, WordAcc};
+use channel_canary::StorageCanaryGroup;
 
 pub use env::EnvAnswer;
 pub use oracle::{Rung2AliasOracle, Rung2Tables};
@@ -97,17 +97,6 @@ const MAX_SLICED_DYN_HOP: u8 = 5;
 
 /// Maximum non-root / non-harness-seed functions added by `compute_sliced_bfs`.
 const MAX_SLICED_EXTRA_FUNCS: usize = 768;
-
-/// Maximum non-primitive write sites on a [`StorageChannel`] before dynamic-key
-/// reads switch from materializing exact concrete `Obj` sets in
-/// [`ObjLoc::ArkUiStorageAll`] to the thresholded canary model.
-const MAX_EXACT_STORAGE_ALL_WRITES: usize = 64;
-
-/// Maximum dynamic-key write pressure (`caller_fan_in + dyn_write_sites`) on a
-/// [`StorageChannel`] before `key: None` writes switch from pouring concrete
-/// `Obj` sets through [`ObjLoc::ArkUiStorageDyn`] into every constant-key reader
-/// to the thresholded canary model.
-const MAX_EXACT_STORAGE_DYN_WRITES: usize = 8;
 
 /// The 1-call-site calling context: `None` is the module-wide base
 /// activation, `Some(call)` the activation entered through `call`.
@@ -192,23 +181,23 @@ enum ObjLoc {
     SuperProto(InstId, PackedCtx),
     /// Superclass constructor view for `super.prop` inside static methods of `(site, ctx)`.
     SuperStatic(InstId, PackedCtx),
-    /// Virtual ancestor provider channel for ArkUI `@Provide(alias)` / `@Consume(alias)`
+    /// Virtual ancestor provider channel for reactive `@Provide(alias)` / `@Consume(alias)`
     /// (`true` = recorded/entry activation, `false` = unrecorded `PackedCtx::NONE` activation).
-    ArkUiProvide(Sym, bool),
-    /// Imperative/reactive `AppStorage` or `LocalStorage` constant-key channel.
-    ArkUiStorageNamed(StorageChannel, Sym, bool),
-    /// Imperative/reactive `AppStorage` or `LocalStorage` dynamic-key write channel.
-    ArkUiStorageDyn(StorageChannel, bool),
-    /// Imperative/reactive `AppStorage` or `LocalStorage` catch-all bucket for
-    /// dynamic-key reads on `StorageChannel` (exact bucket below threshold;
+    ContextChannel(Sym, bool),
+    /// Imperative/reactive storage channel constant-key channel.
+    NamedChannel(ChannelDomain, Sym, bool),
+    /// Imperative/reactive storage channel dynamic-key write channel.
+    WildcardChannel(ChannelDomain, bool),
+    /// Imperative/reactive storage channel catch-all bucket for
+    /// dynamic-key reads on `ChannelDomain` (exact bucket below threshold;
     /// top-level canary location above threshold).
-    ArkUiStorageAll(StorageChannel, bool),
+    ChannelCatchAll(ChannelDomain, bool),
     /// Deeper (`Read::All` computed-key load) canary location derived from a
-    /// mega [`StorageChannel`] `All` bucket.
-    ArkUiStorageAllDeep(StorageChannel),
+    /// mega [`ChannelDomain`] `All` bucket.
+    ChannelCatchAllDeep(ChannelDomain),
     /// Deeper (`Read::All` computed-key load) canary location derived from a
-    /// mega [`StorageChannel`] `Dyn` (`key: None`) bucket.
-    ArkUiStorageDynDeep(StorageChannel),
+    /// mega [`ChannelDomain`] `Dyn` (`key: None`) bucket.
+    WildcardChannelDeep(ChannelDomain),
     /// Canonical module namespace object for internal record `ClassId`
     /// (`import * as ns` and `export * as ns`).
     ModuleNs(ClassId),
@@ -287,9 +276,9 @@ enum Slot {
     Dynamic,
     /// An ECMAScript private field `(optional NewLexEnv site, slot)` (`StorePrivate` / `LoadPrivate`).
     Private((PackedCtx, u16)),
-    /// Internal reactive value slot of an ArkUI wrapper cell (`ObservedProperty*PU`,
-    /// `SynchedProperty*PU`, `initializeConsume`, or [`ObjLoc::ArkUiProvide`]).
-    ArkUiWrapperVal,
+    /// Internal reactive value slot of an reactive wrapper cell (reactive state wrapper,
+    /// synced property wrapper, `initializeConsume`, or [`ObjLoc::ContextChannel`]).
+    ReactiveCellVal,
 }
 
 /// A pointer (a node of the pointer-flow graph).
@@ -399,26 +388,26 @@ enum Handler {
     /// Seed `Obj::Unknown` into `Slot::Index` only on an `AllocArray` receiver
     /// of an inherited `Array.prototype` method call, preserving named slots.
     TaintEscapeIndex,
-    /// Initialize or sync an ArkUI wrapper cell `cell_loc` from `base` (`initVal` or parent wrapper).
-    ArkUiInitWrapper { cell_loc: ObjLoc, two_way: bool },
+    /// Initialize or sync an reactive wrapper cell `cell_loc` from `base` (`initVal` or parent wrapper).
+    ReactiveInitWrapper { cell_loc: ObjLoc, two_way: bool },
     /// Register `base` (`val` or wrapper) onto `@Provide(alias)`.
-    ArkUiProvide { alias: Sym, is_recorded: bool },
+    ReactiveProvide { alias: Sym, is_recorded: bool },
     /// Unwrap `base` (either a reactive wrapper cell or raw object) into `dst`.
-    ArkUiUnwrapVal { dst: Ptr },
+    ReactiveUnwrapVal { dst: Ptr },
     /// Write `value` through any reactive wrapper cell arriving on `base` (`this.<backing_prop>`).
-    ArkUiWriteThroughWrapper { value: Ptr },
-    /// `result = recv.get()` / `recv.getUnmonitored()` when `recv` is an ArkUI wrapper cell.
-    ArkUiWrapperGet { result: Ptr },
-    /// `recv.set(value)` / `recv.reset(value)` when `recv` is an ArkUI wrapper cell.
-    ArkUiWrapperSet { value: Ptr },
+    ReactiveWriteThroughWrapper { value: Ptr },
+    /// `result = recv.get()` / `recv.getUnmonitored()` when `recv` is an reactive wrapper cell.
+    ReactiveWrapperGet { result: Ptr },
+    /// `recv.set(value)` / `recv.reset(value)` when `recv` is an reactive wrapper cell.
+    ReactiveWrapperSet { value: Ptr },
     /// `DefineGetterSetterByValue` with constant property name `prop`.
     AttachAccessor {
         prop: Sym,
         getter: PackedFunc,
         setter: PackedFunc,
     },
-    /// ArkUI `Context.animateTo` and `LazyForEach.create` callback/datasource dispatch (`#98`).
-    ArkUiCall(arkui::ArkUiCallHandler),
+    /// reactive `Context.animateTo` and `DataSourceIter.create` callback/datasource dispatch (`#98`).
+    ReactiveCall(reactive::ReactiveCallHandler),
     /// Transitively activate callables, classes, and public fields of an escaped
     /// object at `PackedCtx::NONE` without seeding `Obj::Unknown` into `Index`/`Dynamic`.
     ActivateEscaped,
@@ -435,10 +424,13 @@ enum Handler {
     },
     /// Receiver-class `this` filter on polymorphic instance method call `recv.<prop>(...)`.
     FilterThis { dst: Ptr, prop: Sym, callee: FuncId },
-    /// Copy public properties of `new LocalStorage(initObj)`'s `initObj` into `ArkUiStorage*`.
-    ArkUiStorageInitObj { is_recorded: bool },
-    /// Dynamic `LocalStorage` instance method candidate (`s.get(k)`, `s.setOrCreate(k, v)`, …).
-    ArkUiDynamicStorageCall {
+    /// Copy public properties of `new channel handle(initObj)`'s `initObj` into `NamedChannel` / `WildcardChannel`.
+    ChannelInitObj {
+        domain: ChannelDomain,
+        is_recorded: bool,
+    },
+    /// Dynamic channel domain 1 instance method candidate (`s.get(k)`, `s.setOrCreate(k, v)`, …).
+    DynamicChannelHandleCall {
         call_site: InstId,
         caller_ctx: PackedCtx,
         is_recorded: bool,
@@ -469,7 +461,7 @@ enum Handler {
 }
 
 /// Engine configuration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PtaConfig {
     /// Propagation-step budget (worklist pops); a cut sets
     /// [`PtaStats::capped`] and the driver degrades to rung 1.
@@ -477,14 +469,19 @@ pub struct PtaConfig {
     /// Lexical-environment stack depth cap.
     pub max_env_depth: usize,
     /// Explicit synthesized lifecycle harness [`FuncId`] from
-    /// [`crate::ohos_lifecycle::OhosHarness::func`] /
-    /// [`crate::ohos_lifecycle::EntryModel::harness_func`], when present
-    /// (`None` treats every function as a normal user function; `#75`).
+    /// [`crate::lifecycle::LifecycleHarness::func`], when present
+    /// (`None` auto-detects [`erek_ir::FuncRole::SyntheticHarness`] or treats
+    /// every function as a normal user function; `#75`).
     pub harness_func: Option<FuncId>,
     /// Optional distinct-call-site fan-in threshold above which a callee's
     /// recorded `1-CFA` activations collapse into `PackedCtx::COLLAPSED`
     /// (`None` disables collapsing; `Some(0)` collapses all callees; `#98`).
     pub context_collapse_threshold: Option<usize>,
+    /// Optional pre-indexed [`ReactiveModelIndex`] (`None` builds
+    /// [`ReactiveModelIndex::from_es_accessors`] automatically).
+    pub reactive_model: Option<std::sync::Arc<ReactiveModelIndex>>,
+    /// Canary activation thresholds for high-fan-out [`ChannelDomain`] buckets.
+    pub canary_policy: ChannelCanaryPolicy,
 }
 
 impl Default for PtaConfig {
@@ -494,6 +491,8 @@ impl Default for PtaConfig {
             max_env_depth: DEFAULT_MAX_ENV_DEPTH,
             harness_func: None,
             context_collapse_threshold: Some(DEFAULT_CONTEXT_COLLAPSE_THRESHOLD),
+            reactive_model: None,
+            canary_policy: ChannelCanaryPolicy::default(),
         }
     }
 }
@@ -552,6 +551,14 @@ impl PtaOutcome {
 /// Run the whole-module PTA: the co-evolution fixed point, then the
 /// graph assembly (base edges ∪ PTA edges), the stripped value answers,
 /// and the lexical-environment tables.
+///
+/// # Note
+///
+/// Constructs an internal [`ModuleLinkTable`] with
+/// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
+/// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+/// [`ModuleLinkTable::build_with_policy`] and call [`analyze_with_links_and_roots`]
+/// (or [`PtaSession::new`]).
 pub fn analyze(module: &Module, base: &CallGraph, config: &PtaConfig) -> PtaOutcome {
     let links = ModuleLinkTable::build_with_harness(module, config.harness_func);
     analyze_with_links_and_roots(module, &links, base, config, None)

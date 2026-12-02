@@ -1,8 +1,9 @@
-//! Source resolvers, OHOS harness call/site guards, exception/variadic/global-store
+//! Source resolvers, lifecycle harness call/site guards, exception/variadic/global-store
 //! pre-indexes, and dynamic property-key classification.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use erek_analysis::builtins::is_console_telemetry_builtin;
 use erek_analysis::callgraph::CallGraph;
 #[cfg(test)]
 pub(crate) use erek_analysis::dataflow::classify_dyn_prop_key;
@@ -17,9 +18,10 @@ use erek_ir::{
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::names::{
-    call_method_leaf, callee_name_candidates_indexed, kit_canonical_alias, normalize_sdk_specifier,
-    quick_callee_leaf_sym,
+    call_method_leaf, callee_name_candidates_indexed_with_rules, normalize_specifier_with_rules,
+    quick_callee_leaf_sym_with_rules,
 };
+use crate::platform::PlatformNameRules;
 
 use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, VariadicOpsMap, param_binding};
 
@@ -350,7 +352,8 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
         }
     }
 
-    // Pass 2: associate `this.context = ctx_v` sites with the owning component instance.
+    // Pass 2: associate synthetic context property stores (`this.<prop> = ctx_v`) with
+    // the owning component instance inside the lifecycle harness.
     for &b in &hfd.blocks {
         let Some(bb) = module.block(b) else { continue };
         for &iid in &bb.insts {
@@ -358,17 +361,8 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
                 continue;
             };
             match &inst.op {
-                Op::StoreProp {
-                    object,
-                    name,
-                    value,
-                }
-                | Op::StoreOwnPropName {
-                    object,
-                    name,
-                    value,
-                    ..
-                } if module.sym.resolve(*name) == Some("context") => {
+                Op::StoreProp { object, value, .. }
+                | Op::StoreOwnPropName { object, value, .. } => {
                     if let Some(sites) = val_sites.get(value).cloned() {
                         val_sites.entry(*object).or_default().extend(sites);
                     }
@@ -441,7 +435,7 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
     }
 }
 
-pub(crate) fn resolve_global_sources(module: &Module, config: &TaintConfig) -> HashSet<Sym> {
+pub(crate) fn resolve_global_sources(module: &Module, config: &TaintConfig) -> HashMap<Sym, u8> {
     let global_names: HashSet<&str> = config
         .sources
         .iter()
@@ -450,18 +444,37 @@ pub(crate) fn resolve_global_sources(module: &Module, config: &TaintConfig) -> H
             _ => None,
         })
         .collect();
-    let mut global_sources = HashSet::new();
+    let name_rules = config.name_rules();
+    let mut global_sources = HashMap::new();
     if !global_names.is_empty() {
         for i in 0..module.sym.len() {
             let sym = Sym::new(i as u32);
             if let Some(s) = module.sym.resolve(sym)
                 && global_names.contains(s)
             {
-                global_sources.insert(sym);
+                let depth = if config.lifecycle_harness {
+                    name_rules.map_or(0, |r| r.global_source_wildcard_depth(s))
+                } else {
+                    0
+                };
+                global_sources.insert(sym, depth);
             }
         }
     }
     global_sources
+}
+
+fn collect_matching_prop_syms(module: &Module, allowed: &[&str]) -> Vec<Sym> {
+    let mut out = Vec::new();
+    for idx in 0..module.sym.len() {
+        let sym = Sym::new(idx as u32);
+        if let Some(name) = module.sym.resolve(sym)
+            && allowed.contains(&name)
+        {
+            out.push(sym);
+        }
+    }
+    out
 }
 
 pub(crate) fn resolve_module_import_sources(
@@ -469,15 +482,15 @@ pub(crate) fn resolve_module_import_sources(
     links: &ModuleLinkTable,
     config: &TaintConfig,
 ) -> HashMap<(ClassId, u32), Option<Vec<Sym>>> {
+    let name_rules = config.name_rules();
     let mut module_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>> = HashMap::new();
-    let mut device_info_syms: Option<Vec<Sym>> = None;
     for spec in &config.sources {
         if let SourceSpec::ModuleImport {
             specifier,
             import_name,
         } = spec
         {
-            let want_spec = normalize_sdk_specifier(specifier);
+            let want_spec = normalize_specifier_with_rules(specifier, name_rules);
             for ci in 0..module.classes.len() {
                 let cid = ClassId::new(ci as u32);
                 let mut ext_idx = 0u32;
@@ -485,38 +498,35 @@ pub(crate) fn resolve_module_import_sources(
                     for &(s_sym, i_sym) in &target.external_imports {
                         let s_str = module.sym.resolve(s_sym).unwrap_or("");
                         let i_str = module.sym.resolve(i_sym).unwrap_or("");
-                        let norm_s = normalize_sdk_specifier(s_str);
-                        let matched = (s_str == specifier || norm_s == want_spec)
+                        let norm_s = normalize_specifier_with_rules(s_str, name_rules);
+                        let matched = (s_str == specifier || norm_s.as_ref() == want_spec.as_ref())
                             && import_name.as_deref().is_none_or(|w| w == i_str);
                         if !matched {
                             continue;
                         }
-                        let canon_spec =
-                            kit_canonical_alias(&norm_s, i_str).unwrap_or(norm_s.as_str());
-                        let is_device_info_ns = canon_spec == "@ohos.deviceInfo"
-                            && matches!(import_name.as_deref(), None | Some("deviceInfo"))
-                            && matches!(i_str, "default" | "*" | "deviceInfo");
-                        let entry_val = if is_device_info_ns {
-                            let syms = device_info_syms.get_or_insert_with(|| {
-                                let mut out = Vec::new();
-                                for idx in 0..module.sym.len() {
-                                    let sym = Sym::new(idx as u32);
-                                    if let Some(name) = module.sym.resolve(sym)
-                                        && matches!(name, "ODID" | "udid" | "serial" | "AAID")
-                                    {
-                                        out.push(sym);
-                                    }
-                                }
-                                out
-                            });
-                            Some(syms.clone())
-                        } else {
-                            None
-                        };
+                        let canon_spec = name_rules
+                            .and_then(|r| r.canonical_import_alias(norm_s.as_ref(), i_str))
+                            .unwrap_or(norm_s.as_ref());
+                        let entry_val = name_rules
+                            .and_then(|r| {
+                                r.default_import_tainted_props(
+                                    canon_spec,
+                                    import_name.as_deref(),
+                                    Some(i_str),
+                                )
+                            })
+                            .map(|props| collect_matching_prop_syms(module, props));
                         match module_import_sources.get_mut(&(cid, ext_idx)) {
                             Some(existing) => {
                                 if entry_val.is_none() {
                                     *existing = None;
+                                } else if let (Some(ex), Some(add)) = (existing.as_mut(), entry_val)
+                                {
+                                    for s in add {
+                                        if !ex.contains(&s) {
+                                            ex.push(s);
+                                        }
+                                    }
                                 }
                             }
                             None => {
@@ -537,15 +547,15 @@ pub(crate) fn resolve_namespace_import_sources(
     links: &ModuleLinkTable,
     config: &TaintConfig,
 ) -> HashMap<(ClassId, u32), Option<Vec<Sym>>> {
+    let name_rules = config.name_rules();
     let mut ns_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>> = HashMap::new();
-    let mut device_info_syms: Option<Vec<Sym>> = None;
     for spec in &config.sources {
         if let SourceSpec::ModuleImport {
             specifier,
             import_name,
         } = spec
         {
-            let want_spec = normalize_sdk_specifier(specifier);
+            let want_spec = normalize_specifier_with_rules(specifier, name_rules);
             for ci in 0..module.classes.len() {
                 let cid = ClassId::new(ci as u32);
                 let req_count = if let Some(esm) = module.class_es_module(cid) {
@@ -564,37 +574,17 @@ pub(crate) fn resolve_namespace_import_sources(
                         continue;
                     };
                     let s_str = module.sym.resolve(s_sym).unwrap_or("");
-                    let norm_s = normalize_sdk_specifier(s_str);
-                    if s_str != specifier && norm_s != want_spec {
+                    let norm_s = normalize_specifier_with_rules(s_str, name_rules);
+                    if s_str != specifier && norm_s.as_ref() != want_spec.as_ref() {
                         continue;
                     }
                     let entry_val = match import_name.as_deref() {
-                        Some(w) => {
-                            let mut syms = Vec::new();
-                            for idx in 0..module.sym.len() {
-                                let sym = Sym::new(idx as u32);
-                                if module.sym.resolve(sym) == Some(w) {
-                                    syms.push(sym);
-                                }
-                            }
-                            Some(syms)
-                        }
-                        None if norm_s == "@ohos.deviceInfo" => {
-                            let syms = device_info_syms.get_or_insert_with(|| {
-                                let mut out = Vec::new();
-                                for idx in 0..module.sym.len() {
-                                    let sym = Sym::new(idx as u32);
-                                    if let Some(name) = module.sym.resolve(sym)
-                                        && matches!(name, "ODID" | "udid" | "serial" | "AAID")
-                                    {
-                                        out.push(sym);
-                                    }
-                                }
-                                out
-                            });
-                            Some(syms.clone())
-                        }
-                        None => None,
+                        Some(w) => Some(collect_matching_prop_syms(module, &[w])),
+                        None => name_rules
+                            .and_then(|r| {
+                                r.default_import_tainted_props(norm_s.as_ref(), None, None)
+                            })
+                            .map(|props| collect_matching_prop_syms(module, props)),
                     };
                     match ns_sources.get_mut(&(cid, req_idx)) {
                         Some(existing) => {
@@ -661,6 +651,7 @@ pub(crate) fn resolve_require_module_info(
     callgraph: Option<&CallGraph>,
     iid: InstId,
     specifier: ValueId,
+    name_rules: Option<&dyn PlatformNameRules>,
 ) -> RequireModuleInfo {
     let spec_sym = const_string_sym(module, specifier);
     let mut spec_str = spec_sym
@@ -694,7 +685,9 @@ pub(crate) fn resolve_require_module_info(
         }
     }
 
-    let norm_want = spec_str.as_deref().map(normalize_sdk_specifier);
+    let norm_want = spec_str
+        .as_deref()
+        .map(|s| normalize_specifier_with_rules(s, name_rules).into_owned());
     for rec in &module.module_records {
         let rec_name_str = module.sym.resolve(rec.name);
         let matches_rec = match &rec.kind {
@@ -713,7 +706,7 @@ pub(crate) fn resolve_require_module_info(
                         && rec_name_str.is_some_and(|rn| {
                             Some(rn) == spec_str.as_deref()
                                 || norm_want.as_deref()
-                                    == Some(normalize_sdk_specifier(rn).as_str())
+                                    == Some(normalize_specifier_with_rules(rn, name_rules).as_ref())
                         }))
             }
         };
@@ -766,8 +759,8 @@ pub(crate) fn resolve_require_module_sources(
     if !has_mod_import {
         return HashMap::new();
     }
+    let name_rules = config.name_rules();
     let mut out_sources: HashMap<InstId, Option<Vec<Sym>>> = HashMap::new();
-    let mut device_info_syms: Option<Vec<Sym>> = None;
 
     for fd in &module.functions {
         for &b in &fd.blocks {
@@ -785,7 +778,7 @@ pub(crate) fn resolve_require_module_sources(
                 let Some(s_str) = module.sym.resolve(s_sym) else {
                     continue;
                 };
-                let norm_s = normalize_sdk_specifier(s_str);
+                let norm_s = normalize_specifier_with_rules(s_str, name_rules);
                 for src in &config.sources {
                     let SourceSpec::ModuleImport {
                         specifier,
@@ -794,38 +787,18 @@ pub(crate) fn resolve_require_module_sources(
                     else {
                         continue;
                     };
-                    let want_spec = normalize_sdk_specifier(specifier);
-                    if s_str != specifier && norm_s != want_spec {
+                    let want_spec = normalize_specifier_with_rules(specifier, name_rules);
+                    if s_str != specifier && norm_s.as_ref() != want_spec.as_ref() {
                         continue;
                     }
                     let entry_val = match import_name.as_deref() {
                         Some("default" | "*") => None,
-                        Some(w) => {
-                            let mut syms = Vec::new();
-                            for idx in 0..module.sym.len() {
-                                let sym = Sym::new(idx as u32);
-                                if module.sym.resolve(sym) == Some(w) {
-                                    syms.push(sym);
-                                }
-                            }
-                            Some(syms)
-                        }
-                        None if norm_s == "@ohos.deviceInfo" => {
-                            let syms = device_info_syms.get_or_insert_with(|| {
-                                let mut syms_out = Vec::new();
-                                for idx in 0..module.sym.len() {
-                                    let sym = Sym::new(idx as u32);
-                                    if let Some(name) = module.sym.resolve(sym)
-                                        && matches!(name, "ODID" | "udid" | "serial" | "AAID")
-                                    {
-                                        syms_out.push(sym);
-                                    }
-                                }
-                                syms_out
-                            });
-                            Some(syms.clone())
-                        }
-                        None => None,
+                        Some(w) => Some(collect_matching_prop_syms(module, &[w])),
+                        None => name_rules
+                            .and_then(|r| {
+                                r.default_import_tainted_props(norm_s.as_ref(), None, None)
+                            })
+                            .map(|props| collect_matching_prop_syms(module, props)),
                     };
                     match out_sources.get_mut(&iid) {
                         Some(existing) => {
@@ -1092,6 +1065,7 @@ impl<'m> TaintProblem<'m> {
             Some(self.callgraph),
             iid,
             *specifier,
+            self.name_rules(),
         ))
     }
 
@@ -1126,9 +1100,15 @@ impl<'m> TaintProblem<'m> {
         }) {
             return true;
         }
-        if let Some(leaf_sym) =
-            quick_callee_leaf_sym(self.module, &self.links, &self.prop_stores, caller, *callee)
-        {
+        let name_rules = self.name_rules();
+        if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+            self.module,
+            &self.links,
+            &self.prop_stores,
+            name_rules,
+            caller,
+            *callee,
+        ) {
             return self
                 .module
                 .sym
@@ -1136,10 +1116,11 @@ impl<'m> TaintProblem<'m> {
                 .map(|s| s.rsplit('.').next().unwrap_or(s))
                 .is_some_and(|l| self.sink_leaves.contains(l));
         }
-        callee_name_candidates_indexed(
+        callee_name_candidates_indexed_with_rules(
             self.module,
             &self.links,
             Some(&self.prop_stores),
+            name_rules,
             caller,
             *callee,
         )
@@ -1159,6 +1140,7 @@ impl<'m> TaintProblem<'m> {
             .iter()
             .map(|SinkSpec::Call { name }| name.as_str())
             .collect();
+        let name_rules = self.name_rules();
         let mut out = FuncBitSet::new(self.module.insts.len());
         for (call_iid, edge) in self.callgraph.sites() {
             if Some(edge.caller) == self.harness.fid {
@@ -1170,10 +1152,11 @@ impl<'m> TaintProblem<'m> {
             let Op::Call { callee, .. } = &inst.op else {
                 continue;
             };
-            if let Some(leaf_sym) = quick_callee_leaf_sym(
+            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
                 self.module,
                 &self.links,
                 &self.prop_stores,
+                name_rules,
                 edge.caller,
                 *callee,
             ) {
@@ -1199,10 +1182,11 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 }
             }
-            let mut cands = callee_name_candidates_indexed(
+            let mut cands = callee_name_candidates_indexed_with_rules(
                 self.module,
                 &self.links,
                 Some(&self.prop_stores),
+                name_rules,
                 edge.caller,
                 *callee,
             );
@@ -1277,9 +1261,9 @@ impl<'m> TaintProblem<'m> {
     }
 
     /// Mark any `Op::AllocClosure` sites among `args` as escaped (`escaped_sites` +
-    /// `esc_queue`) on non-escaping telemetry/void calls (`@ohos.hiSysEvent.write`, etc.)
-    /// so async error callbacks still mark their captured `NewLexEnv` escaped while
-    /// plain telemetry payload objects in `args[0]` stay non-escaped (`#98`).
+    /// `esc_queue`) on non-escaping telemetry/void calls so async error callbacks
+    /// still mark their captured `NewLexEnv` escaped while plain telemetry payload
+    /// objects in `args[0]` stay non-escaped (`#98`).
     pub(super) fn mark_closure_args_escaped(
         &self,
         call_iid: InstId,
@@ -1330,9 +1314,8 @@ impl<'m> TaintProblem<'m> {
     }
 
     /// Whether a bodyless call site resolves statically to a registered
-    /// non-escaping void summary (`flows.is_empty() && callback.is_none()`) or a
-    /// known pure logging / telemetry sink (`@ohos.hilog.*`, `@ohos.hiSysEvent.write`,
-    /// `@ohos.hiTraceMeter.*`, `@ohos.bytrace.*`, `console.*`).
+    /// non-escaping void summary (`flows.is_empty() && callback.is_none()`),
+    /// standard `console.*` telemetry, or a platform non-escaping call.
     pub(super) fn is_known_non_escaping_void_call(
         &self,
         caller_fid: FuncId,
@@ -1348,6 +1331,7 @@ impl<'m> TaintProblem<'m> {
         if !matches!(kind, CallKind::Direct | CallKind::Dynamic) {
             return false;
         }
+        let name_rules = self.name_rules();
         let caller_cid = self
             .links
             .func_class(caller_fid)
@@ -1376,9 +1360,9 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                     Some(Op::TryGetGlobal { name, .. }) => {
+                        let is_console = self.module.sym.resolve(*name) == Some("console");
                         if self.global_stores.contains_key(name)
-                            || (self.has_dyn_global_store
-                                && self.module.sym.resolve(*name) != Some("console"))
+                            || (self.has_dyn_global_store && !is_console)
                         {
                             return false;
                         }
@@ -1408,74 +1392,14 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        let is_logging_name = |cand: &str| -> bool {
-            let is_hilog_m = |m: &str| {
-                matches!(
-                    m,
-                    "debug" | "info" | "warn" | "error" | "fatal" | "isLoggable"
-                )
-            };
-            let is_console_m = |m: &str| {
-                matches!(
-                    m,
-                    "log"
-                        | "info"
-                        | "warn"
-                        | "error"
-                        | "debug"
-                        | "trace"
-                        | "dir"
-                        | "assert"
-                        | "time"
-                        | "timeEnd"
-                        | "timeLog"
-                        | "count"
-                        | "countReset"
-                        | "group"
-                        | "groupCollapsed"
-                        | "groupEnd"
-                )
-            };
-            let is_hitrace_m = |m: &str| {
-                matches!(
-                    m,
-                    "startTrace"
-                        | "finishTrace"
-                        | "traceByValue"
-                        | "startSyncTrace"
-                        | "finishSyncTrace"
-                        | "startAsyncTrace"
-                        | "finishAsyncTrace"
-                )
-            };
-            let is_bytrace_m = |m: &str| matches!(m, "startTrace" | "finishTrace" | "traceByValue");
-            cand == "@ohos.hiSysEvent.write"
-                || cand == "@kit.PerformanceAnalysisKit.hiSysEvent.write"
-                || cand.strip_prefix("@ohos.hilog.").is_some_and(is_hilog_m)
-                || cand
-                    .strip_prefix("@kit.PerformanceAnalysisKit.hilog.")
-                    .is_some_and(is_hilog_m)
-                || cand
-                    .strip_prefix("@kit.PerformanceAnalysisKit.")
-                    .is_some_and(is_hilog_m)
-                || cand
-                    .strip_prefix("@ohos.hiTraceMeter.")
-                    .is_some_and(is_hitrace_m)
-                || cand
-                    .strip_prefix("@kit.PerformanceAnalysisKit.hiTraceMeter.")
-                    .is_some_and(is_hitrace_m)
-                || cand
-                    .strip_prefix("@ohos.bytrace.")
-                    .is_some_and(is_bytrace_m)
-                || cand.strip_prefix("console.").is_some_and(is_console_m)
-        };
         let is_void_summary = |cand: &str| -> bool {
             self.registry
                 .peek(cand, args.len())
                 .is_some_and(|s| s.flows.is_empty() && s.callback.is_none())
         };
 
-        if self.arkui.is_bookkeeping_noop_call(call_iid) || self.arkui.is_view_create_call(call_iid)
+        if self.reactive.is_bookkeeping_noop_call(call_iid)
+            || self.reactive.is_view_create_call(call_iid)
         {
             return true;
         }
@@ -1484,56 +1408,26 @@ impl<'m> TaintProblem<'m> {
         {
             return true;
         }
-        let is_arkui_stack_void = |cand: &str| -> bool {
-            if args.is_empty() {
-                matches!(
-                    cand,
-                    "If.pop"
-                        | "Column.pop"
-                        | "Row.pop"
-                        | "Stack.pop"
-                        | "Flex.pop"
-                        | "Grid.pop"
-                        | "List.pop"
-                        | "ListItem.pop"
-                        | "Text.pop"
-                        | "Image.pop"
-                        | "Button.pop"
-                        | "Span.pop"
-                        | "Swiper.pop"
-                        | "Tabs.pop"
-                        | "TabContent.pop"
-                        | "Navigator.pop"
-                        | "NavDestination.pop"
-                        | "Navigation.pop"
-                        | "Scroll.pop"
-                        | "RelativeContainer.pop"
-                        | "ForEach.pop"
-                        | "LazyForEach.pop"
-                        | "ViewPU.pop"
-                        | "ViewV2.pop"
-                        | "__Common__.pop"
-                )
-            } else if args.len() == 1 {
-                matches!(cand, "ViewPU.create" | "ViewV2.create" | "View.create")
-                    || (cand == "If.branchId" && self.cannot_be_user_heap_site(args[0]))
-            } else {
-                false
-            }
-        };
-        let cands = callee_name_candidates_indexed(
+        let cands = callee_name_candidates_indexed_with_rules(
             self.module,
             &self.links,
             Some(&self.prop_stores),
+            name_rules,
             caller_fid,
             *callee,
         );
-        !cands.is_empty()
-            && cands.iter().all(|c| {
-                is_logging_name(c.as_str())
-                    || is_arkui_stack_void(c.as_str())
-                    || is_void_summary(c.as_str())
-            })
+        if cands.is_empty() {
+            return false;
+        }
+        let arg0_non_heap = args
+            .first()
+            .is_some_and(|&a0| self.cannot_be_user_heap_site(a0));
+        cands.iter().all(|c| {
+            is_console_telemetry_builtin(c.as_str())
+                || name_rules
+                    .is_some_and(|r| r.is_non_escaping_call(c.as_str(), args.len(), arg0_non_heap))
+                || is_void_summary(c.as_str())
+        })
     }
 
     /// Mark `ns_cid` exported slots in `unk_module_slots` only when a `GetModuleNamespace`

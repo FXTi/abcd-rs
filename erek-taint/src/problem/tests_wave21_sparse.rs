@@ -228,7 +228,7 @@ fn assert_report_telemetry_equiv(dense: &TaintReport, sparse: &TaintReport) {
 ///   dense IFDS bit-for-bit.
 #[test]
 fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave21SparseBodyStep;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave21SparseBodyStep;");
     let s_src = m.sym.intern("TAINT_ACTIVE_START");
     let s_active_start = m.sym.intern("activeStart");
     let s_state = m.sym.intern("state");
@@ -423,7 +423,7 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -501,13 +501,13 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
 /// `is_sparse_relevant == true` and preserve 100% of flows and `TaintReport` parity.
 #[test]
 fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave21SixFlags;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave21SixFlags;");
     let s_src = m.sym.intern("TAINT_SIX_FLAGS");
     let s_secret = m.sym.intern("secret");
     let s_obj_global = m.sym.intern("Object");
     let s_assign = m.sym.intern("assign");
     let s_for_each = m.sym.intern("forEach");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
 
@@ -516,11 +516,12 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
     let s_sink_gap = m.sym.intern("sink_flag_gap");
     let s_sink_var = m.sym.intern("sink_flag_variadic");
     let s_sink_spr = m.sym.intern("sink_flag_spread");
-    let s_sink_ark = m.sym.intern("sink_flag_arkui");
+    let s_sink_ark = m.sym.intern("sink_flag_reactive");
 
     let c_zero = m.consts.push(Const::Int32(0));
     let c_null = m.consts.push(Const::Null);
-    let c_key = m.consts.push(Const::String(m.sym.intern("flagStorageKey")));
+    let s_flag_key = m.sym.intern("flagStorageKey");
+    let c_key = m.consts.push(Const::String(s_flag_key));
     let c_shape = m.consts.push_object(Vec::new(), Vec::new());
     let c_arr_empty = m.consts.push_array(Vec::new());
 
@@ -715,7 +716,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
         false,
     );
 
-    // 6. `CALL_ARKUI`: `AppStorage.setOrCreate("flagStorageKey", v_box)` -> `AppStorage.get(...)`
+    // 6. `CALL_REACTIVE`: `GlobalStore.setOrCreate("flagStorageKey", v_box)` -> `GlobalStore.get(...)`
     let v_as = get_global(&mut m, b_main, s_app_storage);
     let (_, v_k) = push_op(&mut m, b_main, Op::LoadConst(c_key), true);
     let (ark_write_iid, _) = call_method(
@@ -726,7 +727,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
         vec![v_k, v_box],
         false,
     );
-    let (_, v_got) = call_method(&mut m, b_main, v_as, s_get, vec![v_k], true);
+    let (ark_read_iid, v_got) = call_method(&mut m, b_main, v_as, s_get, vec![v_k], true);
     let (_, v_got_sec) = push_op(
         &mut m,
         b_main,
@@ -741,6 +742,40 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
 
     let vrep = erek_ir::verify_module(&m);
     assert!(vrep.is_ok(), "invalid IR: {:?}", vrep.errors);
+
+    let store_sym =
+        crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_flag_key);
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ChannelApiCall;
+            rm.channel_api_calls.insert(
+                ark_write_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_flag_key),
+                    value: v_box,
+                },
+            );
+            rm.channel_api_calls.insert(
+                ark_read_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_flag_key),
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_main]);
+            rm.channel_writer_funcs_by_key[0].insert(s_flag_key, Box::new([f_main]));
+            rm.channel_write_site_count[0] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.channel_write_calls
+                .insert(ark_write_iid, vec![(store_sym, v_box)]);
+            idx.channel_value_operands
+                .push((store_sym, ark_write_iid, v_box));
+            idx.channel_read_calls.insert(ark_read_iid, store_sym);
+            idx.channel_global_readers.push((store_sym, f_main));
+        })
+        .into_arc();
 
     for rung in [1u8, 2u8] {
         let cfg = TaintConfig {
@@ -764,21 +799,31 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
                     name: "sink_flag_spread".to_owned(),
                 },
                 SinkSpec::Call {
-                    name: "sink_flag_arkui".to_owned(),
+                    name: "sink_flag_reactive".to_owned(),
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
+            platform_model: Some(std::sync::Arc::clone(&model)),
             ..TaintConfig::default()
         };
 
         if rung == 2 {
             let links = ModuleLinkTable::build(&m);
+            let rm = std::sync::Arc::new(
+                cfg.platform_model
+                    .as_ref()
+                    .unwrap()
+                    .build_reactive_model(&m, &links),
+            );
             let prop_stores = ClassPropStores::build(&m);
-            let base_cg = CallGraph::build_with_links(&m, &links);
+            let base_cg = CallGraph::build_with_reactive(&m, &links, &rm);
+            let pta_cfg = PtaConfig {
+                reactive_model: Some(rm),
+                ..PtaConfig::default()
+            };
             let (cg, tables, stats) =
-                analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                    .into_parts();
+                analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
             let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
             let registry = SummaryRegistry::with_builtins();
             let prob = build_rung2_problem(&m, &links, prop_stores, &cg, oracle, &registry, &cfg);
@@ -826,7 +871,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
             "sink_flag_gap",
             "sink_flag_variadic",
             "sink_flag_spread",
-            "sink_flag_arkui",
+            "sink_flag_reactive",
         ] {
             assert!(
                 sparse.hits.iter().any(|h| h.sink == expected),
@@ -889,7 +934,7 @@ fn add_catch_all(
 ///   soundly binds `Local(w_exc).[secret]` -> `AsyncReject` -> `await` catch handler sink!
 #[test]
 fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave22AsyncExitCtr;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave22AsyncExitCtr;");
     let s_src_prop = m.sym.intern("TAINT_ASYNC_PROP");
     let s_src_err = m.sym.intern("TAINT_ASYNC_ERR");
     let s_cond = m.sym.intern("COND_FLAG");
@@ -1228,7 +1273,7 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -1329,7 +1374,7 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
 /// `(exclModel | siblingBody)` (`state == 3`), and ordinary `BodyStep` calls.
 #[test]
 fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave22ExclSummaryMemo;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave22ExclSummaryMemo;");
     let s_src = m.sym.intern("TAINT_EXCL_MEMO");
     let s_cond = m.sym.intern("POLY_COND");
     let s_sink_excl_ret = m.sym.intern("sink_excl_ret");
@@ -1557,7 +1602,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
             ("addModel".to_owned(), Some(1), add_sum.clone()),
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 

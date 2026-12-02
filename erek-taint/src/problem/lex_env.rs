@@ -1,9 +1,10 @@
-//! Synthetic `#private` class-field, ArkUI `@Provide`, and Rung-2 lexical-slot
+//! Synthetic `#private` class-field, reactive channel, and Rung-2 lexical-slot
 //! symbol namespaces (`PrivateFieldIndex`; `#97`) plus `NewLexEnv` escape-cone
 //! queries (`#99`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use erek_analysis::builtins::is_pure_callback_gap_ecma_builtin;
 use erek_analysis::callgraph::func_or_lit_defines_prop;
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
@@ -18,21 +19,16 @@ use erek_ir::{
 use crate::fact::TaintFact;
 use crate::names::call_base_value;
 use crate::oracle::Oracle;
+use crate::reactive::RenderClosureKind;
 
 use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 /// Synthetic symbol tag for `#private` class slots (`0x8000_0000..=0x9FFF_FFFF`).
 pub(super) const PRIVATE_SYM_TAG: u32 = 0x8000_0000;
-/// Synthetic symbol tag for ArkUI `@Provide` / `@Consume` aliases (`0xA000_0000..=0xBFFF_FFFF`).
-pub(super) const PROVIDE_SYM_TAG: u32 = 0xA000_0000;
 /// Synthetic symbol tag for Rung-2 `NewLexEnv` slots (`0xC000_0000..=0xC000_FFFF`).
 pub(super) const LEX_SYM_TAG: u32 = 0xC000_0000;
 /// Wildcard synthetic symbol for dynamic `globalThis[dynKey]` heap-escape seeds (`0xDFFF_FFFF`).
 pub(super) const DYN_GLOBAL_ANY_SYM: Sym = Sym::new(LEX_SYM_TAG | 0x1FFF_FFFF);
-/// Synthetic 28-bit symbol tag for ArkUI `AppStorage` channels (`0xE000_0000..=0xEFFF_FFFF`).
-pub(super) const APP_STORAGE_SYM_TAG: u32 = 0xE000_0000;
-/// Synthetic 28-bit symbol tag for ArkUI `LocalStorage` channels (`0xF000_0000..=0xFFFF_FFFF`).
-pub(super) const LOCAL_STORAGE_SYM_TAG: u32 = 0xF000_0000;
 
 /// Wildcard 29-bit lexical scope ID for unresolved `GetLexVar` / `PutLexVar` (`#97`).
 pub(super) const LEX_ENV_WILDCARD_ID: u32 = 0x1FFF_FFFF;
@@ -253,23 +249,11 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
 }
 
 fn is_pure_callback_gap_summary_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Promise.prototype.then"
-            | "Promise.prototype.catch"
-            | "Promise.prototype.finally"
-            | "Array.prototype.forEach"
-            | "Array.prototype.map"
-            | "Array.prototype.filter"
-            | "Array.prototype.some"
-            | "Array.prototype.every"
-            | "Array.prototype.find"
-            | "Array.prototype.findIndex"
-            | "Array.prototype.flatMap"
-            | "Array.prototype.reduce"
-            | "Array.prototype.reduceRight"
-            | "Array.prototype.sort"
-    )
+    is_pure_callback_gap_ecma_builtin(name)
+        && !matches!(
+            name,
+            "Map.prototype.forEach" | "Set.prototype.forEach" | "Array.from"
+        )
 }
 
 /// Resolved lexical-environment sites (`NewLexEnv` / `NewLexEnvWithName`) and
@@ -2368,7 +2352,7 @@ impl<'m> TaintProblem<'m> {
                                                             self.module,
                                                             *object,
                                                         )
-                                                    }) && (self.arkui.is_non_escaping_view_call(iid)
+                                                    }) && (self.reactive.is_non_escaping_view_call(iid)
                                                         || (matches!(
                                                             site_cls,
                                                             SiteClass::Summary { .. }
@@ -2387,8 +2371,8 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if self.arkui.is_bookkeeping_noop_call(iid)
-                                    || self.arkui.is_view_create_call(iid)
+                                if self.reactive.is_bookkeeping_noop_call(iid)
+                                    || self.reactive.is_view_create_call(iid)
                                 {
                                     if !this_hit && !arg_hit {
                                         continue;
@@ -2397,10 +2381,10 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 let in_owner_lex = cur_fid == owner || desc.get(cur_fid.index());
-                                if let Some(rc) = self.arkui.render_closure_at(iid) {
+                                if let Some(rc) = self.reactive.render_closure_at(iid) {
                                     let cb_idx = match rc.kind {
-                                        super::arkui_view::RenderClosureKind::ObserveComponent => 0,
-                                        super::arkui_view::RenderClosureKind::IfElseBranch => 1,
+                                        RenderClosureKind::ObserveComponent => 0,
+                                        RenderClosureKind::IfElseBranch => 1,
                                     };
                                     if !raw_callee_hit
                                         && !this_hit
@@ -2429,7 +2413,7 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if let Some(fe) = self.arkui.foreach_update_at(iid) {
+                                if let Some(fe) = self.reactive.foreach_update_at(iid) {
                                     if !raw_callee_hit
                                         && !this_hit
                                         && (in_owner_lex || is_rung2)
@@ -2457,7 +2441,7 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if let Some(dw) = self.arkui.declare_watch_at(iid) {
+                                if let Some(dw) = self.reactive.declare_watch_at(iid) {
                                     if !raw_callee_hit
                                         && !this_hit
                                         && (in_owner_lex || is_rung2)
@@ -2485,11 +2469,11 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                // 1b) Modeled `LazyForEach.create`: `args[3..]` generator closures.
-                                if let Some(lf) = self.arkui.lazy_create_at(iid) {
+                                // 1b) Modeled lazy iterator creation: `args[3..]` generator closures.
+                                if let Some(lf) = self.reactive.lazy_create_at(iid) {
                                     let gen_slice: &[FuncId] = match lf.paired_pop {
                                         Some(pop_iid) => self
-                                            .arkui
+                                            .reactive
                                             .lazy_pop_at(pop_iid)
                                             .map_or(&[], |p| p.gen_funcs.as_slice()),
                                         None => lf.unpaired_gen_funcs.as_slice(),
@@ -2522,8 +2506,8 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                // 1c) Modeled `Context.animateTo` / `Context.animateToImmediately`.
-                                if let Some(anim_cbs) = self.arkui.animate_to_callbacks(iid) {
+                                // 1c) Modeled animation / immediate callback dispatch.
+                                if let Some(anim_cbs) = self.reactive.animate_to_callbacks(iid) {
                                     if anim_cbs.is_empty()
                                         || raw_callee_hit
                                         || this_hit
@@ -2586,8 +2570,13 @@ impl<'m> TaintProblem<'m> {
                                                         ) == p0
                                                             && cur_tracked.contains(value)
                                                         {
-                                                            if self.module.sym.resolve(*mname)
-                                                                != Some("onFinish")
+                                                            if !self
+                                                                .reactive_model
+                                                                .as_ref()
+                                                                .is_some_and(|rm| {
+                                                                    rm.on_finish_syms()
+                                                                        .contains(mname)
+                                                                })
                                                             {
                                                                 return None;
                                                             }
@@ -2648,7 +2637,13 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 // 2) Resolved callback-gap summary (`Promise.prototype.then`, `Array.prototype.*`, ...).
-                                if let SiteClass::Summary { name, exclusive } = &site_cls {
+                                if let SiteClass::Summary {
+                                    name,
+                                    exclusive,
+                                    returns_primitive,
+                                    json_stringify_like,
+                                } = &site_cls
+                                {
                                     if is_pure_callback_gap_summary_name(name) {
                                         let sum = self.registry.peek(name, args.len())?;
                                         let cb_spec = sum.callback.as_ref()?;
@@ -2666,9 +2661,9 @@ impl<'m> TaintProblem<'m> {
                                         }
                                         return None;
                                     }
-                                    let is_replacer_hit = Self::is_json_stringify_summary(name)
-                                        && hit_arg_indices.contains(&1);
-                                    if Self::is_primitive_or_fresh_summary(name)
+                                    let is_replacer_hit =
+                                        *json_stringify_like && hit_arg_indices.contains(&1);
+                                    if (*returns_primitive || name.as_ref() == "Object.keys")
                                         && !is_replacer_hit
                                         && !self.call_has_body_callee(iid)
                                         && !self.gap_edges.contains_key(&iid)

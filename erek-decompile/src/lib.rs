@@ -15,10 +15,12 @@
 //!   projection, class reconstruction, raw+cooked template literals,
 //!   `for..of` / `for..in` / `for await..of`, and generator / async /
 //!   async-generator / `yield*` state-machine folds.
-//! - **Stage C — emission** ([`emit`]): precedence-exact pretty-printing
-//!   ([`decompile_module`], [`decompile_module_to_writer`],
-//!   [`decompile_module_split`], [`decompile_module_split_each`]), module
-//!   imports/exports, and explicit fallback / elided-guard annotations.
+//! - **Stage C — emission** ([`emit`], [`split`], [`sugar`]): precedence-exact
+//!   pretty-printing ([`decompile_module`], [`decompile_module_to_writer`],
+//!   [`decompile_module_split`], [`decompile_module_split_each`]), pluggable
+//!   component syntax-sugar ([`DecompileExtension`]) and bundle path policies
+//!   ([`SplitPathPolicy`]), module imports/exports, and explicit fallback /
+//!   elided-guard annotations.
 //!
 //! ## Pipeline rules (`design/decompile.md` §3.2)
 //!
@@ -34,7 +36,6 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-pub mod arkui;
 pub mod classfold;
 pub mod consts;
 pub mod dump;
@@ -47,13 +48,15 @@ pub mod names;
 pub mod recover;
 pub mod split;
 pub mod structure;
+pub mod sugar;
 
 pub use emit::{
-    DecompileStats, DecompiledModule, EmitOptions, decompile_module, decompile_module_to_writer,
+    DecompileExtension, DecompileStats, DecompiledModule, EmitOptions, Emitter, PreparedFunc,
+    decompile_module, decompile_module_to_writer,
 };
 pub use recover::{RecoveredFunc, recover_func};
 pub use split::{
-    SplitDecompiledModule, SplitFile, SplitFileKind, decompile_module_split,
-    decompile_module_split_each, normalize_record_path,
+    SplitDecompiledModule, SplitFile, SplitFileKind, SplitPathPolicy, decompile_module_split,
+    decompile_module_split_each, normalize_record_path, normalize_record_path_with_policy,
 };
 pub use structure::{SNode, Structured, structure_func};

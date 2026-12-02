@@ -618,7 +618,7 @@ fn with_links_constructors_after_drop_index_and_with_harness_func() {
     let steady_site = inst_of(&m, steady_obj);
     emit_void(&mut m, b_steady, Op::Return { value: None });
 
-    let (harness_func, b_h_entry) = mk_rec_fn(&mut m, cid_b, "__erek_ohos_harness__");
+    let (harness_func, b_h_entry) = mk_rec_fn(&mut m, cid_b, "__erek_lifecycle_harness__");
     let b_h_loop = add_block(&mut m, harness_func);
     let b_h_exit = add_block(&mut m, harness_func);
     for init_fn in [main_a, main_b, once_helper] {

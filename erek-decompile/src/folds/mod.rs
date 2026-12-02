@@ -623,8 +623,8 @@ pub(in crate::folds) fn expr_uses_name(e: &Expr, name: &str) -> bool {
     false
 }
 
-/// All direct child expressions (for the name walker).
-pub(crate) fn expr_children(e: &Expr) -> Vec<&Expr> {
+/// All direct child expressions (for the name walker and syntax-sugar passes).
+pub fn expr_children(e: &Expr) -> Vec<&Expr> {
     let mut out: Vec<&Expr> = Vec::new();
     match e {
         Expr::PropName { object, .. } => out.push(object),
@@ -761,7 +761,9 @@ pub(in crate::folds) fn strip_cond(mut e: &Expr) -> &Expr {
     }
 }
 
-pub(crate) fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
+/// Mutable references to all direct child expressions of `e` (for iterative AST
+/// rewrites).
+pub fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
     let mut out: Vec<&mut Expr> = Vec::new();
     match e {
         Expr::PropName { object, .. } => out.push(object),
@@ -1106,8 +1108,8 @@ pub(in crate::folds) fn sweep_dead_decls(nodes: &mut [SNode], dead: &BTreeSet<Va
     });
 }
 
-/// The expressions a leaf carries (for temp-use walks).
-pub(crate) fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
+/// The expressions a leaf carries (for temp-use and inline-function walks).
+pub fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
     match l {
         Leaf::Raw(s) => match s {
             Stmt::Declare { value, .. } | Stmt::PhiAssign { value, .. } => vec![value],

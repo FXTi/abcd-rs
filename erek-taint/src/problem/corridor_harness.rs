@@ -1,8 +1,8 @@
 //! Inductive fixed-point cross-harness `SinkCorridor` expansion (`#99`, `Claude C1`, `Gemini S4`).
 //!
-//! When `harness_reaches_sink` holds, iteratively expands `down` across
-//! `__erek_ohos_harness__` by tracking the exact cross-harness channels (`Global`,
-//! `ModuleVar`, ArkUI `@Provide`/`Storage`/`@Link`, escaping `Heap` / `NewLexEnv`
+//! When `harness_reaches_sink` holds, iteratively expands `down` across the
+//! synthetic lifecycle harness by tracking the exact cross-harness channels (`Global`,
+//! `ModuleVar`, reactive context/storage/two-way channels, escaping `Heap` / `NewLexEnv`
 //! sites, and shared `harness.alloc_sites` component instances) observable inside
 //! `t_cone = forward_closure(&down)`.
 
@@ -14,18 +14,18 @@ use erek_ir::{ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
 use crate::names::resolve_namespace_classes_cached;
 use crate::oracle::Oracle;
+use crate::reactive::{
+    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, is_context_sym, is_domain_0_sym,
+    is_domain_1_sym,
+};
 use crate::summary::Endpoint;
 
-use super::arkui::{
-    APP_STORAGE_ANY_SYM, LOCAL_STORAGE_ANY_SYM, PROVIDE_ANY_SYM, is_app_storage_sym,
-    is_local_storage_sym, is_provide_sym,
-};
 use super::indexes::is_global_object;
 use super::lex_env::DYN_GLOBAL_ANY_SYM;
 use super::{FuncBitSet, SiteClass, TaintProblem};
 
 impl<'m> TaintProblem<'m> {
-    /// Inductive fixed-point expansion of `down` across `__erek_ohos_harness__`
+    /// Inductive fixed-point expansion of `down` across the synthetic lifecycle harness
     /// (`#99`, `Claude C1`, `Gemini S4`): iteratively includes only entry /
     /// harness-callee roots whose downward cone can mutate a cross-harness channel
     /// observable inside `t_cone = forward_closure(&down)`.
@@ -119,9 +119,9 @@ struct CorridorIterCtx<'a, 'm> {
     t_globals: HashSet<Sym>,
     t_has_dyn_global_read: bool,
     t_has_any_regular_global_read: bool,
-    t_has_provide_read: bool,
-    t_has_app_storage_read: bool,
-    t_has_local_storage_read: bool,
+    t_has_context_read: bool,
+    t_has_domain_0_read: bool,
+    t_has_domain_1_read: bool,
     t_harness_alloc_sites: HashSet<InstId>,
     t_has_imprecise_lex: bool,
     t_has_unk_deref: bool,
@@ -141,9 +141,9 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             t_globals: HashSet::new(),
             t_has_dyn_global_read: false,
             t_has_any_regular_global_read: false,
-            t_has_provide_read: false,
-            t_has_app_storage_read: false,
-            t_has_local_storage_read: false,
+            t_has_context_read: false,
+            t_has_domain_0_read: false,
+            t_has_domain_1_read: false,
             t_harness_alloc_sites: HashSet::new(),
             t_has_imprecise_lex: false,
             t_has_unk_deref: false,
@@ -287,34 +287,34 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             }
         }
 
-        for &(psym, rfid) in p.arkui.provide_global_readers() {
+        for &(psym, rfid) in p.reactive.channel_global_readers() {
             if self.t_cone.get(rfid.index()) {
                 self.t_globals.insert(psym);
-                if is_provide_sym(psym) {
-                    self.t_has_provide_read = true;
-                } else if is_app_storage_sym(psym) {
-                    self.t_has_app_storage_read = true;
-                } else if is_local_storage_sym(psym) {
-                    self.t_has_local_storage_read = true;
+                if is_context_sym(psym) {
+                    self.t_has_context_read = true;
+                } else if is_domain_0_sym(psym) {
+                    self.t_has_domain_0_read = true;
+                } else if is_domain_1_sym(psym) {
+                    self.t_has_domain_1_read = true;
                 }
             }
         }
-        for &rfid in p.arkui.dynamic_consumer_funcs() {
+        for &rfid in p.reactive.dynamic_context_reader_funcs() {
             if self.t_cone.get(rfid.index()) {
-                self.t_globals.insert(PROVIDE_ANY_SYM);
-                self.t_has_provide_read = true;
+                self.t_globals.insert(CONTEXT_ANY_SYM);
+                self.t_has_context_read = true;
             }
         }
-        for &rfid in p.arkui.dynamic_app_storage_reader_funcs() {
+        for &rfid in p.reactive.dynamic_domain_0_reader_funcs() {
             if self.t_cone.get(rfid.index()) {
-                self.t_globals.insert(APP_STORAGE_ANY_SYM);
-                self.t_has_app_storage_read = true;
+                self.t_globals.insert(DOMAIN_0_ANY_SYM);
+                self.t_has_domain_0_read = true;
             }
         }
-        for &rfid in p.arkui.dynamic_local_storage_reader_funcs() {
+        for &rfid in p.reactive.dynamic_domain_1_reader_funcs() {
             if self.t_cone.get(rfid.index()) {
-                self.t_globals.insert(LOCAL_STORAGE_ANY_SYM);
-                self.t_has_local_storage_read = true;
+                self.t_globals.insert(DOMAIN_1_ANY_SYM);
+                self.t_has_domain_1_read = true;
             }
         }
 
@@ -350,18 +350,18 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
 
     #[inline]
     fn global_sym_read_by_t(&self, sym: Sym) -> bool {
-        if is_provide_sym(sym) {
+        if is_context_sym(sym) {
             self.t_globals.contains(&sym)
-                || self.t_globals.contains(&PROVIDE_ANY_SYM)
-                || (sym == PROVIDE_ANY_SYM && self.t_has_provide_read)
-        } else if is_app_storage_sym(sym) {
+                || self.t_globals.contains(&CONTEXT_ANY_SYM)
+                || (sym == CONTEXT_ANY_SYM && self.t_has_context_read)
+        } else if is_domain_0_sym(sym) {
             self.t_globals.contains(&sym)
-                || self.t_globals.contains(&APP_STORAGE_ANY_SYM)
-                || (sym == APP_STORAGE_ANY_SYM && self.t_has_app_storage_read)
-        } else if is_local_storage_sym(sym) {
+                || self.t_globals.contains(&DOMAIN_0_ANY_SYM)
+                || (sym == DOMAIN_0_ANY_SYM && self.t_has_domain_0_read)
+        } else if is_domain_1_sym(sym) {
             self.t_globals.contains(&sym)
-                || self.t_globals.contains(&LOCAL_STORAGE_ANY_SYM)
-                || (sym == LOCAL_STORAGE_ANY_SYM && self.t_has_local_storage_read)
+                || self.t_globals.contains(&DOMAIN_1_ANY_SYM)
+                || (sym == DOMAIN_1_ANY_SYM && self.t_has_domain_1_read)
         } else if sym == DYN_GLOBAL_ANY_SYM {
             self.t_has_any_regular_global_read || self.t_has_dyn_global_read
         } else {
@@ -501,18 +501,18 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
         if resolved.sites.is_empty() || resolved.has_unknown {
             let peeled_obj = crate::names::peel_movs_fast(p.module, dst);
             if let Some(ValueDef::Inst(load_iid)) = p.module.value(peeled_obj).map(|v| v.def) {
-                if let Some(csym) = p.arkui.channel_read_sym_at(load_iid)
+                if let Some(csym) = p.reactive.channel_read_sym_at(load_iid)
                     && self.global_sym_read_by_t(csym)
                 {
                     return true;
                 }
-                if let Some(h_sites) = p.arkui.handle_get_sites_at(load_iid) {
+                if let Some(h_sites) = p.reactive.handle_get_sites_at(load_iid) {
                     let hs_vec: Vec<InstId> = h_sites.to_vec();
                     for hs in hs_vec {
                         if self.site_reaches_t(hs) {
                             return true;
                         }
-                        if let Some(info) = p.arkui.storage_handle_info(hs)
+                        if let Some(info) = p.reactive.channel_handle_info(hs)
                             && info.is_two_way
                             && self.global_sym_read_by_t(info.channel_sym)
                         {
@@ -584,7 +584,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             if self.site_reaches_t(pw) {
                 return true;
             }
-            if let Some(owners) = p.arkui.wrapper_owner_props_of(pw) {
+            if let Some(owners) = p.reactive.wrapper_owner_props_of(pw) {
                 for &(store_iid, parent_obj, _) in owners {
                     let store_fid = p
                         .links
@@ -676,16 +676,18 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 if is_global_object(p.module, *dst) {
                     return self.global_sym_read_by_t(*name);
                 }
-                if !p.arkui.is_wrapper_val(p.module, *value) {
-                    if p.arkui
+                if !p.reactive.is_wrapper_val(p.module, *value) {
+                    if p.reactive
                         .writable_channel_props_of(fid, f_cid, *name)
                         .iter()
                         .any(|&sym| self.global_sym_read_by_t(sym))
                     {
                         return true;
                     }
-                    let two_way: Vec<(InstId, ValueId)> =
-                        p.arkui.synched_two_way_props_of(fid, f_cid, *name).to_vec();
+                    let two_way: Vec<(InstId, ValueId)> = p
+                        .reactive
+                        .synched_two_way_props_of(fid, f_cid, *name)
+                        .to_vec();
                     if two_way
                         .into_iter()
                         .any(|(cw, iv)| self.synched_two_way_reaches_t(cw, iv))
@@ -710,24 +712,29 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             | Op::ArraySpread { dst, .. }
             | Op::DefineMethod { object: dst, .. } => self.dst_reaches_t(fid, *dst, iid),
             Op::Call { this, args, .. } => {
-                if p.arkui.local_storage_new_init_at(iid).is_some() && self.t_has_local_storage_read
-                {
-                    return true;
+                if let Some((dom, _)) = p.reactive.handle_new_init_at(iid) {
+                    let has_read = match dom {
+                        crate::reactive::ChannelDomain::Domain0 => self.t_has_domain_0_read,
+                        crate::reactive::ChannelDomain::Domain1 => self.t_has_domain_1_read,
+                    };
+                    if has_read {
+                        return true;
+                    }
                 }
-                if p.arkui
+                if p.reactive
                     .channel_write_calls_at(iid)
                     .iter()
                     .any(|&(csym, _)| self.global_sym_read_by_t(csym))
                 {
                     return true;
                 }
-                if let Some((h_sites, _)) = p.arkui.handle_set_call(iid) {
+                if let Some((h_sites, _)) = p.reactive.handle_set_call(iid) {
                     let hs_vec: Vec<InstId> = h_sites.to_vec();
                     for hs in hs_vec {
                         if self.site_reaches_t(hs) {
                             return true;
                         }
-                        if let Some(info) = p.arkui.storage_handle_info(hs)
+                        if let Some(info) = p.reactive.channel_handle_info(hs)
                             && info.is_two_way
                             && self.global_sym_read_by_t(info.channel_sym)
                         {
@@ -735,8 +742,8 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         }
                     }
                 }
-                if let Some((recv_w, _)) = p.arkui.wrapper_set_call(iid) {
-                    if p.arkui
+                if let Some((recv_w, _)) = p.reactive.wrapper_set_call(iid) {
+                    if p.reactive
                         .writable_wrapper_vals_of(recv_w)
                         .iter()
                         .any(|&sym| self.global_sym_read_by_t(sym))
@@ -748,7 +755,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         if self.site_reaches_t(ws) {
                             return true;
                         }
-                        if let Some(iv) = p.arkui.synched_two_way_init_of(ws)
+                        if let Some(iv) = p.reactive.synched_two_way_init_of(ws)
                             && self.synched_two_way_reaches_t(ws, iv)
                         {
                             return true;
@@ -756,7 +763,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                     }
                     if let Some(ValueDef::Inst(liid)) = p.module.value(recv_w).map(|v| v.def) {
                         if recv_known.is_empty()
-                            && let Some(iv) = p.arkui.synched_two_way_init_of(liid)
+                            && let Some(iv) = p.reactive.synched_two_way_init_of(liid)
                             && self.synched_two_way_reaches_t(liid, iv)
                         {
                             return true;
@@ -767,7 +774,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                             if self.dst_reaches_t(fid, *object, iid) {
                                 return true;
                             }
-                            if p.arkui
+                            if p.reactive
                                 .writable_channel_props_of(fid, f_cid, *name)
                                 .iter()
                                 .any(|&sym| self.global_sym_read_by_t(sym))
@@ -775,8 +782,10 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                                 return true;
                             }
                             if recv_known.is_empty() {
-                                let two_way: Vec<(InstId, ValueId)> =
-                                    p.arkui.synched_two_way_props_of(fid, f_cid, *name).to_vec();
+                                let two_way: Vec<(InstId, ValueId)> = p
+                                    .reactive
+                                    .synched_two_way_props_of(fid, f_cid, *name)
+                                    .to_vec();
                                 if two_way
                                     .into_iter()
                                     .any(|(cw, iv)| self.synched_two_way_reaches_t(cw, iv))
@@ -793,13 +802,13 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         return false;
                     }
                 }
-                if let Some(ps) = p.arkui.param_sync_call(iid) {
+                if let Some(ps) = p.reactive.param_sync_call(iid) {
                     return self.dst_reaches_t(fid, ps.recv_this, iid);
                 }
-                if p.arkui.is_non_storing_view_call(iid)
-                    || p.arkui.is_specialized_thin_storage_call(iid)
-                    || ((p.arkui.is_modeled_arkui_call(iid)
-                        || p.arkui.is_local_storage_new_call(iid))
+                if p.reactive.is_non_storing_view_call(iid)
+                    || p.reactive.is_specialized_thin_channel_call(iid)
+                    || ((p.reactive.is_modeled_reactive_call(iid)
+                        || p.reactive.is_domain_1_handle_new_call(iid))
                         && !p.call_has_body_callee(iid))
                 {
                     return false;

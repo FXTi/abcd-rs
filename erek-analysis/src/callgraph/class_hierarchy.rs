@@ -27,7 +27,7 @@ use erek_ir::{
     Op, SourceLang, Sym, ValueDef, ValueId,
 };
 
-use crate::callgraph::arkui_state::{ArkUiPropertyIndex, ArkUiWrapperKind, WrapperMethodOp};
+use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
 use crate::control::awaited_values_for_resume;
 use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
@@ -117,7 +117,7 @@ struct DualEnvStack {
 pub(crate) struct ClassHierarchyIndex<'m> {
     module: &'m Module,
     links: &'m ModuleLinkTable,
-    arkui: &'m ArkUiPropertyIndex,
+    reactive: &'m ReactiveModelIndex,
     classes: Vec<ClassDef>,
     class_by_inst: Vec<Option<ClassDefId>>,
     class_def_inst: Vec<Option<InstId>>,
@@ -167,11 +167,11 @@ struct EvalFrame {
 
 impl<'m> ClassHierarchyIndex<'m> {
     /// Construct the class/prototype/field/lexical-slot index over `module`
-    /// reusing a precomputed [`ArkUiPropertyIndex`].
-    pub(crate) fn build_with_arkui(
+    /// reusing a precomputed [`ReactiveModelIndex`].
+    pub(crate) fn build_with_reactive(
         module: &'m Module,
         links: &'m ModuleLinkTable,
-        arkui: &'m ArkUiPropertyIndex,
+        reactive: &'m ReactiveModelIndex,
     ) -> Self {
         let num_funcs = module.functions.len();
         let num_insts = module.insts.len();
@@ -475,7 +475,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         }
 
         // Attach `DefineGetterSetterByValue` accessors indexed on `Cls` / `Cls.prototype`.
-        for acc in arkui.class_accessors() {
+        for acc in reactive.class_accessors() {
             if acc.attach_inst.is_none() {
                 continue;
             }
@@ -732,7 +732,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         let mut index = ClassHierarchyIndex {
             module,
             links,
-            arkui,
+            reactive,
             classes,
             class_by_inst,
             class_def_inst,
@@ -828,7 +828,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                             changed |= union_prov_set(set, &val_provs);
                             if let Some(cls_site) =
                                 index.class_def_inst.get(c.index()).copied().flatten()
-                                && let Some(bridge) = arkui.bridge_for(cls_site, name)
+                                && let Some(bridge) = reactive.bridge_for(cls_site, name)
                             {
                                 let bset = index
                                     .instance_fields
@@ -845,7 +845,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                     }
                 }
             }
-            for (_call_iid, wsite) in arkui.wrapper_method_calls_iter() {
+            for (_call_iid, wsite) in reactive.wrapper_method_calls_iter() {
                 let WrapperMethodOp::Set(val_arg) = wsite.op else {
                     continue;
                 };
@@ -1251,38 +1251,38 @@ impl<'m> ClassHierarchyIndex<'m> {
                             Op::Call {
                                 callee, args, kind, ..
                             } => {
-                                if let Some(wcall) = self.arkui.wrapper_call(iid) {
+                                if let Some(wcall) = self.reactive.wrapper_call(iid) {
                                     match wcall.kind {
-                                        ArkUiWrapperKind::ObservedLocal
-                                        | ArkUiWrapperKind::SynchedOneWay
-                                        | ArkUiWrapperKind::SynchedTwoWay
-                                        | ArkUiWrapperKind::SynchedObjectLink => {
+                                        ReactiveWrapperKind::ObservedLocal
+                                        | ReactiveWrapperKind::SynchedOneWay
+                                        | ReactiveWrapperKind::SynchedTwoWay
+                                        | ReactiveWrapperKind::SynchedObjectLink => {
                                             if let Some(init_v) = wcall.init_arg {
                                                 frames[top_idx].work.push((func, init_v));
                                             }
                                         }
-                                        ArkUiWrapperKind::Consume { alias } => {
-                                            for prov_site in self.arkui.providers_for(alias) {
+                                        ReactiveWrapperKind::ContextConsume { alias } => {
+                                            for prov_site in self.reactive.providers_for(alias) {
                                                 frames[top_idx]
                                                     .work
                                                     .push((prov_site.func, prov_site.value));
                                             }
                                         }
-                                        ArkUiWrapperKind::StorageBacked => {}
+                                        ReactiveWrapperKind::ChannelBacked => {}
                                     }
                                     continue;
                                 }
-                                if let Some(raw_arg) = self.arkui.get_raw_object_arg(iid) {
+                                if let Some(raw_arg) = self.reactive.get_raw_object_arg(iid) {
                                     frames[top_idx].work.push((func, raw_arg));
                                     continue;
                                 }
-                                if self.arkui.is_observed_decorator_call(iid)
+                                if self.reactive.is_observed_decorator_call(iid)
                                     && let [arg0] = args.as_slice()
                                 {
                                     frames[top_idx].work.push((func, *arg0));
                                     continue;
                                 }
-                                if let Some(wsite) = self.arkui.wrapper_method_call(iid)
+                                if let Some(wsite) = self.reactive.wrapper_method_call(iid)
                                     && wsite.op == WrapperMethodOp::Get
                                 {
                                     frames[top_idx].work.push((func, wsite.recv));

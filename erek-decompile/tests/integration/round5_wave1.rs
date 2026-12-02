@@ -2,22 +2,25 @@
 //! - Issue #86 (`D1`–`D4`, `D6`, `D11`): control-flow structuring & Stage-A soundness
 //! - Issue #87: folds (`Try.finally`, `literals`, `count_temp_uses`), `FrameSlots` ABI,
 //!   bare-name reservation, single-file ESM & `--split-modules`, `DefineFunc` cycles,
-//!   precedence/escaping/`BigInt`/`RegExp`/sentinel `Loc`, and `--arkui` AST safety
+//!   and precedence/escaping/`BigInt`/`RegExp`/sentinel `Loc`
 //! - Issue #88 (Part 1): `MAX_LIT_NODES` (`S2`), `Legalizer` amortized `O(1)` (`S3`),
 //!   `flush_phi_tail` (`S4`), `Arc<EnvFrame>` (`S5`), and portable `split.rs` paths
 
 use crate::common::*;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 use erek_decompile::legalize::Legalizer;
-use erek_decompile::split::{decompile_module_split, normalize_record_path};
+use erek_decompile::split::{
+    SplitPathPolicy, decompile_module_split, normalize_record_path,
+    normalize_record_path_with_policy,
+};
 use erek_ir::consts::Const;
-use erek_ir::function::{Block, DebugData, FunctionData, Loc};
+use erek_ir::function::{DebugData, FunctionData, Loc};
 use erek_ir::module::{
     ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest, SourceLang,
 };
 use erek_ir::op::{BinOp, CallKind, CmpOp, LexEnvKind, ModuleVarKind, Op, OwnStoreKind, UnOp};
 use erek_ir::ty::{DynPrim, Ty};
-use erek_ir::{BlockId, ClassId, Edge, EdgeKind, FuncId, Modifiers, Module, ValueId};
+use erek_ir::{ClassId, Edge, EdgeKind, FuncId, Modifiers, Module, ValueId};
 
 fn body_only(m: &Module) -> String {
     let d = decompile_module(m, &EmitOptions::default());
@@ -642,7 +645,7 @@ fn d11_stage_a_inlining_respects_coercion_and_eval_order() {
     }
 }
 
-// ── Issue #87: Literals, ABI, ESM/Split, Precedence, Escaping & ArkUI ──────
+// ── Issue #87: Literals, ABI, ESM/Split, Precedence & Escaping ─────────────
 
 #[test]
 fn issue87_literal_builder_eval_order_and_own_proto_computed_key() {
@@ -1007,7 +1010,7 @@ fn issue87_single_file_esm_side_effect_import_default_export_and_define_func_cyc
     //    stored at slot 0: must bind slot 0 without duplicate `let _default_;`!
     {
         let mut m = Module::new();
-        let desc = m.sym.intern("L@bundle:app/entry/ets/mod;");
+        let desc = m.sym.intern("Lapp/entry/src/mod;");
         let cls = ClassData::new(desc, desc);
         let s_star_def = m.sym.intern("*default*");
         let s_def = m.sym.intern("default");
@@ -1107,7 +1110,7 @@ fn issue87_single_file_esm_side_effect_import_default_export_and_define_func_cyc
 }
 
 #[test]
-fn issue87_precedence_escaping_bigint_regexp_loc_and_arkui() {
+fn issue87_precedence_escaping_bigint_regexp_and_loc() {
     // 1. String `\0` + digit, BigInt > 2^53-1, negative literal precedence,
     //    RegExp escaping, R5-D1 Option B BigInt unary ops, and sentinel
     //    `Loc { line: u32::MAX }` suppression.
@@ -1292,208 +1295,6 @@ fn issue87_precedence_escaping_bigint_regexp_loc_and_arkui() {
             "sentinel u32::MAX line anchor must be suppressed:\n{out}"
         );
     }
-
-    // 2. `--arkui`: string literals containing `this.__foo` / `v1_1.bar` must stay
-    //    untouched, and user `if ("finalizeConstruction" in p1)` must NOT be elided!
-    {
-        let mut m = Module::new();
-        let desc = m.sym.intern("L@bundle:app/entry/ets/pages/Safe;");
-        m.classes.push(ClassData::new(desc, desc));
-        let cid = ClassId::new(0);
-
-        let add_fn3 = |m: &mut Module, name: &str, kind: FunctionKind| -> FuncId {
-            let sym = m.sym.intern(name);
-            let fid = FuncId::new(m.functions.len() as u32);
-            let mut fd = FunctionData::new(cid, sym, kind);
-            fd.modifiers |= Modifiers::STATIC;
-            m.functions.push(fd);
-            m.classes[0].methods.push(fid);
-            let bid = BlockId::new(m.blocks.len() as u32);
-            m.blocks.push(Block::default());
-            m.func_mut(fid).unwrap().blocks.push(bid);
-            for _ in 0..3 {
-                add_param(m, fid);
-            }
-            fid
-        };
-
-        let f_ctor = add_fn3(&mut m, "SafeView", FunctionKind::Constructor);
-        {
-            let b = entry_of(&m, f_ctor);
-            let this = m.func(f_ctor).unwrap().params[2];
-            let s_msg = m.sym.intern("__msg");
-            let g_obs = m.sym.intern("ObservedPropertySimplePU");
-            let u_cid = m.consts.push(Const::Undefined);
-            let u = emit(&mut m, b, Op::LoadConst(u_cid));
-            let obs_cls = emit(
-                &mut m,
-                b,
-                Op::TryGetGlobal {
-                    name: g_obs,
-                    default: Some(u),
-                },
-            );
-            let init_s = load_string(&mut m, b, "this.__msg and v1_1.raw stay literal");
-            let prop = emit(
-                &mut m,
-                b,
-                Op::Call {
-                    callee: obs_cls,
-                    this: None,
-                    args: vec![init_s, this],
-                    kind: CallKind::New,
-                },
-            );
-            emit_void(
-                &mut m,
-                b,
-                Op::StoreProp {
-                    object: this,
-                    name: s_msg,
-                    value: prop,
-                },
-            );
-            emit_void(&mut m, b, Op::Return { value: Some(this) });
-        }
-
-        let f_render = add_fn3(&mut m, "initialRender", FunctionKind::Function);
-        {
-            let b = entry_of(&m, f_render);
-            emit_void(&mut m, b, Op::Return { value: None });
-        }
-
-        let f_helper = add_fn3(&mut m, "helper", FunctionKind::Function);
-        {
-            let p1 = add_param(&mut m, f_helper);
-            let b0 = entry_of(&m, f_helper);
-            let b_then = add_block(&mut m, f_helper);
-            let b_join = add_block(&mut m, f_helper);
-
-            let fc = load_string(&mut m, b0, "finalizeConstruction");
-            let has_fc = emit(
-                &mut m,
-                b0,
-                Op::Compare {
-                    op: CmpOp::In,
-                    lhs: fc,
-                    rhs: p1,
-                },
-            );
-            let cond = emit(
-                &mut m,
-                b0,
-                Op::UnaryOp {
-                    op: UnOp::IsTrue,
-                    operand: has_fc,
-                },
-            );
-            emit_void(
-                &mut m,
-                b0,
-                Op::CondBranch {
-                    cond,
-                    true_dest: b_then,
-                    false_dest: b_join,
-                },
-            );
-            let lit = load_string(&mut m, b_then, "keep this.__msg and v1_1.foo");
-            emit_void(&mut m, b_then, Op::Return { value: Some(lit) });
-            emit_void(&mut m, b_join, Op::Return { value: None });
-            link(&mut m, b0, b_then);
-            link(&mut m, b0, b_join);
-        }
-
-        let f_main = add_fn3(&mut m, "func_main_0", FunctionKind::Function);
-        {
-            let b = entry_of(&m, f_main);
-            let g_vpu = m.sym.intern("ViewPU");
-            let u_cid = m.consts.push(Const::Undefined);
-            let u = emit(&mut m, b, Op::LoadConst(u_cid));
-            let vpu = emit(
-                &mut m,
-                b,
-                Op::TryGetGlobal {
-                    name: g_vpu,
-                    default: Some(u),
-                },
-            );
-            let s_render = m.sym.intern("initialRender");
-            let s_helper = m.sym.intern("helper");
-            let items = [
-                Const::String(s_render),
-                Const::method_ref(f_render),
-                Const::String(s_helper),
-                Const::method_ref(f_helper),
-            ]
-            .map(|c| m.consts.intern(c));
-            let members = m.consts.push_array(items.to_vec());
-            let _cls_val = emit(
-                &mut m,
-                b,
-                Op::DefineClass(Box::new(erek_ir::DefineClassData {
-                    ctor: f_ctor,
-                    heritage: Some(vpu),
-                    members,
-                    member_attrs: vec![],
-                    count: 2,
-                })),
-            );
-            // Non-polyfill user `if` mentioning `"finalizeConstruction"` in `func_main_0`:
-            let b_then = add_block(&mut m, f_main);
-            let b_end = add_block(&mut m, f_main);
-            let fc = load_string(&mut m, b, "finalizeConstruction");
-            let cond = emit(
-                &mut m,
-                b,
-                Op::UnaryOp {
-                    op: UnOp::IsTrue,
-                    operand: fc,
-                },
-            );
-            emit_void(
-                &mut m,
-                b,
-                Op::CondBranch {
-                    cond,
-                    true_dest: b_then,
-                    false_dest: b_end,
-                },
-            );
-            let _ = emit(
-                &mut m,
-                b_then,
-                Op::Call {
-                    callee: vpu,
-                    this: None,
-                    args: vec![],
-                    kind: CallKind::Dynamic,
-                },
-            );
-            emit_void(&mut m, b_then, Op::Branch { dest: b_end });
-            emit_void(&mut m, b_end, Op::Return { value: None });
-            link(&mut m, b, b_then);
-            link(&mut m, b, b_end);
-            link(&mut m, b_then, b_end);
-        }
-
-        let out = decompile_module(
-            &m,
-            &EmitOptions {
-                arkui: true,
-                ..EmitOptions::default()
-            },
-        )
-        .text;
-        assert!(
-            out.contains(r#""this.__msg and v1_1.raw stay literal""#)
-                && out.contains(r#""keep this.__msg and v1_1.foo""#),
-            "ArkUI AST rewrite must never corrupt string literals:\n{out}"
-        );
-        assert!(
-            out.contains(r#"if ("finalizeConstruction")"#),
-            "non-polyfill user if mentioning finalizeConstruction must NOT be elided:\n{out}"
-        );
-    }
 }
 
 // ── Issue #88 Part 1: S2, S3, S4 & Portable Split Paths ─────────────────────
@@ -1556,9 +1357,21 @@ fn issue88_portable_split_paths_windows_devices_and_case_insensitive_dedup() {
         normalize_record_path("Ldir/trailing. /file. ..js;", false, "js"),
         Some("dir/trailing/file.js".to_string())
     );
+    fn peel_pkg_prefix(raw: &str) -> &str {
+        raw.strip_prefix("pkg:").unwrap_or(raw)
+    }
+    let custom_policy = SplitPathPolicy {
+        peel_logical_path: peel_pkg_prefix,
+        ..SplitPathPolicy::STANDARD
+    };
     assert_eq!(
-        normalize_record_path("L@package:pkg_modules/.ohpm/pkg@1.0.0/index;", false, "js"),
-        Some("pkg_modules/.ohpm/pkg@1.0.0/index.js".to_string())
+        normalize_record_path_with_policy(
+            "Lpkg:vendor_deps/.cache/pkg@1.0.0/index;",
+            false,
+            "js",
+            &custom_policy,
+        ),
+        Some("vendor_deps/.cache/pkg@1.0.0/index.js".to_string())
     );
 
     // Case-insensitive collision (`LFoo;` + `Lfoo;`) must disambiguate to `Foo.js` + `foo$1.js`.

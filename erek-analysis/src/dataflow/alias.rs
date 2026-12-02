@@ -314,6 +314,14 @@ impl<'m> Rung1AliasOracle<'m> {
     /// graph — the refinement pass consumes the engine, so the engine
     /// must not see its own output; the §5.4 co-evolution fixed point is
     /// a later-rung discipline).
+    ///
+    /// # Note
+    ///
+    /// Constructs an internal [`ModuleLinkTable`] with
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
+    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`ModuleLinkTable::build_with_policy`] and call [`Self::with_links`] or
+    /// [`Self::with_links_and_max_depth`].
     pub fn new(module: &'m Module, graph: &'m CallGraph) -> Self {
         Self::with_depth(module, graph, DEFAULT_MAX_DEPTH)
     }

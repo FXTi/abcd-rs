@@ -690,7 +690,8 @@ fn preset_ohos_resolves_and_rejects_unknown_presets() {
     let cfg = taint::resolve_config(None, Some("ohos")).unwrap();
     assert!(!cfg.sources.is_empty());
     assert!(!cfg.sinks.is_empty());
-    assert!(cfg.ohos_lifecycle);
+    assert!(cfg.lifecycle_harness);
+    assert!(cfg.platform_model.is_some());
 
     let err = taint::resolve_config(None, Some("unknown_preset")).unwrap_err();
     assert_eq!(err.exit_code(), 1);
@@ -1249,7 +1250,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
         &ctx_cfg_path,
         format!(
             "[[sources]]\nkind = \"global_load\"\nname = {:?}\n",
-            erek_analysis::ohos_lifecycle::OHOS_CONTEXT_GLOBAL,
+            erek_model_ohos::OHOS_CONTEXT_GLOBAL,
         ),
     )
     .unwrap();
@@ -1398,4 +1399,160 @@ fn taint_ifds_step_budget_toml_and_cli_surface_loud_cap_telemetry() {
     assert_eq!(cli_json["config"]["ifds_step_budget"], 1);
     assert_eq!(cli_json["ifds_steps"], 1);
     assert_eq!(cli_json["ifds_capped"], true);
+}
+
+#[test]
+fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
+    use erek_abc_file::ModuleRecordDef;
+
+    let placeholder = EntityId(u16::MAX as u32);
+
+    // Module 1 (`shared/ets/sec`): imports `pasteboard` from `@kit.BasicServicesKit`
+    // (which resolves `@ohos.pasteboard.getSystemPasteboard` only when `OhosPlatformModel`
+    // is attached) and exports its return value in slot 0.
+    let shared_abc = {
+        let mut b = Builder::new();
+        b.set_api(12, "");
+        let cls = b.add_class("Lcom/example/app/shared/ets/sec;");
+        b.class_set_source_lang(cls, SourceLang::EcmaScript);
+        let es_field = b.class_add_field(
+            cls,
+            "moduleRecordIdx",
+            Type::U32,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        let req_kit = b.add_string("@kit.BasicServicesKit");
+        let s_pb = b.add_string("pasteboard");
+        let s_get = b.add_string("getSystemPasteboard");
+        let s_tok = b.add_string("tok");
+        let lit = b.add_literal_array("shared_mod");
+        b.literal_array_add_module_data(
+            lit,
+            &[req_kit],
+            &[
+                ModuleRecordDef::RegularImport {
+                    local_name: s_pb,
+                    import_name: s_pb,
+                    module_request_idx: 0,
+                },
+                ModuleRecordDef::LocalExport {
+                    local_name: s_tok,
+                    export_name: s_tok,
+                },
+            ],
+        )
+        .unwrap();
+        b.field_set_value_literalarray(es_field, lit).unwrap();
+        let proto = b.create_proto(Type::Void, &[]);
+        let (code, offsets) = erek_abc_isa::encode(&[
+            Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = pasteboard
+            Bytecode::Sta(Reg(0)),                 // 1: v0 = pasteboard
+            Bytecode::Ldobjbyname(Imm(0), placeholder), // 2: acc = pasteboard.getSystemPasteboard
+            Bytecode::Callthis0(Imm(2), Reg(0)),   // 3: acc = pasteboard.getSystemPasteboard()
+            Bytecode::Stmodulevar(Imm(0)),         // 4: export tok = acc
+            Bytecode::Sta(Reg(1)),                 // 5: v1 = tok
+            Bytecode::Tryldglobalbyname(Imm(4), placeholder), // 6: acc = print
+            Bytecode::Callarg1(Imm(5), Reg(1)),    // 7: print(tok)
+            Bytecode::Returnundefined,             // 8
+        ])
+        .unwrap();
+        let main = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 3, 3);
+        let s_print = b.add_string("print");
+        b.relocate_code_id(main, offsets[2], 0, CodeEntity::String(s_get))
+            .unwrap();
+        b.relocate_code_id(main, offsets[6], 0, CodeEntity::String(s_print))
+            .unwrap();
+        b.deduplicate();
+        b.finalize().unwrap()
+    };
+
+    // Module 2 (`entry/ets/index`): imports `tok` via OhmUrl
+    // `@bundle:com.example.app/shared/ets/sec` and passes it to `sinkPrint(tok)`.
+    let entry_abc = {
+        let mut b = Builder::new();
+        b.set_api(12, "");
+        let cls = b.add_class("Lcom/example/app/entry/ets/index;");
+        b.class_set_source_lang(cls, SourceLang::EcmaScript);
+        let es_field = b.class_add_field(
+            cls,
+            "moduleRecordIdx",
+            Type::U32,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        let req_ohm = b.add_string("@bundle:com.example.app/shared/ets/sec");
+        let s_tok = b.add_string("tok");
+        let lit = b.add_literal_array("entry_mod");
+        b.literal_array_add_module_data(
+            lit,
+            &[req_ohm],
+            &[ModuleRecordDef::RegularImport {
+                local_name: s_tok,
+                import_name: s_tok,
+                module_request_idx: 0,
+            }],
+        )
+        .unwrap();
+        b.field_set_value_literalarray(es_field, lit).unwrap();
+        let proto = b.create_proto(Type::Void, &[]);
+        let (code, offsets) = erek_abc_isa::encode(&[
+            Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = tok
+            Bytecode::Sta(Reg(0)),                 // 1: v0 = tok
+            Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = sinkPrint
+            Bytecode::Callarg1(Imm(1), Reg(0)),    // 3: sinkPrint(tok)
+            Bytecode::Returnundefined,             // 4
+        ])
+        .unwrap();
+        let main = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
+        let s_sink = b.add_string("sinkPrint");
+        b.relocate_code_id(main, offsets[2], 0, CodeEntity::String(s_sink))
+            .unwrap();
+        b.deduplicate();
+        b.finalize().unwrap()
+    };
+
+    // Custom config WITHOUT `preset = "ohos"`: `@kit.BasicServicesKit` -> `@ohos.pasteboard.*`
+    // must still resolve in single-module and OhmUrl-linked runs!
+    let custom_cfg = taint_config::parse(
+        r#"
+        [[sources]]
+        kind = "call_return"
+        name = "@ohos.pasteboard.getSystemPasteboard"
+        [[sinks]]
+        kind = "call"
+        name = "print"
+        [[sinks]]
+        kind = "call"
+        name = "sinkPrint"
+        "#,
+    )
+    .unwrap();
+    assert!(
+        custom_cfg.platform_model.is_none(),
+        "parsed config without preset starts with platform_model == None"
+    );
+
+    let shared_mod = input::InputModule {
+        name: "shared".to_string(),
+        abc: shared_abc.into(),
+        module_json: None,
+        provenance: "shared.abc".to_string(),
+    };
+    let single_rep = taint::report(&shared_mod, &custom_cfg).unwrap();
+    assert_eq!(single_rep.hits.len(), 1, "{single_rep:?}");
+    assert_eq!(single_rep.hits[0].sink, "print");
+    assert!(single_rep.config.ohos_lifecycle);
+
+    let entry_mod = input::InputModule {
+        name: "entry".to_string(),
+        abc: entry_abc.into(),
+        module_json: None,
+        provenance: "entry.abc".to_string(),
+    };
+    let linked_rep = taint::report_linked(&[shared_mod, entry_mod], &custom_cfg).unwrap();
+    assert_eq!(
+        linked_rep.hits.len(),
+        2,
+        "expected both print and OhmUrl-linked sinkPrint hits: {linked_rep:?}"
+    );
+    assert!(linked_rep.hits.iter().any(|h| h.sink == "sinkPrint"));
 }

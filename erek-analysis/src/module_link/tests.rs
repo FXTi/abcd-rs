@@ -91,27 +91,27 @@ fn emit_void(m: &mut Module, b: BlockId, op: Op) -> InstId {
 fn direct_indirect_star_json_and_cycle_guard() {
     let mut m = Module::new();
 
-    // Record 0: leaf (`L@bundle:com.app/entry/ets/leaf;`)
-    let d_leaf = m.sym.intern("L@bundle:com.app/entry/ets/leaf;");
-    let n_leaf = m.sym.intern("@bundle:com.app/entry/ets/leaf");
+    // Record 0: leaf (`Lcom.app/entry/ets/leaf;`)
+    let d_leaf = m.sym.intern("Lcom.app/entry/ets/leaf;");
+    let n_leaf = m.sym.intern("com.app/entry/ets/leaf");
     let c_leaf = ClassId::new(0);
     m.classes.push(ClassData::new(d_leaf, n_leaf));
 
-    // Record 1: cycle (`L@bundle:com.app/entry/ets/cycle;`)
-    let d_cycle = m.sym.intern("L@bundle:com.app/entry/ets/cycle;");
-    let n_cycle = m.sym.intern("@bundle:com.app/entry/ets/cycle");
+    // Record 1: cycle (`Lcom.app/entry/ets/cycle;`)
+    let d_cycle = m.sym.intern("Lcom.app/entry/ets/cycle;");
+    let n_cycle = m.sym.intern("com.app/entry/ets/cycle");
     let c_cycle = ClassId::new(1);
     m.classes.push(ClassData::new(d_cycle, n_cycle));
 
-    // Record 2: barrel (`L@bundle:com.app/entry/ets/barrel;`)
-    let d_barrel = m.sym.intern("L@bundle:com.app/entry/ets/barrel;");
-    let n_barrel = m.sym.intern("@bundle:com.app/entry/ets/barrel");
+    // Record 2: barrel (`Lcom.app/entry/ets/barrel;`)
+    let d_barrel = m.sym.intern("Lcom.app/entry/ets/barrel;");
+    let n_barrel = m.sym.intern("com.app/entry/ets/barrel");
     let c_barrel = ClassId::new(2);
     m.classes.push(ClassData::new(d_barrel, n_barrel));
 
-    // Record 3: json (`L@bundle:com.app/entry/ets/assets/cfg;`)
-    let d_json = m.sym.intern("L@bundle:com.app/entry/ets/assets/cfg;");
-    let n_json = m.sym.intern("@bundle:com.app/entry/ets/assets/cfg");
+    // Record 3: json (`Lcom.app/entry/ets/assets/cfg;`)
+    let d_json = m.sym.intern("Lcom.app/entry/ets/assets/cfg;");
+    let n_json = m.sym.intern("com.app/entry/ets/assets/cfg");
     let mut json_cls = ClassData::new(d_json, n_json);
     let jpayload_sym = m.sym.intern(r#"{"api":"https://example.test"}"#);
     let jconst = m.consts.push(Const::String(jpayload_sym));
@@ -125,9 +125,9 @@ fn direct_indirect_star_json_and_cycle_guard() {
     });
     m.classes.push(json_cls);
 
-    // Record 4: main (`L@bundle:com.app/entry/ets/main;`)
-    let d_main = m.sym.intern("L@bundle:com.app/entry/ets/main;");
-    let n_main = m.sym.intern("@bundle:com.app/entry/ets/main");
+    // Record 4: main (`Lcom.app/entry/ets/main;`)
+    let d_main = m.sym.intern("Lcom.app/entry/ets/main;");
+    let n_main = m.sym.intern("com.app/entry/ets/main");
     let c_main = ClassId::new(4);
     m.classes.push(ClassData::new(d_main, n_main));
 
@@ -211,9 +211,9 @@ fn direct_indirect_star_json_and_cycle_guard() {
         },
     );
 
-    let s_ohm_barrel = m.sym.intern("@bundle:com.app/entry/ets/barrel");
+    let s_abs_barrel = m.sym.intern("com.app/entry/ets/barrel");
     let s_rel_json = m.sym.intern("./assets/cfg.json");
-    let s_ohos_http = m.sym.intern("@ohos.net.http");
+    let s_ext_http = m.sym.intern("@ext.sdk/net.http");
     let s_create_http = m.sym.intern("createHttp");
     let s_ns = m.sym.intern("ns");
     set_esm_record(
@@ -224,7 +224,7 @@ fn direct_indirect_star_json_and_cycle_guard() {
                 ImportDecl::Regular {
                     local_name: s_renamed,
                     import_name: s_renamed,
-                    module_request: s_ohm_barrel,
+                    module_request: s_abs_barrel,
                 },
                 ImportDecl::Regular {
                     local_name: s_extra,
@@ -244,17 +244,17 @@ fn direct_indirect_star_json_and_cycle_guard() {
                 ImportDecl::Regular {
                     local_name: s_create_http,
                     import_name: s_create_http,
-                    module_request: s_ohos_http,
+                    module_request: s_ext_http,
                 },
                 ImportDecl::Namespace {
                     local_name: s_ns,
-                    module_request: s_ohm_barrel,
+                    module_request: s_abs_barrel,
                 },
             ],
             exports: Vec::new(),
             module_requests: vec![
                 ModuleRequest {
-                    specifier: s_ohm_barrel,
+                    specifier: s_abs_barrel,
                     lazy: false,
                 },
                 ModuleRequest {
@@ -262,7 +262,7 @@ fn direct_indirect_star_json_and_cycle_guard() {
                     lazy: false,
                 },
                 ModuleRequest {
-                    specifier: s_ohos_http,
+                    specifier: s_ext_http,
                     lazy: false,
                 },
             ],
@@ -342,10 +342,10 @@ fn direct_indirect_star_json_and_cycle_guard() {
     assert!(!t3.unresolved_external);
     assert_eq!(t3.json_consts, vec![jconst]);
 
-    // Slot 4 (`createHttp` from `@ohos.net.http` -> external SDK import).
+    // Slot 4 (`createHttp` from `@ext.sdk/net.http` -> external SDK import).
     let t4 = links.external_load(c_main, 4).expect("slot 4");
     assert!(t4.unresolved_external);
-    assert_eq!(t4.external_imports, vec![(s_ohos_http, s_create_http)]);
+    assert_eq!(t4.external_imports, vec![(s_ext_http, s_create_http)]);
 
     // Namespace member resolution (`ns.renamed`, `ns.secret`, `ns.extra`; no `ns.default`).
     assert_eq!(
@@ -376,13 +376,13 @@ fn direct_indirect_star_json_and_cycle_guard() {
 #[test]
 fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
     let mut m = Module::new();
-    let d_lib = m.sym.intern("L@bundle:com.app/entry/ets/lib;");
-    let n_lib = m.sym.intern("@bundle:com.app/entry/ets/lib");
+    let d_lib = m.sym.intern("Lcom.app/entry/ets/lib;");
+    let n_lib = m.sym.intern("com.app/entry/ets/lib");
     let c_lib = ClassId::new(0);
     m.classes.push(ClassData::new(d_lib, n_lib));
 
-    let d_app = m.sym.intern("L@bundle:com.app/entry/ets/app;");
-    let n_app = m.sym.intern("@bundle:com.app/entry/ets/app");
+    let d_app = m.sym.intern("Lcom.app/entry/ets/app;");
+    let n_app = m.sym.intern("com.app/entry/ets/app");
     let c_app = ClassId::new(1);
     m.classes.push(ClassData::new(d_app, n_app));
 
@@ -703,8 +703,8 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
             let mut m1 = Module::new();
             let s_val = m1.sym.intern("val");
             for i in 0..DEPTH {
-                let desc = m1.sym.intern(&format!("L@bundle:app/m{i};"));
-                let name = m1.sym.intern(&format!("@bundle:app/m{i}"));
+                let desc = m1.sym.intern(&format!("Lapp/m{i};"));
+                let name = m1.sym.intern(&format!("app/m{i}"));
                 let cid = ClassId::new(i as u32);
                 m1.classes.push(ClassData::new(desc, name));
                 let mut exports = Vec::new();
@@ -716,7 +716,7 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
                         export_name: s_val,
                     });
                 } else {
-                    let prev = m1.sym.intern(&format!("@bundle:app/m{}", i - 1));
+                    let prev = m1.sym.intern(&format!("app/m{}", i - 1));
                     exports.push(ExportDecl::Star {
                         module_request: prev,
                     });
@@ -921,47 +921,143 @@ fn add_importing_record(
     (cid, req_syms)
 }
 
+fn test_strip_descriptor(raw: &str) -> &str {
+    raw.strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(raw)
+}
+
+fn test_is_external_sdk(raw: &str) -> bool {
+    let s = test_strip_descriptor(raw);
+    s.starts_with("@ext.sdk/") || s.starts_with("@ext.sdk:") || s.starts_with("@norm:Y&")
+}
+
+fn test_peel_logical_path(raw: &str) -> &str {
+    let s = test_strip_descriptor(raw);
+    for prefix in ["@arc:", "@pkg:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    if let Some((_, _, imp)) = test_normalized_bundle_parts(s) {
+        return imp;
+    }
+    s
+}
+
+fn test_is_package_path(norm: &str) -> bool {
+    norm.starts_with("vendor_modules/")
+        || norm.contains("/vendor_modules/")
+        || norm.starts_with("node_modules/")
+        || norm.contains("/node_modules/")
+}
+
+fn test_extract_package_subpath(norm: &str) -> Option<&str> {
+    if !(norm.starts_with("vendor_modules/.store/") || norm.contains("/vendor_modules/.store/")) {
+        return None;
+    }
+    let (_, after) = norm.rsplit_once("/vendor_modules/")?;
+    (!after.is_empty()).then_some(after)
+}
+
+fn test_collapse_package_subpath(path: &str) -> Option<String> {
+    for marker in ["/src/lib/", "/src/js/"] {
+        if let Some((prefix, tail)) = path.split_once(marker)
+            && !prefix.is_empty()
+            && !tail.is_empty()
+        {
+            return Some(format!("{prefix}/{tail}"));
+        }
+    }
+    None
+}
+
+fn test_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
+    let s = test_strip_descriptor(raw);
+    if let Some(body) = s.strip_prefix("@norm:N&") {
+        let mut parts = body.split('&');
+        let mod_name = parts.next()?;
+        let second = parts.next()?;
+        let third = parts.next()?;
+        if parts.next().is_some() {
+            return Some((mod_name, second, third));
+        }
+        return Some((mod_name, "", second));
+    }
+    if let Some(body) = s.strip_prefix('&') {
+        let mut parts = body.split('&');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        if let Some(third) = parts.next() {
+            if parts.next().is_some() {
+                return Some((first, second, third));
+            }
+            if third.is_empty() {
+                return Some(("", "", first));
+            }
+            return Some((first, "", second));
+        }
+        return Some(("", "", first));
+    }
+    None
+}
+
+const TEST_CUSTOM_POLICY: SpecifierPolicy = SpecifierPolicy {
+    strip_descriptor: test_strip_descriptor,
+    is_external_sdk: test_is_external_sdk,
+    peel_logical_path: test_peel_logical_path,
+    normalized_bundle_parts: test_normalized_bundle_parts,
+    is_package_path: test_is_package_path,
+    extract_package_subpath: test_extract_package_subpath,
+    collapse_package_subpath: test_collapse_package_subpath,
+};
+
 #[test]
-fn bundle_and_infix_har_resolve_to_dot_encoded_records() {
+fn archive_scheme_and_infix_pkg_resolve_to_dot_encoded_records() {
     let mut m = Module::new();
-    let c_main_ability = add_exporting_record(
+    let c_main_entry = add_exporting_record(
         &mut m,
-        "com.huawei.hmos.photos.phone_photos.ets.MainAbility.MainAbility",
-        &["MainAbility"],
+        "com.acme.gallery.phone_gallery.ets.MainEntry.MainEntry",
+        &["MainEntry"],
     );
     let c_drag_ctrl = add_exporting_record(
         &mut m,
-        "com.huawei.hmos.photos.phone_photos@browserCommon.ets.default.controller.DragController",
+        "com.acme.gallery.phone_gallery@browserCommon.ets.default.controller.DragController",
         &["DragController"],
     );
     let (c_importer, _) = add_importing_record(
         &mut m,
-        "com.huawei.hmos.photos.phone_photos.ets.pages.Gallery",
+        "com.acme.gallery.phone_gallery.ets.pages.Gallery",
         &[
             (
-                "@bundle:com.huawei.hmos.photos/phone_photos/ets/MainAbility/MainAbility",
-                "MainAbility",
+                "@arc:com.acme.gallery/phone_gallery/ets/MainEntry/MainEntry",
+                "MainEntry",
             ),
             (
-                "@bundle:com.huawei.hmos.photos/phone_photos@browserCommon/ets/default/controller/DragController",
+                "@arc:com.acme.gallery/phone_gallery@browserCommon/ets/default/controller/DragController",
                 "DragController",
             ),
         ],
     );
 
     assert!(verify_module(&m).errors.is_empty());
-    let links = ModuleLinkTable::build(&m);
+    let links = ModuleLinkTable::build_with_policy(&m, None, TEST_CUSTOM_POLICY);
+    assert!((links.policy().is_external_sdk)("@ext.sdk/http"));
+    assert_eq!(
+        (links.policy().peel_logical_path)("L@arc:com.acme/foo;"),
+        "com.acme/foo"
+    );
 
     let t0 = links.external_load(c_importer, 0).expect("slot 0");
     assert!(!t0.unresolved_external);
     assert_eq!(
         t0.slots,
         vec![ModuleSlotRef {
-            class_id: c_main_ability,
+            class_id: c_main_entry,
             slot: 0,
         }]
     );
-    assert_eq!(links.namespace_target(c_importer, 0), Some(c_main_ability));
+    assert_eq!(links.namespace_target(c_importer, 0), Some(c_main_entry));
 
     let t1 = links.external_load(c_importer, 1).expect("slot 1");
     assert!(!t1.unresolved_external);
@@ -976,26 +1072,26 @@ fn bundle_and_infix_har_resolve_to_dot_encoded_records() {
 }
 
 #[test]
-fn package_ohpm_resolves_to_dot_encoded_records_and_index_fallbacks() {
+fn package_store_resolves_to_dot_encoded_records_and_index_fallbacks() {
     let mut m = Module::new();
     let c_clip = add_exporting_record(
         &mut m,
-        "pkg_modules..ohpm.@hms-core+media@1.3.1.pkg_modules.@hms-core.media.src.main.ets.Clip",
+        "vendor_modules..store.@vendor+media@1.3.1.vendor_modules.@vendor.media.src.lib.Clip",
         &["Clip"],
     );
     let c_media_index = add_exporting_record(
         &mut m,
-        "pkg_modules..ohpm.@hms-core+media@1.3.1.pkg_modules.@hms-core.media.index",
+        "vendor_modules..store.@vendor+media@1.3.1.vendor_modules.@vendor.media.index",
         &["MediaHub"],
     );
     let c_slash_index = add_exporting_record(
         &mut m,
-        "@package:pkg_modules/.ohpm/@ohos+axios@2.2.0/pkg_modules/@ohos/axios/index",
+        "@pkg:vendor_modules/.store/@acme+axios@2.2.0/vendor_modules/@acme/axios/index",
         &["axios"],
     );
     let c_stem_only = add_exporting_record(
         &mut m,
-        "pkg_modules..ohpm.@ohos+crypto@1.0.0.pkg_modules.@ohos.crypto.Crypto",
+        "vendor_modules..store.@acme+crypto@1.0.0.vendor_modules.@acme.crypto.Crypto",
         &["Crypto"],
     );
 
@@ -1004,26 +1100,26 @@ fn package_ohpm_resolves_to_dot_encoded_records_and_index_fallbacks() {
         "com.demo.entry.ets.pages.Index",
         &[
             (
-                "@package:pkg_modules/.ohpm/@hms-core+media@1.3.1/pkg_modules/@hms-core/media/src/main/ets/Clip",
+                "@pkg:vendor_modules/.store/@vendor+media@1.3.1/vendor_modules/@vendor/media/src/lib/Clip",
                 "Clip",
             ),
             (
-                "@package:pkg_modules/.ohpm/@hms-core+media@1.3.1/pkg_modules/@hms-core/media",
+                "@pkg:vendor_modules/.store/@vendor+media@1.3.1/vendor_modules/@vendor/media",
                 "MediaHub",
             ),
             (
-                "@package:pkg_modules/.ohpm/@ohos+axios@2.2.0/pkg_modules/@ohos/axios",
+                "@pkg:vendor_modules/.store/@acme+axios@2.2.0/vendor_modules/@acme/axios",
                 "axios",
             ),
             (
-                "@package:pkg_modules/.ohpm/@ohos+crypto@1.0.0/pkg_modules/@ohos/crypto/Crypto/index",
+                "@pkg:vendor_modules/.store/@acme+crypto@1.0.0/vendor_modules/@acme/crypto/Crypto/index",
                 "Crypto",
             ),
         ],
     );
 
     assert!(verify_module(&m).errors.is_empty());
-    let links = ModuleLinkTable::build(&m);
+    let links = ModuleLinkTable::build_with_policy(&m, None, TEST_CUSTOM_POLICY);
 
     for (slot_idx, expected_cid) in [
         (0u32, c_clip),
@@ -1044,95 +1140,56 @@ fn package_ohpm_resolves_to_dot_encoded_records_and_index_fallbacks() {
 }
 
 #[test]
-fn normalized_ohmurl_bare_ampersand_and_sdk_native_filters() {
-    assert_eq!(
-        parse_normalized_ohmurl("@normalized:N&entry&com.demo&entry/src/main/ets/Helper&1.0.0"),
-        Some(("entry", "com.demo", "entry/src/main/ets/Helper"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("@normalized:N&har&com.demo/har/src/main/ets/Api&1.0.0"),
-        Some(("har", "", "com.demo/har/src/main/ets/Api"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("@normalized:N&entry&&entry/src/main/ets/Helper"),
-        Some(("entry", "", "entry/src/main/ets/Helper"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("@normalized:N&entry&entry/src/main/ets/Helper"),
-        Some(("entry", "", "entry/src/main/ets/Helper"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("&entry&com.demo&entry/src/main/ets/Foo&1.0.0"),
-        Some(("entry", "com.demo", "entry/src/main/ets/Foo"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("&har&com.demo/har/src/main/ets/Api&1.0.0"),
-        Some(("har", "", "com.demo/har/src/main/ets/Api"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("&com.demo/entry/ets/Foo&1.0.0&"),
-        Some(("", "", "com.demo/entry/ets/Foo"))
-    );
-    assert_eq!(
-        parse_normalized_ohmurl("&entry/src/main/ets/Foo&"),
-        Some(("", "", "entry/src/main/ets/Foo"))
-    );
-
+fn custom_specifier_policy_normalized_parts_peeling_and_merge_overrides() {
     let mut m = Module::new();
-    // Bare `&` 4-field record matched by 5-field `@normalized:N&...` specifier.
+    // Bare `&` 4-field record matched by 5-field `@norm:N&...` specifier.
     let c_helper = add_exporting_record(
         &mut m,
-        "&entry&com.demo&entry/src/main/ets/Helper&1.0.0",
+        "&entry&com.demo&entry/src/lib/Helper&1.0.0",
         &["Helper"],
     );
-    // Dot-encoded record matched by 4-field `@normalized:N&har&...` specifier.
-    let c_api = add_exporting_record(&mut m, "com.demo.har.src.main.ets.Api", &["callApi"]);
-    // 5-field `@normalized:N&...` record matched by bare `&...` specifier.
+    // Dot-encoded record matched by 4-field `@norm:N&har&...` specifier.
+    let c_api = add_exporting_record(&mut m, "com.demo.har.src.lib.Api", &["callApi"]);
+    // 5-field `@norm:N&...` record matched by bare `&...` specifier.
     let c_model = add_exporting_record(
         &mut m,
-        "@normalized:N&entry&com.demo&entry/src/main/ets/Model&1.0.0",
+        "@norm:N&entry&com.demo&entry/src/lib/Model&1.0.0",
         &["Model"],
     );
     // Internal bundled `@app:` record resolves when present, while absent `@app:` marks external.
     let c_app_internal =
         add_exporting_record(&mut m, "@app:com.demo/entry/BundledLib", &["bundled"]);
-    // Bare `&<mod>/<path>&<ver>` HAR record matched by 4-segment `@normalized:N&<mod>&<bundle>/<mod>/<path>&<ver>`.
+    // Bare `&<mod>/<path>&<ver>` archive record matched by 4-segment `@norm:N&<mod>&<bundle>/<mod>/<path>&<ver>`.
     let c_shared_har = add_exporting_record(
         &mut m,
-        "&shared_har/src/main/ets/DeviceStore&1.0.0",
+        "&shared_har/src/lib/DeviceStore&1.0.0",
         &["DeviceStore"],
     );
 
     let (c_importer, req_syms) = add_importing_record(
         &mut m,
-        "&entry&com.demo&entry/src/main/ets/Main&1.0.0",
+        "&entry&com.demo&entry/src/lib/Main&1.0.0",
         &[
             (
-                "@normalized:N&entry&com.demo&entry/src/main/ets/Helper&1.0.0",
+                "@norm:N&entry&com.demo&entry/src/lib/Helper&1.0.0",
                 "Helper",
             ),
-            (
-                "@normalized:N&har&com.demo/har/src/main/ets/Api&1.0.0",
-                "callApi",
-            ),
-            ("&entry&com.demo&entry/src/main/ets/Model&1.0.0", "Model"),
+            ("@norm:N&har&com.demo/har/src/lib/Api&1.0.0", "callApi"),
+            ("&entry&com.demo&entry/src/lib/Model&1.0.0", "Model"),
             ("@app:com.demo/entry/BundledLib", "bundled"),
             (
-                "@normalized:N&shared_har&com.demo.app/shared_har/src/main/ets/DeviceStore&1.0.0",
+                "@norm:N&shared_har&com.demo.app/shared_har/src/lib/DeviceStore&1.0.0",
                 "DeviceStore",
             ),
-            (
-                "@normalized:Y&entry&com.demo&libentry.so&1.0.0",
-                "nativeCall",
-            ),
-            ("@hms.core.push.pushService", "pushService"),
-            ("@hms:core.account", "account"),
+            ("@norm:Y&entry&com.demo&libentry.so&1.0.0", "nativeCall"),
+            ("@ext.sdk/core.push.pushService", "pushService"),
+            ("@ext.sdk:core.account", "account"),
             ("@app:com.demo/entry/MissingNative", "missing"),
         ],
     );
 
     assert!(verify_module(&m).errors.is_empty());
-    let links = ModuleLinkTable::build(&m);
+    let links = ModuleLinkTable::build_with_policy(&m, None, TEST_CUSTOM_POLICY);
 
     for (slot_idx, expected_cid) in [
         (0u32, c_helper),
@@ -1162,6 +1219,35 @@ fn normalized_ohmurl_bare_ampersand_and_sdk_native_filters() {
         assert_eq!(t.external_imports.len(), 1);
         assert_eq!(t.external_imports[0].0, req_syms[slot_idx as usize]);
     }
+
+    // Verify `merge_ir_modules_with_policy` and `merge_ir_modules_owned_with_policy`
+    // use `policy.strip_descriptor` for fallback synthetic record names.
+    let mut single = Module::new();
+    let dg = single.sym.intern("L_GLOBAL;");
+    let ng = single.sym.intern("_GLOBAL");
+    let mut gcls = ClassData::new(dg, ng);
+    gcls.role = ClassRole::Global;
+    single.classes.push(gcls);
+    let (_, b0, _) = push_fn_with_params(
+        &mut single,
+        ClassId::new(0),
+        "func_main_0",
+        FunctionKind::Function,
+        0,
+    );
+    emit_void(&mut single, b0, Op::Return { value: None });
+
+    let merged_ref =
+        merge_ir_modules_with_policy(&[("Lcustom/entry;", &single)], TEST_CUSTOM_POLICY);
+    let merged_owned = merge_ir_modules_owned_with_policy(
+        [("Lcustom/entry;".to_owned(), single)],
+        TEST_CUSTOM_POLICY,
+    );
+    erek_ir::modules_structurally_eq(&merged_ref, &merged_owned).unwrap();
+    assert_eq!(
+        merged_ref.sym.resolve(merged_ref.classes[0].name),
+        Some("custom/entry")
+    );
 }
 
 #[test]
@@ -1235,13 +1321,13 @@ fn cyclic_star_exports_preserve_monotone_unresolved_external() {
 
     // `c_a` and `c_b` form an `export *` cycle (`./b` <-> `./a`), where:
     // - `c_a` has `export * from "./b"` followed by `export * from "./leaf"`
-    // - `c_b` has `export * from "@ohos.net.http"` (external!) and `export * from "./a"`
+    // - `c_b` has `export * from "@ext.sdk/net.http"` (external!) and `export * from "./a"`
     // Previously `StarAfterChild` overwrote `out.unresolved_external = saved_unres`,
     // losing `c_b`'s external star flag when `c_a` also matched `c_leaf`!
     let req_b = m.sym.intern("./b");
     let req_a = m.sym.intern("./a");
     let req_leaf = m.sym.intern("./leaf");
-    let req_ext = m.sym.intern("@ohos.net.http");
+    let req_ext = m.sym.intern("@ext.sdk/net.http");
 
     let d_a = m.sym.intern("Lapp/a;");
     let n_a = m.sym.intern("app/a");
@@ -1367,7 +1453,7 @@ fn cyclic_star_exports_preserve_monotone_unresolved_external() {
         );
         assert!(
             t.unresolved_external,
-            "slot {slot_idx}: cyclic `export * from '@ohos.net.http'` must stay monotonically unresolved"
+            "slot {slot_idx}: cyclic `export * from '@ext.sdk/net.http'` must stay monotonically unresolved"
         );
     }
     let t_ext = links.external_load(c_imp, 2).expect("ext-only slot");
@@ -1492,12 +1578,12 @@ fn merge_ir_modules_owned_streams_drops_and_matches_structural_eq() {
 #[test]
 fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     let mut m = Module::new();
-    let d0 = m.sym.intern("L@bundle:app/exp;");
-    let n0 = m.sym.intern("@bundle:app/exp");
+    let d0 = m.sym.intern("Lapp/exp;");
+    let n0 = m.sym.intern("app/exp");
     m.classes.push(ClassData::new(d0, n0));
 
-    let d1 = m.sym.intern("L@bundle:app/imp;");
-    let n1 = m.sym.intern("@bundle:app/imp");
+    let d1 = m.sym.intern("Lapp/imp;");
+    let n1 = m.sym.intern("app/imp");
     m.classes.push(ClassData::new(d1, n1));
 
     // Lone-surrogate export name (`0xD834` in MUTF-8: `ED A0 B4`).
@@ -1555,7 +1641,7 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     let (f_extra, b_extra, _) = push_fn_with_params(
         &mut m,
         ClassId::new(1),
-        crate::ohos_lifecycle::OHOS_HARNESS_FUNC,
+        crate::lifecycle::DEFAULT_LIFECYCLE_HARNESS_FUNC,
         FunctionKind::Function,
         3,
     );
@@ -1567,7 +1653,7 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     assert_eq!(links.block_func_slice(), &[Some(f0), Some(f_extra)]);
 
     // Append a new block onto EXISTING function `f0` with `StoreModuleVar` and an
-    // unresolved `@bundle:` `DynamicImport`, then call `extend_appended`.
+    // unresolved `@arc:` `DynamicImport`, then call `extend_appended`.
     let b_on_existing = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     m.functions[f0.index()].blocks.push(b_on_existing);
@@ -1581,7 +1667,7 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
             value: v_stored,
         },
     );
-    let s_unres_bundle = m.sym.intern("@bundle:ext_hsp/shared/LazyEntry");
+    let s_unres_bundle = m.sym.intern("@arc:ext_hsp/shared/LazyEntry");
     let c_unres = m.consts.push(Const::String(s_unres_bundle));
     let (_, v_unres) = emit_val(&mut m, b_on_existing, Op::LoadConst(c_unres));
     let (_, _) = emit_val(
@@ -1604,7 +1690,7 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
         }),
         &[(f0, v_stored)]
     );
-    // Unbundled external `@bundle:ext_hsp/...` does NOT globally unseal internal ESM slots.
+    // Unbundled external `@arc:ext_hsp/...` does NOT globally unseal internal ESM slots.
     assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
         class_id: ClassId::new(0),
         slot: 0,
@@ -1633,13 +1719,13 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
 }
 
 #[test]
-fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
+fn dynamic_import_pkg_subpath_external_sdk_and_unresolved_star_isolation() {
     let mut m = Module::new();
     let s_grs_init = m.sym.intern("grsInit");
     let s_grs_req = m.sym.intern("@network/grs");
     let s_keep_sealed = m.sym.intern("keepSealed");
     let s_barrel_local = m.sym.intern("barrelLocal");
-    let s_hilog = m.sym.intern("@ohos.hilog");
+    let s_ext_log = m.sym.intern("@ext.sdk/log");
     let add_cls = |m: &mut Module, desc: &str, name: &str, esm: EsModule| {
         let d = m.sym.intern(desc);
         let n = m.sym.intern(name);
@@ -1649,8 +1735,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     };
     add_cls(
         &mut m,
-        "Lentry/src/main/ets/pages/Index;",
-        "entry/src/main/ets/pages/Index",
+        "Lentry/src/lib/pages/Index;",
+        "entry/src/lib/pages/Index",
         EsModule {
             imports: vec![ImportDecl::Regular {
                 local_name: s_grs_init,
@@ -1669,8 +1755,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     );
     add_cls(
         &mut m,
-        "Lpkg_modules/.ohpm/@network+grs@1.0.2/pkg_modules/@network/grs/src/main/ets/Index;",
-        "pkg_modules/.ohpm/@network+grs@1.0.2/pkg_modules/@network/grs/src/main/ets/Index",
+        "Lvendor_modules/.store/@network+grs@1.0.2/vendor_modules/@network/grs/src/lib/Index;",
+        "vendor_modules/.store/@network+grs@1.0.2/vendor_modules/@network/grs/src/lib/Index",
         EsModule {
             imports: Vec::new(),
             exports: vec![ExportDecl::Local {
@@ -1682,8 +1768,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     );
     add_cls(
         &mut m,
-        "Lentry/src/main/ets/Barrel;",
-        "entry/src/main/ets/Barrel",
+        "Lentry/src/lib/Barrel;",
+        "entry/src/lib/Barrel",
         EsModule {
             imports: Vec::new(),
             exports: vec![
@@ -1692,11 +1778,11 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
                     export_name: s_barrel_local,
                 },
                 ExportDecl::Star {
-                    module_request: s_hilog,
+                    module_request: s_ext_log,
                 },
             ],
             module_requests: vec![ModuleRequest {
-                specifier: s_hilog,
+                specifier: s_ext_log,
                 lazy: false,
             }],
         },
@@ -1720,8 +1806,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
         },
     );
     for spec in [
-        "@ohos:web.webview",
-        "@ohos.multimedia.camera",
+        "@ext.sdk:web.webview",
+        "@ext.sdk/multimedia.camera",
         "@network/grs/index",
         "../Barrel",
         "unbundled-third-party-pkg/sub",
@@ -1769,8 +1855,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     );
     emit_void(&mut m, b_bar, Op::Return { value: None });
 
-    let mut links = ModuleLinkTable::build(&m);
-    // Static import from OHPM `@network/grs` resolved cleanly to `ClassId(1)`.
+    let mut links = ModuleLinkTable::build_with_policy(&m, None, TEST_CUSTOM_POLICY);
+    // Static import from bundled `@network/grs` resolved cleanly to `ClassId(1)`.
     let ext = links.external_load(ClassId::new(0), 0).expect("resolved");
     assert!(!ext.unresolved_external);
     assert_eq!(
@@ -1783,8 +1869,8 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     assert_eq!(links.stored_values(ext.slots[0]), &[(f_grs, v_grs)]);
     assert!(links.has_unresolved_star(ClassId::new(2)));
 
-    // OHPM `@network/grs/index` and `../Barrel` mark ONLY `ClassId(1)` and `ClassId(2)`,
-    // leaving `ClassId(0)` sealed despite `@ohos:*`, unbundled pkg, and `Barrel`'s `export *`!
+    // Bundled `@network/grs/index` and `../Barrel` mark ONLY `ClassId(1)` and `ClassId(2)`,
+    // leaving `ClassId(0)` sealed despite `@ext.sdk:*`, unbundled pkg, and `Barrel`'s `export *`!
     assert!(!links.is_module_slot_dynamically_imported(ModuleSlotRef {
         class_id: ClassId::new(0),
         slot: 0,
@@ -1835,14 +1921,14 @@ fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended
     };
     add_cls(
         &mut m,
-        "Lentry/src/main/ets/Main;",
-        "entry/src/main/ets/Main",
+        "Lentry/src/lib/Main;",
+        "entry/src/lib/Main",
         EsModule::default(),
     );
     add_cls(
         &mut m,
-        "Lpkg_modules/.ohpm/@hms-paf+ui-widget-base@1.0.0/pkg_modules/@hms-paf/ui-widget-base/src/main/ets/PafUiWidget;",
-        "pkg_modules/.ohpm/@hms-paf+ui-widget-base@1.0.0/pkg_modules/@hms-paf/ui-widget-base/src/main/ets/PafUiWidget",
+        "Lvendor_modules/.store/@ui-paf+ui-widget-base@1.0.0/vendor_modules/@ui-paf/ui-widget-base/src/lib/PafUiWidget;",
+        "vendor_modules/.store/@ui-paf+ui-widget-base@1.0.0/vendor_modules/@ui-paf/ui-widget-base/src/lib/PafUiWidget",
         EsModule {
             imports: Vec::new(),
             exports: vec![ExportDecl::Local {
@@ -1854,8 +1940,8 @@ fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended
     );
     add_cls(
         &mut m,
-        "Lentry/src/main/ets/Helper;",
-        "entry/src/main/ets/Helper",
+        "Lentry/src/lib/Helper;",
+        "entry/src/lib/Helper",
         EsModule {
             imports: Vec::new(),
             exports: vec![ExportDecl::Local {
@@ -1873,20 +1959,18 @@ fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended
         FunctionKind::Function,
         3,
     );
-    let s_paf = m
-        .sym
-        .intern("@hms-paf/ui-widget-base/src/main/ets/PafUiWidget");
+    let s_paf = m.sym.intern("@ui-paf/ui-widget-base/src/lib/PafUiWidget");
     let c_paf = m.consts.push(Const::String(s_paf));
     let (_, v_paf) = emit_val(&mut m, b0, Op::LoadConst(c_paf));
     let (di_paf, _) = emit_val(&mut m, b0, Op::DynamicImport { specifier: v_paf });
 
-    let s_sdk = m.sym.intern("@ohos.hilog");
+    let s_sdk = m.sym.intern("@ext.sdk/log");
     let c_sdk = m.consts.push(Const::String(s_sdk));
     let (_, v_sdk) = emit_val(&mut m, b0, Op::LoadConst(c_sdk));
     let (di_sdk, _) = emit_val(&mut m, b0, Op::DynamicImport { specifier: v_sdk });
     emit_void(&mut m, b0, Op::Return { value: None });
 
-    let mut links = ModuleLinkTable::build(&m);
+    let mut links = ModuleLinkTable::build_with_policy(&m, None, TEST_CUSTOM_POLICY);
     assert!(!links.has_unknown_dynamic_import());
     assert_eq!(
         links.dynamic_import_targets(di_paf),
@@ -2089,8 +2173,8 @@ fn require_module_resolves_decimal_string_id_and_esm_entry_func_by_bare_and_reco
     m.classes.push(gcls);
 
     // Owner class for an ESM `ModuleRecord` carrying an explicit `entry_func`.
-    let d_esm = m.sym.intern("L@bundle:app/entry/ets/feature/Auth;");
-    let n_esm = m.sym.intern("@bundle:app/entry/ets/feature/Auth");
+    let d_esm = m.sym.intern("L@arc:app/entry/ets/feature/Auth;");
+    let n_esm = m.sym.intern("@arc:app/entry/ets/feature/Auth");
     let mut esm_cls = ClassData::new(d_esm, n_esm);
     esm_cls.role = ClassRole::ModuleRecord;
     let cid_esm = ClassId::new(1);
@@ -2137,7 +2221,7 @@ fn require_module_resolves_decimal_string_id_and_esm_entry_func_by_bare_and_reco
     let (_, v_bare) = emit_val(&mut m, b_caller, Op::LoadConst(c_bare));
     let (req_bare_iid, _) = emit_val(&mut m, b_caller, Op::RequireModule { specifier: v_bare });
 
-    // 3) `RequireModule("@bundle:app/entry/ets/feature/Auth")` (owner class name) -> `f_esm_init`
+    // 3) `RequireModule("@arc:app/entry/ets/feature/Auth")` (owner class name) -> `f_esm_init`
     let c_bundle = m.consts.push(Const::String(n_esm));
     let (_, v_bundle) = emit_val(&mut m, b_caller, Op::LoadConst(c_bundle));
     let (req_bundle_iid, _) = emit_val(
@@ -2186,5 +2270,184 @@ fn require_module_resolves_decimal_string_id_and_esm_entry_func_by_bare_and_reco
     assert_eq!(
         cg.edge_at(req_bare_iid).map(|e| &e.targets),
         Some(&CallTargets::Resolved(vec![f_esm_init]))
+    );
+}
+
+#[test]
+fn dynamic_import_matches_flat_node_modules_and_custom_is_package_path_policy() {
+    let add_esm_cls = |m: &mut Module, desc: &str, name: &str, export_sym: Sym| -> ClassId {
+        let d = m.sym.intern(desc);
+        let n = m.sym.intern(name);
+        let cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ClassData::new(d, n));
+        set_esm_record(
+            m,
+            cid,
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: export_sym,
+                    export_name: export_sym,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        let (_f, b, _) = push_fn_with_params(m, cid, "func_main_0", FunctionKind::Function, 3);
+        let c1 = m.consts.push(Const::Int32(1));
+        let (_, v1) = emit_val(m, b, Op::LoadConst(c1));
+        emit_void(
+            m,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v1,
+            },
+        );
+        emit_void(m, b, Op::Return { value: None });
+        cid
+    };
+
+    // 1. `SpecifierPolicy::STANDARD`: `node_modules/lodash/index` matched by bare `import("lodash")`.
+    let mut m_std = Module::new();
+    let s_exp_std = m_std.sym.intern("default");
+    let cid_app_std = add_esm_cls(&mut m_std, "Lsrc/App;", "src/App", s_exp_std);
+    let cid_nm_lodash = add_esm_cls(
+        &mut m_std,
+        "Lnode_modules/lodash/index;",
+        "node_modules/lodash/index",
+        s_exp_std,
+    );
+    let (_f_loader_std, b_loader_std, _) = push_fn_with_params(
+        &mut m_std,
+        cid_app_std,
+        "loadLodash",
+        FunctionKind::Function,
+        3,
+    );
+    let s_lodash_std = m_std.sym.intern("lodash");
+    let c_lodash_std = m_std.consts.push(Const::String(s_lodash_std));
+    let (_, v_lodash_std) = emit_val(&mut m_std, b_loader_std, Op::LoadConst(c_lodash_std));
+    let (di_lodash_std, _) = emit_val(
+        &mut m_std,
+        b_loader_std,
+        Op::DynamicImport {
+            specifier: v_lodash_std,
+        },
+    );
+    emit_void(&mut m_std, b_loader_std, Op::Return { value: None });
+    assert!(verify_module(&m_std).is_ok());
+
+    let links_std = ModuleLinkTable::build(&m_std);
+    assert!(!links_std.has_unknown_dynamic_import());
+    assert_eq!(
+        links_std.dynamic_import_targets(di_lodash_std),
+        Some(&[cid_nm_lodash][..])
+    );
+    assert!(
+        links_std.is_module_slot_dynamically_imported(ModuleSlotRef {
+            class_id: cid_nm_lodash,
+            slot: 0,
+        })
+    );
+    assert!(
+        !links_std.is_module_slot_dynamically_imported(ModuleSlotRef {
+            class_id: cid_app_std,
+            slot: 0,
+        })
+    );
+
+    // 2. Custom `SpecifierPolicy` where `is_package_path` matches `vendor_pkgs/` while
+    //    `extract_package_subpath` ONLY matches `.cas` (`vendor_pkgs/.cas/`):
+    //    flat `vendor_pkgs/lodash/index`, `entry/vendor_pkgs/lodash/index`, and
+    //    `vendor_pkgs/dayjs/dayjs.min` must still match bare `import("lodash")` / `import("dayjs")`.
+    fn flat_pkg_is_package_path(norm: &str) -> bool {
+        norm.starts_with("vendor_pkgs/") || norm.contains("/vendor_pkgs/")
+    }
+    fn cas_only_extract_subpath(norm: &str) -> Option<&str> {
+        if !(norm.starts_with("vendor_pkgs/.cas/") || norm.contains("/vendor_pkgs/.cas/")) {
+            return None;
+        }
+        let (_, after) = norm.rsplit_once("/vendor_pkgs/")?;
+        (!after.is_empty()).then_some(after)
+    }
+    const FLAT_PKG_POLICY: SpecifierPolicy = SpecifierPolicy {
+        is_package_path: flat_pkg_is_package_path,
+        extract_package_subpath: cas_only_extract_subpath,
+        ..SpecifierPolicy::STANDARD
+    };
+
+    let mut m_pkg = Module::new();
+    let s_exp_pkg = m_pkg.sym.intern("default");
+    let cid_app_pkg = add_esm_cls(&mut m_pkg, "Lentry/src/Main;", "entry/src/Main", s_exp_pkg);
+    let cid_pkg_lodash = add_esm_cls(
+        &mut m_pkg,
+        "Lvendor_pkgs/lodash/index;",
+        "vendor_pkgs/lodash/index",
+        s_exp_pkg,
+    );
+    let cid_entry_pkg_lodash = add_esm_cls(
+        &mut m_pkg,
+        "Lentry/vendor_pkgs/lodash/index;",
+        "entry/vendor_pkgs/lodash/index",
+        s_exp_pkg,
+    );
+    let cid_pkg_dayjs = add_esm_cls(
+        &mut m_pkg,
+        "Lvendor_pkgs/dayjs/dayjs.min;",
+        "vendor_pkgs/dayjs/dayjs.min",
+        s_exp_pkg,
+    );
+
+    let (_f_loader_pkg, b_loader_pkg, _) = push_fn_with_params(
+        &mut m_pkg,
+        cid_app_pkg,
+        "loadPkgs",
+        FunctionKind::Function,
+        3,
+    );
+    let s_lodash = m_pkg.sym.intern("lodash");
+    let c_lodash = m_pkg.consts.push(Const::String(s_lodash));
+    let (_, v_lodash) = emit_val(&mut m_pkg, b_loader_pkg, Op::LoadConst(c_lodash));
+    let (di_lodash, _) = emit_val(
+        &mut m_pkg,
+        b_loader_pkg,
+        Op::DynamicImport {
+            specifier: v_lodash,
+        },
+    );
+    let s_dayjs = m_pkg.sym.intern("dayjs");
+    let c_dayjs = m_pkg.consts.push(Const::String(s_dayjs));
+    let (_, v_dayjs) = emit_val(&mut m_pkg, b_loader_pkg, Op::LoadConst(c_dayjs));
+    let (di_dayjs, _) = emit_val(
+        &mut m_pkg,
+        b_loader_pkg,
+        Op::DynamicImport { specifier: v_dayjs },
+    );
+    emit_void(&mut m_pkg, b_loader_pkg, Op::Return { value: None });
+    assert!(verify_module(&m_pkg).is_ok());
+
+    let links_pkg = ModuleLinkTable::build_with_policy(&m_pkg, None, FLAT_PKG_POLICY);
+    assert!(!links_pkg.has_unknown_dynamic_import());
+    assert_eq!(
+        links_pkg.dynamic_import_targets(di_lodash),
+        Some(&[cid_pkg_lodash, cid_entry_pkg_lodash][..])
+    );
+    assert_eq!(
+        links_pkg.dynamic_import_targets(di_dayjs),
+        Some(&[cid_pkg_dayjs][..])
+    );
+    for cid in [cid_pkg_lodash, cid_entry_pkg_lodash, cid_pkg_dayjs] {
+        assert!(
+            links_pkg.is_module_slot_dynamically_imported(ModuleSlotRef {
+                class_id: cid,
+                slot: 0,
+            })
+        );
+    }
+    assert!(
+        !links_pkg.is_module_slot_dynamically_imported(ModuleSlotRef {
+            class_id: cid_app_pkg,
+            slot: 0,
+        })
     );
 }

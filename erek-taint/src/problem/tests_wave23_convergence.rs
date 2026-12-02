@@ -71,7 +71,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -220,7 +220,7 @@ fn assert_report_telemetry_equiv(dense: &TaintReport, sparse: &TaintReport) {
 fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_soundness() {
     // Part A: `AlbumInfo` partially-unknown receiver (`has_unknown == true`, `!precise_for_keying()`)
     // with known Rung-2 sites `S = { s_a1, s_a2 }` and `this.count = src.count` in a loop.
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave23AlbumInfoSubsumption;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave23AlbumInfoSubsumption;");
     let s_src = m.sym.intern("TAINT_ALBUM_START");
     let s_ext_hook = m.sym.intern("registerAlbumClass");
     let s_ext_recv = m.sym.intern("EXT_UNKNOWN_ALBUM");
@@ -534,7 +534,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -641,7 +641,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
 
     // Part B: `CallKind::New`-only constructor `AlbumClone(this, box)` where `ctor_sites <= vs`.
     {
-        let (mut mc, cid_c) = mk_esm_module("Lentry/src/main/ets/Wave23NewCtorSubsumption;");
+        let (mut mc, cid_c) = mk_esm_module("Lentry/src/app/Wave23NewCtorSubsumption;");
         let s_c_src = mc.sym.intern("TAINT_CLONE_START");
         let s_c_cnt = mc.sym.intern("count");
         let s_c_start = mc.sym.intern("start");
@@ -801,7 +801,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
                 name: "sink_clone_count_start".to_owned(),
             }],
             alias_rung: 2,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense_ct, _) = run_taint_with_sparse_for_test(&mc, &cfg_ct, false);
@@ -850,7 +850,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
 fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_number_shadowing() {
     // Part A: constant-string `globalThis["STATIC_PROP"] = "ok"` keeps `has_dyn_global_store == false`.
     {
-        let (mut m_const, cid_c) = mk_esm_module("Lentry/src/main/ets/Wave23ConstGlobalDyn;");
+        let (mut m_const, cid_c) = mk_esm_module("Lentry/src/app/Wave23ConstGlobalDyn;");
         let s_static = m_const.sym.intern("STATIC_PROP");
         let c_static = m_const.consts.push(Const::String(s_static));
         let c_ok = m_const.consts.push(Const::Int32(1));
@@ -877,7 +877,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
         let _ = push_op(&mut m_const, b_mc, Op::Return { value: None }, false);
 
         let cfg_c = TaintConfig {
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let links_c = ModuleLinkTable::build(&m_const);
@@ -913,7 +913,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
 
     // Part B: `globalThis[DYN_KEY] = "ok"` (`has_dyn_global_store == true`) with `Math.min`,
     // `Number.NaN`, `Math.PI`, `String(...)`, and `console.info(...)`.
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave23DynGlobalPrecision;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave23DynGlobalPrecision;");
     let s_dyn_key = m.sym.intern("DYN_KEY");
     let s_taint_elem = m.sym.intern("TAINT_ELEM");
     let s_taint_esc = m.sym.intern("TAINT_ESC_SECRET");
@@ -1220,7 +1220,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -1288,7 +1288,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
     // Part C (Soundness control): explicit `StoreGlobal("Number", taintedNumberObj)` MUST
     // still propagate `Number.NaN` taint and reconstruct a non-empty witness path!
     {
-        let (mut m_sh, cid_sh) = mk_esm_module("Lentry/src/main/ets/Wave23ShadowedNumber;");
+        let (mut m_sh, cid_sh) = mk_esm_module("Lentry/src/app/Wave23ShadowedNumber;");
         let s_dk = m_sh.sym.intern("DYN_KEY");
         let s_num_sh = m_sh.sym.intern("Number");
         let s_nan_sh = m_sh.sym.intern("NaN");
@@ -1355,7 +1355,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
                 name: "sink_shadowed_nan".to_owned(),
             }],
             alias_rung: 2,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense_sh, _) = run_taint_with_sparse_for_test(&m_sh, &cfg_sh, false);
@@ -1380,7 +1380,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
 ///   is the final use of `genobj`).
 #[test]
 fn get_resume_mode_stays_untainted_with_tainted_genobj_and_matches_dense() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave23GetResumeMode;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave23GetResumeMode;");
     let s_taint_gen = m.sym.intern("TAINT_GENOBJ");
     let s_sink_mode = m.sym.intern("sink_resume_mode");
     let s_sink_cmp = m.sym.intern("sink_resume_cmp");
@@ -1423,7 +1423,7 @@ fn get_resume_mode_stays_untainted_with_tainted_genobj_and_matches_dense() {
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 

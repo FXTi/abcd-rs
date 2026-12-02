@@ -72,30 +72,25 @@ impl IfdsProblem for TaintProblem<'_> {
         // rather than cross-multiplying unrelated incoming procedure-entry facts.
         let Fact::Taint(fact) = source else {
             out.pass_through();
-            let global_hit_name = match &curr_inst.op {
-                Op::TryGetGlobal { name, .. } if self.global_sources.contains(name) => Some(*name),
-                Op::LoadProp { object, name }
-                    if self.global_sources.contains(name) && is_global_object(module, *object) =>
-                {
-                    Some(*name)
+            let global_hit = match &curr_inst.op {
+                Op::TryGetGlobal { name, .. } => self.global_sources.get(name).copied(),
+                Op::LoadProp { object, name } if is_global_object(module, *object) => {
+                    self.global_sources.get(name).copied()
                 }
                 Op::LoadPropDyn { object, key } if is_global_object(module, *object) => {
-                    const_string_sym(module, *key).filter(|s| self.global_sources.contains(s))
+                    const_string_sym(module, *key)
+                        .and_then(|s| self.global_sources.get(&s).copied())
                 }
                 _ => None,
             };
-            if let Some(name) = global_hit_name
+            if let Some(wild_depth) = global_hit
                 && let Some(result) = curr_inst.result
             {
-                out.emit(Fact::of(TaintFact::local(result)));
-                if self.config.ohos_lifecycle
-                    && module.sym.resolve(name)
-                        == Some(erek_analysis::ohos_lifecycle::OHOS_WANT_GLOBAL)
-                {
-                    let d1 = TaintFact::local(result).pushed(FieldKey::AnyDynamic, self.cap());
-                    let d2 = d1.pushed(FieldKey::AnyDynamic, self.cap());
-                    out.emit(Fact::of(d1));
-                    out.emit(Fact::of(d2));
+                let mut cur = TaintFact::local(result);
+                out.emit(Fact::of(cur.clone()));
+                for _ in 0..wild_depth {
+                    cur = cur.pushed(FieldKey::AnyDynamic, self.cap());
+                    out.emit(Fact::of(cur.clone()));
                 }
             }
             if let Op::LoadModuleVar { index, kind } = &curr_inst.op
@@ -536,7 +531,7 @@ impl IfdsProblem for TaintProblem<'_> {
             Op::LoadProp { object, name } => {
                 if !self.is_immutable_builtin_numeric_load(curr) {
                     self.load_rule(fact, *object, FieldKey::Named(*name), curr, Some(succ), out);
-                    self.apply_arkui_load_prop(fact, *object, *name, curr, Some(succ), out);
+                    self.apply_reactive_load_prop(fact, *object, *name, curr, Some(succ), out);
                     if let Some(result) = curr_inst.result
                         && self.can_emit_local_result(result, &fact.fields, Some(succ))
                     {
@@ -634,8 +629,8 @@ impl IfdsProblem for TaintProblem<'_> {
                 {
                     out.emit(Fact::of(fact.rebased(TaintBase::Global(*name))));
                 }
-                self.apply_arkui_store_prop(fact, *name, *value, curr, is_exceptional, out);
-                self.apply_arkui_store_obj_field(
+                self.apply_reactive_store_prop(fact, *name, *value, curr, is_exceptional, out);
+                self.apply_reactive_store_obj_field(
                     fact,
                     *object,
                     FieldKey::Named(*name),
@@ -658,7 +653,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
             }
             Op::StorePropIdx { object, value, .. } | Op::StoreOwnPropIdx { object, value, .. } => {
-                self.apply_arkui_store_obj_field(
+                self.apply_reactive_store_obj_field(
                     fact,
                     *object,
                     FieldKey::AnyIndex,
@@ -692,7 +687,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 {
                     out.emit(Fact::of(fact.rebased(TaintBase::Global(k_sym))));
                 }
-                self.apply_arkui_store_obj_field(
+                self.apply_reactive_store_obj_field(
                     fact,
                     *object,
                     fk,
@@ -1031,7 +1026,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 return;
             }
-            if self.try_arkui_view_call_flow(module, call, callee, source_id, source, out) {
+            if self.try_reactive_view_call_flow(module, call, callee, source_id, source, out) {
                 return;
             }
             let gap = self.gap_at(call, callee);
@@ -1466,7 +1461,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 if self.exceptional_handler_for_call(call, rs).is_some() {
                     return;
                 }
-                if self.try_arkui_view_return_flow(
+                if self.try_reactive_view_return_flow(
                     module, call, rs, callee, value, v, source, fact, out,
                 ) {
                     return;
@@ -1742,15 +1737,20 @@ impl IfdsProblem for TaintProblem<'_> {
         let on_operand = fact
             .local_base()
             .is_some_and(|v| call_inst.op.has_operand(v));
-        let suppress_native_identity = self.arkui.suppresses_native_identity(call);
+        let suppress_native_identity = self.reactive.suppresses_native_identity(call);
 
         match self.classify(call) {
-            SiteClass::Summary { name, exclusive } => {
+            SiteClass::Summary {
+                name,
+                exclusive,
+                returns_primitive,
+                ..
+            } => {
                 let base = call_base_value(module, call_inst);
                 let result = call_inst.result;
                 let has_body = self.call_has_body_callee(call);
-                let prim_return = !matches!(kind, CallKind::New | CallKind::NewSpread)
-                    && Self::is_primitive_return_summary(&name);
+                let prim_return =
+                    !matches!(kind, CallKind::New | CallKind::NewSpread) && returns_primitive;
                 let is_iter_step = !matches!(kind, CallKind::New | CallKind::NewSpread)
                     && matches!(
                         name.as_ref(),
@@ -1806,7 +1806,7 @@ impl IfdsProblem for TaintProblem<'_> {
                             }
                         }
                         if let Some(cb_gap) = &summary.callback
-                            && !self.arkui.has_custom_call_flow(call)
+                            && !self.reactive.has_custom_call_flow(call)
                             && self
                                 .match_endpoint(&Endpoint::Base, fact, args, base)
                                 .is_some()
@@ -1833,7 +1833,7 @@ impl IfdsProblem for TaintProblem<'_> {
                     // read-only / excess / field-bearing operands unless cleared.
                     if !cleared {
                         if !is_handler_site {
-                            self.apply_arkui_call_to_return(call, result, fact, out);
+                            self.apply_reactive_call_to_return(call, result, fact, out);
                         }
                         self.pass_through_at_sink(source, return_site, out);
                     }
@@ -1844,7 +1844,7 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             SiteClass::BodyStep => {
                 if !is_handler_site {
-                    self.apply_arkui_call_to_return(call, call_inst.result, fact, out);
+                    self.apply_reactive_call_to_return(call, call_inst.result, fact, out);
                 }
                 if self.call_resolution_incomplete(call) {
                     self.pass_through_at_sink(source, return_site, out);
@@ -1862,8 +1862,8 @@ impl IfdsProblem for TaintProblem<'_> {
                     // `v` is bound to a mapped formal/this slot of every resolved
                     // returning callee, and every resolved callee can touch and write `prop`.
                     let defer_to_callee = if !is_handler_site
-                        && !self.arkui.has_custom_call_flow(call)
-                        && !self.arkui.is_specialized_thin_storage_call(call)
+                        && !self.reactive.has_custom_call_flow(call)
+                        && !self.reactive.is_specialized_thin_channel_call(call)
                         && on_operand
                         && let Some(v) = fact.local_base()
                         && let Some(&FieldKey::Named(prop)) = fact.fields.elements().first()
@@ -1887,7 +1887,7 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             SiteClass::NativeKeep | SiteClass::UnknownKeep => {
                 if !is_handler_site {
-                    self.apply_arkui_call_to_return(call, call_inst.result, fact, out);
+                    self.apply_reactive_call_to_return(call, call_inst.result, fact, out);
                 }
                 self.pass_through_at_sink(source, return_site, out);
                 if self.config.native_identity
@@ -2414,9 +2414,14 @@ impl<'m> TaintProblem<'m> {
         let args_slice = [specifier];
 
         match self.classify(req_iid) {
-            SiteClass::Summary { name, exclusive } => {
+            SiteClass::Summary {
+                name,
+                exclusive,
+                returns_primitive,
+                ..
+            } => {
                 let has_body = self.call_has_body_callee(req_iid);
-                let prim_return = Self::is_primitive_return_summary(&name);
+                let prim_return = returns_primitive;
                 if let Some(summary) = self
                     .registry
                     .lookup(&name, 1)

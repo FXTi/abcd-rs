@@ -5,7 +5,7 @@
 //! - Routes all monotone state facts (`Global`, `ModuleVar`, `LexVar`, `HeapKey::Unknown`,
 //!   `HeapKey::Site { weak: true }`, and unkilled concrete singletons) directly from
 //!   publishers to verified direct observer instructions, eliminating `O(|conduit_funcs|)`
-//!   intermediate path-edge materializations while preserving 100% of OHOS harness,
+//!   intermediate path-edge materializations while preserving 100% of lifecycle harness,
 //!   component, top-level root CFG call/instruction order, and site-owner escape isolation.
 
 use std::collections::VecDeque;
@@ -18,9 +18,9 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::call_base_value;
+use crate::reactive::{is_context_sym, is_domain_0_sym, is_domain_1_sym};
 use crate::summary::Endpoint;
 
-use super::arkui::{is_app_storage_sym, is_local_storage_sym, is_provide_sym};
 use super::channel_index::{AllowedIdBySliceMemo, Batch3cMemo, BatchHpubMemo, ProjRootBatch};
 use super::channel_subsumption::{
     CandUcMemo, ChannelBaseKey, StickyDeliveryMap, is_sticky_subsumer_chain,
@@ -28,8 +28,8 @@ use super::channel_subsumption::{
 use super::escape::LocalSiteEscape;
 use super::lex_env::{LEX_ENV_WILDCARD_ID, extract_lex_slot, is_synthetic_slot_sym};
 use super::sparse::{
-    ARKUI_DECLARE_WATCH, ARKUI_FOREACH_UPDATE, ARKUI_LAZY_CREATE, CALL_ARKUI, CALL_GAP,
-    CALL_SPREAD, CALL_VARIADIC,
+    CALL_GAP, CALL_REACTIVE, CALL_SPREAD, CALL_VARIADIC, REACTIVE_DECLARE_WATCH,
+    REACTIVE_FOREACH_UPDATE, REACTIVE_LAZY_CREATE,
 };
 use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
 
@@ -105,7 +105,7 @@ pub(super) enum EntryRoot {
 }
 
 /// Compact intraprocedural instruction-precedence table (`inst_reaches`) for
-/// `__erek_ohos_harness__` and top-level non-recursive user root functions (`#99`).
+/// the synthetic lifecycle harness and top-level non-recursive user root functions (`#99`).
 pub(super) struct FuncInstCfg {
     inst_to_idx: DetHashMap<InstId, u32>,
     inst_block_pos: Box<[(u32, u32)]>,
@@ -508,9 +508,9 @@ pub(super) struct ChannelObserverIndex {
     pub(super) proj_emitted_roots: std::cell::RefCell<DetHashMap<ProjKey, FuncBitSet>>,
     pub(super) global_by_sym: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) dyn_global_insts: PidGroupedPostings,
-    pub(super) arkui_provide_insts: PidGroupedPostings,
-    pub(super) arkui_app_storage_insts: PidGroupedPostings,
-    pub(super) arkui_local_storage_insts: PidGroupedPostings,
+    pub(super) reactive_context_insts: PidGroupedPostings,
+    pub(super) reactive_domain_0_insts: PidGroupedPostings,
+    pub(super) reactive_domain_1_insts: PidGroupedPostings,
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), PidGroupedPostings>,
     pub(super) lexvar_by_slot: DetHashMap<u16, PidGroupedPostings>,
     pub(super) heap_by_site: DetHashMap<InstId, SiteObserverPostings>,
@@ -1044,7 +1044,7 @@ impl<'m> TaintProblem<'m> {
             return false;
         }
 
-        // Subcase 3c: cross-harness `ohos_lifecycle` path when `self.harness.fid.is_some()`.
+        // Subcase 3c: cross-harness `lifecycle_harness` path when `self.harness.fid.is_some()`.
         let Some(hcfg) = idx.harness_cfg.as_ref() else {
             return false;
         };
@@ -1249,16 +1249,16 @@ impl<'m> TaintProblem<'m> {
                 if !idx.dyn_global_insts.is_empty() {
                     grouped_buckets.push(&idx.dyn_global_insts);
                 }
-                if is_provide_sym(*sym) {
-                    if !idx.arkui_provide_insts.is_empty() {
-                        grouped_buckets.push(&idx.arkui_provide_insts);
+                if is_context_sym(*sym) {
+                    if !idx.reactive_context_insts.is_empty() {
+                        grouped_buckets.push(&idx.reactive_context_insts);
                     }
-                } else if is_app_storage_sym(*sym) {
-                    if !idx.arkui_app_storage_insts.is_empty() {
-                        grouped_buckets.push(&idx.arkui_app_storage_insts);
+                } else if is_domain_0_sym(*sym) {
+                    if !idx.reactive_domain_0_insts.is_empty() {
+                        grouped_buckets.push(&idx.reactive_domain_0_insts);
                     }
-                } else if is_local_storage_sym(*sym) && !idx.arkui_local_storage_insts.is_empty() {
-                    grouped_buckets.push(&idx.arkui_local_storage_insts);
+                } else if is_domain_1_sym(*sym) && !idx.reactive_domain_1_insts.is_empty() {
+                    grouped_buckets.push(&idx.reactive_domain_1_insts);
                 }
             }
             TaintBase::ModuleVar(cid, slot) => {
@@ -2153,9 +2153,11 @@ impl<'m> TaintProblem<'m> {
         };
         fidx.call_info.get(&call_site).is_some_and(|ci| {
             (ci.flags & (CALL_SPREAD | CALL_VARIADIC | CALL_GAP)) != 0
-                || ((ci.flags & CALL_ARKUI) != 0
-                    && (ci.arkui_mask
-                        & (ARKUI_DECLARE_WATCH | ARKUI_FOREACH_UPDATE | ARKUI_LAZY_CREATE))
+                || ((ci.flags & CALL_REACTIVE) != 0
+                    && (ci.reactive_mask
+                        & (REACTIVE_DECLARE_WATCH
+                            | REACTIVE_FOREACH_UPDATE
+                            | REACTIVE_LAZY_CREATE))
                         != 0)
         })
     }

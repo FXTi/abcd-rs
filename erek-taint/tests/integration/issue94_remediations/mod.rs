@@ -10,7 +10,7 @@
 //! - `#private` fields (`LoadPrivate`, `StorePrivate`, `DefinePrivate`)
 //! - `R8`: `export * as ns` namespace re-exports & `GetModuleNamespace`
 //! - `R10`: Rung 0/1 captured `LexVar` `level` shift
-//! - `D3`: Steady-state `EntryModel` OHOS lifecycle & `OhmUrl` specifier normalization
+//! - `D3`: Steady-state `EntryPlan` lifecycle & `PlatformNameRules` specifier normalization
 //! - `names.rs` / `prototype.rs` diamond DAG memoization, `call_base_value` `Mov` peeling,
 //!   `gap.rs` `DefineMethod` callback resolution, and `L6` `Endpoint::parse`.
 
@@ -48,4 +48,4 @@ pub(super) fn emit_print(m: &mut Module, b: erek_ir::BlockId, arg: ValueId) -> e
 }
 
 mod heap_and_dispatch;
-mod scopes_esm_and_ohos;
+mod scopes_and_esm;

@@ -115,7 +115,13 @@ fn root_workspace_excludes_cpp_oracles_and_has_zero_cc_or_ffi_crates_without_def
 #[test]
 fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
     let root = workspace_root();
-    for krate in ["erek", "erek-pkg", "erek-abc-isa", "erek-abc-file"] {
+    for krate in [
+        "erek",
+        "erek-pkg",
+        "erek-abc-isa",
+        "erek-abc-file",
+        "erek-model-ohos",
+    ] {
         let lib_rs = fs::read_to_string(root.join(krate).join("src/lib.rs"))
             .unwrap_or_else(|e| panic!("read {krate}/src/lib.rs: {e}"));
         assert!(

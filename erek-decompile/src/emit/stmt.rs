@@ -294,7 +294,12 @@ impl<'m> Emitter<'m> {
     // ── Statements & Iterative Printer Driver ────────────────────────
 
     fn take_or_prepare_inline(&mut self, func: FuncId) -> PreparedFunc {
-        if self.opts.arkui {
+        if self
+            .opts
+            .extension
+            .as_deref()
+            .is_some_and(DecompileExtension::retain_inline_prepared)
+        {
             return self.peek_prepared(func, false).into_owned();
         }
         match self.prepared.remove(&func) {
@@ -659,26 +664,32 @@ impl<'m> Emitter<'m> {
         }
     }
 
-    pub(in crate::emit) fn emit_nodes(&mut self, nodes: &[SNode], indent: usize, out: &mut String) {
+    /// Emit a slice of structured [`SNode`]s at `indent` (2 spaces per level)
+    /// into `out`.
+    pub fn emit_nodes(&mut self, nodes: &[SNode], indent: usize, out: &mut String) {
         self.run_print_tasks(PrintRoot::Nodes(nodes, indent), out);
     }
 
-    pub(crate) fn emit_node(&mut self, n: &SNode, indent: usize, out: &mut String) {
-        self.run_print_tasks(PrintRoot::Node(n, indent), out);
+    /// Emit one structured [`SNode`] at `indent` (2 spaces per level) into `out`.
+    pub fn emit_node(&mut self, node: &SNode, indent: usize, out: &mut String) {
+        self.run_print_tasks(PrintRoot::Node(node, indent), out);
     }
 
-    pub(crate) fn emit_leaf(&mut self, l: &Leaf, indent: usize, out: &mut String) {
-        self.run_print_tasks(PrintRoot::Leaf(l, indent), out);
+    /// Emit one structured [`Leaf`] statement at `indent` (2 spaces per level)
+    /// into `out`.
+    pub fn emit_leaf(&mut self, leaf: &Leaf, indent: usize, out: &mut String) {
+        self.run_print_tasks(PrintRoot::Leaf(leaf, indent), out);
     }
 
-    pub(crate) fn emit_stmt(&mut self, s: &Stmt, indent: usize, out: &mut String) {
-        self.run_print_tasks(PrintRoot::Stmt(s, indent), out);
+    /// Emit one Stage-A [`Stmt`] at `indent` (2 spaces per level) into `out`.
+    pub fn emit_stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) {
+        self.run_print_tasks(PrintRoot::Stmt(stmt, indent), out);
     }
 
-    /// An expression printed at statement (precedence-0) context.
-    pub(crate) fn estr(&mut self, e: &Expr) -> String {
+    /// Format `expr` at precedence-0 expression context into an owned [`String`].
+    pub fn estr(&mut self, expr: &Expr) -> String {
         let mut s = String::new();
-        self.expr(e, 0, &mut s);
+        self.expr(expr, 0, &mut s);
         s
     }
 
@@ -1323,7 +1334,7 @@ impl<'m> Emitter<'m> {
 /// Level-N>0 stores target ancestor scopes and are declared by the
 /// ancestor's own pass. Names already bound as parameters are skipped
 /// (a `let` redeclaration of a parameter is a SyntaxError).
-pub(crate) fn lex_decls(nodes: &[SNode], params: &[String]) -> Vec<String> {
+pub fn lex_decls(nodes: &[SNode], params: &[String]) -> Vec<String> {
     fn walk(
         root_nodes: &[SNode],
         out: &mut Vec<String>,
@@ -1410,8 +1421,9 @@ pub(crate) fn lex_decls(nodes: &[SNode], params: &[String]) -> Vec<String> {
     out
 }
 
-/// All expression nodes of a statement (for the escape analysis).
-pub(crate) fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
+/// All expression nodes directly referenced by `s` (for escape and liveness
+/// analysis).
+pub fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
     match s {
         Stmt::Declare { value, .. } => vec![value],
         Stmt::PhiAssign { value, .. } => vec![value],

@@ -41,9 +41,9 @@ pub struct AnalyzeOptions {
     pub callgraph: bool,
     /// Per-function immediate-dominator tree.
     pub dominators: bool,
-    /// Call-graph / alias rung (`0` = base `CallGraph::build`, `1` =
+    /// Call-graph / alias rung (`0` = base `CallGraph::build_with_reactive`, `1` =
     /// `Rung1AliasOracle` + `CallGraph::refine_with_points_to`, `2` = Rung-2
-    /// `pta::analyze`).
+    /// `pta::analyze_with_links_and_roots`).
     pub alias_rung: u8,
     /// Optional Rung-2 pointer-analysis step budget override.
     pub pta_budget: Option<usize>,
@@ -266,35 +266,44 @@ fn report_arc(
     )?;
 
     let t_an = ctx.timings.then(Instant::now);
+    let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
+        &ir,
+        None,
+        erek_model_ohos::OHOS_SPECIFIER_POLICY,
+    );
+    let reactive = Arc::new(erek_model_ohos::build_ohos_reactive_index(&ir, &links));
+    let base = CallGraph::build_with_reactive(&ir, &links, &reactive);
     let (graph, pta_report) = match opts.alias_rung {
-        0 => (CallGraph::build(&ir), None),
+        0 => (base, None),
         1 => {
-            let base = CallGraph::build(&ir);
-            let oracle = Rung1AliasOracle::new(&ir, &base);
+            let oracle = Rung1AliasOracle::with_links(&ir, &base, &links, None);
             (CallGraph::refine_with_points_to(&ir, &base, &oracle), None)
         }
         2 => {
-            let base = CallGraph::build(&ir);
             let cfg = PtaConfig {
                 step_budget: opts.pta_budget.unwrap_or(DEFAULT_STEP_BUDGET),
+                reactive_model: Some(Arc::clone(&reactive)),
+                canary_policy: erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY,
                 ..PtaConfig::default()
             };
-            let mut outcome = pta::analyze(&ir, &base, &cfg);
+            let mut outcome = pta::analyze_with_links_and_roots(&ir, &links, &base, &cfg, None);
             if outcome.stats().capped && opts.pta_budget.is_none() {
                 drop(outcome);
-                outcome = pta::analyze(
+                outcome = pta::analyze_with_links_and_roots(
                     &ir,
+                    &links,
                     &base,
                     &PtaConfig {
                         context_collapse_threshold: Some(0),
                         ..cfg
                     },
+                    None,
                 );
             }
             let stats = *outcome.stats();
             let (cg, alias_rung_used) = if stats.capped {
                 drop(outcome);
-                let oracle = Rung1AliasOracle::new(&ir, &base);
+                let oracle = Rung1AliasOracle::with_links(&ir, &base, &links, None);
                 (CallGraph::refine_with_points_to(&ir, &base, &oracle), 1)
             } else {
                 (outcome.into_parts().0, 2)

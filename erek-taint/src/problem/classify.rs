@@ -13,8 +13,8 @@ use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::gap;
 use crate::names::{
-    ClassPropStores, call_base_value, call_method_leaf, callee_name_candidates_indexed,
-    quick_callee_leaf_sym,
+    ClassPropStores, call_base_value, call_method_leaf, callee_name_candidates_indexed_with_rules,
+    normalize_specifier_with_rules, quick_callee_leaf_sym_with_rules,
 };
 use crate::oracle::Oracle;
 use crate::prototype::PrototypeResolver;
@@ -24,10 +24,31 @@ use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
 use super::liveness::FuncAliasLoads;
 use super::{FuncBitSet, SiteClass, TaintProblem};
 
+#[inline]
+fn summary_flags(name: &str, s: &crate::summary::Summary) -> (bool, bool) {
+    let json_stringify_like = name == "JSON.stringify" || s.json_stringify_like;
+    let returns_primitive = erek_analysis::builtins::is_primitive_return_ecma_builtin(name)
+        || s.returns_primitive
+        || s.json_stringify_like;
+    (returns_primitive, json_stringify_like)
+}
+
 impl<'m> TaintProblem<'m> {
     /// Borrow the cross-module linkage index.
     pub fn links(&self) -> &ModuleLinkTable {
         &self.links
+    }
+
+    /// Borrow the pre-indexed reactive taint tables.
+    #[inline]
+    pub fn reactive(&self) -> &crate::reactive::ReactiveTaintIndex {
+        &self.reactive
+    }
+
+    /// Whether the module contains at least one dynamic global property store.
+    #[inline]
+    pub fn has_dyn_global_store(&self) -> bool {
+        self.has_dyn_global_store
     }
 
     /// Borrow the prebuilt per-class property-store index.
@@ -64,10 +85,11 @@ impl<'m> TaintProblem<'m> {
             let Op::Call { callee, args, .. } = &inst.op else {
                 continue;
             };
-            if let Some(leaf_sym) = quick_callee_leaf_sym(
+            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
                 self.module,
                 &self.links,
                 &self.prop_stores,
+                self.name_rules(),
                 edge.caller,
                 *callee,
             ) {
@@ -112,19 +134,20 @@ impl<'m> TaintProblem<'m> {
                     Vec::new()
                 }
             };
-            if matches!(
-                name.as_ref(),
-                "Context.animateTo" | "Context.animateToImmediately"
-            ) && let Some(&param_v) = args.first()
-            {
-                for f in
-                    self.resolve_local_object_prop_callbacks(edge.caller, param_v, "onFinish", call)
-                {
-                    if !funcs.contains(&f) {
-                        funcs.push(f);
+            for (obj_idx, prop_name) in &cb_gap.prop_callbacks {
+                if let Some(&param_v) = args.get(*obj_idx as usize) {
+                    for f in self.resolve_local_object_prop_callbacks(
+                        edge.caller,
+                        param_v,
+                        prop_name,
+                        call,
+                    ) {
+                        if !funcs.contains(&f) {
+                            funcs.push(f);
+                        }
                     }
+                    funcs.sort();
                 }
-                funcs.sort();
             }
             if funcs.is_empty() {
                 // Not-a-callback refinement: a slot filled
@@ -150,7 +173,7 @@ impl<'m> TaintProblem<'m> {
         (edges, resolved, unresolved)
     }
 
-    pub(super) fn resolve_local_object_prop_callbacks(
+    pub(crate) fn resolve_local_object_prop_callbacks(
         &self,
         caller: FuncId,
         obj_val: ValueId,
@@ -421,13 +444,15 @@ impl<'m> TaintProblem<'m> {
             .links
             .inst_func(self.module, call)
             .unwrap_or(FuncId::new(0));
+        let name_rules = self.name_rules();
         let (argc, mut names, is_require) = match &inst.op {
             Op::Call { callee, args, .. } => (
                 args.len(),
-                callee_name_candidates_indexed(
+                callee_name_candidates_indexed_with_rules(
                     self.module,
                     &self.links,
                     Some(&self.prop_stores),
+                    name_rules,
                     caller,
                     *callee,
                 ),
@@ -438,17 +463,17 @@ impl<'m> TaintProblem<'m> {
                 if let Some(info) = self.require_module_info_at(call)
                     && let Some(spec_s) = info.spec_str
                 {
-                    let norm = crate::names::normalize_sdk_specifier(&spec_s);
-                    if norm != spec_s {
-                        cands.push(norm);
+                    let norm = normalize_specifier_with_rules(&spec_s, name_rules);
+                    if norm.as_ref() != spec_s {
+                        cands.push(norm.into_owned());
                     }
                     cands.push(spec_s);
                 } else if let Some(sym) = const_string_sym(self.module, *specifier)
                     && let Some(s) = self.module.sym.resolve(sym)
                 {
-                    let norm = crate::names::normalize_sdk_specifier(s);
-                    if norm != s {
-                        cands.push(norm);
+                    let norm = normalize_specifier_with_rules(s, name_rules);
+                    if norm.as_ref() != s {
+                        cands.push(norm.into_owned());
                     }
                     cands.push(s.to_owned());
                 }
@@ -501,13 +526,19 @@ impl<'m> TaintProblem<'m> {
                     .or_else(|| is_require.then(|| self.registry.lookup(n, 0)).flatten())
             };
             if let Some(s) = hit {
-                found = Some((n.clone(), s.exclusive));
+                let (returns_primitive, json_stringify_like) = summary_flags(n, s);
+                found = Some((
+                    n.clone(),
+                    s.exclusive,
+                    returns_primitive,
+                    json_stringify_like,
+                ));
                 break;
             }
             tried.push(n.clone());
         }
         let class = match found {
-            Some((name, exclusive)) => {
+            Some((name, exclusive, returns_primitive, json_stringify_like)) => {
                 let effective_exclusive = if has_body {
                     exclusive
                         && !self.call_resolution_incomplete(call)
@@ -525,19 +556,24 @@ impl<'m> TaintProblem<'m> {
                 SiteClass::Summary {
                     name: Rc::from(name),
                     exclusive: effective_exclusive,
+                    returns_primitive,
+                    json_stringify_like,
                 }
             }
             None => {
                 if has_body {
                     SiteClass::BodyStep
                 } else if !is_require
-                    && let Some(name) = self.prototype_summary(inst, call, argc, &mut tried, peek)
+                    && let Some((name, returns_primitive, json_stringify_like)) =
+                        self.prototype_summary(inst, call, argc, &mut tried, peek)
                 {
                     // Prototype-path applications are additive-only
                     // (exclusive: false) — see the precedence table.
                     SiteClass::Summary {
                         name: Rc::from(name),
                         exclusive: false,
+                        returns_primitive,
+                        json_stringify_like,
                     }
                 } else if names.is_empty() {
                     SiteClass::UnknownKeep
@@ -566,7 +602,7 @@ impl<'m> TaintProblem<'m> {
             3 => return self.callee_matches_exclusive_user_summary(call, callee),
             _ => {}
         }
-        if self.arkui.is_specialized_thin_storage_call(call) {
+        if self.reactive.is_specialized_thin_channel_call(call) {
             let mut memo = self.excl_summary_memo.borrow_mut();
             if let Some(w) = memo.get_mut(word) {
                 *w = (*w & !(3u64 << shift)) | (2u64 << shift);
@@ -580,7 +616,9 @@ impl<'m> TaintProblem<'m> {
             .cloned()
             .unwrap_or_else(|| self.compute_class(call, true).0);
         let computed_state: u8 = match cls {
-            SiteClass::Summary { name, exclusive } => {
+            SiteClass::Summary {
+                name, exclusive, ..
+            } => {
                 if exclusive {
                     2
                 } else {
@@ -622,7 +660,7 @@ impl<'m> TaintProblem<'m> {
         call: InstId,
         callee: FuncId,
     ) -> bool {
-        if self.arkui.is_specialized_thin_storage_call(call) {
+        if self.reactive.is_specialized_thin_channel_call(call) {
             return true;
         }
         let cls = self
@@ -632,7 +670,9 @@ impl<'m> TaintProblem<'m> {
             .cloned()
             .unwrap_or_else(|| self.compute_class(call, true).0);
         match cls {
-            SiteClass::Summary { name, exclusive } => {
+            SiteClass::Summary {
+                name, exclusive, ..
+            } => {
                 if exclusive {
                     true
                 } else {
@@ -675,7 +715,7 @@ impl<'m> TaintProblem<'m> {
     /// Prototype-resolution path: `recv.m(...)` → the
     /// receiver's prototype families ([`crate::prototype`]) →
     /// `Family.prototype.m` candidates, in family order. Returns the
-    /// first registered summary key; every miss appends its
+    /// first registered summary key and its cached flags; every miss appends its
     /// synthesized key to `tried` (counted into the backlog log by the
     /// caller when nothing rescues the site). An empty/unknown
     /// receiver typing produces NO candidate at all — the site falls
@@ -687,7 +727,7 @@ impl<'m> TaintProblem<'m> {
         argc: usize,
         tried: &mut Vec<String>,
         peek: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, bool, bool)> {
         let leaf = call_method_leaf(self.module, call_inst)?;
         let leaf = self.module.sym.resolve(leaf)?.to_owned();
         let base = call_base_value(self.module, call_inst)?;
@@ -700,19 +740,21 @@ impl<'m> TaintProblem<'m> {
             &self.prop_stores,
             &self.global_stores,
         )
-        .with_callgraph(self.callgraph);
+        .with_callgraph(self.callgraph)
+        .with_name_rules(self.name_rules());
         let answer = resolver.families_of(base, call);
         drop(oracle);
         let mut hit = None;
         for family in &answer.families {
             let key = format!("{}.{leaf}", family.key());
             let found = if peek {
-                self.registry.peek(&key, argc).is_some()
+                self.registry.peek(&key, argc)
             } else {
-                self.registry.lookup(&key, argc).is_some()
+                self.registry.lookup(&key, argc)
             };
-            if found {
-                hit = Some(key);
+            if let Some(s) = found {
+                let (returns_primitive, json_stringify_like) = summary_flags(&key, s);
+                hit = Some((key, returns_primitive, json_stringify_like));
                 break;
             }
             tried.push(key);
@@ -768,16 +810,16 @@ impl<'m> TaintProblem<'m> {
 
     pub(super) fn can_skip_call_callee_this(&self, iid: InstId) -> bool {
         if self.module.inst(iid).is_none()
-            || self.arkui.is_modeled_arkui_ctr_call(iid)
+            || self.reactive.is_modeled_reactive_ctr_call(iid)
             || self.is_sink_call_site(iid)
             || self.source_cb_edges.contains_key(&iid)
         {
             return false;
         }
-        let is_render = self.arkui.render_closure_at(iid).is_some();
+        let is_render = self.reactive.render_closure_at(iid).is_some();
         if !is_render
-            && !self.arkui.is_bookkeeping_noop_call(iid)
-            && !self.arkui.is_view_create_call(iid)
+            && !self.reactive.is_bookkeeping_noop_call(iid)
+            && !self.reactive.is_view_create_call(iid)
         {
             return false;
         }
@@ -813,7 +855,7 @@ impl<'m> TaintProblem<'m> {
                     self.module,
                     fid,
                     &oracle,
-                    &self.arkui,
+                    &self.reactive,
                     self.coroutine_idx.await_resume_map(),
                     coro_vals,
                     &|ciid| self.can_skip_call_callee_this(ciid),
@@ -878,7 +920,7 @@ impl<'m> TaintProblem<'m> {
         if v == UNCAUGHT_EXCEPTION_VALUE {
             return false;
         }
-        if let Some(pop_iid) = self.arkui.synthetic_bridge_pop(v) {
+        if let Some(pop_iid) = self.reactive.synthetic_bridge_pop(v) {
             return target_inst.raw() <= pop_iid.raw();
         }
         let coro_vals: &[ValueId] = self
@@ -890,9 +932,9 @@ impl<'m> TaintProblem<'m> {
             self.module,
             self.links.block_func_slice(),
             self.coroutine_idx.await_resume_map(),
-            self.arkui.lazy_pop_uses(),
+            self.reactive.lazy_pop_uses(),
             coro_vals,
-            Some(&self.arkui),
+            Some(&self.reactive),
             &|ciid| self.can_skip_call_callee_this(ciid),
             &|qv| {
                 !self
@@ -1281,7 +1323,7 @@ impl<'m> TaintProblem<'m> {
 
     /// Prune returned state facts at `call` (including unbalanced returns under
     /// `follow_returns_past_seeds`) when no function in `caller`'s upward ancestor
-    /// cone (or across `__erek_ohos_harness__` when reachable) can read `fact`.
+    /// cone (or across the lifecycle harness when reachable) can read `fact`.
     pub(super) fn can_caller_observe_returned_state(
         &self,
         call: InstId,

@@ -1330,17 +1330,17 @@ fn bodystep_excess_actuals_variadic_and_readonly_exclusive_summaries() {
     }
 }
 
-/// ArkUI / `es2abc` closed-dispatch patterns:
-/// - `class Page extends ViewPU` (`ClosedSuperRef::ExternalBase`) with constructor
+/// Reactive component / `es2abc` closed-dispatch patterns:
+/// - `class Page extends BaseView` (`ClosedSuperRef::ExternalBase`) with constructor
 ///   returning `super(...)`, overflow prototype methods attached via
 ///   `DefineMethod` + `StoreOwnPropName` and `StoreProp`, `@State` accessor via
 ///   `DefineGetterSetterByValue` on `Page.prototype`, `new Page()` stored in a
 ///   local container (`arr[0] = page` / `arr[dynIdx] = page`) and passed to clean
-///   external `ViewPU.create(page)`, even when an unrelated reflective mutator
+///   external `BaseView.create(page)`, even when an unrelated reflective mutator
 ///   exists elsewhere in the module.
 /// - Static `Log` class invoking `this.join(...args)` via `CallKind::Apply`.
 #[test]
-fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
+fn baseview_overflow_proto_accessor_and_static_apply_closed_dispatch() {
     let mut m = mk_module();
     let proto_sym = intern(&mut m, "prototype");
     let clean_sym = intern(&mut m, "cleanHelper");
@@ -1552,7 +1552,7 @@ fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
     let secret = add_param(&mut m, main_fn, 1);
     let dyn_idx = add_param(&mut m, main_fn, 2);
 
-    let viewpu_base = try_get_global(&mut m, entry, "ViewPU");
+    let viewpu_base = try_get_global(&mut m, entry, "BaseView");
     let page_cls = emit(
         &mut m,
         entry,
@@ -1652,7 +1652,7 @@ fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
         },
     );
     // Store `page` into a fresh local array via `StorePropDyn` (`arr[dyn_idx] = page`)
-    // and pass `page` to clean external `ViewPU.create(page)`.
+    // and pass `page` to clean external `BaseView.create(page)`.
     let local_arr = emit(&mut m, entry, Op::AllocArray { shape: None });
     emit_void(
         &mut m,
@@ -1749,6 +1749,7 @@ fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
             params: Some(vec![1]),
         }],
         native_identity: true,
+        platform_model: Some(crate::common::TestHostModel::arc()),
         ..std_config_at(2)
     };
     let report = run_taint(&m, &cfg);
@@ -1759,7 +1760,7 @@ fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
     );
     assert!(
         !hit_calls.contains(&sink_page_clean),
-        "closed `ViewPU` subclass overflow prototype method `page.cleanHelper(secret)` must not trigger `native_identity`: {hit_calls:?}"
+        "closed `BaseView` subclass overflow prototype method `page.cleanHelper(secret)` must not trigger `native_identity`: {hit_calls:?}"
     );
     assert!(
         !hit_calls.contains(&sink_log_clean),

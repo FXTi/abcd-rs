@@ -1,14 +1,14 @@
 //! Post-blind-review soundness & scaling regression suite (`#97`–`#100`):
 //! - Sound `SinkCorridor` across lifecycle components (`aboutToAppear -> S.refresh()`,
 //!   `getS().secret = src`, `ctor { this.model = S }; load() { this.model.secret = src }`,
-//!   `LocalStorage.getShared().setOrCreate(...)`) under both `follow_returns_past_seeds` modes.
+//!   `ScopedStore.getShared().setOrCreate(...)`) under both `follow_returns_past_seeds` modes.
 //! - Container-mutating `Summary` calls (`items.push(box); box.token = source();`).
-//! - `AppStorage` / `LocalStorage` channels and `ArkUiPropertyIndex::is_view_related_func` gating.
+//! - `GlobalStore` / `ScopedStore` channels and `ReactiveModelIndex::view_related_funcs` gating.
 //! - Bidirectional `@Provide <-> @Consume` & `@Link` (`SynchedTwoWay`) and adjacent-`Sym` isolation.
 //! - Caught coroutine synthetic rethrow (`await Promise.reject(box)`) & incomplete generator pairing.
 //! - Unmodeled native identity calls (`unknownNativeTransform(shared) -> sink`) without direct `LoadProp`.
 //! - Non-numeric loop induction `Phi` (`for (let i = "secret"; cond; i++) { sink(o[i]); }`).
-//! - `uncaught_observer_cone` 3-frame `try/catch` unwind vs catchless OHOS harness subtree pruning.
+//! - `uncaught_observer_cone` 3-frame `try/catch` unwind vs catchless lifecycle harness subtree pruning.
 
 use erek_analysis::dataflow::ifds::IfdsProblem;
 use erek_ir::consts::Const;
@@ -302,7 +302,7 @@ fn emit_print_sink(m: &mut Module, b: BlockId, val: ValueId) -> InstId {
 
 /// `Claude C1` & `Gemini S4` (Part 2): All cross-component lifecycle writer shapes
 /// (`S1.refresh()`, `getS2().secret = src`, `ctor { this.model = S3 }; load() { this.model.secret = src }`,
-/// and `LocalStorage.getShared().setOrCreate(...)`) fire under both `follow_returns_past_seeds = true`
+/// and `ScopedStore.getShared().setOrCreate(...)`) fire under both `follow_returns_past_seeds = true`
 /// and `follow_returns_past_seeds = false`.
 #[test]
 fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
@@ -487,7 +487,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
 
     // `WriterPage` (zero sinks in `cid_writer`!):
     // - `ctor`: `this.model = S3`
-    // - `helperViaGetter()`: `getS2().secret = TAINT` + `LocalStorage.getShared().setOrCreate("lsKey", TAINT)`
+    // - `helperViaGetter()`: `getS2().secret = TAINT` + `ScopedStore.getShared().setOrCreate("lsKey", TAINT)`
     // - `aboutToAppear`: `S1.refresh()`, `helperViaGetter()`, `this.model.secret = TAINT`
     let (wp_ctor, b_wp_ctor, wp_c_this, _) = add_static_method(
         &mut m,
@@ -523,6 +523,8 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
         );
     }
 
+    let ls_write_iid: InstId;
+    let ls_t_val: ValueId;
     let (helper_gs2, b_hgs2, _, _) = add_static_method(
         &mut m,
         cid_writer,
@@ -550,6 +552,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             },
         );
         let t = try_get_global(&mut m, b_hgs2, "TAINT");
+        ls_t_val = t;
         emit_void(
             &mut m,
             b_hgs2,
@@ -559,7 +562,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
                 value: t,
             },
         );
-        let ls_cls = try_get_global(&mut m, b_hgs2, "LocalStorage");
+        let ls_cls = try_get_global(&mut m, b_hgs2, "ScopedStore");
         let get_shared_sym = intern(&mut m, "getShared");
         let get_shared_fn = emit(
             &mut m,
@@ -589,7 +592,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             },
         );
         let ls_key = load_string(&mut m, b_hgs2, "lsKey");
-        let _ = emit(
+        ls_write_iid = emit_inst(
             &mut m,
             b_hgs2,
             Op::Call {
@@ -672,7 +675,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
     let (_, b_main_w, _, _) =
         add_static_method(&mut m, cid_writer, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_w, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_w, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_w,
@@ -683,7 +686,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
         emit_void(&mut m, b_main_w, Op::Return { value: None });
     }
 
-    // `ReaderPage`: reads `S1.secret`, `S2.secret`, `S3.secret`, and `LocalStorage.getShared().get("lsKey")` -> `print`.
+    // `ReaderPage`: reads `S1.secret`, `S2.secret`, `S3.secret`, and `ScopedStore.getShared().get("lsKey")` -> `print`.
     let (rp_ctor, b_rp_ctor, rp_c_this, _) = add_static_method(
         &mut m,
         cid_reader,
@@ -702,6 +705,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
     let sink_s2: InstId;
     let sink_s3: InstId;
     let sink_ls: InstId;
+    let ls_read_iid: InstId;
     let (rp_render, b_rp_ren, _, _) =
         add_static_method(&mut m, cid_reader, "rp_render", FunctionKind::Function, 0);
     m.func_mut(rp_render).unwrap().name = render_sym;
@@ -739,7 +743,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
         sink_s2 = read_slot_sink(1);
         sink_s3 = read_slot_sink(2);
 
-        let ls_cls = try_get_global(&mut m, b_rp_ren, "LocalStorage");
+        let ls_cls = try_get_global(&mut m, b_rp_ren, "ScopedStore");
         let get_shared_sym = intern(&mut m, "getShared");
         let get_shared_fn = emit(
             &mut m,
@@ -779,6 +783,10 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
                 kind: CallKind::Dynamic,
             },
         );
+        ls_read_iid = match m.value(ls_val).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         sink_ls = emit_inst(
             &mut m,
             b_rp_ren,
@@ -795,7 +803,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
     let (_, b_main_r, _, _) =
         add_static_method(&mut m, cid_reader, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_r, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_r, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_r,
@@ -808,6 +816,43 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
 
     assert_valid_ir(&m);
 
+    let ls_key_sym = intern(&mut m, "lsKey");
+    let ls_chan_sym = erek_taint::reactive::channel_sym(
+        erek_taint::reactive::ChannelDomain::DOMAIN_1,
+        ls_key_sym,
+    );
+    let model = crate::common::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ChannelApiCall;
+            rm.channel_api_calls.insert(
+                ls_write_iid,
+                ChannelApiCall::Write {
+                    domain: erek_taint::reactive::ChannelDomain::DOMAIN_1,
+                    key: Some(ls_key_sym),
+                    value: ls_t_val,
+                },
+            );
+            rm.channel_api_calls.insert(
+                ls_read_iid,
+                ChannelApiCall::Read {
+                    domain: erek_taint::reactive::ChannelDomain::DOMAIN_1,
+                    key: Some(ls_key_sym),
+                },
+            );
+            rm.all_channel_writer_funcs[1] = Box::new([helper_gs2]);
+            rm.channel_writer_funcs_by_key[1].insert(ls_key_sym, Box::new([helper_gs2]));
+            rm.channel_write_site_count[1] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.channel_write_calls
+                .insert(ls_write_iid, vec![(ls_chan_sym, ls_t_val)]);
+            idx.channel_value_operands
+                .push((ls_chan_sym, ls_write_iid, ls_t_val));
+            idx.channel_read_calls.insert(ls_read_iid, ls_chan_sym);
+            idx.channel_global_readers.push((ls_chan_sym, rp_render));
+        })
+        .into_arc();
+
     for follow_returns in [true, false] {
         let cfg = TaintConfig {
             sources: vec![SourceSpec::GlobalLoad {
@@ -816,8 +861,9 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             sinks: vec![SinkSpec::Call {
                 name: "print".to_owned(),
             }],
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
             follow_returns_past_seeds: follow_returns,
+            platform_model: Some(std::sync::Arc::clone(&model)),
             ..TaintConfig::default()
         };
         let prepared = PreparedModule::borrowed(&m, &cfg);
@@ -826,7 +872,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             ("S1.refresh()", sink_s1),
             ("getS2().secret", sink_s2),
             ("this.model = S3", sink_s3),
-            ("LocalStorage.getShared()", sink_ls),
+            ("ScopedStore.getShared()", sink_ls),
         ] {
             assert!(
                 report.hits.iter().any(|h| h.call == sink_iid),
@@ -924,7 +970,7 @@ fn container_mutating_summary_push_with_post_store_field_taint_crosses_harness()
                 value: items,
             },
         );
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main,
@@ -950,7 +996,8 @@ fn container_mutating_summary_push_with_post_store_field_taint_crosses_harness()
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(crate::common::TestHostModel::arc()),
         ..TaintConfig::default()
     };
     let prepared = PreparedModule::borrowed(&m, &cfg);
@@ -963,11 +1010,11 @@ fn container_mutating_summary_push_with_post_store_field_taint_crosses_harness()
     );
 }
 
-/// `Gemini S5.2` & `S10.1`: `AppStorage.setOrCreate("tok", ...)` (scalar & post-store heap)
-/// flows across `__erek_ohos_harness__` to `AppStorage.get("tok")`, while non-`ViewPU` decoy
+/// `Gemini S5.2` & `S10.1`: `GlobalStore.setOrCreate("tok", ...)` (scalar & post-store heap)
+/// flows across `__erek_lifecycle_harness__` to `GlobalStore.get("tok")`, while non-`BaseView` decoy
 /// `addProvidedVar` methods are never hijacked.
 #[test]
-fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacked() {
+fn global_store_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacked() {
     let mut m = mk_module();
     let cid = ClassId::new(0);
     let set_oc_sym = intern(&mut m, "setOrCreate");
@@ -983,16 +1030,30 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
     emit_void(&mut m, b_pa, Op::Return { value: None });
 
     let ca_ctor = add_empty_ctor(&mut m, cid, "CompA");
+    let gs_w1_iid: InstId;
+    let gs_w2_iid: InstId;
+    let gs_t_val: ValueId;
+    let gs_box_val: ValueId;
     let (ca_appear, b_ca_app, _, _) =
         add_static_method(&mut m, cid, "aboutToAppear", FunctionKind::Function, 0);
     {
-        let app_st = try_get_global(&mut m, b_ca_app, "AppStorage");
+        let app_st = try_get_global(&mut m, b_ca_app, "GlobalStore");
         let t = try_get_global(&mut m, b_ca_app, "TAINT");
+        gs_t_val = t;
         let k_scalar = load_string(&mut m, b_ca_app, "tokScalar");
-        let _ = call_member(&mut m, b_ca_app, app_st, set_oc_sym, vec![k_scalar, t]);
+        let w1_v = call_member(&mut m, b_ca_app, app_st, set_oc_sym, vec![k_scalar, t]);
+        gs_w1_iid = match m.value(w1_v).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         let box_obj = alloc_object(&mut m, b_ca_app);
+        gs_box_val = box_obj;
         let k_obj = load_string(&mut m, b_ca_app, "tokObj");
-        let _ = call_member(&mut m, b_ca_app, app_st, set_oc_sym, vec![k_obj, box_obj]);
+        let w2_v = call_member(&mut m, b_ca_app, app_st, set_oc_sym, vec![k_obj, box_obj]);
+        gs_w2_iid = match m.value(w2_v).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_ca_app,
@@ -1041,6 +1102,9 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
     let sink_scalar: InstId;
     let sink_obj: InstId;
     let sink_non_view_decoy: InstId;
+    let gs_r1_iid: InstId;
+    let gs_r2_iid: InstId;
+    let nv_cons_iid: InstId;
     let (cb_render, b_cb_ren, cb_r_this, _) =
         add_static_method(&mut m, cid, "cb_render", FunctionKind::Function, 0);
     m.func_mut(cb_render).unwrap().name = render_sym;
@@ -1056,13 +1120,21 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
                 kind: CallKind::Direct,
             },
         );
-        let app_st = try_get_global(&mut m, b_cb_ren, "AppStorage");
+        let app_st = try_get_global(&mut m, b_cb_ren, "GlobalStore");
         let k_scalar = load_string(&mut m, b_cb_ren, "tokScalar");
         let v_scalar = call_member(&mut m, b_cb_ren, app_st, get_sym, vec![k_scalar]);
+        gs_r1_iid = match m.value(v_scalar).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         sink_scalar = emit_print_sink(&mut m, b_cb_ren, v_scalar);
 
         let k_obj = load_string(&mut m, b_cb_ren, "tokObj");
         let v_obj = call_member(&mut m, b_cb_ren, app_st, get_sym, vec![k_obj]);
+        gs_r2_iid = match m.value(v_obj).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         let v_tok = emit(
             &mut m,
             b_cb_ren,
@@ -1075,6 +1147,10 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
 
         let nv_k = load_string(&mut m, b_cb_ren, "nonViewKey");
         let nv_val = call_member(&mut m, b_cb_ren, cb_r_this, init_cons_sym, vec![nv_k, nv_k]);
+        nv_cons_iid = match m.value(nv_val).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         sink_non_view_decoy = emit_print_sink(&mut m, b_cb_ren, nv_val);
         emit_void(&mut m, b_cb_ren, Op::Return { value: None });
     }
@@ -1107,7 +1183,7 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
                 value: plain_inst,
             },
         );
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main,
@@ -1125,7 +1201,72 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
         emit_void(&mut m, b_main, Op::Return { value: None });
     }
 
+    let tok_scalar_sym = intern(&mut m, "tokScalar");
+    let tok_obj_sym = intern(&mut m, "tokObj");
+    let nv_key_sym = intern(&mut m, "nonViewKey");
     assert_valid_ir(&m);
+    let ch_scalar = erek_taint::reactive::channel_sym(
+        erek_taint::reactive::ChannelDomain::DOMAIN_0,
+        tok_scalar_sym,
+    );
+    let ch_obj = erek_taint::reactive::channel_sym(
+        erek_taint::reactive::ChannelDomain::DOMAIN_0,
+        tok_obj_sym,
+    );
+    let ctx_nv = erek_taint::reactive::context_sym(nv_key_sym);
+    let model = crate::common::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::ChannelDomain;
+            use erek_analysis::callgraph::reactive::ChannelApiCall;
+            rm.channel_api_calls.insert(
+                gs_w1_iid,
+                ChannelApiCall::Write {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(tok_scalar_sym),
+                    value: gs_t_val,
+                },
+            );
+            rm.channel_api_calls.insert(
+                gs_w2_iid,
+                ChannelApiCall::Write {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(tok_obj_sym),
+                    value: gs_box_val,
+                },
+            );
+            rm.channel_api_calls.insert(
+                gs_r1_iid,
+                ChannelApiCall::Read {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(tok_scalar_sym),
+                },
+            );
+            rm.channel_api_calls.insert(
+                gs_r2_iid,
+                ChannelApiCall::Read {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(tok_obj_sym),
+                },
+            );
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.channel_write_calls
+                .insert(gs_w1_iid, vec![(ch_scalar, gs_t_val)]);
+            idx.channel_write_calls
+                .insert(gs_w2_iid, vec![(ch_obj, gs_box_val)]);
+            idx.channel_value_operands
+                .push((ch_scalar, gs_w1_iid, gs_t_val));
+            idx.channel_value_operands
+                .push((ch_obj, gs_w2_iid, gs_box_val));
+            idx.channel_read_calls.insert(gs_r1_iid, ch_scalar);
+            idx.channel_read_calls.insert(gs_r2_iid, ch_obj);
+            idx.channel_read_calls.insert(nv_cons_iid, ctx_nv);
+            idx.channel_global_readers.push((ch_scalar, cb_render));
+            idx.channel_global_readers.push((ch_obj, cb_render));
+            idx.channel_global_readers.push((ctx_nv, cb_render));
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
             name: "TAINT".to_owned(),
@@ -1133,7 +1274,8 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
     let prepared = PreparedModule::borrowed(&m, &cfg);
@@ -1142,7 +1284,7 @@ fn app_storage_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijacke
     assert!(report.hits.iter().any(|h| h.call == sink_obj));
     assert!(
         !report.hits.iter().any(|h| h.call == sink_non_view_decoy),
-        "non-ViewPU `addProvidedVar` must not hijack `@Provide` channel: {:?}",
+        "non-BaseView `addProvidedVar` must not hijack context channel: {:?}",
         report.hits
     );
 }
@@ -1182,10 +1324,17 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
 
     // `ChildComp`:
     // - `ctor(parent, params)`: `this.__chan = this.initializeConsume(even_name, "chan")`,
-    //   `this.__linked = new SynchedPropertySimpleTwoWayPU(params.linked, this, "linked")`,
+    //   `this.__linked = new TwoWayCell(params.linked, this, "linked")`,
     //   `this.__oddVal = this.initializeConsume(odd_name, "oddVal")`.
     // - `aboutToAppear`: writes `this.chan = TAINT` AND `this.__linked.set(TAINT)`.
     // - `initialRender`: reads `this.oddVal -> print` (must NOT fire!).
+    let ch_w_chan_iid: InstId;
+    let ch_w_chan_v: ValueId;
+    let ch_w_odd_iid: InstId;
+    let ch_w_odd_v: ValueId;
+    let ch_w_link_iid: InstId;
+    let ch_w_link_v: ValueId;
+    let ch_link_src_v: ValueId;
     let (ch_ctor, b_ch_c, ch_c_this, ch_c_args) =
         add_static_method(&mut m, cid, "ChildComp", FunctionKind::Constructor, 2);
     {
@@ -1209,6 +1358,11 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 kind: CallKind::Dynamic,
             },
         );
+        ch_w_chan_v = w_chan;
+        ch_w_chan_iid = match m.value(w_chan).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_ch_c,
@@ -1231,6 +1385,11 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 kind: CallKind::Dynamic,
             },
         );
+        ch_w_odd_v = w_odd;
+        ch_w_odd_iid = match m.value(w_odd).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_ch_c,
@@ -1241,7 +1400,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
             },
         );
 
-        let sync_ctor = try_get_global(&mut m, b_ch_c, "SynchedPropertySimpleTwoWayPU");
+        let sync_ctor = try_get_global(&mut m, b_ch_c, "TwoWayCell");
         let p_link_src = emit(
             &mut m,
             b_ch_c,
@@ -1250,6 +1409,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 name: link_prop_sym,
             },
         );
+        ch_link_src_v = p_link_src;
         let p_link_s = load_string(&mut m, b_ch_c, "linked");
         let w_link = emit(
             &mut m,
@@ -1261,6 +1421,11 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 kind: CallKind::New,
             },
         );
+        ch_w_link_v = w_link;
+        ch_w_link_iid = match m.value(w_link).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_ch_c,
@@ -1279,12 +1444,17 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
         );
     }
 
+    let ch_store_chan_iid: InstId;
+    let ch_set_link_iid: InstId;
+    let ch_app_w_link_v: ValueId;
+    let ch_t_val: ValueId;
     let (ch_appear, b_ch_app, ch_a_this, _) =
         add_static_method(&mut m, cid, "ch_appear", FunctionKind::Function, 0);
     m.func_mut(ch_appear).unwrap().name = appear_sym;
     {
         let t = try_get_global(&mut m, b_ch_app, "TAINT");
-        emit_void(
+        ch_t_val = t;
+        ch_store_chan_iid = emit_void(
             &mut m,
             b_ch_app,
             Op::StoreProp {
@@ -1301,6 +1471,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 name: link_back_sym,
             },
         );
+        ch_app_w_link_v = w_link;
         let set_fn = emit(
             &mut m,
             b_ch_app,
@@ -1309,7 +1480,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 name: set_sym,
             },
         );
-        let _ = emit(
+        ch_set_link_iid = emit_inst(
             &mut m,
             b_ch_app,
             Op::Call {
@@ -1354,11 +1525,19 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
     //   `@State` on `this.__linked` (init untainted `"clean"`).
     // - `initialRender`: constructs `new ChildComp(this, { linked: this.__linked })`,
     //   reads `this.chan -> print` AND `this.linked -> print`.
+    let pa_w_chan_iid: InstId;
+    let pa_w_chan_v: ValueId;
+    let pa_w_link_iid: InstId;
+    let pa_w_link_v: ValueId;
+    let pa_store_link_iid: InstId;
+    let pa_clean_v: ValueId;
+    let pa_add_prov_iid: InstId;
     let (pa_ctor, b_pa_c, pa_c_this, _) =
         add_static_method(&mut m, cid, "ParentComp", FunctionKind::Constructor, 0);
     {
-        let obs_ctor = try_get_global(&mut m, b_pa_c, "ObservedPropertySimplePU");
+        let obs_ctor = try_get_global(&mut m, b_pa_c, "StateCell");
         let clean = load_string(&mut m, b_pa_c, "clean");
+        pa_clean_v = clean;
         let s_chan = load_string(&mut m, b_pa_c, "chan");
         let w_chan = emit(
             &mut m,
@@ -1370,6 +1549,11 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 kind: CallKind::New,
             },
         );
+        pa_w_chan_v = w_chan;
+        pa_w_chan_iid = match m.value(w_chan).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_pa_c,
@@ -1388,7 +1572,7 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
             },
         );
         let k_even = load_string(&mut m, b_pa_c, &even_name);
-        let _ = emit(
+        pa_add_prov_iid = emit_inst(
             &mut m,
             b_pa_c,
             Op::Call {
@@ -1410,7 +1594,12 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
                 kind: CallKind::New,
             },
         );
-        emit_void(
+        pa_w_link_v = w_link;
+        pa_w_link_iid = match m.value(w_link).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
+        pa_store_link_iid = emit_void(
             &mut m,
             b_pa_c,
             Op::StoreProp {
@@ -1511,10 +1700,12 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
         emit_void(&mut m, b_pa_ren, Op::Return { value: None });
     }
 
+    let child_cls_iid: InstId;
+    let parent_cls_iid: InstId;
     let (_, b_main, _, _) =
         add_static_method(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         let child_cls = define_class_in(
             &mut m,
             b_main,
@@ -1522,6 +1713,10 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
             Some(view_pu),
             &[("aboutToAppear", ch_appear), ("initialRender", ch_render)],
         );
+        child_cls_iid = match m.value(child_cls).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         attach_reactive_bridge(&mut m, cid, b_main, child_cls, "chan", "__chan");
         attach_reactive_bridge(&mut m, cid, b_main, child_cls, "linked", "__linked");
         attach_reactive_bridge(&mut m, cid, b_main, child_cls, "oddVal", "__oddVal");
@@ -1541,12 +1736,101 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
             Some(view_pu),
             &[("initialRender", pa_render)],
         );
+        parent_cls_iid = match m.value(parent_cls).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         attach_reactive_bridge(&mut m, cid, b_main, parent_cls, "chan", "__chan");
         attach_reactive_bridge(&mut m, cid, b_main, parent_cls, "linked", "__linked");
         emit_void(&mut m, b_main, Op::Return { value: None });
     }
 
     assert_valid_ir(&m);
+    let ctx_even = erek_taint::reactive::context_sym(even_sym);
+    let ctx_odd = erek_taint::reactive::context_sym(odd_sym);
+    let model = crate::common::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ContextProvideSite;
+            rm.wrapper_calls.insert(
+                ch_w_chan_iid,
+                crate::common::consume_wrapper_site(ch_ctor, even_sym),
+            );
+            rm.wrapper_calls.insert(
+                ch_w_odd_iid,
+                crate::common::consume_wrapper_site(ch_ctor, odd_sym),
+            );
+            rm.wrapper_calls.insert(
+                ch_w_link_iid,
+                crate::common::two_way_wrapper_site(ch_ctor, Some(ch_link_src_v)),
+            );
+            rm.wrapper_calls.insert(
+                pa_w_chan_iid,
+                crate::common::observed_wrapper_site(pa_ctor, Some(pa_clean_v)),
+            );
+            rm.wrapper_calls.insert(
+                pa_w_link_iid,
+                crate::common::observed_wrapper_site(pa_ctor, Some(pa_clean_v)),
+            );
+            let prov = ContextProvideSite {
+                call_inst: pa_add_prov_iid,
+                func: pa_ctor,
+                alias: even_sym,
+                value: pa_w_chan_v,
+            };
+            rm.provide_calls_by_inst.insert(pa_add_prov_iid, prov);
+            rm.providers_by_alias
+                .entry(even_sym)
+                .or_default()
+                .push(prov);
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.extend([
+                ch_w_chan_iid,
+                ch_w_odd_iid,
+                ch_w_link_iid,
+                pa_w_chan_iid,
+                pa_w_link_iid,
+            ]);
+            idx.wrapper_val_sites.extend([
+                ch_w_chan_v,
+                ch_w_odd_v,
+                ch_w_link_v,
+                ch_app_w_link_v,
+                pa_w_chan_v,
+                pa_w_link_v,
+            ]);
+            idx.wrapper_init_args.insert(ch_w_link_iid, ch_link_src_v);
+            idx.wrapper_init_args.insert(pa_w_chan_iid, pa_clean_v);
+            idx.wrapper_init_args.insert(pa_w_link_iid, pa_clean_v);
+            idx.bookkeeping_noop_calls.insert(pa_add_prov_iid);
+            idx.synched_two_way_inits
+                .push((ch_w_link_iid, ch_link_src_v));
+            idx.wrapper_set_calls
+                .insert(ch_set_link_iid, (ch_app_w_link_v, ch_t_val));
+            idx.wrapper_owner_props.insert(
+                pa_w_link_iid,
+                vec![
+                    (pa_store_link_iid, pa_c_this, link_back_sym),
+                    (pa_store_link_iid, pa_c_this, link_prop_sym),
+                ],
+            );
+            for prop in [chan_prop_sym, chan_back_sym] {
+                idx.writable_channel_props
+                    .insert((cid, Some(child_cls_iid), prop), vec![ctx_even]);
+                idx.readable_channel_props
+                    .insert((cid, Some(parent_cls_iid), prop), vec![ctx_even]);
+            }
+            for prop in [odd_prop_sym, odd_back_sym] {
+                idx.readable_channel_props
+                    .insert((cid, Some(child_cls_iid), prop), vec![ctx_odd]);
+            }
+            idx.channel_value_operands
+                .push((ctx_even, ch_store_chan_iid, ch_t_val));
+            idx.channel_global_readers.push((ctx_even, pa_render));
+            idx.channel_global_readers.push((ctx_odd, ch_render));
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
             name: "TAINT".to_owned(),
@@ -1554,7 +1838,8 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
     let prepared = PreparedModule::borrowed(&m, &cfg);
@@ -2302,7 +2587,7 @@ fn uncaught_observer_cone_routes_three_frame_catch_and_prunes_catchless_harness_
     let (_, b_main, _, _) =
         add_static_method(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main,
@@ -2328,7 +2613,8 @@ fn uncaught_observer_cone_routes_three_frame_catch_and_prunes_catchless_harness_
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(crate::common::TestHostModel::arc()),
         ..TaintConfig::default()
     };
     let prepared = PreparedModule::borrowed(&m, &cfg);

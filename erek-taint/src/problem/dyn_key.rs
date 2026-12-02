@@ -15,8 +15,9 @@ use erek_ir::{
     Module, Op, Sym, UnOp, ValueDef, ValueId,
 };
 
-use crate::names::{callee_name_candidates_indexed, resolve_namespace_classes_cached};
+use crate::names::{callee_name_candidates_indexed_with_rules, resolve_namespace_classes_cached};
 use crate::oracle::Oracle;
+use crate::reactive::RenderClosureKind;
 
 use super::indexes::is_global_object;
 use super::{DetHashMap, DetHashSet, ParamBinding, SiteClass, TaintProblem, param_binding};
@@ -644,7 +645,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Call { args, .. } => {
-                            if let Some(ps) = self.arkui.param_sync_call(iid) {
+                            if let Some(ps) = self.reactive.param_sync_call(iid) {
                                 match ps.key {
                                     FieldKey::Named(sname) => {
                                         if is_rung2 {
@@ -1802,10 +1803,11 @@ impl<'m> TaintProblem<'m> {
                                 all_numeric = false;
                                 break;
                             };
-                            let cands = callee_name_candidates_indexed(
+                            let cands = callee_name_candidates_indexed_with_rules(
                                 module,
                                 &self.links,
                                 Some(&self.prop_stores),
+                                self.name_rules(),
                                 caller_fid,
                                 *callee,
                             );
@@ -1878,13 +1880,13 @@ impl<'m> TaintProblem<'m> {
                             continue;
                         }
                         seen_callers.push(call_iid);
-                        if let Some(lf) = self.arkui.lazy_create_at(call_iid) {
+                        if let Some(lf) = self.reactive.lazy_create_at(call_iid) {
                             let is_gd_idx = lf.get_data_funcs.contains(&fid) && arg_idx == 0;
                             let is_gen_idx = arg_idx == 1
                                 && (lf.unpaired_gen_funcs.contains(&fid)
                                     || lf
                                         .paired_pop
-                                        .and_then(|pi| self.arkui.lazy_pop_at(pi))
+                                        .and_then(|pi| self.reactive.lazy_pop_at(pi))
                                         .is_some_and(|p| p.gen_funcs.contains(&fid)));
                             if is_gd_idx || is_gen_idx {
                                 any_non_self_caller = true;
@@ -1893,7 +1895,7 @@ impl<'m> TaintProblem<'m> {
                             all_numeric = false;
                             break;
                         }
-                        if let Some(lp) = self.arkui.lazy_pop_at(call_iid) {
+                        if let Some(lp) = self.reactive.lazy_pop_at(call_iid) {
                             if lp.gen_funcs.contains(&fid) && arg_idx == 1 {
                                 any_non_self_caller = true;
                                 continue;
@@ -1901,7 +1903,7 @@ impl<'m> TaintProblem<'m> {
                             all_numeric = false;
                             break;
                         }
-                        if let Some(fe) = self.arkui.foreach_update_at(call_iid) {
+                        if let Some(fe) = self.reactive.foreach_update_at(call_iid) {
                             if fe.gen_funcs.contains(&fid) && arg_idx == 1 {
                                 any_non_self_caller = true;
                                 continue;
@@ -1909,8 +1911,8 @@ impl<'m> TaintProblem<'m> {
                             all_numeric = false;
                             break;
                         }
-                        if let Some(rc) = self.arkui.render_closure_at(call_iid) {
-                            if rc.kind == super::arkui_view::RenderClosureKind::ObserveComponent
+                        if let Some(rc) = self.reactive.render_closure_at(call_iid) {
+                            if rc.kind == RenderClosureKind::ObserveComponent
                                 && rc.cb_funcs.contains(&fid)
                                 && arg_idx == 0
                             {
@@ -1920,9 +1922,9 @@ impl<'m> TaintProblem<'m> {
                             all_numeric = false;
                             break;
                         }
-                        if self.arkui.declare_watch_at(call_iid).is_some()
+                        if self.reactive.declare_watch_at(call_iid).is_some()
                             || self.gap_edges.contains_key(&call_iid)
-                            || self.arkui.is_animate_to_call(call_iid)
+                            || self.reactive.is_animate_to_call(call_iid)
                         {
                             all_numeric = false;
                             break;

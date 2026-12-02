@@ -328,6 +328,126 @@ fn erek_ir_and_erek_opt_contain_zero_frontend_or_framework_string_literals() {
     );
 }
 
+/// Framework, bundler, and OS-SDK substrings forbidden (zero allowlist!) in any
+/// Rust string literal or `.rs` filename inside `erek-analysis/`, `erek-taint/`,
+/// and `erek-decompile/` (`#109`, `ADR-26` §3).
+const FORBIDDEN_CORE_ENGINE_FRAMEWORK_MARKERS: &[&str] = &[
+    // OpenHarmony / HarmonyOS / ArkUI / OHMUrl / OHPM markers
+    "@ohos.",
+    "@ohos:",
+    "@kit.",
+    "@kit:",
+    "@hms.",
+    "@hms:",
+    "@arkts.",
+    "@arkts:",
+    "@system.",
+    "@system:",
+    "@native:",
+    "@arkoala/",
+    "@bundle:",
+    "@normalized:",
+    "@package:",
+    ".ohpm",
+    "pkg_modules",
+    "/src/main/ets/",
+    "/src/main/js/",
+    "OhmUrl",
+    "ohmurl",
+    "ViewPU",
+    "ViewV2",
+    "ObservedProperty",
+    "SynchedProperty",
+    "AppStorage",
+    "LocalStorage",
+    "Environment.EnvProp",
+    "PersistentStorage",
+    "UIAbility",
+    "ExtensionAbility",
+    "AbilityStage",
+    "WebviewController",
+    "registerJavaScriptProxy",
+    "__ohos_",
+    "__erek_ohos_",
+    // Hermes / React Native / Metro runtime markers
+    "TurboModuleRegistry",
+    "NativeModules",
+    "DeviceEventEmitter",
+    "HermesInternal",
+    "HermesBuiltin",
+    "requireFast",
+];
+
+#[test]
+fn core_analysis_taint_and_decompile_contain_zero_framework_markers() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    let mut scanned_rs_files = 0usize;
+
+    for krate in ["erek-analysis", "erek-taint", "erek-decompile"] {
+        let krate_dir = root.join(krate);
+        let rs_files = collect_rs_files_iterative(&krate_dir);
+        assert!(
+            !rs_files.is_empty(),
+            "expected .rs files under {}",
+            krate_dir.display()
+        );
+        for file in rs_files {
+            scanned_rs_files += 1;
+            let rel = file.strip_prefix(&root).unwrap_or(&file);
+            let rel_lower = rel.to_string_lossy().to_ascii_lowercase();
+            for banned_path in ["ohos", "ohmurl", "arkui", "ohpm"] {
+                if rel_lower.contains(banned_path) {
+                    violations.push(format!(
+                        "{}: forbidden platform/framework path token `{banned_path}` in core engine crate `{krate}`",
+                        rel.display()
+                    ));
+                }
+            }
+            let src = fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            for (line_no, lit) in extract_rust_string_literals(&src) {
+                for &marker in FORBIDDEN_CORE_ENGINE_FRAMEWORK_MARKERS {
+                    if lit.contains(marker) {
+                        violations.push(format!(
+                            "{}:{line_no}: forbidden framework/bundler marker `{marker}` in string literal {lit:?}",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let readme = krate_dir.join("README.md");
+        if readme.is_file() {
+            let md = fs::read_to_string(&readme)
+                .unwrap_or_else(|e| panic!("read {}: {e}", readme.display()));
+            let rel = readme.strip_prefix(&root).unwrap_or(&readme);
+            for (base_line, block) in extract_markdown_rust_blocks(&md) {
+                for (off_line, lit) in extract_rust_string_literals(&block) {
+                    let line_no = base_line + off_line - 1;
+                    for &marker in FORBIDDEN_CORE_ENGINE_FRAMEWORK_MARKERS {
+                        if lit.contains(marker) {
+                            violations.push(format!(
+                                "{}:{line_no}: forbidden framework/bundler marker `{marker}` in README code block literal {lit:?}",
+                                rel.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(scanned_rs_files >= 80);
+    assert!(
+        violations.is_empty(),
+        "Framework/bundler leaks in `erek-analysis` / `erek-taint` / `erek-decompile` ({}):\n  {}",
+        violations.len(),
+        violations.join("\n  ")
+    );
+}
+
 #[test]
 fn string_literal_scanner_handles_comments_chars_and_raw_strings() {
     let sample = r##"

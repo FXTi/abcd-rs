@@ -1,8 +1,8 @@
 //! `#97` & `#99` scaling and precision regression suite:
-//! - Non-collapsing `@Provide` / `@Consume` alias channels in the presence of
+//! - Non-collapsing context alias channels in the presence of
 //!   dynamic `this.addProvidedVar(dynKey, ...)` / `this.initializeConsume(dynKey, ...)`
-//!   and multiple `ViewPU` classes sharing a single ES module `ClassId`.
-//! - Balanced binary `CondBranch` subtree pruning in `__erek_ohos_harness__`
+//!   and multiple `BaseView` classes sharing a single ES module `ClassId`.
+//! - Balanced binary `CondBranch` subtree pruning in `__erek_lifecycle_harness__`
 //!   (`branch_calls` / `branch_callees`), dead `func_main_0` `ModuleVar`/`Global`
 //!   return pruning (`entry_call_pos` / `post_entry_callees`), and suppressed
 //!   harness uncaught-exit edges (`has_uncaught_exit_observers`).
@@ -232,11 +232,14 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
     let backing_data_sym = intern(&mut m, "__data");
 
     // 1. `DynProvider` (shares `ClassId(0)` & property name `data`): `this.addProvidedVar(dynKey, cleanVal)`.
+    let dp_add_iid: InstId;
+    let dp_clean_v: ValueId;
     let (dp_ctor, b_dp_ctor, dp_this, _) =
         add_static_method(&mut m, cid, "DynProvider", FunctionKind::Constructor, 0);
     {
         let dyn_key = try_get_global(&mut m, b_dp_ctor, "RUNTIME_KEY");
         let clean_v = load_string(&mut m, b_dp_ctor, "clean");
+        dp_clean_v = clean_v;
         let add_fn = emit(
             &mut m,
             b_dp_ctor,
@@ -245,7 +248,7 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
                 name: add_prov_sym,
             },
         );
-        let _ = emit(
+        dp_add_iid = emit_inst(
             &mut m,
             b_dp_ctor,
             Op::Call {
@@ -268,11 +271,16 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
     emit_void(&mut m, b_dp_ren, Op::Return { value: None });
 
     // 2. `SecretProvider` (shares `ClassId(0)` & `this.data`!): `@Provide("secret") data = TAINT`.
+    let sp_w_iid: InstId;
+    let sp_w_val: ValueId;
+    let sp_init_v: ValueId;
+    let sp_add_iid: InstId;
     let (sp_ctor, b_sp_ctor, sp_this, _) =
         add_static_method(&mut m, cid, "SecretProvider", FunctionKind::Constructor, 0);
     {
-        let obs_cls = try_get_global(&mut m, b_sp_ctor, "ObservedPropertySimplePU");
+        let obs_cls = try_get_global(&mut m, b_sp_ctor, "StateCell");
         let init_v = load_string(&mut m, b_sp_ctor, "");
+        sp_init_v = init_v;
         let w = emit(
             &mut m,
             b_sp_ctor,
@@ -283,6 +291,11 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
                 kind: CallKind::New,
             },
         );
+        sp_w_val = w;
+        sp_w_iid = match m.value(w).unwrap().def {
+            erek_ir::ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         emit_void(
             &mut m,
             b_sp_ctor,
@@ -301,7 +314,7 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
                 name: add_prov_sym,
             },
         );
-        let _ = emit(
+        sp_add_iid = emit_inst(
             &mut m,
             b_sp_ctor,
             Op::Call {
@@ -319,11 +332,14 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
             },
         );
     }
+    let sp_store_iid: InstId;
+    let sp_taint_v: ValueId;
     let (sp_appear, b_sp_app, sp_app_this, _) =
         add_static_method(&mut m, cid, "sp_appear", FunctionKind::Function, 0);
     {
         let taint = try_get_global(&mut m, b_sp_app, "TAINT");
-        emit_void(
+        sp_taint_v = taint;
+        sp_store_iid = emit_void(
             &mut m,
             b_sp_app,
             Op::StoreProp {
@@ -338,92 +354,103 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
         add_static_method(&mut m, cid, "sp_render", FunctionKind::Function, 0);
     emit_void(&mut m, b_sp_ren, Op::Return { value: None });
 
-    // Helper to build a `@Consume` ViewPU component sharing `ClassId(0)` and `this.data`.
-    let mut make_consumer = |name: &str, static_alias: Option<&str>| -> (FuncId, FuncId, InstId) {
-        let (c_ctor, b_c_ctor, c_this, _) =
-            add_static_method(&mut m, cid, name, FunctionKind::Constructor, 0);
-        let alias_arg = match static_alias {
-            Some(a) => {
-                let alias_s = load_string(&mut m, b_c_ctor, a);
-                let prop_s = load_string(&mut m, b_c_ctor, "data");
-                vec![alias_s, prop_s]
-            }
-            None => vec![try_get_global(&mut m, b_c_ctor, "DYN_CONSUME_KEY")],
+    // Helper to build a `@Consume` BaseView component sharing `ClassId(0)` and `this.data`.
+    let mut make_consumer =
+        |name: &str, static_alias: Option<&str>| -> (FuncId, FuncId, InstId, InstId, ValueId) {
+            let (c_ctor, b_c_ctor, c_this, _) =
+                add_static_method(&mut m, cid, name, FunctionKind::Constructor, 0);
+            let alias_arg = match static_alias {
+                Some(a) => {
+                    let alias_s = load_string(&mut m, b_c_ctor, a);
+                    let prop_s = load_string(&mut m, b_c_ctor, "data");
+                    vec![alias_s, prop_s]
+                }
+                None => vec![try_get_global(&mut m, b_c_ctor, "DYN_CONSUME_KEY")],
+            };
+            let init_fn = emit(
+                &mut m,
+                b_c_ctor,
+                Op::LoadProp {
+                    object: c_this,
+                    name: init_cons_sym,
+                },
+            );
+            let w = emit(
+                &mut m,
+                b_c_ctor,
+                Op::Call {
+                    callee: init_fn,
+                    this: Some(c_this),
+                    args: alias_arg,
+                    kind: CallKind::Dynamic,
+                },
+            );
+            let cons_iid = match m.value(w).unwrap().def {
+                erek_ir::ValueDef::Inst(iid) => iid,
+                _ => unreachable!(),
+            };
+            emit_void(
+                &mut m,
+                b_c_ctor,
+                Op::StoreProp {
+                    object: c_this,
+                    name: backing_data_sym,
+                    value: w,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_c_ctor,
+                Op::Return {
+                    value: Some(c_this),
+                },
+            );
+
+            let (c_ren, b_c_ren, r_this, _) = add_static_method(
+                &mut m,
+                cid,
+                &format!("{name}_render"),
+                FunctionKind::Function,
+                0,
+            );
+            let v = emit(
+                &mut m,
+                b_c_ren,
+                Op::LoadProp {
+                    object: r_this,
+                    name: data_sym,
+                },
+            );
+            let print_fn = try_get_global(&mut m, b_c_ren, "print");
+            let sink_iid = emit_inst(
+                &mut m,
+                b_c_ren,
+                Op::Call {
+                    callee: print_fn,
+                    this: None,
+                    args: vec![v],
+                    kind: CallKind::Direct,
+                },
+            );
+            emit_void(&mut m, b_c_ren, Op::Return { value: None });
+            (c_ctor, c_ren, sink_iid, cons_iid, w)
         };
-        let init_fn = emit(
-            &mut m,
-            b_c_ctor,
-            Op::LoadProp {
-                object: c_this,
-                name: init_cons_sym,
-            },
-        );
-        let w = emit(
-            &mut m,
-            b_c_ctor,
-            Op::Call {
-                callee: init_fn,
-                this: Some(c_this),
-                args: alias_arg,
-                kind: CallKind::Dynamic,
-            },
-        );
-        emit_void(
-            &mut m,
-            b_c_ctor,
-            Op::StoreProp {
-                object: c_this,
-                name: backing_data_sym,
-                value: w,
-            },
-        );
-        emit_void(
-            &mut m,
-            b_c_ctor,
-            Op::Return {
-                value: Some(c_this),
-            },
-        );
 
-        let (c_ren, b_c_ren, r_this, _) = add_static_method(
-            &mut m,
-            cid,
-            &format!("{name}_render"),
-            FunctionKind::Function,
-            0,
-        );
-        let v = emit(
-            &mut m,
-            b_c_ren,
-            Op::LoadProp {
-                object: r_this,
-                name: data_sym,
-            },
-        );
-        let print_fn = try_get_global(&mut m, b_c_ren, "print");
-        let sink_iid = emit_inst(
-            &mut m,
-            b_c_ren,
-            Op::Call {
-                callee: print_fn,
-                this: None,
-                args: vec![v],
-                kind: CallKind::Direct,
-            },
-        );
-        emit_void(&mut m, b_c_ren, Op::Return { value: None });
-        (c_ctor, c_ren, sink_iid)
-    };
+    let (pub_ctor, pub_ren, pub_sink, pub_cons_iid, pub_w) =
+        make_consumer("PublicConsumer", Some("public"));
+    let (sec_ctor, sec_ren, sec_sink, sec_cons_iid, sec_w) =
+        make_consumer("SecretConsumer", Some("secret"));
+    let (dyn_ctor, dyn_ren, dyn_sink, dyn_cons_iid, dyn_w) = make_consumer("DynConsumer", None);
 
-    let (pub_ctor, pub_ren, pub_sink) = make_consumer("PublicConsumer", Some("public"));
-    let (sec_ctor, sec_ren, sec_sink) = make_consumer("SecretConsumer", Some("secret"));
-    let (dyn_ctor, dyn_ren, dyn_sink) = make_consumer("DynConsumer", None);
-
-    // `func_main_0`: defines all 5 ViewPU classes inside `ClassId(0)`!
+    // `func_main_0`: defines all 5 BaseView classes inside `ClassId(0)`!
+    let sp_cls_iid: InstId;
+    let pub_cls_iid: InstId;
+    let sec_cls_iid: InstId;
+    let dyn_cls_iid: InstId;
     let (_, b_main, _, _) =
         add_static_method(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main,
@@ -438,8 +465,13 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
             Some(view_pu),
             &[("aboutToAppear", sp_appear), ("initialRender", sp_render)],
         );
+        sp_cls_iid = match m.value(sp_cls).unwrap().def {
+            erek_ir::ValueDef::Inst(iid) => iid,
+            _ => unreachable!(),
+        };
         attach_reactive_bridge(&mut m, cid, b_main, sp_cls, "data", "__data");
 
+        let mut c_sites = Vec::new();
         for (ctor, ren) in [
             (pub_ctor, pub_ren),
             (sec_ctor, sec_ren),
@@ -452,10 +484,99 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
                 Some(view_pu),
                 &[("initialRender", ren)],
             );
+            let cs = match m.value(cls_v).unwrap().def {
+                erek_ir::ValueDef::Inst(iid) => iid,
+                _ => unreachable!(),
+            };
+            c_sites.push(cs);
             attach_reactive_bridge(&mut m, cid, b_main, cls_v, "data", "__data");
         }
+        pub_cls_iid = c_sites[0];
+        sec_cls_iid = c_sites[1];
+        dyn_cls_iid = c_sites[2];
         emit_void(&mut m, b_main, Op::Return { value: None });
     }
+
+    let pub_alias_sym = intern(&mut m, "public");
+    let sec_alias_sym = intern(&mut m, "secret");
+    let ctx_pub = erek_taint::reactive::context_sym(pub_alias_sym);
+    let ctx_sec = erek_taint::reactive::context_sym(sec_alias_sym);
+    let ctx_any = erek_taint::reactive::CONTEXT_ANY_SYM;
+    let model = crate::common::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::DYNAMIC_CONTEXT_CHANNEL_SYM;
+            use erek_analysis::callgraph::reactive::ContextProvideSite;
+            rm.wrapper_calls.insert(
+                sp_w_iid,
+                crate::common::observed_wrapper_site(sp_ctor, Some(sp_init_v)),
+            );
+            rm.wrapper_calls.insert(
+                pub_cons_iid,
+                crate::common::consume_wrapper_site(pub_ctor, pub_alias_sym),
+            );
+            rm.wrapper_calls.insert(
+                sec_cons_iid,
+                crate::common::consume_wrapper_site(sec_ctor, sec_alias_sym),
+            );
+            rm.wrapper_calls.insert(
+                dyn_cons_iid,
+                crate::common::consume_wrapper_site(dyn_ctor, DYNAMIC_CONTEXT_CHANNEL_SYM),
+            );
+            let sec_prov = ContextProvideSite {
+                call_inst: sp_add_iid,
+                func: sp_ctor,
+                alias: sec_alias_sym,
+                value: sp_w_val,
+            };
+            rm.provide_calls_by_inst.insert(sp_add_iid, sec_prov);
+            rm.providers_by_alias
+                .entry(sec_alias_sym)
+                .or_default()
+                .push(sec_prov);
+            let dyn_prov = ContextProvideSite {
+                call_inst: dp_add_iid,
+                func: dp_ctor,
+                alias: DYNAMIC_CONTEXT_CHANNEL_SYM,
+                value: dp_clean_v,
+            };
+            rm.provide_calls_by_inst.insert(dp_add_iid, dyn_prov);
+            rm.providers_by_alias
+                .entry(DYNAMIC_CONTEXT_CHANNEL_SYM)
+                .or_default()
+                .push(dyn_prov);
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites
+                .extend([sp_w_iid, pub_cons_iid, sec_cons_iid, dyn_cons_iid]);
+            idx.wrapper_val_sites
+                .extend([sp_w_val, pub_w, sec_w, dyn_w]);
+            idx.wrapper_init_args.insert(sp_w_iid, sp_init_v);
+            idx.bookkeeping_noop_calls.insert(sp_add_iid);
+            idx.channel_write_calls
+                .insert(dp_add_iid, vec![(ctx_any, dp_clean_v)]);
+            idx.channel_value_operands
+                .push((ctx_any, dp_add_iid, dp_clean_v));
+            idx.channel_write_calls
+                .insert(sp_add_iid, vec![(ctx_sec, sp_init_v)]);
+            idx.channel_value_operands
+                .push((ctx_sec, sp_add_iid, sp_init_v));
+            idx.channel_value_operands
+                .push((ctx_sec, sp_store_iid, sp_taint_v));
+            for prop in [data_sym, backing_data_sym] {
+                idx.writable_channel_props
+                    .insert((cid, Some(sp_cls_iid), prop), vec![ctx_sec]);
+                idx.readable_channel_props
+                    .insert((cid, Some(pub_cls_iid), prop), vec![ctx_pub]);
+                idx.readable_channel_props
+                    .insert((cid, Some(sec_cls_iid), prop), vec![ctx_sec]);
+                idx.readable_channel_props
+                    .insert((cid, Some(dyn_cls_iid), prop), vec![ctx_any]);
+            }
+            idx.channel_global_readers.push((ctx_pub, pub_ren));
+            idx.channel_global_readers.push((ctx_sec, sec_ren));
+            idx.channel_global_readers.push((ctx_any, dyn_ren));
+        })
+        .into_arc();
 
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
@@ -464,7 +585,8 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
     let vrep = erek_ir::verify_module(&m);
@@ -498,7 +620,7 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
     let init_cons_sym = intern(&mut m, "initializeConsume");
     let dead_slot = 0u32;
 
-    // Build 12 ViewPU components:
+    // Build 12 BaseView components:
     // - Comp 0 writes `this.localSecret = TAINT` AND `this.addProvidedVar("sharedTheme", taint)`
     //   in `rerender` (steady-state `while (*)`), reads `this.localSecret -> print` in
     //   `updateStateVars`, and throws an uncaught error in `aboutToAppear`.
@@ -508,6 +630,11 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
     let mut comp_defs: Vec<(FuncId, Vec<(&'static str, FuncId)>)> = Vec::new();
     let mut comp0_sink = InstId::new(0);
     let mut comp1_consume_sink = InstId::new(0);
+    let mut p0_add_iid = InstId::new(0);
+    let mut p0_taint_v = ValueId::new(0);
+    let mut p0_reren_fid = FuncId::new(0);
+    let mut p1_cons_iid = InstId::new(0);
+    let mut p1_reren_fid = FuncId::new(0);
     let mut sibling_rerender_fids: Vec<FuncId> = Vec::new();
 
     for idx in 0..12usize {
@@ -535,7 +662,9 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
 
             let (reren, b_rer, r_this, _) =
                 add_static_method(&mut m, cid, "p0_rerender", FunctionKind::Function, 0);
+            p0_reren_fid = reren;
             let taint = try_get_global(&mut m, b_rer, "TAINT");
+            p0_taint_v = taint;
             emit_void(
                 &mut m,
                 b_rer,
@@ -554,7 +683,7 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
                     name: add_prov_sym,
                 },
             );
-            let _ = emit(
+            p0_add_iid = emit_inst(
                 &mut m,
                 b_rer,
                 Op::Call {
@@ -606,6 +735,7 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
                 0,
             );
             if idx == 1 {
+                p1_reren_fid = reren;
                 let theme_alias = load_string(&mut m, b_rer, "sharedTheme");
                 let prop_s = load_string(&mut m, b_rer, "theme");
                 let init_fn = emit(
@@ -626,6 +756,10 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
                         kind: CallKind::Dynamic,
                     },
                 );
+                p1_cons_iid = match m.value(consumed).unwrap().def {
+                    erek_ir::ValueDef::Inst(iid) => iid,
+                    _ => unreachable!(),
+                };
                 let print_fn = try_get_global(&mut m, b_rer, "print");
                 comp1_consume_sink = emit_inst(
                     &mut m,
@@ -659,7 +793,7 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
     }
 
     // `func_main_0`: stores a tainted value into dead `ModuleVar(0)` (read ONLY inside `func_main_0`
-    // itself, never by any component!) and defines all 12 ViewPU classes.
+    // itself, never by any component!) and defines all 12 BaseView classes.
     let (_, b_main, _, _) =
         add_static_method(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     {
@@ -680,12 +814,43 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
                 kind: ModuleVarKind::Local,
             },
         );
-        let view_pu = try_get_global(&mut m, b_main, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main, "BaseView");
         for (ctor, methods) in &comp_defs {
             let _ = define_class_in(&mut m, b_main, *ctor, Some(view_pu), methods);
         }
         emit_void(&mut m, b_main, Op::Return { value: None });
     }
+
+    let theme_sym = intern(&mut m, "sharedTheme");
+    let ctx_theme = erek_taint::reactive::context_sym(theme_sym);
+    let model = crate::common::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::ContextProvideSite;
+            let prov = ContextProvideSite {
+                call_inst: p0_add_iid,
+                func: p0_reren_fid,
+                alias: theme_sym,
+                value: p0_taint_v,
+            };
+            rm.provide_calls_by_inst.insert(p0_add_iid, prov);
+            rm.providers_by_alias
+                .entry(theme_sym)
+                .or_default()
+                .push(prov);
+            rm.wrapper_calls.insert(
+                p1_cons_iid,
+                crate::common::consume_wrapper_site(p1_reren_fid, theme_sym),
+            );
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.channel_write_calls
+                .insert(p0_add_iid, vec![(ctx_theme, p0_taint_v)]);
+            idx.channel_value_operands
+                .push((ctx_theme, p0_add_iid, p0_taint_v));
+            idx.channel_read_calls.insert(p1_cons_iid, ctx_theme);
+            idx.channel_global_readers.push((ctx_theme, p1_reren_fid));
+        })
+        .into_arc();
 
     let cfg = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
@@ -694,7 +859,8 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
     let vrep = erek_ir::verify_module(&m);
@@ -1201,7 +1367,7 @@ fn local_any_index_does_not_cut_non_numeric_named_prop_while_matching_numeric_in
     let (_, b_main, _, _) =
         add_static_method(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     // `arr` is an unresolved external array so `arr[0] = TAINT` keeps `Local` via `Array.prototype.push` /
-    // or `v = copyRestArgs`? Even simpler: `Array.prototype.concat` / `split` or `OHOS_WANT_GLOBAL`?
+    // or `v = copyRestArgs`? Even simpler: `Array.prototype.concat` / `split` or `HOST_INTENT`?
     // Wait: `arr = [TAINT]` via `Summary` (`String.prototype.split` produces `Local(v)` whole-value,
     // or `arr.map` / `for (x of ...)` — let's build `Local(v).[AnyIndex]` directly via `ArraySpread`
     // or `CopyRestArgs` or a summary `Param(0) -> ReturnField([AnyIndex])`, OR `StorePropIdx` on an
@@ -1585,12 +1751,12 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
     );
 }
 
-/// `#99`: Multi-record OHOS ESM singleton exported from `CompA` to `CompB` (`S.secret = TAINT`)
+/// `#99`: Multi-record ESM singleton exported from `CompA` to `CompB` (`S.secret = TAINT`)
 /// reaches `CompB`'s sink, never cross-pollutes unrelated `CompC` (`arr[idx]` on unknown `arr`),
 /// and prunes unread exported-singleton / unrelated-component helper heap facts despite `CompC`'s
 /// `LoadPropDyn` populating `prop_unknown_cone` and `unknown_deref_cone`.
 #[test]
-fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability() {
+fn multi_record_exported_singleton_scopes_harness_and_upward_observability() {
     use erek_analysis::dataflow::heap::FieldKey;
     use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
 
@@ -1762,7 +1928,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
                 value: s_obj,
             },
         );
-        let view_pu = try_get_global(&mut m, b_main_a, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_a, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_a,
@@ -1822,7 +1988,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
     let (_, b_main_b, _, _) =
         add_static_method(&mut m, cid_b, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_b, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_b, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_b,
@@ -1876,7 +2042,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
     let (_, b_main_c, _, _) =
         add_static_method(&mut m, cid_c, "func_main_0", FunctionKind::Function, 0);
     {
-        let view_pu = try_get_global(&mut m, b_main_c, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_c, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_c,
@@ -2023,7 +2189,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
                 value: d_obj,
             },
         );
-        let view_pu = try_get_global(&mut m, b_main_d, "ViewPU");
+        let view_pu = try_get_global(&mut m, b_main_d, "BaseView");
         let _ = define_class_in(
             &mut m,
             b_main_d,
@@ -2041,7 +2207,8 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
         sinks: vec![SinkSpec::Call {
             name: "print".to_owned(),
         }],
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(crate::common::TestHostModel::arc()),
         ..TaintConfig::default()
     };
     let vrep = erek_ir::verify_module(&m);
@@ -2057,7 +2224,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
     );
     assert!(
         !report.hits.iter().any(|h| h.call == comp_c_sink_iid),
-        "unrelated CompC (`arr[idx]` on unknown `arr`) must NEVER be cross-polluted through `__erek_ohos_harness__`: {:?}",
+        "unrelated CompC (`arr[idx]` on unknown `arr`) must NEVER be cross-polluted through `__erek_lifecycle_harness__`: {:?}",
         report.hits
     );
 
@@ -2099,7 +2266,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
     let harness_fid = prepared
         .harness()
         .and_then(|h| h.func)
-        .expect("expected synthesized OHOS harness");
+        .expect("expected synthesized lifecycle harness");
     let work_mod = prepared.module();
     let h_fd = work_mod.func(harness_fid).unwrap();
     for &hb in &h_fd.blocks {
@@ -2121,7 +2288,7 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
                             )
                     )
                 }),
-                "`__erek_ohos_harness__` must not carry pruned `D.secret`, `retBox.secret`, or `S.deadProp` at `{hiid:?}`"
+                "`__erek_lifecycle_harness__` must not carry pruned `D.secret`, `retBox.secret`, or `S.deadProp` at `{hiid:?}`"
             );
         }
     }

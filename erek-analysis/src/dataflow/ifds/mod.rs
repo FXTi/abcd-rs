@@ -505,7 +505,7 @@ pub trait IfdsProblem {
     /// observer (`#99`).
     ///
     /// Returning `false` (for example on a callerless synthetic root harness
-    /// such as `__erek_ohos_harness__`) suppresses `call_may_throw_uncaught`
+    /// such as `__erek_lifecycle_harness__`) suppresses `call_may_throw_uncaught`
     /// inside `func` across `process_call`, `process_exit`, and
     /// `process_unbalanced_exit` while keeping `Op::Return` exits intact.
     /// Defaults to `true`.

@@ -1,5 +1,5 @@
 //! Demand-driven `PackedCtx::NONE` activation and transitive heap-escape propagation
-//! for whole-app `OhosHarness` pointer analysis (`#98`, `#104`).
+//! for whole-app `LifecycleHarness` pointer analysis (`#98`, `#104`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -8,14 +8,14 @@ use erek_ir::{
     Sym, ValueDef, ValueId,
 };
 
-use crate::callgraph::arkui_state::is_definitely_pure_primitive_val;
 use crate::dataflow::callable::definitely_not_callable;
+use crate::dataflow::const_strings::is_definitely_pure_primitive_val;
 use crate::dataflow::heap::peel_movs;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
-use super::arkui_storage_canary::StorageCanaryGroup;
+use super::channel_canary::StorageCanaryGroup;
 use super::scan::{callable_body, class_named_methods, const_string_sym, is_super_call_kind};
 use super::solver::{FireStep, Pta};
 use super::{Handler, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Slot};
@@ -452,7 +452,7 @@ impl PureBuiltinGuard {
 }
 
 /// Whether internal ES module exports are sealed against external callers:
-/// `true` iff whole-module `OhosHarness` mode (`roots_is_none && explicit_harness.is_some()`)
+/// `true` iff whole-module `LifecycleHarness` mode (`roots_is_none && explicit_harness.is_some()`)
 /// synthesized at least one component `New` allocation on a multi-record ESM bundle.
 pub(super) fn compute_seal_internal_esm_exports(
     module: &Module,
@@ -694,7 +694,7 @@ impl<'m> Pta<'m> {
                         })
                         .unwrap_or_default();
                     if self.wrapper_locs.contains(&loc) {
-                        field_slots.push(Slot::ArkUiWrapperVal);
+                        field_slots.push(Slot::ReactiveCellVal);
                     }
                     for slot in field_slots {
                         self.graph.push_pts_objs(Ptr::Field(loc, slot), &mut stack);
@@ -746,7 +746,7 @@ impl<'m> Pta<'m> {
                         }
                     }
                     let accs: Vec<(Option<FuncId>, Option<FuncId>)> = self
-                        .arkui
+                        .reactive
                         .accessors_of_class(site)
                         .iter()
                         .map(|a| (a.getter, a.setter))
@@ -804,7 +804,7 @@ impl<'m> Pta<'m> {
                     while depth < 32 {
                         depth += 1;
                         let accs: Vec<(Option<FuncId>, Option<FuncId>)> = self
-                            .arkui
+                            .reactive
                             .accessors_of_class(cur)
                             .iter()
                             .map(|a| (a.getter, a.setter))
@@ -836,7 +836,7 @@ impl<'m> Pta<'m> {
                 })
                 .unwrap_or_default();
             if self.wrapper_locs.contains(&loc) {
-                field_slots.push(Slot::ArkUiWrapperVal);
+                field_slots.push(Slot::ReactiveCellVal);
             }
             for slot in field_slots {
                 self.graph.push_pts_objs(Ptr::Field(loc, slot), &mut stack);
@@ -865,7 +865,7 @@ impl<'m> Pta<'m> {
                     if self.module.func(mfid).is_some_and(|mfd| {
                         matches!(mfd.kind, FunctionKind::Getter | FunctionKind::Setter)
                     }) && self
-                        .arkui
+                        .reactive
                         .bridges_of_class(iid)
                         .iter()
                         .all(|b| b.getter != mfid && b.setter != Some(mfid))
@@ -882,7 +882,7 @@ impl<'m> Pta<'m> {
             } => {
                 let gf = PackedFunc::from_opt(callable_body(self.module, *getter));
                 let sf = PackedFunc::from_opt(callable_body(self.module, *setter));
-                if self.arkui.is_sealed_accessor_attach(iid) {
+                if self.reactive.is_sealed_accessor_attach(iid) {
                     self.register(
                         local(*obj),
                         Handler::ActivateSealedAccessorIfOpen {
@@ -1043,9 +1043,9 @@ impl<'m> Pta<'m> {
         let Obj::Site { site, .. } = o else {
             return false;
         };
-        if self.local_storage_locs.contains(&loc)
+        if self.channel_handle_locs.contains_key(&loc)
             || self.wrapper_locs.contains(&loc)
-            || self.arkui.is_storage_api_call(site)
+            || self.reactive.is_channel_api_call(site)
             || !self.inst_classes.get(&loc).is_none_or(BTreeSet::is_empty)
         {
             return false;
@@ -1294,7 +1294,7 @@ impl<'m> Pta<'m> {
                             }
                         }
                         let accs: Vec<(Sym, bool, Option<FuncId>)> = self
-                            .arkui
+                            .reactive
                             .accessors_of_class(iid)
                             .iter()
                             .map(|a| (a.prop, a.is_static, a.getter))
@@ -1386,7 +1386,7 @@ impl<'m> Pta<'m> {
                     Op::DefineGetterSetterByValue { key, getter, .. } => {
                         let k_sym = const_string_sym(self.module, *key);
                         let is_tj = k_sym.is_none_or(|s| self.to_json_syms.contains(&s));
-                        if !self.arkui.is_sealed_accessor_attach(iid) || is_tj {
+                        if !self.reactive.is_sealed_accessor_attach(iid) || is_tj {
                             if let Some(gfid) = callable_body(self.module, *getter) {
                                 add_hook(
                                     self,
@@ -1655,12 +1655,12 @@ impl<'m> Pta<'m> {
             .map(|b| {
                 b.iter()
                     .copied()
-                    .filter(|s| !matches!(s, Slot::Private(_) | Slot::ArkUiWrapperVal))
+                    .filter(|s| !matches!(s, Slot::Private(_) | Slot::ReactiveCellVal))
                     .collect()
             })
             .unwrap_or_default();
         if self.wrapper_locs.contains(&loc) {
-            slots.push(Slot::ArkUiWrapperVal);
+            slots.push(Slot::ReactiveCellVal);
         }
         for slot in slots {
             self.attach_existing_handler_deferred(id, Ptr::Field(loc, slot));

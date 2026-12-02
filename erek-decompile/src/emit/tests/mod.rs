@@ -93,7 +93,7 @@ pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<
         hoisted: BTreeSet::new(),
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
-        arkui_components: std::collections::HashMap::new(),
+        sugar_components: std::collections::HashMap::new(),
     }
 }
 

@@ -134,13 +134,13 @@ impl<'m> TaintProblem<'m> {
                             Op::Call {
                                 this, args, kind, ..
                             } => {
-                                if let Some(own_this) = self.arkui.sdk_super_ctor_this(iid) {
+                                if let Some(own_this) = self.reactive.sdk_super_ctor_this(iid) {
                                     add_m |= val_mask.get(&own_this).copied().unwrap_or(0);
                                     if this_slot.is_some() {
                                         add_m |= 1u16;
                                     }
-                                } else if self.arkui.is_specialized_thin_storage_call(iid) {
-                                    if let Some(init_v) = self.arkui.wrapper_init_arg(iid) {
+                                } else if self.reactive.is_specialized_thin_channel_call(iid) {
+                                    if let Some(init_v) = self.reactive.wrapper_init_arg(iid) {
                                         add_m |= val_mask.get(&init_v).copied().unwrap_or(0);
                                     }
                                 } else {
@@ -151,7 +151,8 @@ impl<'m> TaintProblem<'m> {
                                     inst.op.for_each_operand(|ov| {
                                         all_ops_m |= val_mask.get(&ov).copied().unwrap_or(0);
                                     });
-                                    if all_ops_m != 0 && !self.arkui.suppresses_native_identity(iid)
+                                    if all_ops_m != 0
+                                        && !self.reactive.suppresses_native_identity(iid)
                                     {
                                         let site_cls = self.compute_class(iid, true).0;
                                         if let SiteClass::Summary { name, .. } = site_cls {
@@ -313,10 +314,13 @@ impl<'m> TaintProblem<'m> {
                             args,
                             kind,
                         } => {
-                            if let Some(arkui_esc) =
-                                self.arkui_call_this_esc_mask(iid, inst, &val_mask, &func_esc_mask)
-                            {
-                                esc_m |= arkui_esc;
+                            if let Some(reactive_esc) = self.reactive_call_this_esc_mask(
+                                iid,
+                                inst,
+                                &val_mask,
+                                &func_esc_mask,
+                            ) {
+                                esc_m |= reactive_esc;
                                 continue;
                             }
                             let opaque = !self.call_has_body_callee(iid)
@@ -648,7 +652,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Call { args, .. } => {
-                            self.arkui.record_prop_touch_at_call(
+                            self.reactive.record_prop_touch_at_call(
                                 iid,
                                 fid,
                                 &mut by_prop,
@@ -726,14 +730,14 @@ impl<'m> TaintProblem<'m> {
             );
         }
 
-        // Mirror ArkUI `prop <-> backing_prop` reactive bridges symmetrically across
+        // Mirror `prop <-> backing_prop` reactive bridges symmetrically across
         // may-read property cones (`by_prop`, `readers_by_prop`, and `unk_readers_by_prop`).
         for map in [&mut by_prop, &mut readers_by_prop, &mut unk_readers_by_prop] {
             let mut keys: Vec<Sym> = map.keys().copied().collect();
             keys.sort_unstable();
             let mut additions: Vec<(Sym, Vec<FuncId>)> = Vec::new();
             for prop in keys {
-                let peers = self.arkui.bridged_peers_of(prop);
+                let peers = self.reactive.bridged_peers_of(prop);
                 if peers.is_empty() {
                     continue;
                 }
@@ -1189,11 +1193,11 @@ impl<'m> TaintProblem<'m> {
                         Op::StoreProp { name, value, .. }
                         | Op::StoreOwnPropName { name, value, .. } => {
                             if !self
-                                .arkui
+                                .reactive
                                 .writable_channel_props_of(ufid, uf_cid, *name)
                                 .is_empty()
                                 || !self
-                                    .arkui
+                                    .reactive
                                     .synched_two_way_props_of(ufid, uf_cid, *name)
                                     .is_empty()
                             {
@@ -1219,7 +1223,7 @@ impl<'m> TaintProblem<'m> {
                                 || self.call_matches_sink_leaf(ufid, uiid, uinst)
                                 || self.gap_edges.contains_key(&uiid)
                                 || self.source_cb_edges.contains_key(&uiid)
-                                || self.arkui.is_modeled_arkui_call(uiid)
+                                || self.reactive.is_modeled_reactive_call(uiid)
                                 || matches!(
                                     self.compute_class(uiid, true).0,
                                     SiteClass::Summary { .. }

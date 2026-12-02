@@ -994,8 +994,9 @@ impl<'m> Emitter<'m> {
         }
     }
 
-    /// A literal with JS-valid MethodRef rendering.
-    pub(crate) fn render_lit_js(&self, lit: &Lit) -> String {
+    /// Render a [`Lit`] value with JS-valid `MethodRef` placeholders.
+    #[must_use]
+    pub fn render_lit_js(&self, lit: &Lit) -> String {
         crate::consts::render_lit_ex(lit, true)
     }
 }

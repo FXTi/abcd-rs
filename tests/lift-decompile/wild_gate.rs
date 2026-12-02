@@ -441,14 +441,11 @@ fn recompile(jobs: usize) {
 /// 1. Unpacks all 25 `.hap` packages (`64` `.abc` modules, `65,530` functions),
 ///    running `decode -> lift -> verify_module -> decompile_module` and checking
 ///    the exact self-cleaning fallback ledger (`scripts/wild-dream-divergences.json`).
-/// 2. Exercises `decompile_module_split` with `EmitOptions { arkui: true, .. }`
+/// 2. Exercises `decompile_module_split` with `erek_model_ohos::decompile::arkui_emit_options()`
 ///    across every core-25 module to guard path normalization, `--arkui` ViewPU
 ///    recovery, and split-output determinism with zero Docker dependency.
 fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
-    let arkui_opts = EmitOptions {
-        arkui: true,
-        ..EmitOptions::default()
-    };
+    let arkui_opts = erek_model_ohos::decompile::arkui_emit_options();
     let mut work: Vec<(String, String, Vec<u8>)> = Vec::new();
     for pkg in packages {
         let bytes = std::fs::read(root.join(&pkg.path)).expect("read wild package");

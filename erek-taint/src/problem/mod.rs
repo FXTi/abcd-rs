@@ -31,12 +31,6 @@
 //! Everything else is pass-through (facts survive) plus the generic
 //! operand→result rule.
 
-mod arkui;
-mod arkui_hierarchy;
-mod arkui_ohos;
-mod arkui_storage;
-mod arkui_storage_wrappers;
-mod arkui_view;
 mod channel;
 mod channel_index;
 mod channel_subsumption;
@@ -52,24 +46,16 @@ mod ifds;
 mod indexes;
 mod lex_env;
 mod liveness;
+mod reactive_transfer;
+mod reactive_wrappers;
 mod sparse;
 mod store_widen;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_arkui_storage;
-#[cfg(test)]
-mod tests_arkui_storage_wrappers;
-#[cfg(test)]
-mod tests_arkui_view;
-#[cfg(test)]
 mod tests_scaling;
 #[cfg(test)]
 mod tests_sparse;
-#[cfg(test)]
-mod tests_wave10_precision;
-#[cfg(test)]
-mod tests_wave11_precision;
 #[cfg(test)]
 mod tests_wave19_scaling;
 #[cfg(test)]
@@ -96,13 +82,13 @@ mod transfer;
 mod uncaught;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use erek_analysis::callgraph::{CallGraph, ClosedDispatchIndex};
+use erek_analysis::callgraph::{CallGraph, ClosedDispatchIndex, ReactiveModelIndex};
 use erek_analysis::control::CoroutineIndex;
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::dataflow::heap::{
@@ -116,12 +102,16 @@ use erek_ir::{BlockId, ClassId, FuncId, FuncRole, InstId, Module, Op, Sym, Value
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::fact::Fact;
 use crate::gap;
-use crate::names::{ClassPropStores, callee_name_candidates_indexed, quick_callee_leaf_sym};
+use crate::names::{
+    ClassPropStores, callee_name_candidates_indexed_with_rules, normalize_specifier_with_rules,
+    quick_callee_leaf_sym_with_rules,
+};
 use crate::oracle::Oracle;
+use crate::platform::{PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
 use crate::prototype::FamilyAnswer;
+use crate::reactive::ReactiveTaintIndex;
 use crate::summary::SummaryRegistry;
 
-use self::arkui::ArkUiTaintIndex;
 use self::cones::{GlobalReaderIndex, HeapSiteIndex, PropTouchIndex};
 use self::corridor::CorridorState;
 use self::dyn_key::DynKeyWriteIndex;
@@ -138,16 +128,21 @@ use self::indexes::{
 pub(crate) use self::lex_env::is_synthetic_slot_sym;
 use self::lex_env::{ExplicitLexEnvIndex, LexEnvReaderIndex, PrivateFieldIndex};
 use self::liveness::{
-    FuncAliasLoads, LocalLiveness, ValueAliasLoads, build_jsbridge_prop_index,
-    collect_jsbridge_seeds,
+    FuncAliasLoads, LocalLiveness, ValueAliasLoads, build_proxy_bridge_prop_index,
+    collect_proxy_bridge_seeds,
 };
 use self::uncaught::UncaughtState;
 
 /// How a call site is handled — the fallback ladder, memoized per site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SiteClass {
-    /// A summary applies (registry hit).
-    Summary { name: Rc<str>, exclusive: bool },
+    /// A summary applies (registry hit), caching hot-path primitive/JSON flags.
+    Summary {
+        name: Rc<str>,
+        exclusive: bool,
+        returns_primitive: bool,
+        json_stringify_like: bool,
+    },
     /// No summary; at least one resolved callee has a body — normal
     /// IFDS steps into it.
     BodyStep,
@@ -159,7 +154,7 @@ pub(super) enum SiteClass {
 }
 
 type ModuleSlotUsers = HashMap<(ClassId, u32), Vec<FuncId>>;
-type JsBridgePropIndex = HashMap<ValueId, Vec<(Sym, ValueId)>>;
+type ProxyBridgePropIndex = HashMap<ValueId, Vec<(Sym, ValueId)>>;
 type VariadicOpsMap = DetHashMap<FuncId, Box<[(InstId, Option<u16>)]>>;
 
 /// Deterministic fixed-seed integer mixer for lookup-only internal memo tables
@@ -244,8 +239,11 @@ pub struct TaintProblem<'m> {
     explicit_lex_env: ExplicitLexEnvIndex,
     /// Pre-indexed synthetic symbols for `#private` class fields (`LoadPrivate`/`StorePrivate`/`DefinePrivate`).
     private_fields: PrivateFieldIndex,
-    /// Pre-indexed ArkUI reactive property bridges and `@Provide` / `@Consume` taint tables (`#97`).
-    arkui: ArkUiTaintIndex,
+    /// Retained whole-module [`ReactiveModelIndex`] reused by [`Self::ensure_closed_dispatch`]
+    /// and released by [`Self::shrink_for_path_replay`].
+    reactive_model: Option<Arc<ReactiveModelIndex>>,
+    /// Pre-indexed monomorphic reactive property bridges, wrappers, and channel taint tables.
+    reactive: ReactiveTaintIndex,
     /// Packed `FuncId::index() -> bool` bitset of functions containing at least one `Op::Return`.
     func_has_return: FuncBitSet,
     /// Packed `FuncId::index() -> bool` bitset of functions named `"func_main_0"`.
@@ -274,10 +272,11 @@ pub struct TaintProblem<'m> {
     /// and `CopyRestArgs` (`Some(start_index)`) instructions.
     variadic_ops: VariadicOpsMap,
     /// `(func, param indices)` seeds, resolved from the config's
-    /// function-name source specs and JSBridge proxy registrations at construction.
+    /// function-name source specs and proxy bridge registrations at construction.
     param_seeds: Vec<(FuncId, Vec<ValueId>)>,
-    /// Module-interned names whose `TryGetGlobal` / `globalThis.<name>` results are sources.
-    global_sources: HashSet<Sym>,
+    /// Module-interned names whose `TryGetGlobal` / `globalThis.<name>` results are sources
+    /// (`Sym -> wildcard_depth`).
+    global_sources: HashMap<Sym, u8>,
     /// Call sites whose return values are tainted via `SourceSpec::CallReturn` (`N20` ordered).
     call_return_sources: BTreeSet<InstId>,
     /// Trailing `(err, data)` / `(data)` callback edges at `CallReturn` source sites.
@@ -335,7 +334,7 @@ pub struct TaintProblem<'m> {
     /// Call-site instructions across which `call_flow_out` has transferred at least
     /// one `Fact::Taint` (activates `EntryRoot::UserCall` roots in `ChannelObserverIndex`).
     pub(super) pending_user_call_insts: RefCell<DetHashSet<InstId>>,
-    /// Precomputed synthetic `__erek_ohos_harness__` call and allocation-site guard.
+    /// Precomputed synthetic lifecycle harness call and allocation-site guard.
     harness: HarnessGuard,
     /// Reverse callback-gap caller index (`callee FuncId -> caller FuncIds`).
     rev_gap_callers: HashMap<FuncId, Vec<FuncId>>,
@@ -369,7 +368,7 @@ pub struct TaintProblem<'m> {
     owner_local_env_scope_memo: RefCell<HashMap<FuncId, Option<FuncBitSet>>>,
     /// Lazily memoized `(site_iid, slot_opt) -> FuncBitSet` slot-aware lexical-env reader cone (`#99`).
     outside_env_slot_cone: RefCell<HashMap<(InstId, Option<u16>), FuncBitSet>>,
-    /// One-time lazy escape index for non-harness `Heap(sites)` facts crossing `__erek_ohos_harness__`.
+    /// One-time lazy escape index for non-harness `Heap(sites)` facts crossing the lifecycle harness.
     harness_heap_escape: RefCell<Option<HarnessHeapEscape>>,
     /// Lazily memoized `FuncBitSet` backward caller cone of `Op::GetLexVar` readers.
     lex_var_readers: RefCell<Option<FuncBitSet>>,
@@ -406,7 +405,7 @@ pub struct TaintProblem<'m> {
     param_owner: RefCell<Option<DetHashMap<ValueId, (FuncId, usize)>>>,
     /// Memoized closed caller-argument site set for formal parameters (`#78`, `#84`).
     closed_param_memo: RefCell<DetHashMap<ValueId, Option<AllocSiteSet>>>,
-    /// Lazily memoized sorted candidate heap sites written to each ArkUI channel `Sym` (`#97`, `#99`).
+    /// Lazily memoized sorted candidate heap sites written to each reactive channel `Sym` (`#97`, `#99`).
     channel_write_sites_memo: RefCell<DetHashMap<Sym, Box<[InstId]>>>,
     /// Memoized closed-caller-aware dynamic property-key classification (`#98`),
     /// retained across [`Self::shrink_for_path_replay`] for witness-replay exactness.
@@ -471,7 +470,7 @@ impl<'m> TaintProblem<'m> {
     }
 
     /// Build the problem reusing a precomputed [`ModuleLinkTable`] and an explicit
-    /// [`erek_analysis::ohos_lifecycle::EntryModel::harness_func`] (`D3`).
+    /// [`erek_analysis::lifecycle::LifecycleHarness::func`] (`D3`).
     pub fn new_with_harness(
         module: &'m Module,
         links: ModuleLinkTable,
@@ -510,6 +509,36 @@ impl<'m> TaintProblem<'m> {
         config: &'m TaintConfig,
         harness_func: Option<FuncId>,
     ) -> Self {
+        Self::new_with_indexed_and_reactive(
+            module,
+            links,
+            prop_stores,
+            callgraph,
+            oracle,
+            registry,
+            config,
+            harness_func,
+            None,
+        )
+    }
+
+    /// Build the problem reusing [`ModuleLinkTable`], [`ClassPropStores`],
+    /// `harness_func`, and an optional prebuilt [`ReactiveModelIndex`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor accepting prebuilt module indexes, harness handle, and reactive model"
+    )]
+    pub(crate) fn new_with_indexed_and_reactive(
+        module: &'m Module,
+        links: Cow<'m, ModuleLinkTable>,
+        prop_stores: ClassPropStores,
+        callgraph: &'m CallGraph,
+        oracle: Oracle<'m>,
+        registry: &'m SummaryRegistry,
+        config: &'m TaintConfig,
+        harness_func: Option<FuncId>,
+        reactive_model: Option<Arc<ReactiveModelIndex>>,
+    ) -> Self {
         let harness_func = harness_func.or_else(|| {
             module
                 .functions
@@ -517,13 +546,12 @@ impl<'m> TaintProblem<'m> {
                 .position(|fd| fd.role == FuncRole::SyntheticHarness)
                 .map(|i| FuncId::new(i as u32))
         });
+        let name_rules = config.name_rules();
         let mut param_seeds = Vec::new();
         let global_sources = resolve_global_sources(module, config);
         for spec in &config.sources {
             if let SourceSpec::FunctionParams { name, params } = spec {
                 for (fi, f) in module.functions.iter().enumerate() {
-                    // `"*"` is the sensitivity-analysis wildcard (every
-                    // function's params are sources).
                     if name == "*" || module.sym.resolve(f.name) == Some(name.as_str()) {
                         let values: Vec<ValueId> = match params {
                             Some(indices) => indices
@@ -557,8 +585,32 @@ impl<'m> TaintProblem<'m> {
         let explicit_lex_env = ExplicitLexEnvIndex::build(module, &links);
         let private_fields =
             PrivateFieldIndex::build(module, &links, &static_lex_env, &explicit_lex_env);
-        let arkui =
-            ArkUiTaintIndex::build(module, &links, &static_lex_env, &oracle, &global_stores);
+        let reactive_model = reactive_model.unwrap_or_else(|| {
+            Arc::new(match config.platform_model.as_deref() {
+                Some(model) => model.build_reactive_model(module, &links),
+                None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                    module,
+                    &links,
+                    &static_lex_env,
+                ),
+            })
+        });
+        let reactive = match config.platform_model.as_deref() {
+            Some(model) => model.build_reactive_taint(&ReactiveTaintBuildCtx {
+                module,
+                links: &links,
+                prop_stores: &prop_stores,
+                static_lex_env: &static_lex_env,
+                reactive_model: &reactive_model,
+                callgraph,
+                oracle: &oracle,
+                registry,
+                global_stores: &global_stores,
+                has_dyn_global_store,
+                harness_func,
+            }),
+            None => ReactiveTaintIndex::from_reactive_model_bridges(module, &reactive_model),
+        };
         let func_has_return = build_func_has_return(module);
         let func_is_main_0 = build_func_is_main_0(module);
         let func_has_super_forward_args = build_func_has_super_forward_args(module);
@@ -583,16 +635,22 @@ impl<'m> TaintProblem<'m> {
             })
             .collect();
 
+        let registrars = if config.lifecycle_harness {
+            name_rules.map_or(&[][..], PlatformNameRules::jsbridge_registrars)
+        } else {
+            &[][..]
+        };
+
         let mut call_return_sources = BTreeSet::new();
         let mut source_cb_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
-        let mut jsbridge_props: Option<JsBridgePropIndex> = None;
-        if !call_source_names.is_empty() || config.ohos_lifecycle {
+        let mut proxy_bridge_props: Option<ProxyBridgePropIndex> = None;
+        if !call_source_names.is_empty() || !registrars.is_empty() {
             let mut wanted_leaves: HashSet<&str> = call_source_names
                 .iter()
                 .map(|s| s.rsplit('.').next().unwrap_or(s))
                 .collect();
-            if config.ohos_lifecycle {
-                wanted_leaves.insert("registerJavaScriptProxy");
+            for reg in registrars {
+                wanted_leaves.insert(reg.leaf_name);
             }
             for (call, edge) in callgraph.sites() {
                 let Some(inst) = module.inst(call) else {
@@ -601,9 +659,14 @@ impl<'m> TaintProblem<'m> {
                 let Op::Call { callee, args, .. } = &inst.op else {
                     continue;
                 };
-                if let Some(leaf_sym) =
-                    quick_callee_leaf_sym(module, &links, &prop_stores, edge.caller, *callee)
-                {
+                if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+                    module,
+                    &links,
+                    &prop_stores,
+                    name_rules,
+                    edge.caller,
+                    *callee,
+                ) {
                     let direct_match = module
                         .sym
                         .resolve(leaf_sym)
@@ -621,10 +684,11 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     }
                 }
-                let mut cands = callee_name_candidates_indexed(
+                let mut cands = callee_name_candidates_indexed_with_rules(
                     module,
                     &links,
                     Some(&prop_stores),
+                    name_rules,
                     edge.caller,
                     *callee,
                 );
@@ -647,23 +711,22 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                if config.ohos_lifecycle
-                    && cands
-                        .iter()
-                        .any(|c| c == "@ohos.web.webview.WebviewController.registerJavaScriptProxy")
-                    && let Some(&proxy_obj) = args.first()
-                {
-                    let prop_idx =
-                        jsbridge_props.get_or_insert_with(|| build_jsbridge_prop_index(module));
-                    collect_jsbridge_seeds(
-                        module,
-                        &oracle,
-                        prop_idx,
-                        proxy_obj,
-                        args.get(2).copied(),
-                        call,
-                        &mut param_seeds,
-                    );
+                for reg in registrars {
+                    if cands.iter().any(|c| c == reg.canonical_callee)
+                        && let Some(&proxy_obj) = args.get(reg.proxy_obj_arg)
+                    {
+                        let prop_idx = proxy_bridge_props
+                            .get_or_insert_with(|| build_proxy_bridge_prop_index(module));
+                        collect_proxy_bridge_seeds(
+                            module,
+                            &oracle,
+                            prop_idx,
+                            proxy_obj,
+                            reg.method_list_arg.and_then(|mi| args.get(mi).copied()),
+                            call,
+                            &mut param_seeds,
+                        );
+                    }
                 }
             }
         }
@@ -685,6 +748,7 @@ impl<'m> TaintProblem<'m> {
                         Some(callgraph),
                         iid,
                         *specifier,
+                        name_rules,
                     );
                     let mut cals: Vec<FuncId> = info
                         .entry_funcs
@@ -705,8 +769,9 @@ impl<'m> TaintProblem<'m> {
                         let matched_src = call_source_names.contains("require")
                             || info.spec_str.as_deref().is_some_and(|s| {
                                 call_source_names.contains(s)
-                                    || call_source_names
-                                        .contains(crate::names::normalize_sdk_specifier(s).as_str())
+                                    || call_source_names.contains(
+                                        normalize_specifier_with_rules(s, name_rules).as_ref(),
+                                    )
                             })
                             || info.entry_funcs.iter().any(|&ef| {
                                 module
@@ -749,7 +814,8 @@ impl<'m> TaintProblem<'m> {
             static_lex_env,
             explicit_lex_env,
             private_fields,
-            arkui,
+            reactive_model: Some(reactive_model),
+            reactive,
             func_has_return,
             func_is_main_0,
             func_has_super_forward_args,
@@ -841,7 +907,6 @@ impl<'m> TaintProblem<'m> {
         };
         // Eager gap scan (gap.rs): static edges, counter-free.
         let (mut edges, resolved, unresolved) = problem.scan_gap_edges();
-        problem.populate_arkui_view_edges(&mut edges);
         for (call, cb_funcs) in source_cb_edges {
             let entry = edges.entry(call).or_default();
             for f in cb_funcs {
@@ -851,18 +916,41 @@ impl<'m> TaintProblem<'m> {
             }
             entry.sort();
         }
-        let mut rev_gap_callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
-        let mut rev_gap_call_insts: HashMap<FuncId, Vec<InstId>> = HashMap::new();
-        for (&call_iid, callees) in &edges {
-            if let Some(inst) = module.inst(call_iid)
-                && let Some(caller_fid) = problem.links.func_of_block(inst.block)
-            {
-                for &cb in callees {
-                    rev_gap_callers.entry(cb).or_default().push(caller_fid);
-                    rev_gap_call_insts.entry(cb).or_default().push(call_iid);
+        let build_rev_gap = |edges_map: &BTreeMap<InstId, Vec<FuncId>>, links: &ModuleLinkTable| {
+            let mut callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
+            let mut insts: HashMap<FuncId, Vec<InstId>> = HashMap::new();
+            for (&call_iid, callees) in edges_map {
+                if let Some(inst) = module.inst(call_iid)
+                    && let Some(caller_fid) = links.func_of_block(inst.block)
+                {
+                    for &cb in callees {
+                        callers.entry(cb).or_default().push(caller_fid);
+                        insts.entry(cb).or_default().push(call_iid);
+                    }
                 }
             }
+            (callers, insts)
+        };
+        {
+            let mut reactive = std::mem::take(&mut problem.reactive);
+            reactive.prune_body_resolved_calls(problem.reactive_model.as_deref(), |iid| {
+                problem.call_has_body_callee(iid)
+            });
+            reactive.rebuild_derived_channel_tables();
+            reactive.rebuild_call_bits(module.insts.len());
+            problem.reactive = reactive;
         }
+        if let Some(model) = config.platform_model.as_deref() {
+            let (pre_callers, pre_insts) = build_rev_gap(&edges, &problem.links);
+            problem.gap_call_sites = edges.keys().copied().collect();
+            problem.rev_gap_callers = pre_callers;
+            problem.rev_gap_call_insts = pre_insts;
+            let mut next_reactive = problem.reactive.clone();
+            let view_ctx = ReactiveTaintViewCtx::new(&problem);
+            model.populate_reactive_view_edges(&view_ctx, &mut next_reactive, &mut edges);
+            problem.reactive = next_reactive;
+        }
+        let (rev_gap_callers, rev_gap_call_insts) = build_rev_gap(&edges, &problem.links);
         problem
             .harness
             .finalize_call_routing(module, &problem.links, callgraph, &edges);
@@ -873,15 +961,15 @@ impl<'m> TaintProblem<'m> {
         problem.gap_resolved = resolved;
         problem.gap_unresolved = unresolved;
         problem.direct_zero_sources = problem.compute_direct_zero_sources();
-        problem.specialize_thin_arkui_storage_wrappers();
-        problem.finalize_arkui_tables();
+        problem.specialize_thin_channel_wrappers();
+        problem.finalize_reactive_tables();
         {
             let mut nh_memo = problem.non_heap_val_memo.borrow_mut();
             nh_memo.0.fill(0);
             nh_memo.1.fill(0);
             let mut excl_memo = problem.excl_summary_memo.borrow_mut();
             excl_memo.fill(0);
-            for &cs in &problem.arkui.specialized_thin_storage_calls {
+            for &cs in &problem.reactive.specialized_thin_channel_calls {
                 let idx = cs.index();
                 if let Some(w) = excl_memo.get_mut(idx >> 5) {
                     let shift = (idx & 31) * 2;
@@ -897,6 +985,51 @@ impl<'m> TaintProblem<'m> {
         problem
     }
 
+    #[inline]
+    pub(crate) fn module(&self) -> &'m Module {
+        self.module
+    }
+
+    #[inline]
+    pub(crate) fn static_lex_env(&self) -> &StaticLexEnvIndex {
+        &self.static_lex_env
+    }
+
+    #[inline]
+    pub(crate) fn reactive_model(&self) -> Option<&ReactiveModelIndex> {
+        self.reactive_model.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn callgraph(&self) -> &'m CallGraph {
+        self.callgraph
+    }
+
+    #[inline]
+    pub(crate) fn oracle_ref(&self) -> Ref<'_, Oracle<'m>> {
+        self.oracle.borrow()
+    }
+
+    #[inline]
+    pub(crate) fn registry(&self) -> &'m SummaryRegistry {
+        self.registry
+    }
+
+    #[inline]
+    pub(crate) fn global_stores(&self) -> &HashMap<Sym, Vec<ValueId>> {
+        &self.global_stores
+    }
+
+    #[inline]
+    pub(crate) fn harness_fid(&self) -> Option<FuncId> {
+        self.harness.fid
+    }
+
+    #[inline]
+    pub(super) fn name_rules(&self) -> Option<&'m dyn PlatformNameRules> {
+        self.config.name_rules()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_disable_sparse_for_test(&mut self, disable: bool) {
         self.disable_sparse_for_test = disable;
@@ -908,8 +1041,8 @@ impl<'m> TaintProblem<'m> {
     }
 
     #[inline]
-    pub(crate) fn is_modeled_arkui_call(&self, call: InstId) -> bool {
-        self.arkui.is_modeled_arkui_call(call)
+    pub(crate) fn is_modeled_reactive_call(&self, call: InstId) -> bool {
+        self.reactive.is_modeled_reactive_call(call)
     }
 
     #[inline]
@@ -984,7 +1117,7 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        for (iid, val) in self.arkui.replay_operand_pairs() {
+        for (iid, val) in self.reactive.replay_operand_pairs() {
             if let Some(inst) = self.module.inst(iid)
                 && self
                     .links
@@ -1012,7 +1145,8 @@ impl<'m> TaintProblem<'m> {
         self.global_stores = HashMap::new();
         self.static_lex_env = StaticLexEnvIndex::empty();
         self.private_fields = PrivateFieldIndex::empty();
-        self.arkui.shrink_for_path_replay();
+        self.reactive_model = None;
+        self.reactive.shrink_for_path_replay();
         self.coroutine_idx = CoroutineIndex::default();
         self.variadic_ops = DetHashMap::default();
         self.func_has_super_forward_args = FuncBitSet::default();
@@ -1254,18 +1388,18 @@ impl<'m> TaintProblem<'m> {
                         };
                         let matched = match &inst.op {
                             Op::TryGetGlobal { name, .. } => {
-                                inst.result.is_some() && self.global_sources.contains(name)
+                                inst.result.is_some() && self.global_sources.contains_key(name)
                             }
                             Op::LoadProp { object, name } => {
                                 inst.result.is_some()
-                                    && self.global_sources.contains(name)
+                                    && self.global_sources.contains_key(name)
                                     && is_global_object(self.module, *object)
                             }
                             Op::LoadPropDyn { object, key } => {
                                 inst.result.is_some()
                                     && is_global_object(self.module, *object)
                                     && const_string_sym(self.module, *key)
-                                        .is_some_and(|s| self.global_sources.contains(&s))
+                                        .is_some_and(|s| self.global_sources.contains_key(&s))
                             }
                             Op::LoadModuleVar { index, kind } => {
                                 inst.result.is_some()

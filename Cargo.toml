@@ -25,6 +25,7 @@ members = [
     "erek-analysis",
     "erek-taint",
     "erek-decompile",
+    "erek-model-ohos",
     "erek-pkg",
     "erek-cli",
 ]
@@ -69,6 +70,7 @@ erek-opt = { path = "erek-opt" }
 erek-analysis = { path = "erek-analysis" }
 erek-taint = { path = "erek-taint" }
 erek-decompile = { path = "erek-decompile" }
+erek-model-ohos = { path = "erek-model-ohos" }
 erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
 
 # (The root package has no runtime dependencies by design: it exists only
@@ -87,6 +89,7 @@ erek-opt = { workspace = true }
 erek-analysis = { workspace = true }
 erek-taint = { workspace = true }
 erek-decompile = { workspace = true }
+erek-model-ohos = { workspace = true, features = ["decompile"] }
 erek-pkg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -241,13 +241,13 @@ fn assert_dense_vs_sparse_equiv(
             "sparse witness path must be non-empty on sink {}",
             sh.sink
         );
-        if dh.path.len() > 1 && (!config.ohos_lifecycle || sh.seed == dh.seed) {
+        if dh.path.len() > 1 && (!config.lifecycle_harness || sh.seed == dh.seed) {
             assert_eq!(
                 sh.seed, dh.seed,
                 "seed mismatch on sink {} at {:?} (rung {}):\n  sparse_path={:?}\n  dense_path={:?}",
                 sh.sink, sh.call, config.alias_rung, sh.path, dh.path
             );
-            if !config.ohos_lifecycle {
+            if !config.lifecycle_harness {
                 assert_eq!(
                     sh.path.first(),
                     dh.path.first(),
@@ -313,7 +313,7 @@ fn assert_dense_vs_sparse_equiv(
 /// Rungs 0, 1, and 2.
 #[test]
 fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/SparseAllBases300;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/SparseAllBases300;");
     let s_mod_slot = m.sym.intern("exportedSecret");
     if let Some(erek_ir::ModuleRecordKind::Esm(esm)) =
         m.module_records.get_mut(0).map(|r| &mut r.kind)
@@ -576,7 +576,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -625,7 +625,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         sinks: vec![SinkSpec::Call {
             name: "sink_global".to_owned(),
         }],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
     let links = ModuleLinkTable::build(&m);
@@ -680,7 +680,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
 #[test]
 fn sparse_vs_dense_singleton_store_prop_strong_kill_diamond() {
     for kill_both_branches in [false, true] {
-        let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/SparseStrongKillDiamond;");
+        let (mut m, cid) = mk_esm_module("Lentry/src/app/SparseStrongKillDiamond;");
         let s_src = m.sym.intern("TAINT_DIAMOND");
         let s_cond = m.sym.intern("RUNTIME_COND");
         let s_secret = m.sym.intern("secret");
@@ -781,7 +781,7 @@ fn sparse_vs_dense_singleton_store_prop_strong_kill_diamond() {
                     name: "sink_diamond".to_owned(),
                 }],
                 alias_rung: rung,
-                ohos_lifecycle: false,
+                lifecycle_harness: false,
                 ..TaintConfig::default()
             };
             let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -809,7 +809,7 @@ fn sparse_vs_dense_singleton_store_prop_strong_kill_diamond() {
 /// exact Dense-vs-Sparse equivalence and witness-path steps across frames.
 #[test]
 fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/SparseLoopsAndExceptions;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/SparseLoopsAndExceptions;");
     let s_src_loop = m.sym.intern("TAINT_LOOP");
     let s_src_prot = m.sym.intern("TAINT_PROT_THROW");
     let s_src_unc = m.sym.intern("TAINT_UNC_THROW");
@@ -1078,7 +1078,7 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -1107,18 +1107,18 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
 }
 
 /// Test 4: `Summary` + `CallbackGap` (`Array.prototype.map` with 60-inst mapper
-/// closure) + `OhosHarness` (`ohos_lifecycle: true`) with ArkUI `ViewPU` `@State`,
-/// `@Provide`/`@Consume`, and `AppStorage` channels across components.
+/// closure) + `LifecycleHarness` (`lifecycle_harness: true`) with `BaseView` state,
+/// context provider/consumer, and `GlobalStore` channels across components.
 #[test]
-fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/pages/SparseOhosIndex;");
-    let s_viewpu = m.sym.intern("ViewPU");
+fn sparse_vs_dense_summary_callback_gap_and_reactive_harness() {
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/SparseReactiveIndex;");
+    let s_viewpu = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
     let s_set = m.sym.intern("set");
-    let s_obs_cls = m.sym.intern("ObservedPropertySimplePU");
+    let s_obs_cls = m.sym.intern("StateCell");
     let s_add_prov = m.sym.intern("addProvidedVar");
     let s_init_cons = m.sym.intern("initializeConsume");
     let s_about = m.sym.intern("aboutToAppear");
@@ -1158,13 +1158,13 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         false,
     );
 
-    // Parent `ViewPU` component: `@State localState`, `@Provide("sharedToken") sharedToken`,
-    // `aboutToAppear()` writing `@State`, `@Provide`, and `AppStorage.setOrCreate` through `arr.map(cb)`.
+    // Parent `BaseView` component: state `localState`, provided `"sharedToken"`,
+    // `aboutToAppear()` writing state, context channel, and `GlobalStore.setOrCreate` through `arr.map(cb)`.
     let (f_p_ctor, b_p_ctor) = add_fn_in(&mut m, cid, "Parent_ctor", FunctionKind::Constructor, 3);
     let p_p_this = m.functions[f_p_ctor.index()].params[2];
     let v_obs_ctor = get_global(&mut m, b_p_ctor, s_obs_cls);
     let v_init_e1 = load_const(&mut m, b_p_ctor, c_empty);
-    let (_, v_w_state) = push_op(
+    let (w_st_iid, v_w_state) = push_op(
         &mut m,
         b_p_ctor,
         Op::Call {
@@ -1175,7 +1175,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let _ = push_op(
+    let (p_store_st_iid, _) = push_op(
         &mut m,
         b_p_ctor,
         Op::StoreProp {
@@ -1187,7 +1187,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     );
     let v_obs_ctor2 = get_global(&mut m, b_p_ctor, s_obs_cls);
     let v_init_e2 = load_const(&mut m, b_p_ctor, c_empty);
-    let (_, v_w_prov) = push_op(
+    let (w_prov_iid, v_w_prov) = push_op(
         &mut m,
         b_p_ctor,
         Op::Call {
@@ -1198,7 +1198,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let _ = push_op(
+    let (p_store_sh_iid, _) = push_op(
         &mut m,
         b_p_ctor,
         Op::StoreProp {
@@ -1209,7 +1209,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         false,
     );
     let v_sh_k = load_const(&mut m, b_p_ctor, c_shared_name);
-    let _ = call_method(
+    let (add_prov_iid, _) = call_method(
         &mut m,
         b_p_ctor,
         p_p_this,
@@ -1237,7 +1237,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let (_, v_pgs_v) = call_method(&mut m, b_pgs, v_pgs_w, s_get, Vec::new(), true);
+    let (pgs_get_iid, v_pgs_v) = call_method(&mut m, b_pgs, v_pgs_w, s_get, Vec::new(), true);
     let _ = push_op(
         &mut m,
         b_pgs,
@@ -1259,7 +1259,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let _ = call_method(&mut m, b_pss, v_pss_w, s_set, vec![p_pss_val], false);
+    let (pss_set_iid, _) = call_method(&mut m, b_pss, v_pss_w, s_set, vec![p_pss_val], false);
     let _ = push_op(&mut m, b_pss, Op::Return { value: None }, false);
 
     let (f_p_set_sh, b_pssh) = add_fn_in(&mut m, cid, "Parent_set_shared", FunctionKind::Setter, 4);
@@ -1274,7 +1274,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let _ = call_method(&mut m, b_pssh, v_pssh_w, s_set, vec![p_pssh_val], false);
+    let (pssh_set_iid, _) = call_method(&mut m, b_pssh, v_pssh_w, s_set, vec![p_pssh_val], false);
     let _ = push_op(&mut m, b_pssh, Op::Return { value: None }, false);
 
     let (f_p_about, b_pa) = add_fn_in(
@@ -1335,7 +1335,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     let v_as = get_global(&mut m, b_pa, s_app_storage);
     let v_sk = load_const(&mut m, b_pa, c_store_key);
     let v_t_store = get_global(&mut m, b_pa, s_src_store);
-    let _ = call_method(
+    let (soc_iid, _) = call_method(
         &mut m,
         b_pa,
         v_as,
@@ -1360,12 +1360,12 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     let _ = call_sink(&mut m, b_prr, s_sink_state, v_rd_st);
     let _ = push_op(&mut m, b_prr, Op::Return { value: None }, false);
 
-    // Child `ViewPU` component: `@Consume("sharedToken") sharedToken` + `AppStorage.get("sparseAppKey")`.
+    // Child `BaseView` component: consumed `"sharedToken"` + `GlobalStore.get("sparseAppKey")`.
     let (f_c_ctor, b_c_ctor) = add_fn_in(&mut m, cid, "Child_ctor", FunctionKind::Constructor, 3);
     let p_c_this = m.functions[f_c_ctor.index()].params[2];
     let v_cu = load_const(&mut m, b_c_ctor, c_undef);
     let v_ck = load_const(&mut m, b_c_ctor, c_shared_name);
-    let (_, v_cw) = call_method(
+    let (init_cons_iid, v_cw) = call_method(
         &mut m,
         b_c_ctor,
         p_c_this,
@@ -1403,7 +1403,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         },
         true,
     );
-    let (_, v_cgv) = call_method(&mut m, b_cgsh, v_cgw, s_get, Vec::new(), true);
+    let (cgsh_get_iid, v_cgv) = call_method(&mut m, b_cgsh, v_cgw, s_get, Vec::new(), true);
     let _ = push_op(&mut m, b_cgsh, Op::Return { value: Some(v_cgv) }, false);
 
     let (f_c_rr, b_crr) = add_fn_in(&mut m, cid, "Child_rerender", FunctionKind::Function, 3);
@@ -1421,7 +1421,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     let _ = call_sink(&mut m, b_crr, s_sink_cons, v_c_cons);
     let v_cas = get_global(&mut m, b_crr, s_app_storage);
     let v_csk = load_const(&mut m, b_crr, c_store_key);
-    let (_, v_c_store) = call_method(&mut m, b_crr, v_cas, s_get, vec![v_csk], true);
+    let (get_store_iid, v_c_store) = call_method(&mut m, b_crr, v_cas, s_get, vec![v_csk], true);
     let _ = call_sink(&mut m, b_crr, s_sink_store, v_c_store);
     let _ = push_op(&mut m, b_crr, Op::Return { value: None }, false);
 
@@ -1460,7 +1460,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
 
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let v_vp = get_global(&mut m, b_main, s_viewpu);
-    let (_, v_p_cls) = push_op(
+    let (p_cls_iid, v_p_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
@@ -1485,7 +1485,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     );
     let _ = call_method(&mut m, b_main, v_vp, s_create, vec![v_p_inst], false);
 
-    let (_, v_c_cls) = push_op(
+    let (c_cls_iid, v_c_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
@@ -1510,6 +1510,102 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
     );
     let _ = call_method(&mut m, b_main, v_vp, s_create, vec![v_c_inst], false);
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let ctx_sym = crate::reactive::context_sym(s_shared);
+    let store_sym =
+        crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_storage_key);
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use crate::platform::test_support::{consume_wrapper_site, observed_wrapper_site};
+            use erek_analysis::callgraph::reactive::{ChannelApiCall, ContextProvideSite};
+            rm.wrapper_calls
+                .insert(w_st_iid, observed_wrapper_site(f_p_ctor, Some(v_init_e1)));
+            rm.wrapper_calls
+                .insert(w_prov_iid, observed_wrapper_site(f_p_ctor, Some(v_init_e2)));
+            rm.wrapper_calls
+                .insert(init_cons_iid, consume_wrapper_site(f_c_ctor, s_shared));
+            let prov_site = ContextProvideSite {
+                func: f_p_ctor,
+                call_inst: add_prov_iid,
+                alias: s_shared,
+                value: v_w_prov,
+            };
+            rm.provide_calls_by_inst.insert(add_prov_iid, prov_site);
+            rm.providers_by_alias
+                .entry(s_shared)
+                .or_default()
+                .push(prov_site);
+            rm.channel_api_calls.insert(
+                soc_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_storage_key),
+                    value: v_t_store,
+                },
+            );
+            rm.channel_api_calls.insert(
+                get_store_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_storage_key),
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_p_about]);
+            rm.channel_writer_funcs_by_key[0].insert(s_storage_key, Box::new([f_p_about]));
+            rm.channel_write_site_count[0] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites
+                .extend([w_st_iid, w_prov_iid, init_cons_iid]);
+            idx.wrapper_val_sites
+                .extend([v_w_state, v_w_prov, v_cw, v_pgs_w, v_pss_w, v_pssh_w, v_cgw]);
+            idx.wrapper_init_args.insert(w_st_iid, v_init_e1);
+            idx.wrapper_init_args.insert(w_prov_iid, v_init_e2);
+            idx.wrapper_owner_props.insert(
+                w_st_iid,
+                vec![
+                    (p_store_st_iid, p_p_this, s_bstate),
+                    (p_store_st_iid, p_p_this, s_state),
+                ],
+            );
+            idx.wrapper_owner_props.insert(
+                w_prov_iid,
+                vec![
+                    (p_store_sh_iid, p_p_this, s_bshared),
+                    (p_store_sh_iid, p_p_this, s_shared),
+                ],
+            );
+            idx.wrapper_get_calls.insert(pgs_get_iid, v_pgs_w);
+            idx.wrapper_get_calls.insert(cgsh_get_iid, v_cgw);
+            idx.wrapper_set_calls
+                .insert(pss_set_iid, (v_pss_w, p_pss_val));
+            idx.wrapper_set_calls
+                .insert(pssh_set_iid, (v_pssh_w, p_pssh_val));
+            idx.bookkeeping_noop_calls.insert(add_prov_iid);
+            for prop in [s_shared, s_bshared] {
+                idx.writable_channel_props
+                    .insert((cid, Some(p_cls_iid), prop), vec![ctx_sym]);
+                idx.readable_channel_props
+                    .insert((cid, Some(c_cls_iid), prop), vec![ctx_sym]);
+            }
+            idx.writable_wrapper_vals.insert(v_pssh_w, vec![ctx_sym]);
+            idx.readable_wrapper_vals.insert(v_cgw, vec![ctx_sym]);
+            idx.channel_write_calls
+                .insert(add_prov_iid, vec![(ctx_sym, v_init_e2)]);
+            idx.channel_value_operands
+                .push((ctx_sym, add_prov_iid, v_init_e2));
+            idx.channel_value_operands
+                .push((ctx_sym, pssh_set_iid, p_pssh_val));
+            idx.channel_global_readers.push((ctx_sym, f_c_get_sh));
+            idx.channel_global_readers.push((ctx_sym, f_c_rr));
+            idx.channel_write_calls
+                .insert(soc_iid, vec![(store_sym, v_t_store)]);
+            idx.channel_value_operands
+                .push((store_sym, soc_iid, v_t_store));
+            idx.channel_read_calls.insert(get_store_iid, store_sym);
+            idx.channel_global_readers.push((store_sym, f_c_rr));
+        })
+        .into_arc();
 
     for rung in [1u8, 2] {
         let cfg = TaintConfig {
@@ -1536,7 +1632,8 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
+            platform_model: Some(std::sync::Arc::clone(&model)),
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -1547,7 +1644,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
                     .hits
                     .iter()
                     .any(|h| h.sink == expected && !h.path.is_empty()),
-                "expected ArkUI hit {expected} at rung {rung}: {:?}",
+                "expected reactive hit {expected} at rung {rung}: {:?}",
                 sparse.hits
             );
         }
@@ -1562,7 +1659,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
 /// materializing `raw_path_edges`.
 #[test]
 fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/FactoredWitnessPaths;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/FactoredWitnessPaths;");
     let s_src_norm = m.sym.intern("SRC_NORM_FRAME");
     let s_src_sparse = m.sym.intern("SRC_SPARSE_FRAME");
     let s_src_ctor = m.sym.intern("SRC_CTOR_FRAME");
@@ -1921,7 +2018,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -1986,7 +2083,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
 /// a heap state fact bypassing downstream skipped summary and named-miss calls.
 #[test]
 fn reconcile_sparse_skipped_calls_matches_dense_and_callee_return_origin_without_materializing() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/ReconcileFactoredNoMat;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/ReconcileFactoredNoMat;");
     let s_src = m.sym.intern("TAINT_RECONCILE_SRC");
     let s_field = m.sym.intern("secretField");
     let s_slice = m.sym.intern("slice");
@@ -2107,7 +2204,7 @@ fn reconcile_sparse_skipped_calls_matches_dense_and_callee_return_origin_without
                 name: "sink_reconcile".to_owned(),
             }],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);

@@ -148,7 +148,12 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
             // Core crates must never depend on `erek-model-*` across any edge kind.
             if matches!(
                 name,
-                "erek-ir" | "erek-opt" | "erek-analysis" | "erek-taint" | "erek-lift-core"
+                "erek-ir"
+                    | "erek-opt"
+                    | "erek-analysis"
+                    | "erek-taint"
+                    | "erek-decompile"
+                    | "erek-lift-core"
             ) && dep_name.starts_with("erek-model-")
             {
                 violations.push(format!(

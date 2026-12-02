@@ -3,11 +3,12 @@
 //! The schema maps [`erek_taint::TaintConfig`] field-by-field. Example:
 //!
 //! ```toml
-//! # All four analysis toggles default to true (the driver defaults).
+//! # All five analysis toggles default to true (the driver defaults).
 //! builtin_summaries = true
 //! seed_all_functions = true
 //! follow_returns_past_seeds = true
 //! native_identity = true
+//! ohos_lifecycle = true # (alias: lifecycle_harness = true)
 //! max_field_chain = 5   # access-path k-limit (DEFAULT_MAX_FIELD_CHAIN)
 //! alias_rung = 2        # 0 | 1 | 2 (see design/analysis.md §2.3)
 //! # pta_step_budget = 250000  # optional Rung-2 PTA worklist step cap
@@ -98,8 +99,9 @@ struct TaintToml {
     #[serde(default = "driver_default_true")]
     native_identity: bool,
     /// Synthesize OpenHarmony lifecycle harness when applicable (default true).
-    #[serde(default = "driver_default_true")]
-    ohos_lifecycle: bool,
+    /// Accepts both `ohos_lifecycle` and `lifecycle_harness`.
+    #[serde(default, alias = "lifecycle_harness")]
+    ohos_lifecycle: Option<bool>,
     /// Access-path k-limit (default `DEFAULT_MAX_FIELD_CHAIN` = 5).
     #[serde(default = "default_max_field_chain")]
     max_field_chain: usize,
@@ -266,7 +268,7 @@ pub fn parse(text: &str) -> Result<TaintConfig, CliError> {
 pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<(), CliError> {
     match preset {
         "ohos" => {
-            erek_taint::apply_ohos_preset(config);
+            erek_model_ohos::apply_ohos_preset(config);
             Ok(())
         }
         other => Err(CliError::User(format!(
@@ -324,12 +326,16 @@ impl TaintToml {
             max_field_chain: self.max_field_chain,
             alias_rung: self.alias_rung,
             pta_step_budget: self.pta_step_budget,
-            ohos_lifecycle: self.ohos_lifecycle,
+            lifecycle_harness: self.ohos_lifecycle.unwrap_or_else(driver_default_true),
             manifest_json: None,
             ifds_step_budget: self.ifds_step_budget,
+            platform_model: None,
         };
         if let Some(preset) = &self.preset {
             apply_preset_by_name(&mut cfg, preset)?;
+        }
+        if let Some(explicit_lh) = self.ohos_lifecycle {
+            cfg.lifecycle_harness = explicit_lh;
         }
         Ok(cfg)
     }
@@ -354,6 +360,30 @@ mod tests {
         assert_eq!(cfg.alias_rung, 2);
         assert_eq!(cfg.pta_step_budget, None);
         assert_eq!(cfg.ifds_step_budget, None);
+        assert!(cfg.lifecycle_harness);
+        assert!(cfg.platform_model.is_none());
+    }
+
+    #[test]
+    fn lifecycle_harness_alias_and_preset_override() {
+        let aliased = parse("lifecycle_harness = false").unwrap();
+        assert!(!aliased.lifecycle_harness);
+        assert!(aliased.platform_model.is_none());
+
+        let preset_only = parse("preset = \"ohos\"").unwrap();
+        assert!(preset_only.lifecycle_harness);
+        assert!(preset_only.platform_model.is_some());
+        assert!(!preset_only.sources.is_empty());
+        assert!(!preset_only.sinks.is_empty());
+
+        let preset_override_legacy = parse("preset = \"ohos\"\nohos_lifecycle = false\n").unwrap();
+        assert!(!preset_override_legacy.lifecycle_harness);
+        assert!(preset_override_legacy.platform_model.is_some());
+
+        let preset_override_alias =
+            parse("preset = \"ohos\"\nlifecycle_harness = false\n").unwrap();
+        assert!(!preset_override_alias.lifecycle_harness);
+        assert!(preset_override_alias.platform_model.is_some());
     }
 
     #[test]

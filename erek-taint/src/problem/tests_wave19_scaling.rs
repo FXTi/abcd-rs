@@ -2,8 +2,8 @@
 //! - `native_identity` whole-value emission + ECMA-262 primitive-return flattening
 //!   eliminating $O(|\text{Fields}|^k)$ phantom field-chain multiplication,
 //! - Rung-2 `0-CFA` self-store subsumption (`rung2_store_self_subsumed`),
-//! - Pre-indexed `channel_write_heap_sites_match` for `Heap(sites)` on `@Provide` /
-//!   `AppStorage` / `LocalStorage` (including witness path replay),
+//! - Pre-indexed `channel_write_heap_sites_match` for `Heap(sites)` on context /
+//!   storage channels (including witness path replay),
 //! - `TAG_HEAP1_*` `sparse_fact_class` sharing for single-site `Heap` facts.
 
 use erek_analysis::callgraph::CallGraph;
@@ -62,7 +62,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -189,7 +189,7 @@ fn assert_hits_equiv(dense: &TaintReport, sparse: &TaintReport) {
 /// while still catching downstream `sink(this.count)` and `sink(this.count.sub)`.
 #[test]
 fn native_identity_and_primitive_coercions_avoid_phantom_field_chain_multiplication() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave19FieldChains;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave19FieldChains;");
     let s_src = m.sym.intern("TAINT_ACTIVE_END");
     let s_init = m.sym.intern("initDataSource");
     let s_active_end = m.sym.intern("activeEnd");
@@ -444,7 +444,7 @@ fn native_identity_and_primitive_coercions_avoid_phantom_field_chain_multiplicat
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
@@ -474,7 +474,7 @@ fn native_identity_and_primitive_coercions_avoid_phantom_field_chain_multiplicat
 /// `[self, secret]` / `[self, self, secret]` chain multiplication.
 #[test]
 fn rung2_self_store_subsumes_redundant_cyclic_heap_chains_soundly() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave19SelfStore;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave19SelfStore;");
     let s_src = m.sym.intern("TAINT_SELF_SRC");
     let s_secret = m.sym.intern("secret");
     let s_self = m.sym.intern("selfRef");
@@ -543,7 +543,7 @@ fn rung2_self_store_subsumes_redundant_cyclic_heap_chains_soundly() {
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
     let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
@@ -564,23 +564,23 @@ fn rung2_self_store_subsumes_redundant_cyclic_heap_chains_soundly() {
 }
 
 /// Regression 3 & 4 (`#97`, `#99`):
-/// - `Heap(sites)` objects written to `AppStorage` / `@Provide` match via pre-indexed
+/// - `Heap(sites)` objects written to `GlobalStore` / context channels match via pre-indexed
 ///   `channel_write_heap_sites_match` and reconstruct full witness paths without
 ///   materializing `raw_path_edges`;
 /// - `TAG_HEAP1_*` `sparse_fact_class` groups single-site `Heap({s})` facts sharing
 ///   `(s, first_field)` while preserving 100% dense-vs-sparse equivalence.
 #[test]
 fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/pages/Wave19ChannelAndHeap1;");
-    let s_viewpu = m.sym.intern("ViewPU");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/Wave19ChannelAndHeap1;");
+    let s_viewpu = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
-    let s_app_storage = m.sym.intern("AppStorage");
+    let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
     let s_set = m.sym.intern("set");
     let s_add_prov = m.sym.intern("addProvidedVar");
     let s_init_cons = m.sym.intern("initializeConsume");
-    let s_obs_cls = m.sym.intern("ObservedPropertyObjectPU");
+    let s_obs_cls = m.sym.intern("StateCell");
     let s_about = m.sym.intern("aboutToAppear");
     let s_rerender = m.sym.intern("rerender");
 
@@ -599,15 +599,15 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
     let c_shared_str = m.consts.push(Const::String(s_shared));
     let c_store_str = m.consts.push(Const::String(s_store_key));
 
-    // Parent ViewPU: allocates `provBox` and `storeBox` in constructor/aboutToAppear,
-    // stores them into `@Provide("sharedBox")` and `AppStorage.setOrCreate("wave19BoxKey", storeBox)`,
+    // Parent BaseView: allocates `provBox` and `storeBox` in constructor/aboutToAppear,
+    // stores them into context `"sharedBox"` and `GlobalStore.setOrCreate("wave19BoxKey", storeBox)`,
     // then mutates `provBox.tok` and `storeBox.tok` AFTER the channel write so channel
     // readers match via `TaintBase::Heap(sites)`!
     let (f_p_ctor, b_pc) = add_fn_in(&mut m, cid, "Parent_ctor", FunctionKind::Constructor, 3);
     let p_pc_this = m.functions[f_p_ctor.index()].params[2];
     let v_obs = get_global(&mut m, b_pc, s_obs_cls);
     let v_u0 = push_op(&mut m, b_pc, Op::LoadConst(c_undef), true).1;
-    let (_, v_pw) = push_op(
+    let (w_prov_iid, v_pw) = push_op(
         &mut m,
         b_pc,
         Op::Call {
@@ -618,7 +618,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         },
         true,
     );
-    let _ = push_op(
+    let (p_store_sh_iid, _) = push_op(
         &mut m,
         b_pc,
         Op::StoreProp {
@@ -638,7 +638,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         true,
     );
     let v_sn = push_op(&mut m, b_pc, Op::LoadConst(c_shared_str), true).1;
-    let _ = push_op(
+    let (add_prov_iid, _) = push_op(
         &mut m,
         b_pc,
         Op::Call {
@@ -679,7 +679,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         },
         true,
     );
-    let _ = push_op(
+    let (ps_set_iid, _) = push_op(
         &mut m,
         b_ps,
         Op::Call {
@@ -702,7 +702,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
     let p_pa_this = m.functions[f_p_ab.index()].params[2];
     let (prov_box_site, v_prov_box) =
         push_op(&mut m, b_pa, Op::AllocObject { shape: c_shape }, true);
-    let _ = push_op(
+    let (pa_store_sh_iid, _) = push_op(
         &mut m,
         b_pa,
         Op::StoreProp {
@@ -738,7 +738,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         true,
     );
     let v_sk = push_op(&mut m, b_pa, Op::LoadConst(c_store_str), true).1;
-    let _ = push_op(
+    let (soc_iid, _) = push_op(
         &mut m,
         b_pa,
         Op::Call {
@@ -764,7 +764,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
     );
     let _ = push_op(&mut m, b_pa, Op::Return { value: None }, false);
 
-    // Child ViewPU reading `@Consume("sharedBox").tok` and `AppStorage.get("wave19BoxKey").tok`
+    // Child BaseView reading consumed `"sharedBox".tok` and `GlobalStore.get("wave19BoxKey").tok`
     // across 70 padding instructions (`SparseJumpCache` + `TAG_HEAP1_NAMED` + `channel_fact_matches`).
     let (f_c_ctor, b_cc) = add_fn_in(&mut m, cid, "Child_ctor", FunctionKind::Constructor, 3);
     let p_cc_this = m.functions[f_c_ctor.index()].params[2];
@@ -779,7 +779,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         },
         true,
     );
-    let (_, v_cw) = push_op(
+    let (init_cons_iid, v_cw) = push_op(
         &mut m,
         b_cc,
         Op::Call {
@@ -829,7 +829,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         },
         true,
     );
-    let (_, v_cgv) = push_op(
+    let (cg_get_iid, v_cgv) = push_op(
         &mut m,
         b_cg,
         Op::Call {
@@ -876,7 +876,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         true,
     );
     let v_csk = push_op(&mut m, b_crr, Op::LoadConst(c_store_str), true).1;
-    let (_, v_got_box) = push_op(
+    let (get_store_iid, v_got_box) = push_op(
         &mut m,
         b_crr,
         Op::Call {
@@ -932,7 +932,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         },
         true,
     );
-    let (_, v_p_cls) = push_op(
+    let (p_cls_iid, v_p_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
@@ -967,7 +967,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         false,
     );
 
-    let (_, v_c_cls) = push_op(
+    let (c_cls_iid, v_c_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
@@ -1036,6 +1036,90 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         "Heap1 facts sharing (site, first_field) must share sparse_fact_class: {cls_short:?} vs {cls_long:?}"
     );
 
+    let ctx_sym = crate::reactive::context_sym(s_shared);
+    let store_sym =
+        crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_store_key);
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use crate::platform::test_support::{consume_wrapper_site, observed_wrapper_site};
+            use erek_analysis::callgraph::reactive::{ChannelApiCall, ContextProvideSite};
+            rm.wrapper_calls
+                .insert(w_prov_iid, observed_wrapper_site(f_p_ctor, Some(v_u0)));
+            rm.wrapper_calls
+                .insert(init_cons_iid, consume_wrapper_site(f_c_ctor, s_shared));
+            let prov_site = ContextProvideSite {
+                func: f_p_ctor,
+                call_inst: add_prov_iid,
+                alias: s_shared,
+                value: v_pw,
+            };
+            rm.provide_calls_by_inst.insert(add_prov_iid, prov_site);
+            rm.providers_by_alias
+                .entry(s_shared)
+                .or_default()
+                .push(prov_site);
+            rm.channel_api_calls.insert(
+                soc_iid,
+                ChannelApiCall::Write {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_store_key),
+                    value: v_store_box,
+                },
+            );
+            rm.channel_api_calls.insert(
+                get_store_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_0,
+                    key: Some(s_store_key),
+                },
+            );
+            rm.all_channel_writer_funcs[0] = Box::new([f_p_ab]);
+            rm.channel_writer_funcs_by_key[0].insert(s_store_key, Box::new([f_p_ab]));
+            rm.channel_write_site_count[0] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.extend([w_prov_iid, init_cons_iid]);
+            idx.wrapper_val_sites.extend([v_pw, v_cw, v_psw, v_cgw]);
+            idx.wrapper_init_args.insert(w_prov_iid, v_u0);
+            idx.wrapper_owner_props.insert(
+                w_prov_iid,
+                vec![
+                    (p_store_sh_iid, p_pc_this, s_bshared),
+                    (p_store_sh_iid, p_pc_this, s_shared),
+                ],
+            );
+            idx.wrapper_get_calls.insert(cg_get_iid, v_cgw);
+            idx.wrapper_set_calls.insert(ps_set_iid, (v_psw, p_ps_val));
+            idx.bookkeeping_noop_calls.insert(add_prov_iid);
+            for prop in [s_shared, s_bshared] {
+                idx.writable_channel_props
+                    .insert((cid, Some(p_cls_iid), prop), vec![ctx_sym]);
+                idx.readable_channel_props
+                    .insert((cid, Some(c_cls_iid), prop), vec![ctx_sym]);
+            }
+            idx.writable_wrapper_vals.insert(v_psw, vec![ctx_sym]);
+            idx.readable_wrapper_vals.insert(v_cgw, vec![ctx_sym]);
+            idx.context_provider_links
+                .push((init_cons_iid, add_prov_iid, v_pw));
+            idx.channel_write_calls
+                .insert(add_prov_iid, vec![(ctx_sym, v_u0)]);
+            idx.channel_value_operands
+                .push((ctx_sym, add_prov_iid, v_u0));
+            idx.channel_value_operands
+                .push((ctx_sym, pa_store_sh_iid, v_prov_box));
+            idx.channel_value_operands
+                .push((ctx_sym, ps_set_iid, p_ps_val));
+            idx.channel_global_readers.push((ctx_sym, f_c_get));
+            idx.channel_global_readers.push((ctx_sym, f_c_rr));
+            idx.channel_write_calls
+                .insert(soc_iid, vec![(store_sym, v_store_box)]);
+            idx.channel_value_operands
+                .push((store_sym, soc_iid, v_store_box));
+            idx.channel_read_calls.insert(get_store_iid, store_sym);
+            idx.channel_global_readers.push((store_sym, f_c_rr));
+        })
+        .into_arc();
+
     for rung in [1u8, 2] {
         let cfg = TaintConfig {
             sources: vec![
@@ -1055,7 +1139,8 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
+            platform_model: Some(std::sync::Arc::clone(&model)),
             ..TaintConfig::default()
         };
         let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
@@ -1082,7 +1167,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
 /// parity for `cannot_be_user_heap_site` vs `cannot_be_user_heap_site_uncached`.
 #[test]
 fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave20VariadicAndNonHeapMemo;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave20VariadicAndNonHeapMemo;");
     let s_src = m.sym.intern("TAINT_VAR_SRC");
     let s_tok = m.sym.intern("tok");
     let s_str = m.sym.intern("String");
@@ -1298,7 +1383,7 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
@@ -1316,7 +1401,7 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
 /// preserving both `sink(this.pageData.activeStart)` AND `Local(extArg)` taint flow!
 #[test]
 fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave20NotifyDataLoaded;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave20NotifyDataLoaded;");
     let s_src_page = m.sym.intern("TAINT_PAGE_START");
     let s_cond = m.sym.intern("COND_FLAG");
     let s_page_data = m.sym.intern("pageData");
@@ -1557,7 +1642,7 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
     let (dense_a, _) = run_taint_with_sparse_for_test(&m, &cfg_heap, false);
@@ -1602,7 +1687,7 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
             },
         ],
         alias_rung: 2,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
     let (sparse_b, _) = run_taint_with_sparse_for_test(&m, &cfg_both, true);
@@ -1623,7 +1708,7 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
 ///   carries `[AnyDynamic]` (not whole-object `[]`), and `album.count = elem.count` stays length `<= 1`.
 #[test]
 fn for_of_iterator_next_preserves_element_fields_and_bounds_any_dynamic() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/Wave20ForOfIteratorNext;");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/Wave20ForOfIteratorNext;");
     let s_src_sec = m.sym.intern("TAINT_FOR_OF_SECRET");
     let s_src_dyn = m.sym.intern("TAINT_FOR_OF_DYN");
     let s_dyn_key = m.sym.intern("DYN_KEY_GLOBAL");
@@ -1905,7 +1990,7 @@ fn for_of_iterator_next_preserves_element_fields_and_bounds_any_dynamic() {
                 },
             ],
             alias_rung: rung,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, _) = run_taint_with_sparse_for_test(&m, &cfg, false);

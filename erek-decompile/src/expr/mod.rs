@@ -592,7 +592,8 @@ impl Expr {
 
 impl Lit {
     /// Extract the inner element vector when `self` is [`Lit::Array`].
-    pub(crate) fn into_array(mut self) -> Option<Vec<Lit>> {
+    #[must_use]
+    pub fn into_array(mut self) -> Option<Vec<Lit>> {
         match &mut self {
             Lit::Array(items) => Some(std::mem::take(items)),
             _ => None,
@@ -600,7 +601,8 @@ impl Lit {
     }
 
     /// Extract the inner string when `self` is [`Lit::String`].
-    pub(crate) fn into_string(mut self) -> Option<String> {
+    #[must_use]
+    pub fn into_string(mut self) -> Option<String> {
         match &mut self {
             Lit::String(s) => Some(std::mem::take(s)),
             _ => None,

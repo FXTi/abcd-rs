@@ -30,17 +30,21 @@ use crate::dataflow::alias::Rung1AliasOracle;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
-pub mod arkui_state;
 mod class_hierarchy;
 pub mod closed_dispatch;
+pub mod reactive;
 
-pub use arkui_state::{
-    ARKUI_DYNAMIC_PROVIDE_SYM, ArkUiPropertyIndex, ArkUiWrapperKind, ReactiveAccessorBridge,
-};
 use class_hierarchy::ClassHierarchyIndex;
 pub use closed_dispatch::{
     ClosedDispatchIndex, ClosedDispatchOracle, NoAliasOracle, func_or_lit_defines_prop,
     is_closed_local_cb_arg,
+};
+pub use reactive::{
+    AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,
+    ChannelCanaryPolicy, ChannelDomain, ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM,
+    DataSourceIterCall, DataSourceMethodKind, DeclareWatchCall, ReactiveAccessorBridge,
+    ReactiveModelIndex, ReactiveWrapperKind, ViewParamSyncCall, ViewRenderCall, WrapperCallSite,
+    WrapperMethodOp, WrapperMethodSite,
 };
 
 /// The targets of one call site.
@@ -133,15 +137,35 @@ struct Resolution {
 impl CallGraph {
     /// Build the graph: every [`Op::Call`] in the module, resolved by
     /// backward callee-value tracing, in deterministic order.
+    ///
+    /// # Note
+    ///
+    /// Constructs an internal [`ModuleLinkTable`] with
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
+    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`ModuleLinkTable::build_with_policy`] and call [`Self::build_with_links`]
+    /// or [`Self::build_with_reactive`].
     pub fn build(module: &Module) -> CallGraph {
         let links = ModuleLinkTable::build(module);
         Self::build_with_links(module, &links)
     }
 
-    /// Build the graph using a precomputed [`ModuleLinkTable`].
+    /// Build the graph using a precomputed [`ModuleLinkTable`] and standard ES accessors.
+    #[must_use]
     pub fn build_with_links(module: &Module, links: &ModuleLinkTable) -> CallGraph {
-        let arkui = ArkUiPropertyIndex::build(module, links);
-        let hierarchy = ClassHierarchyIndex::build_with_arkui(module, links, &arkui);
+        let lex_env = crate::dataflow::lex_env::StaticLexEnvIndex::build(module, links);
+        let reactive = ReactiveModelIndex::from_es_accessors_only(module, links, &lex_env);
+        Self::build_with_reactive(module, links, &reactive)
+    }
+
+    /// Build the graph using precomputed [`ModuleLinkTable`] and [`ReactiveModelIndex`].
+    #[must_use]
+    pub fn build_with_reactive(
+        module: &Module,
+        links: &ModuleLinkTable,
+        reactive: &ReactiveModelIndex,
+    ) -> CallGraph {
+        let hierarchy = ClassHierarchyIndex::build_with_reactive(module, links, reactive);
         let mut graph = CallGraph::default();
         for (fi, f) in module.functions.iter().enumerate() {
             let caller = FuncId::new(fi as u32);
@@ -385,7 +409,7 @@ impl CallGraph {
     }
 
     /// Refine `base` using whole-module closed class, singleton, lexical-scope,
-    /// and ArkUI reactive state proofs from [`ClosedDispatchIndex`] (`#97`).
+    /// and reactive component state proofs from [`ClosedDispatchIndex`] (`#97`).
     ///
     /// Every call site certified closed by `closed` with at least one internal
     /// function body upgrades to [`CallTargets::Resolved`] with

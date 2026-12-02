@@ -1006,8 +1006,8 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     let s_ds_prop = m.sym.intern("dataSource");
     let s_get_data = m.sym.intern("getData");
     let s_render = m.sym.intern("initialRender");
-    let s_lazy = m.sym.intern("LazyForEach");
-    let s_view_v2 = m.sym.intern("ViewV2");
+    let s_lazy = m.sym.intern("VirtualRepeat");
+    let s_view_v2 = m.sym.intern("BaseView");
     let s_col = m.sym.intern("Column");
     let s_create = m.sym.intern("create");
     let s_pop = m.sym.intern("pop");
@@ -1126,7 +1126,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     );
 
     // `AlbumGridView`: `ctor` initializes `this.dataSource = new AlbumDataSource()`, and
-    // `initialRender` calls `LazyForEach.create`, `Column.pop()`, `LazyForEach.pop()`.
+    // `initialRender` calls `VirtualRepeat.create`, `Column.pop()`, `VirtualRepeat.pop()`.
     let (v_ctor, b_vc) = add_fn_kind(&mut m, "AlbumGridView", FunctionKind::Constructor, 3);
     let p_vc_this = m.functions[v_ctor.index()].params[2];
     let (_, v_vc_ds_cls) = push_inst(
@@ -1215,7 +1215,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         },
         true,
     );
-    let _ = push_inst(
+    let (lazy_cr_iid, v_lazy_cr_res) = push_inst(
         &mut m,
         b_vr,
         Op::Call {
@@ -1226,7 +1226,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         },
         true,
     );
-    // Intervening `Column.pop()` exercises `LocalLiveness` retention of `LazyForEach.create` result up to `LazyForEach.pop()`.
+    // Intervening `Column.pop()` exercises `LocalLiveness` retention of `VirtualRepeat.create` result up to `VirtualRepeat.pop()`.
     let (_, v_col_g) = push_inst(
         &mut m,
         b_vr,
@@ -1245,7 +1245,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         },
         true,
     );
-    let _ = push_inst(
+    let (col_pop_iid, _) = push_inst(
         &mut m,
         b_vr,
         Op::Call {
@@ -1265,7 +1265,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         },
         true,
     );
-    let _ = push_inst(
+    let (lazy_pop_iid, _) = push_inst(
         &mut m,
         b_vr,
         Op::Call {
@@ -1279,7 +1279,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     let _ = push_inst(&mut m, b_vr, Op::Return { value: None }, false);
 
     // `func_main_0`: defines `AlbumDataSource` in module lexical slot 0, instantiates
-    // `view = new AlbumGridView()`, and calls `ViewV2.create(view)` + `view.initialRender()`.
+    // `view = new AlbumGridView()`, and calls `BaseView.create(view)` + `view.initialRender()`.
     let (_fid_main, b_main) = add_fn_kind(&mut m, "func_main_0", FunctionKind::Function, 3);
     let _ = push_inst(
         &mut m,
@@ -1398,6 +1398,52 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     );
     let _ = push_inst(&mut m, b_main, Op::Return { value: None }, false);
 
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            rm.data_source_method_syms = Box::new([(
+                s_get_data,
+                erek_analysis::callgraph::reactive::DataSourceMethodKind::GetData,
+            )]);
+            rm.data_source_calls.insert(
+                lazy_cr_iid,
+                erek_analysis::callgraph::reactive::DataSourceIterCall {
+                    data_source: v_ds_load,
+                    generators: Box::new([v_ig_fn, v_kg_fn]),
+                },
+            );
+            rm.bookkeeping_calls.insert(col_pop_iid);
+            rm.bookkeeping_calls.insert(lazy_pop_iid);
+        })
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            idx.lazy_creates.insert(
+                lazy_cr_iid,
+                crate::reactive::LazyIterCreateInfo {
+                    data_source: v_ds_load,
+                    get_data_funcs: vec![ds_get],
+                    unpaired_gen_funcs: Vec::new(),
+                    get_data_ret_sites: erek_analysis::dataflow::heap::AllocSiteSet::new(),
+                    paired_pop: Some(lazy_pop_iid),
+                    bridge_val: Some(v_lazy_cr_res),
+                },
+            );
+            idx.lazy_pops.insert(
+                lazy_pop_iid,
+                crate::reactive::LazyIterPopInfo {
+                    bridge_val: v_lazy_cr_res,
+                    data_source: v_ds_load,
+                    has_resolved_get_data: true,
+                    gen_funcs: vec![f_item_gen, f_key_gen],
+                },
+            );
+            idx.bookkeeping_noop_calls.insert(col_pop_iid);
+            gap_edges.entry(lazy_cr_iid).or_default().push(ds_get);
+            gap_edges
+                .entry(lazy_pop_iid)
+                .or_default()
+                .extend([f_item_gen, f_key_gen]);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![crate::driver::SourceSpec::GlobalLoad {
             name: "SECRET_SRC".to_owned(),
@@ -1405,33 +1451,42 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         sinks: vec![crate::driver::SinkSpec::Call {
             name: "sink_item".to_owned(),
         }],
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
-    let rep = crate::run_taint(&m, &cfg);
+    let prep = crate::driver::PreparedModule::borrowed(&m, &cfg);
+    let rep = crate::driver::run_taint_prepared(&prep, &cfg);
     assert_eq!(rep.alias_rung_used, 2);
     assert_eq!(
         rep.hits.len(),
         1,
-        "LazyForEach.create + LazyForEach.pop must propagate getData -> itemGen sink: {:?}",
+        "VirtualRepeat.create + VirtualRepeat.pop must propagate getData -> itemGen sink: {:?}",
         rep.hits
     );
     assert_eq!(rep.hits[0].sink, "sink_item");
 
-    let (aug, harness_fid) =
-        erek_analysis::ohos_lifecycle::synthesize_ohos_harness(&m, None).expect("ViewV2 harness");
-    let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
-    let prop_stores = ClassPropStores::build(&aug);
-    let base_cg = CallGraph::build_with_links(&aug, &links);
+    let aug = prep.module();
+    let harness_fid = prep
+        .harness()
+        .and_then(|h| h.func)
+        .expect("BaseView harness");
+    let links = prep.links().clone();
+    let prop_stores = ClassPropStores::build(aug);
+    let base_cg = CallGraph::build_with_reactive(aug, &links, prep.reactive_model());
     let pta_cfg = PtaConfig {
+        reactive_model: Some(std::sync::Arc::clone(prep.reactive_model())),
         harness_func: Some(harness_fid),
         ..PtaConfig::default()
     };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(&aug, &links, &base_cg, &pta_cfg, None).into_parts();
-    let oracle = Oracle::rung2(Rung2AliasOracle::new(&aug, tables, stats));
-    let reg = SummaryRegistry::with_builtins();
-    let prob = TaintProblem::new_with_indexed(
-        &aug,
+        analyze_with_links_and_roots(aug, &links, &base_cg, &pta_cfg, None).into_parts();
+    let oracle = Oracle::rung2(Rung2AliasOracle::new(aug, tables, stats));
+    let mut reg = SummaryRegistry::with_builtins();
+    for (name, arity, s) in cfg.platform_model.as_ref().unwrap().framework_summaries() {
+        reg.register(name, arity, s);
+    }
+    let prob = TaintProblem::new_with_indexed_and_reactive(
+        aug,
         std::borrow::Cow::Owned(links),
         prop_stores,
         &cg,
@@ -1439,14 +1494,15 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         &reg,
         &cfg,
         Some(harness_fid),
+        Some(std::sync::Arc::clone(prep.reactive_model())),
     );
     assert!(
         !prob.site_may_reach_unknown(s_view_inst),
-        "ViewV2.create + LazyForEach.create must not mark parentView as escaped"
+        "BaseView.create + VirtualRepeat.create must not mark parentView as escaped"
     );
     assert!(
         !prob.site_may_reach_unknown(s_ds_inst),
-        "LazyForEach.create must not mark dataSource as escaped"
+        "VirtualRepeat.create must not mark dataSource as escaped"
     );
 }
 
@@ -1665,7 +1721,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         },
         true,
     );
-    let _ = push_inst(
+    let (anim_call_iid, _) = push_inst(
         &mut m,
         b_run,
         Op::Call {
@@ -1694,6 +1750,39 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
     );
     let _ = push_inst(&mut m, b_main, Op::Return { value: None }, false);
 
+    #[derive(Debug)]
+    struct AnimRules;
+    impl crate::platform::PlatformNameRules for AnimRules {
+        fn is_non_storing_ui_callee(&self, name: &str) -> bool {
+            name == "Context.animateTo"
+        }
+    }
+
+    let anim_summary = crate::summary::Summary::new("Context.animateTo")
+        .spawn_callback(1)
+        .gap_prop_callback(0, "onFinish")
+        .exclusive();
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_name_rules(std::sync::Arc::new(AnimRules))
+        .with_summary("Context.animateTo", Some(2), anim_summary.clone())
+        .with_reactive_model(move |_m, _links, rm| {
+            rm.on_finish_syms = Box::new([s_onfinish]);
+            rm.animate_to_calls
+                .insert(anim_call_iid, (v_param, v_cb_fn));
+        })
+        .with_view_edges(move |ctx, idx, _gaps| {
+            let mut cbs = vec![f_cb];
+            for fn_id in
+                ctx.resolve_local_object_prop_callbacks(fid_run, v_param, "onFinish", anim_call_iid)
+            {
+                if !cbs.contains(&fn_id) {
+                    cbs.push(fn_id);
+                }
+            }
+            idx.animate_to_calls.insert(anim_call_iid, cbs);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
         sources: vec![crate::driver::SourceSpec::GlobalLoad {
             name: "SECRET_SRC".to_owned(),
@@ -1706,6 +1795,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
                 name: "sink_anim_finish".to_owned(),
             },
         ],
+        platform_model: Some(model),
         ..TaintConfig::default()
     };
     let rep = crate::run_taint(&m, &cfg);
@@ -1713,13 +1803,33 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
     assert!(rep.hits.iter().any(|h| h.sink == "sink_anim_finish"));
 
     let links = ModuleLinkTable::build(&m);
-    let base_cg = CallGraph::build_with_links(&m, &links);
+    let rm = std::sync::Arc::new(
+        cfg.platform_model
+            .as_ref()
+            .unwrap()
+            .build_reactive_model(&m, &links),
+    );
+    let base_cg = CallGraph::build_with_reactive(&m, &links, &rm);
+    let pta_cfg = PtaConfig {
+        reactive_model: Some(std::sync::Arc::clone(&rm)),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
-    let reg = SummaryRegistry::with_builtins();
-    let prob = TaintProblem::new_with_links(&m, links, &cg, oracle, &reg, &cfg);
+    let mut reg = SummaryRegistry::with_builtins();
+    reg.register("Context.animateTo", Some(2), anim_summary);
+    let prob = TaintProblem::new_with_indexed_and_reactive(
+        &m,
+        std::borrow::Cow::Owned(links),
+        ClassPropStores::build(&m),
+        &cg,
+        oracle,
+        &reg,
+        &cfg,
+        None,
+        Some(rm),
+    );
 
     let scope = prob
         .owner_local_env_call_scope(fid_run)

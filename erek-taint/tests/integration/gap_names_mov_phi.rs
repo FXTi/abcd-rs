@@ -846,6 +846,14 @@ fn names_guards_and_const_callee_names() {
 /// both receiver name provenance (`names.rs`) and awaited value taint (`problem.rs`).
 #[test]
 fn cross_block_await_resume_resolves_sdk_receiver_and_taint() {
+    #[derive(Debug)]
+    struct DbRules;
+    impl erek_taint::platform::PlatformNameRules for DbRules {
+        fn factory_return_type(&self, cand: &str) -> Option<&'static str> {
+            (cand == "@ext.db.openStore").then_some("@ext.db.Store")
+        }
+    }
+
     let mut m = mk_module();
     let f = add_func_named(&mut m, "func_main_0");
     let b0 = entry_of(&m, f);
@@ -855,8 +863,8 @@ fn cross_block_await_resume_resolves_sdk_receiver_and_taint() {
     let p = add_param(&mut m, f, 1);
 
     let genobj = emit(&mut m, b0, Op::AsyncFunctionEnter);
-    let rdb_mod = try_get_global(&mut m, b0, "@ohos.data.relationalStore");
-    let get_sym = intern(&mut m, "getRdbStore");
+    let rdb_mod = try_get_global(&mut m, b0, "@ext.db");
+    let get_sym = intern(&mut m, "openStore");
     let get_fn = emit(
         &mut m,
         b0,
@@ -946,29 +954,32 @@ fn cross_block_await_resume_resolves_sdk_receiver_and_taint() {
     link(&mut m, b2, b3);
     link(&mut m, b3, b4);
 
-    let cands = erek_taint::names::callee_name_candidates(&m, exec_fn);
+    let cands = erek_taint::names::callee_name_candidates_with_rules(&m, exec_fn, Some(&DbRules));
     assert!(
-        cands
-            .iter()
-            .any(|c| c == "@ohos.data.relationalStore.RdbStore.executeSql"),
-        "cross-block await resolved RdbStore receiver: {cands:?}"
+        cands.iter().any(|c| c == "@ext.db.Store.executeSql"),
+        "cross-block await resolved Store receiver: {cands:?}"
     );
 
     let config = TaintConfig {
         sinks: vec![
             SinkSpec::Call {
-                name: "@ohos.data.relationalStore.RdbStore.executeSql".to_owned(),
+                name: "@ext.db.Store.executeSql".to_owned(),
             },
             SinkSpec::Call {
                 name: "print".to_owned(),
             },
         ],
+        platform_model: Some(
+            crate::common::TestHostModel::new()
+                .with_name_rules(std::sync::Arc::new(DbRules))
+                .into_arc(),
+        ),
         ..std_config()
     };
     let report = run_taint(&m, &config);
     let sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
     assert!(
-        sinks.contains(&"@ohos.data.relationalStore.RdbStore.executeSql"),
+        sinks.contains(&"@ext.db.Store.executeSql"),
         "sink matched across split-block await: {sinks:?}"
     );
     assert!(
@@ -984,6 +995,14 @@ fn cross_block_await_resume_resolves_sdk_receiver_and_taint() {
 /// Deep (> 8 hop) `Op::Mov` chains peel cleanly without an arbitrary hop cap.
 #[test]
 fn deep_mov_chain_peels_receiver_and_namespace() {
+    #[derive(Debug)]
+    struct CtxRules;
+    impl erek_taint::platform::PlatformNameRules for CtxRules {
+        fn this_prop_receiver_alias(&self, prop: &str) -> Option<&'static str> {
+            (prop == "context").then_some("HostContext")
+        }
+    }
+
     let mut m = mk_module();
     let f = add_func_named(&mut m, "func_main_0");
     let entry = entry_of(&m, f);
@@ -1003,7 +1022,7 @@ fn deep_mov_chain_peels_receiver_and_namespace() {
             name: ctx_sym,
         },
     );
-    let start_sym = intern(&mut m, "startAbility");
+    let start_sym = intern(&mut m, "startRoute");
     let start_fn = emit(
         &mut m,
         entry,
@@ -1024,9 +1043,9 @@ fn deep_mov_chain_peels_receiver_and_namespace() {
     );
     emit_void(&mut m, entry, Op::Return { value: None });
 
-    let cands = erek_taint::names::callee_name_candidates(&m, start_fn);
+    let cands = erek_taint::names::callee_name_candidates_with_rules(&m, start_fn, Some(&CtxRules));
     assert!(
-        cands.iter().any(|c| c == "UIAbilityContext.startAbility"),
-        "12-hop Mov chain resolved UIAbilityContext receiver: {cands:?}"
+        cands.iter().any(|c| c == "HostContext.startRoute"),
+        "12-hop Mov chain resolved HostContext receiver: {cands:?}"
     );
 }

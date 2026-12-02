@@ -838,3 +838,464 @@ fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
     assert_eq!(json["pta"]["alias_rung_used"], 2);
     assert_eq!(json["pta"]["capped"], false);
 }
+
+#[test]
+fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
+    use erek_abc_file::{ModuleRecordDef, SourceLang};
+
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+
+    // Merged ES module 1: `Lcom/example/app/entry/ets/util;`
+    // Exports slot 0 (`directFn`) and slot 1 (`box` = `{ cb: remoteTarget }`).
+    let util_cls = b.add_class("Lcom/example/app/entry/ets/util;");
+    b.class_set_source_lang(util_cls, SourceLang::EcmaScript);
+    let util_mod_field = b.class_add_field(
+        util_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let s_direct = b.add_string("directFn");
+    let s_box = b.add_string("box");
+    let s_cb = b.add_string("cb");
+    let util_lit = b.add_literal_array("util_mod");
+    b.literal_array_add_module_data(
+        util_lit,
+        &[],
+        &[
+            ModuleRecordDef::LocalExport {
+                local_name: s_direct,
+                export_name: s_direct,
+            },
+            ModuleRecordDef::LocalExport {
+                local_name: s_box,
+                export_name: s_box,
+            },
+        ],
+    )
+    .unwrap();
+    b.field_set_value_literalarray(util_mod_field, util_lit)
+        .unwrap();
+
+    let (noop_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let direct_fn = b.class_add_method(
+        util_cls,
+        "directFn",
+        proto,
+        AccessFlags::STATIC,
+        &noop_code,
+        1,
+        3,
+    );
+    let remote_target = b.class_add_method(
+        util_cls,
+        "remoteTarget",
+        proto,
+        AccessFlags::STATIC,
+        &noop_code,
+        1,
+        3,
+    );
+    let (util_main_code, util_offsets) = erek_abc_isa::encode(&[
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: directFn
+        Bytecode::Stmodulevar(Imm(0)),                     // 1: export slot 0 = directFn
+        Bytecode::Createemptyobject,                       // 2: {}
+        Bytecode::Sta(Reg(0)),                             // 3: v0 = box
+        Bytecode::Definefunc(Imm(1), placeholder, Imm(0)), // 4: remoteTarget
+        Bytecode::Stobjbyname(Imm(2), placeholder, Reg(0)), // 5: box.cb = remoteTarget
+        Bytecode::Lda(Reg(0)),                             // 6: acc = box
+        Bytecode::Stmodulevar(Imm(1)),                     // 7: export slot 1 = box
+        Bytecode::Returnundefined,                         // 8
+    ])
+    .unwrap();
+    let util_main = b.class_add_method(
+        util_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &util_main_code,
+        2,
+        3,
+    );
+    b.relocate_code_id(util_main, util_offsets[0], 0, CodeEntity::Method(direct_fn))
+        .unwrap();
+    b.relocate_code_id(
+        util_main,
+        util_offsets[4],
+        0,
+        CodeEntity::Method(remote_target),
+    )
+    .unwrap();
+    b.relocate_code_id(util_main, util_offsets[5], 0, CodeEntity::String(s_cb))
+        .unwrap();
+
+    // Merged ES module 2: `Lcom/example/app/entry/ets/index;`
+    // Imports `directFn` and `box` via OhmUrl `@bundle:com.example.app/entry/ets/util`.
+    let idx_cls = b.add_class("Lcom/example/app/entry/ets/index;");
+    b.class_set_source_lang(idx_cls, SourceLang::EcmaScript);
+    let idx_mod_field = b.class_add_field(
+        idx_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let req_ohm = b.add_string("@bundle:com.example.app/entry/ets/util");
+    let idx_lit = b.add_literal_array("idx_mod");
+    b.literal_array_add_module_data(
+        idx_lit,
+        &[req_ohm],
+        &[
+            ModuleRecordDef::RegularImport {
+                local_name: s_direct,
+                import_name: s_direct,
+                module_request_idx: 0,
+            },
+            ModuleRecordDef::RegularImport {
+                local_name: s_box,
+                import_name: s_box,
+                module_request_idx: 0,
+            },
+        ],
+    )
+    .unwrap();
+    b.field_set_value_literalarray(idx_mod_field, idx_lit)
+        .unwrap();
+
+    // `invoke(box)`: formal 0 (`box`) is `Reg(5)` (`num_vregs = 2, num_args = 4`).
+    let (invoke_code, invoke_offsets) = erek_abc_isa::encode(&[
+        Bytecode::Lda(Reg(5)),                      // 0: acc = box
+        Bytecode::Ldobjbyname(Imm(0), placeholder), // 1: acc = box.cb
+        Bytecode::Callarg0(Imm(1)),                 // 2: box.cb()
+        Bytecode::Returnundefined,                  // 3
+    ])
+    .unwrap();
+    let invoke_fn = b.class_add_method(
+        idx_cls,
+        "invoke",
+        proto,
+        AccessFlags::STATIC,
+        &invoke_code,
+        2,
+        4,
+    );
+    b.relocate_code_id(invoke_fn, invoke_offsets[1], 0, CodeEntity::String(s_cb))
+        .unwrap();
+
+    let (idx_main_code, idx_offsets) = erek_abc_isa::encode(&[
+        Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = directFn
+        Bytecode::Callarg0(Imm(0)),            // 1: directFn()
+        Bytecode::Ldexternalmodulevar(Imm(1)), // 2: acc = box
+        Bytecode::Sta(Reg(0)),                 // 3: v0 = box
+        Bytecode::Definefunc(Imm(1), placeholder, Imm(1)), // 4: acc = invoke
+        Bytecode::Callarg1(Imm(2), Reg(0)),    // 5: invoke(box)
+        Bytecode::Returnundefined,             // 6
+    ])
+    .unwrap();
+    let idx_main = b.class_add_method(
+        idx_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &idx_main_code,
+        2,
+        3,
+    );
+    b.relocate_code_id(idx_main, idx_offsets[4], 0, CodeEntity::Method(invoke_fn))
+        .unwrap();
+
+    b.deduplicate();
+    let abc = b.finalize().expect("ohmurl merge-abc must finalize");
+
+    let r0 = analyze(
+        &abc,
+        "merged.abc",
+        AnalyzeOptions {
+            callgraph: true,
+            dominators: false,
+            alias_rung: 0,
+            pta_budget: None,
+        },
+    );
+    assert_eq!(r0.summary.call_sites, 3);
+    assert_eq!(
+        r0.summary.resolution.resolved_internal, 2,
+        "Rung 0 must resolve OhmUrl directFn() and invoke(), leaving interprocedural box.cb() for Rung 2"
+    );
+    assert_eq!(r0.summary.resolution.unknown, 1);
+
+    let r2 = analyze(
+        &abc,
+        "merged.abc",
+        AnalyzeOptions {
+            callgraph: true,
+            dominators: false,
+            alias_rung: 2,
+            pta_budget: None,
+        },
+    );
+    assert_eq!(r2.summary.call_sites, 3);
+    assert_eq!(
+        r2.summary.resolution.resolved_internal, 3,
+        "Rung 2 PTA must resolve OhmUrl cross-module box.cb() -> remoteTarget: {r2:?}"
+    );
+    assert_eq!(r2.summary.resolution.unknown, 0);
+}
+
+/// Synthesize a two-record `--merge-abc` fixture where Module A (`helper_desc`)
+/// exports `export function targetFn() {}` via `Stmodulevar` and Module B
+/// (`index_desc`) imports `targetFn` via `ohm_specifier` and passes it into a
+/// local helper `invoke(cb) { return cb(); }`.
+///
+/// Rung 0 resolves `invoke(targetFn)` (`1` internal) and leaves `cb()` unknown
+/// (`1` unknown). Rung 1 (and Rung-2 budget-capped fallback) resolves `cb() ->
+/// targetFn` ONLY when `Rung1AliasOracle` preserves the `OHOS_SPECIFIER_POLICY`
+/// `ModuleLinkTable` rather than rebuilding a `SpecifierPolicy::STANDARD` table.
+fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier: &str) -> Vec<u8> {
+    use erek_abc_file::{ModuleRecordDef, SourceLang};
+
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+    let s_target = b.add_string("targetFn");
+
+    // Module A: exports `targetFn` in slot 0 via `Stmodulevar(0)`.
+    let helper_cls = b.add_class(helper_desc);
+    b.class_set_source_lang(helper_cls, SourceLang::EcmaScript);
+    let helper_mod_field = b.class_add_field(
+        helper_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let helper_lit = b.add_literal_array("helper_mod");
+    b.literal_array_add_module_data(
+        helper_lit,
+        &[],
+        &[ModuleRecordDef::LocalExport {
+            local_name: s_target,
+            export_name: s_target,
+        }],
+    )
+    .unwrap();
+    b.field_set_value_literalarray(helper_mod_field, helper_lit)
+        .unwrap();
+
+    let (noop_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let target_fn = b.class_add_method(
+        helper_cls,
+        "targetFn",
+        proto,
+        AccessFlags::STATIC,
+        &noop_code,
+        1,
+        3,
+    );
+    let (helper_main_code, helper_offsets) = erek_abc_isa::encode(&[
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: acc = targetFn
+        Bytecode::Stmodulevar(Imm(0)),                     // 1: export slot 0 = targetFn
+        Bytecode::Returnundefined,                         // 2
+    ])
+    .unwrap();
+    let helper_main = b.class_add_method(
+        helper_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &helper_main_code,
+        1,
+        3,
+    );
+    b.relocate_code_id(
+        helper_main,
+        helper_offsets[0],
+        0,
+        CodeEntity::Method(target_fn),
+    )
+    .unwrap();
+
+    // Module B: imports `targetFn` via `ohm_specifier` and calls `invoke(targetFn)`.
+    let index_cls = b.add_class(index_desc);
+    b.class_set_source_lang(index_cls, SourceLang::EcmaScript);
+    let index_mod_field = b.class_add_field(
+        index_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let req_ohm = b.add_string(ohm_specifier);
+    let index_lit = b.add_literal_array("index_mod");
+    b.literal_array_add_module_data(
+        index_lit,
+        &[req_ohm],
+        &[ModuleRecordDef::RegularImport {
+            local_name: s_target,
+            import_name: s_target,
+            module_request_idx: 0,
+        }],
+    )
+    .unwrap();
+    b.field_set_value_literalarray(index_mod_field, index_lit)
+        .unwrap();
+
+    // `invoke(cb) { return cb(); }`: `num_vregs = 1, num_args = 4` => formal 0 (`cb`) is `Reg(4)`.
+    let (invoke_code, _) = erek_abc_isa::encode(&[
+        Bytecode::Lda(Reg(4)),      // 0: acc = cb
+        Bytecode::Callarg0(Imm(0)), // 1: cb()
+        Bytecode::Return,           // 2: return acc
+    ])
+    .unwrap();
+    let invoke_fn = b.class_add_method(
+        index_cls,
+        "invoke",
+        proto,
+        AccessFlags::STATIC,
+        &invoke_code,
+        1,
+        4,
+    );
+
+    let (index_main_code, index_offsets) = erek_abc_isa::encode(&[
+        Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = targetFn
+        Bytecode::Sta(Reg(0)),                 // 1: v0 = targetFn
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(1)), // 2: acc = invoke
+        Bytecode::Callarg1(Imm(1), Reg(0)),    // 3: invoke(targetFn)
+        Bytecode::Returnundefined,             // 4
+    ])
+    .unwrap();
+    let index_main = b.class_add_method(
+        index_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &index_main_code,
+        2,
+        3,
+    );
+    b.relocate_code_id(
+        index_main,
+        index_offsets[2],
+        0,
+        CodeEntity::Method(invoke_fn),
+    )
+    .unwrap();
+
+    b.deduplicate();
+    b.finalize()
+        .expect("ohmurl_rung1_callback_abc must finalize")
+}
+
+#[test]
+fn ohmurl_rung1_and_pta_budget_fallback_preserve_ohos_specifier_links() {
+    for (label, helper_desc, index_desc, ohm_specifier) in [
+        (
+            "normalized",
+            "L&entry&com.demo&entry/src/main/ets/Helper&1.0.0;",
+            "L&entry&com.demo&entry/src/main/ets/Index&1.0.0;",
+            "@normalized:N&entry&com.demo&entry/src/main/ets/Helper&1.0.0",
+        ),
+        (
+            "bundle",
+            "Lcom.demo/lib/ets/Helper;",
+            "LIndex;",
+            "@bundle:com.demo/lib/ets/Helper",
+        ),
+    ] {
+        let abc = ohmurl_rung1_callback_abc(helper_desc, index_desc, ohm_specifier);
+
+        // (a) Rung 0: `invoke(targetFn)` resolves, while formal-param `cb()` in `invoke` stays unknown.
+        let r0 = analyze(
+            &abc,
+            "merged.abc",
+            AnalyzeOptions {
+                callgraph: true,
+                dominators: false,
+                alias_rung: 0,
+                pta_budget: None,
+            },
+        );
+        assert_eq!(r0.summary.call_sites, 2, "{label}: {r0:?}");
+        assert_eq!(
+            r0.summary.resolution.resolved_internal, 1,
+            "{label}: {r0:?}"
+        );
+        assert_eq!(r0.summary.resolution.unknown, 1, "{label}: {r0:?}");
+
+        // (b) Rung 1: `Rung1AliasOracle::with_links` preserves `OHOS_SPECIFIER_POLICY` links and resolves `cb() -> targetFn`.
+        let r1 = analyze(
+            &abc,
+            "merged.abc",
+            AnalyzeOptions {
+                callgraph: true,
+                dominators: false,
+                alias_rung: 1,
+                pta_budget: None,
+            },
+        );
+        assert_eq!(r1.pta, None, "{label}: {r1:?}");
+        assert_eq!(r1.summary.call_sites, 2, "{label}: {r1:?}");
+        assert_eq!(
+            r1.summary.resolution.resolved_internal, 2,
+            "{label}: Rung 1 must resolve OHMUrl-imported callback `cb() -> targetFn`: {r1:?}"
+        );
+        assert_eq!(r1.summary.resolution.unknown, 0, "{label}: {r1:?}");
+        let r1_invoke = r1
+            .callgraph
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .find(|f| f.function == "invoke")
+            .expect("invoke function present in callgraph");
+        assert_eq!(r1_invoke.sites.len(), 1, "{label}: {r1_invoke:?}");
+        assert_eq!(
+            r1_invoke.sites[0].targets.len(),
+            1,
+            "{label}: {r1_invoke:?}"
+        );
+        assert_eq!(r1_invoke.sites[0].targets[0].name, "targetFn", "{label}");
+
+        // (c) Rung 2 with `pta_budget: Some(1)` forces `capped == true` -> Rung-1 fallback (`alias_rung_used == 1`),
+        //     which must also preserve `OHOS_SPECIFIER_POLICY` links and resolve `cb() -> targetFn`.
+        let capped = analyze(
+            &abc,
+            "merged.abc",
+            AnalyzeOptions {
+                callgraph: true,
+                dominators: false,
+                alias_rung: 2,
+                pta_budget: Some(1),
+            },
+        );
+        let pta = capped.pta.expect("capped rung 2 emits PtaReport");
+        assert!(pta.capped, "{label}: {pta:?}");
+        assert_eq!(pta.alias_rung_used, 1, "{label}: {pta:?}");
+        assert_eq!(capped.summary.call_sites, 2, "{label}: {capped:?}");
+        assert_eq!(
+            capped.summary.resolution.resolved_internal, 2,
+            "{label}: capped Rung-2 -> Rung-1 fallback must resolve OHMUrl `cb() -> targetFn`: {capped:?}"
+        );
+        assert_eq!(capped.summary.resolution.unknown, 0, "{label}: {capped:?}");
+        let capped_invoke = capped
+            .callgraph
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .find(|f| f.function == "invoke")
+            .expect("invoke function present in capped callgraph");
+        assert_eq!(capped_invoke.sites.len(), 1, "{label}: {capped_invoke:?}");
+        assert_eq!(
+            capped_invoke.sites[0].targets.len(),
+            1,
+            "{label}: {capped_invoke:?}"
+        );
+        assert_eq!(
+            capped_invoke.sites[0].targets[0].name, "targetFn",
+            "{label}"
+        );
+    }
+}

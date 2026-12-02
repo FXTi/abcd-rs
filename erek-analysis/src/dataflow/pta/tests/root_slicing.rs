@@ -1,4 +1,4 @@
-//! Demand-driven root-sliced PTA, OpenHarmony harness filtering, namespace exports,
+//! Demand-driven root-sliced PTA, lifecycle harness filtering, namespace exports,
 //! and 256 KiB stack tests.
 
 use super::*;
@@ -11,8 +11,8 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
     let mut m = Module::new();
 
     // Record 0: exporter (`export const sharedBox = { item: payload }`).
-    let d0 = m.sym.intern("L@bundle:app/entry/ets/exporter;");
-    let n0 = m.sym.intern("@bundle:app/entry/ets/exporter");
+    let d0 = m.sym.intern("Lapp/entry/ets/exporter;");
+    let n0 = m.sym.intern("app/entry/ets/exporter");
     let box_sym = m.sym.intern("sharedBox");
     m.classes.push(ClassData::new(d0, n0));
     let cid_exporter = ClassId::new(0);
@@ -30,8 +30,8 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
     );
 
     // Record 1: unreferenced module + 25 dead functions.
-    let d1 = m.sym.intern("L@bundle:app/entry/ets/unused;");
-    let n1 = m.sym.intern("@bundle:app/entry/ets/unused");
+    let d1 = m.sym.intern("Lapp/entry/ets/unused;");
+    let n1 = m.sym.intern("app/entry/ets/unused");
     let unused_sym = m.sym.intern("unusedExport");
     m.classes.push(ClassData::new(d1, n1));
     let cid_unused = ClassId::new(1);
@@ -49,8 +49,8 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
     );
 
     // Record 2: entry module importing `./exporter`.
-    let d2 = m.sym.intern("L@bundle:app/entry/ets/entry;");
-    let n2 = m.sym.intern("@bundle:app/entry/ets/entry");
+    let d2 = m.sym.intern("Lapp/entry/ets/entry;");
+    let n2 = m.sym.intern("app/entry/ets/entry");
     let req_exporter = m.sym.intern("./exporter");
     m.classes.push(ClassData::new(d2, n2));
     let cid_entry = ClassId::new(2);
@@ -324,31 +324,30 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
 }
 
 #[test]
-fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
-    use crate::ohos_lifecycle::synthesize_ohos_harness;
+fn root_sliced_pta_filters_lifecycle_harness_unrelated_inits_and_views() {
+    use crate::lifecycle::{
+        EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig,
+        LifecycleHookCall, SharedPreambleInit,
+    };
     use erek_ir::module::ClassData;
 
     let mut m = Module::new();
 
-    // Record 0: `EntryAbility extends UIAbility` + `RootedPage extends ViewPU`.
-    let d0 = m
-        .sym
-        .intern("L@bundle:app/entry/ets/entryability/EntryAbility;");
-    let n0 = m
-        .sym
-        .intern("@bundle:app/entry/ets/entryability/EntryAbility");
+    // Record 0: `EntryStage extends BaseStage` + `RootedPage extends BaseView`.
+    let d0 = m.sym.intern("Lapp/entry/ets/stage/EntryStage;");
+    let n0 = m.sym.intern("app/entry/ets/stage/EntryStage");
     m.classes.push(ClassData::new(d0, n0));
-    let cid_ability = ClassId::new(0);
+    let cid_stage = ClassId::new(0);
 
     let helper_sym = intern(&mut m, "helper");
     let state_sym = intern(&mut m, "stateObj");
     let on_create_sym = intern(&mut m, "onCreate");
     let initial_render_sym = intern(&mut m, "initialRender");
     let rerender_sym = intern(&mut m, "rerender");
-    let ui_ability_sym = intern(&mut m, "UIAbility");
-    let view_pu_sym = intern(&mut m, "ViewPU");
+    let base_stage_sym = intern(&mut m, "BaseStage");
+    let base_view_sym = intern(&mut m, "BaseView");
 
-    let (ab_ctor, ab_ctor_b, ab_ctor_p) = add_record_fn(&mut m, cid_ability, "EntryAbility", 0);
+    let (ab_ctor, ab_ctor_b, ab_ctor_p) = add_record_fn(&mut m, cid_stage, "EntryStage", 0);
     let ab_helper_alloc = alloc_object(&mut m, ab_ctor_b);
     emit_void(
         &mut m,
@@ -361,7 +360,7 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
     );
     emit_void(&mut m, ab_ctor_b, Op::Return { value: None });
 
-    let (ab_on_create, ab_oc_b, ab_oc_p) = add_record_fn(&mut m, cid_ability, "onCreate", 2);
+    let (ab_on_create, ab_oc_b, ab_oc_p) = add_record_fn(&mut m, cid_stage, "onCreate", 2);
     let ab_loaded_helper = emit(
         &mut m,
         ab_oc_b,
@@ -372,7 +371,7 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
     );
     emit_void(&mut m, ab_oc_b, Op::Return { value: None });
 
-    let (rv_ctor, rv_ctor_b, rv_ctor_p) = add_record_fn(&mut m, cid_ability, "RootedPage", 0);
+    let (rv_ctor, rv_ctor_b, rv_ctor_p) = add_record_fn(&mut m, cid_stage, "RootedPage", 0);
     let rv_state_alloc = alloc_object(&mut m, rv_ctor_b);
     emit_void(
         &mut m,
@@ -385,7 +384,7 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
     );
     emit_void(&mut m, rv_ctor_b, Op::Return { value: None });
 
-    let (rv_render, rv_ren_b, rv_ren_p) = add_record_fn(&mut m, cid_ability, "initialRender", 0);
+    let (rv_render, rv_ren_b, rv_ren_p) = add_record_fn(&mut m, cid_stage, "initialRender", 0);
     let rv_loaded_state = emit(
         &mut m,
         rv_ren_b,
@@ -396,15 +395,15 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
     );
     emit_void(&mut m, rv_ren_b, Op::Return { value: None });
 
-    let (rv_rerender, rv_rer_b, _) = add_record_fn(&mut m, cid_ability, "rerender", 0);
+    let (rv_rerender, rv_rer_b, _) = add_record_fn(&mut m, cid_stage, "rerender", 0);
     emit_void(&mut m, rv_rer_b, Op::Return { value: None });
 
-    let (_entry_init, ei_b, _) = add_record_fn(&mut m, cid_ability, "func_main_0", 0);
+    let (entry_init, ei_b, _) = add_record_fn(&mut m, cid_stage, "func_main_0", 0);
     let ui_base = emit(
         &mut m,
         ei_b,
         Op::TryGetGlobal {
-            name: ui_ability_sym,
+            name: base_stage_sym,
             default: None,
         },
     );
@@ -427,7 +426,7 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
         &mut m,
         ei_b,
         Op::TryGetGlobal {
-            name: view_pu_sym,
+            name: base_view_sym,
             default: None,
         },
     );
@@ -452,14 +451,49 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
     );
     emit_void(&mut m, ei_b, Op::Return { value: None });
 
-    // 20 unrelated module records with `func_main_0` + `ViewPU` components (none in `roots`).
+    let mut init_funcs = vec![entry_init];
+    let mut components = vec![
+        LifecycleComponentSpec {
+            class_id: cid_stage,
+            ctor: ab_ctor,
+            ctor_args: Vec::new(),
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: ab_on_create,
+                args: vec![
+                    LifecycleArgSpec::SharedPreamble(0),
+                    LifecycleArgSpec::SharedPreamble(1),
+                ],
+            }],
+            steady_calls: Vec::new(),
+            teardown_calls: Vec::new(),
+        },
+        LifecycleComponentSpec {
+            class_id: cid_stage,
+            ctor: rv_ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: rv_render,
+                args: Vec::new(),
+            }],
+            steady_calls: vec![LifecycleHookCall {
+                func: rv_rerender,
+                args: Vec::new(),
+            }],
+            teardown_calls: Vec::new(),
+        },
+    ];
+
+    // 20 unrelated module records with `func_main_0` + `BaseView` components (none in `roots`).
     for idx in 0..20 {
         let d = m
             .sym
-            .intern(&format!("L@bundle:app/entry/ets/pages/Unrelated{idx};"));
-        let n = m
-            .sym
-            .intern(&format!("@bundle:app/entry/ets/pages/Unrelated{idx}"));
+            .intern(&format!("Lapp/entry/ets/pages/Unrelated{idx};"));
+        let n = m.sym.intern(&format!("app/entry/ets/pages/Unrelated{idx}"));
         let cid = ClassId::new(m.classes.len() as u32);
         m.classes.push(ClassData::new(d, n));
         let (u_ctor, u_cb, _) = add_record_fn(&mut m, cid, "UnrelatedPage", 0);
@@ -468,12 +502,12 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
         emit_void(&mut m, u_rb, Op::Return { value: None });
         let (u_rer, u_reb, _) = add_record_fn(&mut m, cid, "rerender", 0);
         emit_void(&mut m, u_reb, Op::Return { value: None });
-        let (_, u_mb, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+        let (u_init, u_mb, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
         let base_g = emit(
             &mut m,
             u_mb,
             Op::TryGetGlobal {
-                name: view_pu_sym,
+                name: base_view_sym,
                 default: None,
             },
         );
@@ -494,9 +528,41 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
             })),
         );
         emit_void(&mut m, u_mb, Op::Return { value: None });
+        init_funcs.push(u_init);
+        components.push(LifecycleComponentSpec {
+            class_id: cid,
+            ctor: u_ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: u_ren,
+                args: Vec::new(),
+            }],
+            steady_calls: vec![LifecycleHookCall {
+                func: u_rer,
+                args: Vec::new(),
+            }],
+            teardown_calls: Vec::new(),
+        });
     }
 
-    let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness synthesized");
+    let mut aug = m;
+    let harness = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs,
+        shared_preamble: vec![
+            SharedPreambleInit::GlobalLoad("__test_input__"),
+            SharedPreambleInit::EmptyObject,
+        ],
+        pre_intern_syms: Vec::new(),
+        components,
+        has_classes: true,
+    }
+    .append(&mut aug);
+    let harness_fid = harness.func.expect("harness synthesized");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));
     let base = CallGraph::build_with_links(&aug, &links);
     let out = analyze_with_links_and_roots(
@@ -510,8 +576,8 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
         Some(&[harness_fid, rv_render]),
     );
 
-    // None of the 20 unrelated `func_main_0`s or 20 unrelated `ViewPU`s (80 functions)
-    // are activated; only harness + EntryAbility(ctor, onCreate) + RootedPage(ctor, initialRender).
+    // None of the 20 unrelated `func_main_0`s or 20 unrelated `BaseView`s (80 functions)
+    // are activated; only harness + EntryStage(ctor, onCreate) + RootedPage(ctor, initialRender).
     assert!(
         out.stats().activations <= 8,
         "unexpected activations: {}",
@@ -545,8 +611,8 @@ fn root_sliced_pta_activates_namespace_exports_define_method_and_fits_256k_stack
         .spawn(|| {
             let mut m = Module::new();
 
-            let d0 = m.sym.intern("L@bundle:app/entry/ets/ns_mod;");
-            let n0 = m.sym.intern("@bundle:app/entry/ets/ns_mod");
+            let d0 = m.sym.intern("Lapp/entry/ets/ns_mod;");
+            let n0 = m.sym.intern("app/entry/ets/ns_mod");
             let val_sym = m.sym.intern("nsVal");
             m.classes.push(ClassData::new(d0, n0));
             set_class_es_module(
@@ -562,8 +628,8 @@ fn root_sliced_pta_activates_namespace_exports_define_method_and_fits_256k_stack
                 },
             );
 
-            let d1 = m.sym.intern("L@bundle:app/entry/ets/main_mod;");
-            let n1 = m.sym.intern("@bundle:app/entry/ets/main_mod");
+            let d1 = m.sym.intern("Lapp/entry/ets/main_mod;");
+            let n1 = m.sym.intern("app/entry/ets/main_mod");
             let req_ns = m.sym.intern("./ns_mod");
             m.classes.push(ClassData::new(d1, n1));
             set_class_es_module(

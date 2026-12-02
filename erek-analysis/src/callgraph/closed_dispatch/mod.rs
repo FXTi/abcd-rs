@@ -1,14 +1,14 @@
 //! Whole-module closed class, method, object-singleton, lexical-scope, and
-//! ArkUI reactive state dispatch index (`#84`, `#97`).
+//! reactive reactive state dispatch index (`#84`, `#97`).
 //!
 //! Precomputes in strictly monotone, non-recursive passes — followed by
 //! fixed-point deflationary verification — which call sites in [`CallGraph`]
 //! have a provably closed, un-monkey-patched internal callee set.
 
-mod arkui_sealing;
 mod eval;
 mod harvest;
 mod pta_sealing;
+mod reactive_sealing;
 mod sealing;
 #[cfg(test)]
 mod tests;
@@ -26,7 +26,7 @@ use self::eval::{
 pub use self::eval::{func_or_lit_defines_prop, is_closed_local_cb_arg};
 use self::harvest::ClosedHarvest;
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::{ArkUiPropertyIndex, ArkUiWrapperKind, WrapperMethodOp};
+use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
 use crate::control::CoroutineIndex;
 use crate::dataflow::alias::Rung1AliasOracle;
 use crate::dataflow::callable::{
@@ -124,7 +124,7 @@ impl ClosedDispatchOracle for Rung2AliasOracle<'_> {
     }
 }
 
-/// Whole-module closed class/method/singleton/ArkUI dispatch index (`#84`, `#97`).
+/// Whole-module closed class/method/singleton/reactive dispatch index (`#84`, `#97`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClosedDispatchIndex {
     closed_calls: Box<[u64]>,
@@ -135,7 +135,37 @@ pub struct ClosedDispatchIndex {
 
 impl ClosedDispatchIndex {
     /// Convenience constructor building [`StaticLexEnvIndex`], [`CoroutineIndex`],
-    /// [`ArkUiPropertyIndex`], and `has_dyn_global_store` automatically (`#97`).
+    /// [`ReactiveModelIndex`], and `has_dyn_global_store` automatically (`#97`).
+    /// Convenience constructor building [`StaticLexEnvIndex`], [`CoroutineIndex`],
+    /// and `has_dyn_global_store` automatically while accepting a caller-supplied
+    /// [`ReactiveModelIndex`].
+    #[must_use]
+    pub fn build_default_with_reactive(
+        module: &Module,
+        links: &ModuleLinkTable,
+        reactive: &ReactiveModelIndex,
+        callgraph: &CallGraph,
+        oracle: &dyn ClosedDispatchOracle,
+        harness_fid: Option<FuncId>,
+    ) -> Self {
+        let static_lex_env = StaticLexEnvIndex::build(module, links);
+        let coroutine_idx = CoroutineIndex::build(module);
+        let has_dyn_global_store = scan_has_dyn_global_store(module);
+        Self::build_with_reactive(
+            module,
+            links,
+            &static_lex_env,
+            &coroutine_idx,
+            reactive,
+            callgraph,
+            oracle,
+            harness_fid,
+            has_dyn_global_store,
+        )
+    }
+
+    /// Build [`ClosedDispatchIndex`] using default ECMAScript accessor harvesting
+    /// ([`ReactiveModelIndex::from_es_accessors_with_links_and_lex_env`]).
     #[must_use]
     pub fn build_default(
         module: &Module,
@@ -146,14 +176,18 @@ impl ClosedDispatchIndex {
     ) -> Self {
         let static_lex_env = StaticLexEnvIndex::build(module, links);
         let coroutine_idx = CoroutineIndex::build(module);
-        let arkui = ArkUiPropertyIndex::build_with_lex_env(module, links, &static_lex_env);
+        let reactive = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+            module,
+            links,
+            &static_lex_env,
+        );
         let has_dyn_global_store = scan_has_dyn_global_store(module);
-        Self::build_with_arkui(
+        Self::build_with_reactive(
             module,
             links,
             &static_lex_env,
             &coroutine_idx,
-            &arkui,
+            &reactive,
             callgraph,
             oracle,
             harness_fid,
@@ -178,13 +212,17 @@ impl ClosedDispatchIndex {
         harness_fid: Option<FuncId>,
         has_dyn_global_store: bool,
     ) -> Self {
-        let arkui = ArkUiPropertyIndex::build_with_lex_env(module, links, static_lex_env);
-        Self::build_with_arkui(
+        let reactive = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+            module,
+            links,
+            static_lex_env,
+        );
+        Self::build_with_reactive(
             module,
             links,
             static_lex_env,
             coroutine_idx,
-            &arkui,
+            &reactive,
             callgraph,
             oracle,
             harness_fid,
@@ -193,18 +231,18 @@ impl ClosedDispatchIndex {
     }
 
     /// Build [`ClosedDispatchIndex`] reusing precomputed [`StaticLexEnvIndex`],
-    /// [`CoroutineIndex`], and [`ArkUiPropertyIndex`] tables (`#97`).
+    /// [`CoroutineIndex`], and [`ReactiveModelIndex`] tables (`#97`).
     #[expect(
         clippy::too_many_arguments,
         reason = "canonical pre-indexed analysis tables shared with erek-taint and PTA"
     )]
     #[must_use]
-    pub fn build_with_arkui(
+    pub fn build_with_reactive(
         module: &Module,
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutine_idx: &CoroutineIndex,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -221,7 +259,7 @@ impl ClosedDispatchIndex {
             links,
             static_lex_env,
             coroutine_idx,
-            arkui,
+            reactive,
             callgraph,
             oracle,
             harness_fid,
@@ -255,7 +293,7 @@ impl ClosedDispatchIndex {
                 links,
                 static_lex_env,
                 coroutine_idx,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -268,7 +306,7 @@ impl ClosedDispatchIndex {
                 links,
                 static_lex_env,
                 coroutine_idx,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -298,7 +336,7 @@ impl ClosedDispatchIndex {
                     links,
                     static_lex_env,
                     coroutine_idx,
-                    arkui,
+                    reactive,
                     callgraph,
                     oracle,
                     harness_fid,
@@ -311,7 +349,7 @@ impl ClosedDispatchIndex {
                     links,
                     static_lex_env,
                     coroutine_idx,
-                    arkui,
+                    reactive,
                     callgraph,
                     oracle,
                     harness_fid,
@@ -377,7 +415,7 @@ impl ClosedDispatchIndex {
     }
 
     /// Internal callees proven for `call` when [`Self::is_call_closed`] holds
-    /// (including callees newly resolved through ArkUI reactive bridges or `@Observed`
+    /// (including callees newly resolved through reactive reactive bridges or `@Observed`
     /// even when `base` recorded `CallTargets::UnknownCallees`).
     #[must_use]
     #[inline]
@@ -484,7 +522,7 @@ impl RoundState {
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutines: &CoroutineIndex,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -499,7 +537,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -523,7 +561,7 @@ impl RoundState {
         links: &'a ModuleLinkTable,
         static_lex_env: &'a StaticLexEnvIndex,
         coroutines: &'a CoroutineIndex,
-        arkui: &'a ArkUiPropertyIndex,
+        reactive: &'a ReactiveModelIndex,
         callgraph: &'a CallGraph,
         oracle: &'a dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -535,7 +573,7 @@ impl RoundState {
             links,
             static_lex_env,
             coroutines,
-            arkui,
+            reactive,
             callgraph,
             oracle,
             harness_fid,
@@ -567,7 +605,7 @@ impl RoundState {
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutines: &CoroutineIndex,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -586,7 +624,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutine_idx_ref(coroutines),
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -663,7 +701,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -734,7 +772,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -792,7 +830,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -850,7 +888,7 @@ impl RoundState {
                     links,
                     static_lex_env,
                     coroutines,
-                    arkui,
+                    reactive,
                     callgraph,
                     oracle,
                     harness_fid,
@@ -876,10 +914,10 @@ impl RoundState {
                                     }
                                 })
                                 .unwrap_or_else(|| {
-                                    if arkui.is_direct_sdk_view_class(cls.def_inst) {
-                                        ClosedSuperRef::KnownSdkBase(SdkBaseKind::ArkUiView)
-                                    } else if arkui.is_direct_sdk_lifecycle_class(cls.def_inst) {
-                                        ClosedSuperRef::KnownSdkBase(SdkBaseKind::OhosLifecycle)
+                                    if reactive.is_direct_sdk_view_class(cls.def_inst) {
+                                        ClosedSuperRef::KnownSdkBase(SdkBaseKind::ReactiveView)
+                                    } else if reactive.is_direct_sdk_lifecycle_class(cls.def_inst) {
+                                        ClosedSuperRef::KnownSdkBase(SdkBaseKind::HostLifecycle)
                                     } else if !has_dyn_global_store
                                         && is_clean_external_base_val(
                                             module,
@@ -1098,7 +1136,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -1120,7 +1158,7 @@ impl RoundState {
                     let mut call_stack: Vec<InstId> = base_calls.clone();
                     let mut vis_fwd: HashSet<FuncId> = HashSet::from([fid]);
                     while let Some(ciid) = call_stack.pop() {
-                        if arkui.is_indirect_callback_call(ciid) {
+                        if reactive.is_indirect_callback_call(ciid) {
                             acc = None;
                             break;
                         }
@@ -1138,8 +1176,8 @@ impl RoundState {
                                     if let Some(&av) = args.get(arg_i)
                                         && !is_nullish_const_val(module, av)
                                     {
-                                        // Allow `OhosHarness`'s empty `{}` `params` object ONLY on
-                                        // `arg_i == 1` of non-escaped `ViewPU` constructors (`CallKind::New`).
+                                        // Allow `LifecycleHarness`'s empty `{}` `params` object ONLY on
+                                        // `arg_i == 1` of non-escaped `reactive component` constructors (`CallKind::New`).
                                         let pv = peel_movs(module, av);
                                         if arg_i == 1
                                             && let Some(ValueDef::Inst(aiid)) =
@@ -1252,7 +1290,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -1298,7 +1336,7 @@ impl RoundState {
                                 for rc in related_class_family(&self.classes, cidx) {
                                     let cls_def = self.classes[rc as usize].def_inst;
                                     if has_own_prop_override
-                                        || arkui.bridge_for(cls_def, sname).is_none()
+                                        || reactive.bridge_for(cls_def, sname).is_none()
                                     {
                                         next_inst_callable[rc as usize].insert(sname);
                                     }
@@ -1306,7 +1344,7 @@ impl RoundState {
                             }
                             ClosedProvItem::Callable(_)
                             | ClosedProvItem::ModuleNs(_)
-                            | ClosedProvItem::ArkUiWrapper(_) => {
+                            | ClosedProvItem::ReactiveWrapper(_) => {
                                 next_open_callable.insert(sname);
                             }
                             ClosedProvItem::ClassObj(_) | ClosedProvItem::ObjLit(_) => {}
@@ -1334,7 +1372,7 @@ impl RoundState {
                         | ClosedProvItem::ClassInstSubtree(cidx) => {
                             for rc in related_class_family(&self.classes, cidx) {
                                 let cls_def = self.classes[rc as usize].def_inst;
-                                if let Some(bridge) = arkui.bridge_for(cls_def, sname) {
+                                if let Some(bridge) = reactive.bridge_for(cls_def, sname) {
                                     if bridge.setter.is_some() {
                                         bridged_setter_writes.push((
                                             rc,
@@ -1376,10 +1414,7 @@ impl RoundState {
                     }
                 }
                 for ((cidx, sname), opt_set) in inst_acc {
-                    let is_host_prop = matches!(
-                        module.sym.resolve(sname),
-                        Some("context" | "launchWant" | "lastRequestWant" | "callee")
-                    );
+                    let is_host_prop = reactive.is_host_injected_inst_prop(sname);
                     let cls = &self.classes[cidx as usize];
                     if !is_host_prop
                         && !open_written_props.contains(&sname)
@@ -1399,14 +1434,14 @@ impl RoundState {
             self.inst_field_prov = next_inst_field_prov;
         }
 
-        // 5b. ArkUI reactive wrapper & `@Provide` / `@Consume` provenance (`#97(a)`).
+        // 5b. reactive reactive wrapper & `@Provide` / `@Consume` provenance (`#97(a)`).
         {
             let ctx = self.eval_ctx(
                 module,
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -1423,7 +1458,7 @@ impl RoundState {
                 let mut out = BTreeSet::new();
                 for it in set {
                     match it {
-                        ClosedProvItem::ArkUiWrapper(wiid) => {
+                        ClosedProvItem::ReactiveWrapper(wiid) => {
                             let inner = cur_wp.get(&wiid)?;
                             out.extend(inner.iter().copied());
                         }
@@ -1442,16 +1477,16 @@ impl RoundState {
                 BTreeMap::new();
             let mut two_way_links: Vec<(InstId, InstId)> = Vec::new();
 
-            for (w_iid, wcall) in arkui.wrapper_calls_iter() {
+            for (w_iid, wcall) in reactive.wrapper_calls_iter() {
                 if harvest.unsealed_wrappers.contains(&w_iid) {
                     continue;
                 }
                 match wcall.kind {
-                    ArkUiWrapperKind::StorageBacked => {}
-                    ArkUiWrapperKind::ObservedLocal
-                    | ArkUiWrapperKind::SynchedOneWay
-                    | ArkUiWrapperKind::SynchedTwoWay
-                    | ArkUiWrapperKind::SynchedObjectLink => {
+                    ReactiveWrapperKind::ChannelBacked => {}
+                    ReactiveWrapperKind::ObservedLocal
+                    | ReactiveWrapperKind::SynchedOneWay
+                    | ReactiveWrapperKind::SynchedTwoWay
+                    | ReactiveWrapperKind::SynchedObjectLink => {
                         let entry = wrapper_acc
                             .entry(w_iid)
                             .or_insert_with(|| Some(BTreeSet::new()));
@@ -1463,9 +1498,9 @@ impl RoundState {
                                 if raw_set.is_empty() {
                                     continue;
                                 }
-                                if wcall.kind == ArkUiWrapperKind::SynchedTwoWay {
+                                if wcall.kind == ReactiveWrapperKind::SynchedTwoWay {
                                     for it in raw_set {
-                                        if let ClosedProvItem::ArkUiWrapper(src_w) = *it {
+                                        if let ClosedProvItem::ReactiveWrapper(src_w) = *it {
                                             two_way_links.push((w_iid, src_w));
                                         }
                                     }
@@ -1475,8 +1510,9 @@ impl RoundState {
                             let _ = merge_closed_prov_set(entry, unwrapped.as_ref());
                         }
                     }
-                    ArkUiWrapperKind::Consume { alias } => {
-                        if arkui.has_dynamic_provide_alias() || !arkui.has_provider_for(alias) {
+                    ReactiveWrapperKind::ContextConsume { alias } => {
+                        if reactive.has_dynamic_provide_alias() || !reactive.has_provider_for(alias)
+                        {
                             wrapper_acc.insert(w_iid, None);
                         } else {
                             let entry = wrapper_acc
@@ -1499,11 +1535,11 @@ impl RoundState {
             let bridge_setter_funcs: HashSet<FuncId> = self
                 .classes
                 .iter()
-                .flat_map(|cls| arkui.bridges_of_class(cls.def_inst).iter())
+                .flat_map(|cls| reactive.bridges_of_class(cls.def_inst).iter())
                 .filter_map(|b| b.setter)
                 .collect();
 
-            for (_call_iid, wsite) in arkui.wrapper_method_calls_iter() {
+            for (_call_iid, wsite) in reactive.wrapper_method_calls_iter() {
                 let WrapperMethodOp::Set(val_arg) = wsite.op else {
                     continue;
                 };
@@ -1527,7 +1563,7 @@ impl RoundState {
                     continue;
                 }
                 for r_item in recv_prov {
-                    if let ClosedProvItem::ArkUiWrapper(target_w) = r_item {
+                    if let ClosedProvItem::ReactiveWrapper(target_w) = r_item {
                         let entry = wrapper_acc
                             .entry(target_w)
                             .or_insert_with(|| Some(BTreeSet::new()));
@@ -1541,7 +1577,7 @@ impl RoundState {
                 let unwrapped = unwrap_items(val_prov_raw, &self.wrapper_prov);
                 if let Some(bset) = self.inst_field_prov.get(&(rc, backing_prop)) {
                     for bitem in bset {
-                        if let ClosedProvItem::ArkUiWrapper(target_w) = *bitem {
+                        if let ClosedProvItem::ReactiveWrapper(target_w) = *bitem {
                             let entry = wrapper_acc
                                 .entry(target_w)
                                 .or_insert_with(|| Some(BTreeSet::new()));
@@ -1551,7 +1587,7 @@ impl RoundState {
                 }
             }
             for cls in &self.classes {
-                for bridge in arkui.bridges_of_class(cls.def_inst) {
+                for bridge in reactive.bridges_of_class(cls.def_inst) {
                     if open_written_props.contains(&bridge.prop)
                         && let Some(cidx) = harvest
                             .class_by_inst
@@ -1561,7 +1597,7 @@ impl RoundState {
                         && let Some(bset) = self.inst_field_prov.get(&(cidx, bridge.backing_prop))
                     {
                         for bitem in bset {
-                            if let ClosedProvItem::ArkUiWrapper(target_w) = *bitem {
+                            if let ClosedProvItem::ReactiveWrapper(target_w) = *bitem {
                                 wrapper_acc.insert(target_w, None);
                             }
                         }
@@ -1583,12 +1619,16 @@ impl RoundState {
             let mut consume_writes_by_alias: BTreeMap<Sym, Option<BTreeSet<ClosedProvItem>>> =
                 BTreeMap::new();
             for &unsealed_w in &harvest.unsealed_wrappers {
-                if let Some(ArkUiWrapperKind::Consume { alias }) = arkui.wrapper_kind(unsealed_w) {
+                if let Some(ReactiveWrapperKind::ContextConsume { alias }) =
+                    reactive.wrapper_kind(unsealed_w)
+                {
                     consume_writes_by_alias.insert(alias, None);
                 }
             }
             for (&w_iid, opt_set) in &wrapper_acc {
-                if let Some(ArkUiWrapperKind::Consume { alias }) = arkui.wrapper_kind(w_iid) {
+                if let Some(ReactiveWrapperKind::ContextConsume { alias }) =
+                    reactive.wrapper_kind(w_iid)
+                {
                     match opt_set {
                         None => {
                             consume_writes_by_alias.insert(alias, None);
@@ -1625,7 +1665,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -1634,8 +1674,8 @@ impl RoundState {
             );
             let mut next_provide_prov = BTreeMap::new();
             let mut poisoned_provide_aliases: HashSet<Sym> = HashSet::new();
-            if !arkui.has_dynamic_provide_alias() {
-                for (&alias, sites) in arkui.all_providers() {
+            if !reactive.has_dynamic_provide_alias() {
+                for (&alias, sites) in reactive.all_providers() {
                     if sites.is_empty() {
                         continue;
                     }
@@ -1648,7 +1688,7 @@ impl RoundState {
                         let raw = eval_closed_prov_iter(&ctx, None, psite.func, psite.value);
                         if let Some(ref raw_set) = raw {
                             for it in raw_set {
-                                if let ClosedProvItem::ArkUiWrapper(pw) = *it {
+                                if let ClosedProvItem::ReactiveWrapper(pw) = *it {
                                     provider_wrappers_by_alias
                                         .entry(alias)
                                         .or_default()
@@ -1703,13 +1743,13 @@ impl RoundState {
                     }
                 }
             }
-            for (w_iid, wcall) in arkui.wrapper_calls_iter() {
+            for (w_iid, wcall) in reactive.wrapper_calls_iter() {
                 if harvest.unsealed_wrappers.contains(&w_iid) {
                     continue;
                 }
-                if let ArkUiWrapperKind::Consume { alias } = wcall.kind {
-                    if arkui.has_dynamic_provide_alias()
-                        || !arkui.has_provider_for(alias)
+                if let ReactiveWrapperKind::ContextConsume { alias } = wcall.kind {
+                    if reactive.has_dynamic_provide_alias()
+                        || !reactive.has_provider_for(alias)
                         || poisoned_provide_aliases.contains(&alias)
                     {
                         self.wrapper_prov.remove(&w_iid);
@@ -1730,7 +1770,7 @@ impl RoundState {
                 links,
                 static_lex_env,
                 coroutines,
-                arkui,
+                reactive,
                 callgraph,
                 oracle,
                 harness_fid,
@@ -1784,7 +1824,7 @@ impl RoundState {
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutines: &CoroutineIndex,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -1797,7 +1837,7 @@ impl RoundState {
             links,
             static_lex_env,
             coroutines,
-            arkui,
+            reactive,
             callgraph,
             oracle,
             harness_fid,

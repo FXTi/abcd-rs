@@ -101,57 +101,18 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub use erek_analysis::builtins::ProtoFamily;
+use erek_analysis::builtins::builtin_ctor_family;
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{Const, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
-use crate::names::{ClassPropStores, callee_name_candidates, callee_name_candidates_indexed};
+use crate::names::{
+    ClassPropStores, callee_name_candidates_indexed_with_rules, callee_name_candidates_with_rules,
+};
 use crate::oracle::Oracle;
-
-/// A prototype family — the receiver-type approximation unit. The
-/// registry key is `family.key()` + the method leaf
-/// (`Array.prototype.pop`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ProtoFamily {
-    /// `AllocArray` receivers.
-    Array,
-    /// `AllocObject` receivers (no class link is recoverable — see
-    /// module docs).
-    Object,
-    /// `AllocRegExp` receivers.
-    RegExp,
-    /// `AllocClosure` receivers.
-    Function,
-    /// String constants (and the string wrapper).
-    Str,
-    /// Number constants (and the number wrapper).
-    Num,
-    /// Boolean constants (and the boolean wrapper).
-    Bool,
-    /// `GetIterator` results over builtin array/string iterables.
-    Iterator,
-    /// `Promise` instances (`new Promise`, `Promise.resolve`, `async` calls, `@ohos.*` async APIs).
-    Promise,
-}
-
-impl ProtoFamily {
-    /// The registry-key prefix (`Array.prototype.pop`'s
-    /// `Array.prototype`).
-    pub fn key(self) -> &'static str {
-        match self {
-            ProtoFamily::Array => "Array.prototype",
-            ProtoFamily::Object => "Object.prototype",
-            ProtoFamily::RegExp => "RegExp.prototype",
-            ProtoFamily::Function => "Function.prototype",
-            ProtoFamily::Str => "String.prototype",
-            ProtoFamily::Num => "Number.prototype",
-            ProtoFamily::Bool => "Boolean.prototype",
-            ProtoFamily::Iterator => "Iterator.prototype",
-            ProtoFamily::Promise => "Promise.prototype",
-        }
-    }
-}
+use crate::platform::PlatformNameRules;
 
 /// The receiver-type answer: the union of prototype families the
 /// receiver may be an instance of, plus a precision flag
@@ -182,14 +143,14 @@ fn family_of_alloc(op: &Op) -> Option<ProtoFamily> {
 /// The family of a constant value (the primitive wrappers).
 fn family_of_const(c: &Const) -> Option<ProtoFamily> {
     match c {
-        Const::String(_) => Some(ProtoFamily::Str),
+        Const::String(_) => Some(ProtoFamily::String),
         Const::Int8(_)
         | Const::Int32(_)
         | Const::Float32(_)
         | Const::Number(_)
         | Const::Int64(_)
-        | Const::UInt64(_) => Some(ProtoFamily::Num),
-        Const::Bool(_) => Some(ProtoFamily::Bool),
+        | Const::UInt64(_) => Some(ProtoFamily::Number),
+        Const::Bool(_) => Some(ProtoFamily::Boolean),
         _ => None,
     }
 }
@@ -206,6 +167,7 @@ pub struct PrototypeResolver<'o, 'm> {
     prop_stores: Option<&'o ClassPropStores>,
     global_stores: Option<&'o HashMap<Sym, Vec<ValueId>>>,
     callgraph: Option<&'o CallGraph>,
+    name_rules: Option<&'o dyn PlatformNameRules>,
 }
 
 enum ProtoStep {
@@ -261,6 +223,7 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
             prop_stores: None,
             global_stores: None,
             callgraph: None,
+            name_rules: None,
         }
     }
 
@@ -282,6 +245,7 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
             prop_stores: Some(prop_stores),
             global_stores: Some(global_stores),
             callgraph: None,
+            name_rules: None,
         }
     }
 
@@ -289,6 +253,13 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
     /// also type their returned Promise (`#84`).
     pub(crate) fn with_callgraph(mut self, callgraph: &'o CallGraph) -> Self {
         self.callgraph = Some(callgraph);
+        self
+    }
+
+    /// Attach cold-path [`PlatformNameRules`] for async-Promise SDK call typing.
+    #[must_use]
+    pub fn with_name_rules(mut self, name_rules: Option<&'o dyn PlatformNameRules>) -> Self {
+        self.name_rules = name_rules;
         self
     }
 
@@ -394,7 +365,7 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
                             && src
                                 .families
                                 .iter()
-                                .all(|f| matches!(f, ProtoFamily::Array | ProtoFamily::Str))
+                                .all(|f| matches!(f, ProtoFamily::Array | ProtoFamily::String))
                         {
                             parent.families.insert(ProtoFamily::Iterator);
                         } else {
@@ -575,17 +546,7 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
                     }
                 }
                 Some(Op::TryGetGlobal { name, .. }) => {
-                    let family = match self.module.sym.resolve(*name) {
-                        Some("Array") => Some(ProtoFamily::Array),
-                        Some("Object") => Some(ProtoFamily::Object),
-                        Some("RegExp") => Some(ProtoFamily::RegExp),
-                        Some("String") => Some(ProtoFamily::Str),
-                        Some("Number") => Some(ProtoFamily::Num),
-                        Some("Boolean") => Some(ProtoFamily::Bool),
-                        Some("Promise") => Some(ProtoFamily::Promise),
-                        _ => None,
-                    };
-                    if let Some(f) = family {
+                    if let Some(f) = self.module.sym.resolve(*name).and_then(builtin_ctor_family) {
                         ans.families.insert(f);
                     }
                 }
@@ -596,9 +557,9 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
 
     /// Infer `ProtoFamily::Promise` for `Promise.resolve`/`all`/`race`,
     /// chained `.then`/`.catch`/`.finally`, calls to `async` functions, and
-    /// Promise-returning `@ohos.*` / `@kit.*` calls (when not passed a
-    /// trailing `(err, data)` callback). Returns `Some((recv_obj, load_inst))`
-    /// when a chained `.then`/`.catch`/`.finally` receiver needs to be computed.
+    /// Promise-returning platform SDK calls (when not passed a trailing
+    /// callback). Returns `Some((recv_obj, load_inst))` when a chained
+    /// `.then`/`.catch`/`.finally` receiver needs to be computed.
     fn call_return_family(
         &self,
         callee: ValueId,
@@ -611,9 +572,16 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
         let cands = match self.links {
             Some(links) => {
                 let caller = links.inst_func(self.module, at).unwrap_or(FuncId::new(0));
-                callee_name_candidates_indexed(self.module, links, self.prop_stores, caller, callee)
+                callee_name_candidates_indexed_with_rules(
+                    self.module,
+                    links,
+                    self.prop_stores,
+                    self.name_rules,
+                    caller,
+                    callee,
+                )
             }
-            None => callee_name_candidates(self.module, callee),
+            None => callee_name_candidates_with_rules(self.module, callee, self.name_rules),
         };
         for c in &cands {
             if matches!(
@@ -623,12 +591,9 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
                 ans.families.insert(ProtoFamily::Promise);
                 return None;
             }
-            // `@ohos.*` / `@kit.*` async calls return a Promise unless called in
-            // synchronous (`*Sync`) or trailing-callback form.
-            if (c.starts_with("@ohos.") || c.starts_with("@kit."))
-                && !c.ends_with("Sync")
-                && !c.ends_with("createHttp")
-                && !c.ends_with("getSystemPasteboard")
+            if self
+                .name_rules
+                .is_some_and(|r| r.returns_async_promise_unless_callback(c))
             {
                 let has_cb_arg = args.last().is_some_and(|&last| {
                     !crate::gap::resolve_callback_funcs(self.module, self.oracle, last, at)

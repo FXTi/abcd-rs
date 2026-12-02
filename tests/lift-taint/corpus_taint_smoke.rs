@@ -238,11 +238,11 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     let raw: std::sync::Arc<[u8]> =
         std::sync::Arc::from(std::fs::read(&path).expect("read modules.abc"));
     let file = erek_abc_file::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
-    let config = erek_taint::ohos_preset();
+    let config = erek_model_ohos::ohos_preset();
     let ir = erek_abc_lift::lift_file_with_options(
         &file,
         &erek_abc_lift::LiftOptions {
-            retain_tail_capacity: config.ohos_lifecycle,
+            retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
         },
     )
@@ -257,7 +257,7 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     let harness_fid = prepared.harness().and_then(|h| h.func);
     assert!(
         harness_fid.is_some(),
-        "ohos_lifecycle must synthesize an explicit harness_func on modules.abc (#75)"
+        "lifecycle_harness must synthesize an explicit harness_func on modules.abc (#75)"
     );
     assert!(
         (0..module.sym.len())
@@ -266,9 +266,15 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     );
 
     // #78 / #84: CallGraph + root-sliced Rung-2 PTA must converge uncapped with bounded work.
-    let bg = erek_analysis::callgraph::CallGraph::build_with_links(module, links);
+    let bg = erek_analysis::callgraph::CallGraph::build_with_reactive(
+        module,
+        links,
+        prepared.reactive_model(),
+    );
     let pta_cfg = erek_analysis::dataflow::pta::PtaConfig {
         harness_func: harness_fid,
+        reactive_model: Some(std::sync::Arc::clone(prepared.reactive_model())),
+        canary_policy: erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY,
         ..Default::default()
     };
     let roots: Vec<erek_ir::FuncId> = harness_fid.into_iter().collect();
@@ -321,11 +327,11 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
     let raw: std::sync::Arc<[u8]> =
         std::sync::Arc::from(std::fs::read(&path).expect("read modules.abc"));
     let file = erek_abc_file::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
-    let config = erek_taint::ohos_preset();
+    let config = erek_model_ohos::ohos_preset();
     let ir = erek_abc_lift::lift_file_with_options(
         &file,
         &erek_abc_lift::LiftOptions {
-            retain_tail_capacity: config.ohos_lifecycle,
+            retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
         },
     )
@@ -407,7 +413,7 @@ fn wild_haps_public_ohos_taint_scale_gate() {
         "OpenHarmony-5.1.0-Release/Settings.hap",
     ];
 
-    let config = erek_taint::ohos_preset();
+    let config = erek_model_ohos::ohos_preset();
     let mut total_funcs = 0usize;
     let mut total_steps = 0usize;
 
@@ -424,7 +430,7 @@ fn wild_haps_public_ohos_taint_scale_gate() {
             let ir = erek_abc_lift::lift_file_with_options(
                 &file,
                 &erek_abc_lift::LiftOptions {
-                    retain_tail_capacity: config.ohos_lifecycle,
+                    retain_tail_capacity: config.lifecycle_harness,
                     parallel: true,
                 },
             )

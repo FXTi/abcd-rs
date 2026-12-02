@@ -25,11 +25,11 @@ Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`desi
 - **State-machine & iterator folds (`src/folds/machines/`, `src/folds/loops.rs`, `src/folds/for_await.rs`)**: reverses `es2abc` state machines back into `function*` (`yield`), `async` (`await`), `async function*`, `yield*`, `for await..of`, `for..of`, and `for..in`, while emitting executable JS generator fallbacks for unfolded `GetPropIterator` / `NextPropName`.
 - **Literals, scopes & classes (`src/folds/literals.rs`, `src/folds/control.rs`, `src/folds/scope.rs`, `src/classfold.rs`)**: reconstructs object/array/spread literals, guarded object rest destructuring, strict-equality (`===`) `switch` cascades, alpha-equivalent `finally` blocks, balanced `{ let … }` lexical scope blocks (`SNode::Block`), late-TDZ declarations, `...rest` parameters, and ES/TS classes with private-field initializers.
 
-### Stage C — Emission & Presentation Modes (`src/emit/`, `src/split.rs`, `src/arkui/`)
+### Stage C — Emission, Splitting & Extension Hooks (`src/emit/`, `src/split.rs`, `src/sugar.rs`)
 
 - **Precedence-exact JS/TS printing (`src/emit/`)**: emits module imports/exports in exact `[[RequestedModules]]` evaluation order, quoted ES2022 `ModuleExportName`s, statement-parenthesized `function` / `async function` / `class` / `{` expressions, `!!x` boolean coercions (peeled in pure boolean conditions), classes, closures, and optional TypeScript signature annotations (`EmitOptions::ts` / `--ts`), preparing functions in bounded parallel batches (`65,536` deduplicated transitive instructions / `512` functions) across both buffered (`decompile_module`) and streaming (`decompile_module_to_writer`) entry points.
-- **Multi-module `--merge-abc` split (`src/split.rs`, `--split-modules`)**: partitions owning record classes into safe POSIX relative paths, isolates per-record ES module slots, extracts `jsonFileContent` `.json` assets, normalizes / rewrites 4-field and 5-field `@normalized:` / `@bundle:` / `@package:` OHMUrls via `erek_analysis::OhmUrl`, and chunks oversized records under the same deduplicated instruction-weight budget across both buffered (`decompile_module_split`) and streaming (`decompile_module_split_each`) APIs.
-- **OpenHarmony ArkUI sugar (`src/arkui/`, `--arkui`)**: reconstructs `@Entry` / `@CustomDialog` / `@Component struct` declarations, state decorators (`@State`, `@Prop`, `@Link`, `@ObjectLink`, `@Provide`, `@Consume`, `@Storage*`, `@LocalStorage*`), and `build()` / `@Builder` UI trees from lowered `ViewPU` classes via precomputed component lowering with zero mutual call cycles.
+- **Multi-module bundle split (`src/split.rs`, `--split-modules`)**: partitions owning record classes into safe POSIX relative paths, isolates per-record ES module slots, extracts `jsonFileContent` `.json` assets, normalizes descriptors and internal bundle specifiers via pluggable `SplitPathPolicy` (`SplitPathPolicy::STANDARD` by default), and chunks oversized records under the same deduplicated instruction-weight budget across both buffered (`decompile_module_split`) and streaming (`decompile_module_split_each`) APIs.
+- **Pluggable component syntax-sugar (`src/sugar.rs`, `DecompileExtension`)**: exposes `DecompileExtension`, `Emitter` component-cache / AST printing hooks (`insert_sugar_component`, `peek_prepared`, `func_nodes`, `emit_node`, `emit_leaf`, `emit_stmt`, `emit_class_method`, `estr`, `render_lit_js`), and Stage-A/B walker helpers so downstream framework model crates (under `feature = "decompile"`) can reconstruct framework-specific component sugar with zero mutual call cycles and zero AST duplication.
 
 ## Module Map
 
@@ -39,27 +39,28 @@ Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`desi
 | `src/recover/`, `src/names.rs`, `src/legalize.rs`, `src/dump.rs` | Stage A def-use recovery (`mod.rs`), iterative op/literal builders (`ops.rs`), parallel-phi scheduler (`phi.rs`), naming index, identifier legalizer, and deterministic dumps |
 | `src/structure/regions/`, `src/structure/{mod,ast,frame,control,xarm,try_project,try_cut}.rs` | Stage B Tarjan-SCC region tree builder (`regions/`), `SNode` AST (`ast.rs`), coverage frames (`frame.rs`), sequence/loop/irreducible structuring (`control.rs`), cross-arm & Ramsey merges (`xarm.rs`), de-absorbed `TryPlan` towers (`try_project.rs`), cut-try / loop-cut projection (`try_cut.rs`), and `StructTask` driver (`mod.rs`) |
 | `src/folds/`, `src/classfold.rs` | Stage B state-machine (`machines/`), iterator-loop (`loops.rs`, `for_await.rs`), strict-`switch` / `finally` (`control.rs`), literal/rest (`literals.rs`), lexical-block (`scope.rs`), and class-field folds |
-| `src/emit/`, `src/split.rs`, `src/arkui/` | Stage C module/batch driver (`emit/mod.rs`), `PrintTask` statement/decl/expr printers (`emit/{stmt,decl,expr}.rs`), `OhmUrl`-backed `--merge-abc` splitter (`split.rs`), and ArkUI component/UI-tree pass (`arkui/{mod,ui_tree}.rs`) |
+| `src/emit/`, `src/split.rs`, `src/sugar.rs` | Stage C module/batch driver (`emit/mod.rs`), `PrintTask` statement/decl/expr printers (`emit/{stmt,decl,expr}.rs`), `SplitPathPolicy`-driven multi-module splitter (`split.rs`), and public `DecompileExtension` / `Emitter` sugar authoring facade (`sugar.rs`) |
 
 ## Fallback-Honesty & Engineering Invariants
 
 Core invariants (see [`design/decompile.md`](../design/decompile.md), [`design/standards.md`](../design/standards.md), and [`design/decisions.md`](../design/decisions.md)):
 
 1. **Loud fallbacks, never silent omission**: unrecovered ops and unfolded state-machine residuals render as explicit `Expr::Fallback` / `Stmt::Fallback` comments naming the op and source location, counted in `DecompileStats::fallback_comments`. The nine fitness-class-`H` ops (`IteratorReturn`, `IteratorThrow`, `DefineSendableClass`, `ResumeGenerator`, `GetResumeMode`, `AsyncResolve`, `AsyncReject`, `AsyncGeneratorResolve`, `AsyncGeneratorReject`) and `ThrowDeleteSuperProperty` are never silently dropped; intentional `Throw*` / `AsyncFunctionEnter` guard elisions record `Stmt::Elided` markers (`DecompileStats::elided_comments`).
-2. **Absolute zero recursion (`AGENTS.md` §3.1)**: zero direct call-stack recursion, zero mutual function-call cycles, and zero compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on any recursive AST or region type (`Expr`, `Lit`, `ObjEntry`, `ObjKey`, `ArrayElem`, `SNode`, `CatchClause`, `SwitchCase`, `CutSplit`, `ArmCut`, `TryPlan`, `UiNode`). Enforced statically by `tests/zero_recursion_gate.rs` and verified dynamically on `256 KiB` thread stacks over `5,000`-depth trees.
+2. **Absolute zero recursion (`AGENTS.md` §3.1)**: zero direct call-stack recursion, zero mutual function-call cycles, and zero compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on any recursive AST or region type (`Expr`, `Lit`, `ObjEntry`, `ObjKey`, `ArrayElem`, `SNode`, `CatchClause`, `SwitchCase`, `CutSplit`, `ArmCut`, `TryPlan`). Enforced statically by `tests/zero_recursion_gate.rs` and verified dynamically on `256 KiB` thread stacks over `5,000`-depth trees.
 3. **Byte-for-byte determinism (`N20`)**: ordered maps/sets (`BTreeMap` / `BTreeSet`), canonical tie-breaking, and index-ordered Rayon collection guarantee identical output across runs and thread counts.
 4. **Zero panics & `#![forbid(unsafe_code)]`**: non-test library code enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`, never writing to `stdout` or `stderr`.
 
 ## Quick Start
 
 ```rust,no_run
-use erek_decompile::{EmitOptions, decompile_module, decompile_module_split};
+use erek_decompile::{EmitOptions, SplitPathPolicy, decompile_module, decompile_module_split};
 use erek_ir::Module;
 
 fn emit_sources(module: &Module) {
     let opts = EmitOptions {
         ts: false,
-        arkui: false,
+        extension: None,
+        split_policy: Some(SplitPathPolicy::STANDARD),
         ..EmitOptions::default()
     };
 

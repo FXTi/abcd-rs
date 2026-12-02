@@ -1,7 +1,7 @@
 //! Whole-module structural harvest pass (Pass 1) for [`super::ClosedDispatchIndex`] (`#97`).
 //!
 //! Extracts class definitions, object literals, lexical/module stores, constructor
-//! self-return shapes, `CallKind::Apply` sites, and ArkUI wrapper sealability,
+//! self-return shapes, `CallKind::Apply` sites, and reactive wrapper sealability,
 //! then delegates carrier propagation and mutator-cone sealing to [`super::sealing`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,7 +19,7 @@ use super::eval::{
 };
 use super::sealing::seal_carriers_and_instances;
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::ArkUiPropertyIndex;
+use crate::callgraph::reactive::ReactiveModelIndex;
 use crate::control::CoroutineIndex;
 use crate::dataflow::callable::{FuncBitSet, ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::heap::{FieldKey, peel_movs};
@@ -82,7 +82,7 @@ impl ClosedHarvest {
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutines: &CoroutineIndex,
-        arkui: &ArkUiPropertyIndex,
+        reactive: &ReactiveModelIndex,
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
@@ -135,9 +135,9 @@ impl ClosedHarvest {
         let mut func_has_variadic = vec![false; n_funcs];
         let mut apply_calls: Vec<ApplyCallSite> = Vec::new();
 
-        // Index ONLY empty `AllocObject` literals inside `OhosHarness` that are used
+        // Index ONLY empty `AllocObject` literals inside `LifecycleHarness` that are used
         // exclusively as `args[1]` (`params`) of `CallKind::New` (`new View(undefined, {})`),
-        // never host `Want` / `UIAbilityContext` placeholders passed to `onCreate` or `.context`.
+        // never host `Want` / `lifecycle componentContext` placeholders passed to `onCreate` or `.context`.
         if let Some(hfid) = harness_fid
             && let Some(hfd) = module.func(hfid)
         {
@@ -512,11 +512,11 @@ impl ClosedHarvest {
                         Op::Call {
                             kind: CallKind::Direct | CallKind::Dynamic,
                             ..
-                        } if arkui
+                        } if reactive
                             .view_param_sync_call(iid)
                             .is_some_and(|psc| psc.prop.is_some()) =>
                         {
-                            if let Some(psc) = arkui.view_param_sync_call(iid)
+                            if let Some(psc) = reactive.view_param_sync_call(iid)
                                 && let Some(prop) = psc.prop
                             {
                                 all_named_stores.push((fid, psc.recv, prop, psc.value));
@@ -699,10 +699,10 @@ impl ClosedHarvest {
                     })
                 })
             });
-            if arkui.is_direct_sdk_view_class(cls.def_inst) {
-                cls.super_ref = ClosedSuperRef::KnownSdkBase(SdkBaseKind::ArkUiView);
-            } else if arkui.is_direct_sdk_lifecycle_class(cls.def_inst) {
-                cls.super_ref = ClosedSuperRef::KnownSdkBase(SdkBaseKind::OhosLifecycle);
+            if reactive.is_direct_sdk_view_class(cls.def_inst) {
+                cls.super_ref = ClosedSuperRef::KnownSdkBase(SdkBaseKind::ReactiveView);
+            } else if reactive.is_direct_sdk_lifecycle_class(cls.def_inst) {
+                cls.super_ref = ClosedSuperRef::KnownSdkBase(SdkBaseKind::HostLifecycle);
             } else if !has_dyn_global_store
                 && cls.heritage.is_some_and(|hv| {
                     is_clean_external_base_val(
@@ -746,7 +746,7 @@ impl ClosedHarvest {
             links,
             static_lex_env,
             coroutines,
-            arkui,
+            reactive,
             callgraph,
             oracle,
             harness_fid,

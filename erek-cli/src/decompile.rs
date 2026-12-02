@@ -53,7 +53,8 @@ fn emit_counted<W: std::io::Write>(
     Ok(writer.get_ref().bytes)
 }
 
-/// CLI-facing emission options; mapped 1:1 onto [`EmitOptions`].
+/// CLI-facing emission options; mapped onto [`EmitOptions`] with OpenHarmony
+/// split-path policy and optional ArkUI reconstruction via `erek_model_ohos`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecompileOptions {
     /// `--ts`: TypeScript annotations from IR signature metadata.
@@ -72,7 +73,8 @@ impl From<DecompileOptions> for EmitOptions {
             line_anchors: o.line_anchors,
             ts: o.ts,
             call_entry: o.call_entry,
-            arkui: o.arkui,
+            extension: o.arkui.then(erek_model_ohos::decompile::arkui_extension),
+            split_policy: Some(erek_model_ohos::decompile::OHOS_SPLIT_POLICY),
         }
     }
 }

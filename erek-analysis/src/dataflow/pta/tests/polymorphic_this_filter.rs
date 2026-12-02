@@ -2,7 +2,10 @@
 //! instance method calls under `0-CFA` (`PackedCtx::COLLAPSED`).
 
 use super::*;
-use crate::ohos_lifecycle::synthesize_ohos_harness;
+use crate::lifecycle::{
+    EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig, LifecycleHookCall,
+    SharedPreambleInit,
+};
 use erek_ir::DefineClassData;
 use erek_ir::function::{Block, FunctionData, Value};
 use erek_ir::module::{ClassData, EsModule, FunctionKind};
@@ -11,8 +14,8 @@ use erek_ir::ty::Ty;
 
 fn make_esm_module() -> (Module, ClassId) {
     let mut m = Module::new();
-    let d = m.sym.intern("L@bundle:app/entry/ets/pages/DataSources;");
-    let n = m.sym.intern("@bundle:app/entry/ets/pages/DataSources");
+    let d = m.sym.intern("Lapp/entry/ets/pages/DataSources;");
+    let n = m.sym.intern("app/entry/ets/pages/DataSources");
     m.classes.push(ClassData::new(d, n));
     let cid = ClassId::new(0);
     set_class_es_module(
@@ -98,14 +101,14 @@ fn emit_derived_ctor(m: &mut Module, cid: ClassId, name: &str) -> FuncId {
 #[test]
 fn abs_data_source_0cfa_polymorphic_this_load_data_isolates_concrete_subclasses() {
     let (mut m, cid) = make_esm_module();
-    let s_view_pu = m.sym.intern("ViewPU");
+    let s_base_view = m.sym.intern("BaseView");
     let s_on_active = m.sym.intern("onActive");
     let s_load_data = m.sym.intern("loadData");
     let s_escape = m.sym.intern("externalSink");
     let c_undef = m.consts.intern(Const::Undefined);
     let empty_members = build_class_members_const(&mut m, &[]);
 
-    // Anchor ViewPU component so `synthesize_ohos_harness` activates whole-app mode.
+    // Anchor component so `EntryPlan` activates whole-app harness mode.
     let (anchor_ctor, anchor_b, anchor_p) =
         add_cls_fn(&mut m, cid, "AnchorPage", FunctionKind::Constructor, 0);
     emit_void(
@@ -225,14 +228,14 @@ fn abs_data_source_0cfa_polymorphic_this_load_data_isolates_concrete_subclasses(
     // `func_main_0`: define hierarchy, instantiate multiple subclasses across > 18
     // `onActive()` call sites so `AbsDataSource#onActive` collapses to `PackedCtx::COLLAPSED`,
     // and escape ONLY one `PortraitAlbumDataSource` instance to host.
-    let (_main_fid, main_b, _main_p) =
+    let (main_fid, main_b, _main_p) =
         add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let undef = emit(&mut m, main_b, Op::LoadConst(c_undef));
     let vpu = emit(
         &mut m,
         main_b,
         Op::TryGetGlobal {
-            name: s_view_pu,
+            name: s_base_view,
             default: Some(undef),
         },
     );
@@ -404,7 +407,29 @@ fn abs_data_source_0cfa_polymorphic_this_load_data_isolates_concrete_subclasses(
     );
     emit_void(&mut m, main_b, Op::Return { value: None });
 
-    let (aug, hfunc) = synthesize_ohos_harness(&m, None).expect("harness");
+    let mut aug = m;
+    let hfunc = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fid],
+        shared_preamble: Vec::new(),
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid,
+            ctor: anchor_ctor,
+            ctor_args: vec![
+                LifecycleArgSpec::Undefined,
+                LifecycleArgSpec::FreshEmptyObject,
+            ],
+            context_prop: None,
+            creation_calls: Vec::new(),
+            steady_calls: Vec::new(),
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(hfunc));
     let base_cg = CallGraph::build_with_links(&aug, &links);
     let cfg = PtaConfig {
@@ -1093,25 +1118,21 @@ fn many_instance_field_writes_do_not_rearm_filter_this_and_late_named_or_dyn_ove
 }
 
 #[test]
-fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_sdk_and_unknown_bases_open()
+fn closed_dispatch_closes_abstract_template_method_on_sdk_base_while_keeping_sdk_and_unknown_bases_open()
  {
-    use crate::callgraph::{ClosedDispatchIndex, NoAliasOracle};
+    use crate::callgraph::{ClosedDispatchIndex, NoAliasOracle, ReactiveModelIndex};
     use erek_ir::module::{ImportDecl, ModuleRequest};
     use erek_ir::op::ModuleVarKind;
 
     let mut m = Module::new();
-    let d = m
-        .sym
-        .intern("L@bundle:app/entry/ets/entryability/MainAbility;");
-    let n = m
-        .sym
-        .intern("@bundle:app/entry/ets/entryability/MainAbility");
+    let d = m.sym.intern("Lapp/entry/ets/stage/MainStage;");
+    let n = m.sym.intern("app/entry/ets/stage/MainStage");
     m.classes.push(ClassData::new(d, n));
     let cid = ClassId::new(0);
 
-    let s_req_uiab = m.sym.intern("@ohos.app.ability.UIAbility");
+    let s_req_stage = m.sym.intern("@ext.sdk/app.BaseStage");
     let s_req_unk = m.sym.intern("@pkg/thirdparty/UnknownBase");
-    let s_uiab = m.sym.intern("UIAbility");
+    let s_stage = m.sym.intern("BaseStage");
     let s_unk = m.sym.intern("UnknownBase");
     let s_init_data = m.sym.intern("initData");
     let s_get_mgr = m.sym.intern("getTimelineDataSourceManagerInstance");
@@ -1127,7 +1148,7 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         EsModule {
             module_requests: vec![
                 ModuleRequest {
-                    specifier: s_req_uiab,
+                    specifier: s_req_stage,
                     lazy: false,
                 },
                 ModuleRequest {
@@ -1137,9 +1158,9 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
             ],
             imports: vec![
                 ImportDecl::Regular {
-                    module_request: s_req_uiab,
-                    import_name: s_uiab,
-                    local_name: s_uiab,
+                    module_request: s_req_stage,
+                    import_name: s_stage,
+                    local_name: s_stage,
                 },
                 ImportDecl::Regular {
                     module_request: s_req_unk,
@@ -1151,9 +1172,9 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         },
     );
 
-    // 1. `abstract class CommonAbility extends UIAbility` calling `this.getTimelineDataSourceManagerInstance()`
-    //    and `this.onCreate()` (an OHOS SDK lifecycle method name).
-    let common_ctor = emit_derived_ctor(&mut m, cid, "CommonAbility");
+    // 1. `abstract class CommonStage extends BaseStage` calling `this.getTimelineDataSourceManagerInstance()`
+    //    and `this.onCreate()` (a known SDK base lifecycle method name).
+    let common_ctor = emit_derived_ctor(&mut m, cid, "CommonStage");
     let (init_data_fn, id_b, id_p) = add_cls_fn(&mut m, cid, "initData", FunctionKind::Function, 0);
     let mgr_cal = emit(
         &mut m,
@@ -1201,9 +1222,9 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         },
     );
 
-    // `class MainAbility extends CommonAbility` implementing `getTimelineDataSourceManagerInstance`
+    // `class MainStage extends CommonStage` implementing `getTimelineDataSourceManagerInstance`
     // and `onCreate`.
-    let main_ab_ctor = emit_derived_ctor(&mut m, cid, "MainAbility");
+    let main_ab_ctor = emit_derived_ctor(&mut m, cid, "MainStage");
     let (main_get_mgr, mg_b, _) = add_cls_fn(
         &mut m,
         cid,
@@ -1253,8 +1274,8 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         add_cls_fn(&mut m, cid, "unkLeafGetMgr", FunctionKind::Function, 0);
     emit_void(&mut m, us_b, Op::Return { value: None });
 
-    let (_, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
-    let uiab_v = emit(
+    let (main_fid, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
+    let stage_v = emit(
         &mut m,
         mb,
         Op::LoadModuleVar {
@@ -1263,12 +1284,13 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         },
     );
     let common_members = build_class_members_const(&mut m, &[(s_init_data, init_data_fn)]);
+    let common_cls_site = InstId::new(m.insts.len() as u32);
     let common_cls = emit(
         &mut m,
         mb,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: common_ctor,
-            heritage: Some(uiab_v),
+            heritage: Some(stage_v),
             members: common_members,
             member_attrs: Vec::new(),
             count: 1,
@@ -1278,6 +1300,7 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         &mut m,
         &[(s_get_mgr, main_get_mgr), (s_on_create, main_on_create)],
     );
+    let main_cls_site = InstId::new(m.insts.len() as u32);
     let main_cls = emit(
         &mut m,
         mb,
@@ -1362,14 +1385,49 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
     );
     emit_void(&mut m, mb, Op::Return { value: None });
 
-    let (aug, hfunc) = synthesize_ohos_harness(&m, None).expect("harness");
+    let mut aug = m;
+    let hfunc = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs: vec![main_fid],
+        shared_preamble: vec![
+            SharedPreambleInit::GlobalLoad("__test_input__"),
+            SharedPreambleInit::EmptyObject,
+        ],
+        pre_intern_syms: Vec::new(),
+        components: vec![LifecycleComponentSpec {
+            class_id: cid,
+            ctor: main_ab_ctor,
+            ctor_args: Vec::new(),
+            context_prop: None,
+            creation_calls: vec![LifecycleHookCall {
+                func: main_on_create,
+                args: Vec::new(),
+            }],
+            steady_calls: Vec::new(),
+            teardown_calls: Vec::new(),
+        }],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(hfunc));
-    let base_cg = CallGraph::build_with_links(&aug, &links);
-    let closed =
-        ClosedDispatchIndex::build_default(&aug, &links, &base_cg, &NoAliasOracle, Some(hfunc));
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&aug);
+    reactive.sdk_lifecycle_classes.insert(common_cls_site);
+    reactive.sdk_lifecycle_classes.insert(main_cls_site);
+    reactive.host_lifecycle_base_props.insert(s_on_create);
+    let base_cg = CallGraph::build_with_reactive(&aug, &links, &reactive);
+    let closed = ClosedDispatchIndex::build_default_with_reactive(
+        &aug,
+        &links,
+        &reactive,
+        &base_cg,
+        &NoAliasOracle,
+        Some(hfunc),
+    );
     let refined = CallGraph::refine_with_closed_dispatch(&aug, &links, &base_cg, &closed);
 
-    // 1. `CommonAbility#initData` calling `this.getTimelineDataSourceManagerInstance()` is CLOSED to `[main_get_mgr]`!
+    // 1. `CommonStage#initData` calling `this.getTimelineDataSourceManagerInstance()` is CLOSED to `[main_get_mgr]`!
     assert!(closed.is_call_closed(get_mgr_call));
     assert_eq!(
         closed.resolved_callees(get_mgr_call),
@@ -1378,10 +1436,531 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
     assert!(refined.edge_at(get_mgr_call).unwrap().resolution_complete);
     assert_eq!(refined.callees_of_call_at(get_mgr_call), &[main_get_mgr]);
 
-    // 2. Calling `this.onCreate()` (a known `UIAbility` SDK lifecycle method) when `CommonAbility`
+    // 2. Calling `this.onCreate()` (a known SDK base lifecycle method) when `CommonStage`
     //    doesn't define `onCreate` stays conservatively OPEN!
     assert!(!closed.is_call_closed(sdk_oc_call));
 
     // 3. Unknown third-party `extends UnknownBase` stays conservatively OPEN!
     assert!(!closed.is_call_closed(unk_mgr_call));
+}
+
+#[test]
+fn per_obj_loc_this_filter_isolates_siblings_despite_plain_obj_store_and_rearms_own_override() {
+    let (mut m, cid) = make_esm_module();
+
+    let s_on_active = m.sym.intern("onActive");
+    let s_load_data = m.sym.intern("loadData");
+    let s_tag = m.sym.intern("tag");
+    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        bc_b,
+        Op::Return {
+            value: Some(bc_p[2]),
+        },
+    );
+
+    let (on_active_fn, oa_b, oa_p) = add_cls_fn(&mut m, cid, "onActive", FunctionKind::Function, 0);
+    let oa_this = oa_p[2];
+    let ld_callee = emit(
+        &mut m,
+        oa_b,
+        Op::LoadProp {
+            object: oa_this,
+            name: s_load_data,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        oa_b,
+        Op::Call {
+            callee: ld_callee,
+            this: Some(oa_this),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, oa_b, Op::Return { value: None });
+
+    let (suba_ctor, sa_b, sa_p) = add_cls_fn(&mut m, cid, "SubA", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        sa_b,
+        Op::Return {
+            value: Some(sa_p[2]),
+        },
+    );
+    let (suba_ld, sal_b, sal_p) =
+        add_cls_fn(&mut m, cid, "subA_loadData", FunctionKind::Function, 0);
+    let suba_this_read_iid = InstId::new(m.insts.len() as u32);
+    let suba_tag_val = emit(
+        &mut m,
+        sal_b,
+        Op::LoadProp {
+            object: sal_p[2],
+            name: s_tag,
+        },
+    );
+    emit_void(
+        &mut m,
+        sal_b,
+        Op::Return {
+            value: Some(suba_tag_val),
+        },
+    );
+
+    let (subb_ctor, sb_b, sb_p) = add_cls_fn(&mut m, cid, "SubB", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        sb_b,
+        Op::Return {
+            value: Some(sb_p[2]),
+        },
+    );
+    let (subb_ld, sbl_b, sbl_p) =
+        add_cls_fn(&mut m, cid, "subB_loadData", FunctionKind::Function, 0);
+    let subb_tag_read_iid = InstId::new(m.insts.len() as u32);
+    let subb_tag = emit(
+        &mut m,
+        sbl_b,
+        Op::LoadProp {
+            object: sbl_p[2],
+            name: s_tag,
+        },
+    );
+    emit_void(
+        &mut m,
+        sbl_b,
+        Op::Return {
+            value: Some(subb_tag),
+        },
+    );
+
+    let (plain_ld, pl_b, _pl_p) =
+        add_cls_fn(&mut m, cid, "plain_loadData", FunctionKind::Function, 0);
+    emit_void(&mut m, pl_b, Op::Return { value: None });
+
+    let (late_override_fn, lo_b, lo_p) =
+        add_cls_fn(&mut m, cid, "lateOverride", FunctionKind::Function, 2);
+    emit_void(
+        &mut m,
+        lo_b,
+        Op::StoreProp {
+            object: lo_p[3],
+            name: s_load_data,
+            value: lo_p[4],
+        },
+    );
+    emit_void(&mut m, lo_b, Op::Return { value: None });
+
+    let (_main_fn, mb, _mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
+    let base_members = build_class_members_const(&mut m, &[(s_on_active, on_active_fn)]);
+    let base_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: base_ctor,
+            heritage: None,
+            members: base_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let suba_members = build_class_members_const(&mut m, &[(s_load_data, suba_ld)]);
+    let suba_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: suba_ctor,
+            heritage: Some(base_cls),
+            members: suba_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let subb_members = build_class_members_const(&mut m, &[(s_load_data, subb_ld)]);
+    let subb_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: subb_ctor,
+            heritage: Some(base_cls),
+            members: subb_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+
+    let plain_raw = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    let plain_cl = closure_of(&mut m, mb, plain_ld);
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: plain_raw,
+            name: s_load_data,
+            value: plain_cl,
+        },
+    );
+
+    let suba_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: suba_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let tag_a_iid = InstId::new(m.insts.len() as u32);
+    let tag_a = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: suba_inst,
+            name: s_tag,
+            value: tag_a,
+        },
+    );
+
+    let subb_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: subb_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let tag_b_iid = InstId::new(m.insts.len() as u32);
+    let tag_b = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: subb_inst,
+            name: s_tag,
+            value: tag_b,
+        },
+    );
+
+    let suba_patched = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: suba_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let tag_ap_iid = InstId::new(m.insts.len() as u32);
+    let tag_ap = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: suba_patched,
+            name: s_tag,
+            value: tag_ap,
+        },
+    );
+
+    for recv in [suba_inst, subb_inst, suba_patched] {
+        let oa = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: recv,
+                name: s_on_active,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: oa,
+                this: Some(recv),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+    }
+
+    let subb_ld_cl = closure_of(&mut m, mb, subb_ld);
+    let lo_cl = closure_of(&mut m, mb, late_override_fn);
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: lo_cl,
+            this: None,
+            args: vec![suba_patched, subb_ld_cl],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, mb, Op::Return { value: None });
+
+    let base = CallGraph::build(&m);
+    let cfg = PtaConfig {
+        context_collapse_threshold: Some(0),
+        ..PtaConfig::default()
+    };
+    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    assert!(!stats.capped);
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let q_a = oracle.query(suba_tag_val, suba_this_read_iid);
+    assert!(!q_a.has_unknown);
+    let mut exp_a = vec![tag_a_iid, tag_ap_iid];
+    exp_a.sort_unstable();
+    assert_eq!(q_a.sites.iter().collect::<Vec<_>>(), exp_a);
+
+    let q_b = oracle.query(subb_tag, subb_tag_read_iid);
+    assert!(!q_b.has_unknown);
+    let mut exp_b = vec![tag_b_iid, tag_ap_iid];
+    exp_b.sort_unstable();
+    assert_eq!(q_b.sites.iter().collect::<Vec<_>>(), exp_b);
+}
+
+#[test]
+fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_precise() {
+    let (mut m, cid) = make_esm_module();
+
+    let s_proto = m.sym.intern("prototype");
+    let s_on_active = m.sym.intern("onActive");
+    let s_load_data = m.sym.intern("loadData");
+    let s_tag = m.sym.intern("tag");
+    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        bc_b,
+        Op::Return {
+            value: Some(bc_p[2]),
+        },
+    );
+
+    let (on_active_fn, oa_b, oa_p) = add_cls_fn(&mut m, cid, "onActive", FunctionKind::Function, 0);
+    let ld_callee = emit(
+        &mut m,
+        oa_b,
+        Op::LoadProp {
+            object: oa_p[2],
+            name: s_load_data,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        oa_b,
+        Op::Call {
+            callee: ld_callee,
+            this: Some(oa_p[2]),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, oa_b, Op::Return { value: None });
+
+    let (suba_ctor, sa_b, sa_p) = add_cls_fn(&mut m, cid, "SubA", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        sa_b,
+        Op::Return {
+            value: Some(sa_p[2]),
+        },
+    );
+    let (suba_ld, sal_b, sal_p) =
+        add_cls_fn(&mut m, cid, "subA_loadData", FunctionKind::Function, 0);
+    let suba_tag_iid = InstId::new(m.insts.len() as u32);
+    let suba_tag = emit(
+        &mut m,
+        sal_b,
+        Op::LoadProp {
+            object: sal_p[2],
+            name: s_tag,
+        },
+    );
+    emit_void(
+        &mut m,
+        sal_b,
+        Op::Return {
+            value: Some(suba_tag),
+        },
+    );
+
+    let (subb_ctor, sb_b, sb_p) = add_cls_fn(&mut m, cid, "SubB", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        sb_b,
+        Op::Return {
+            value: Some(sb_p[2]),
+        },
+    );
+    let (subb_ld, sbl_b, _sbl_p) =
+        add_cls_fn(&mut m, cid, "subB_loadData", FunctionKind::Function, 0);
+    emit_void(&mut m, sbl_b, Op::Return { value: None });
+
+    let (patch_fn, pp_b, pp_p) = add_cls_fn(&mut m, cid, "patchProto", FunctionKind::Function, 2);
+    let cls_proto = emit(
+        &mut m,
+        pp_b,
+        Op::LoadProp {
+            object: pp_p[3],
+            name: s_proto,
+        },
+    );
+    emit_void(
+        &mut m,
+        pp_b,
+        Op::StoreProp {
+            object: cls_proto,
+            name: s_load_data,
+            value: pp_p[4],
+        },
+    );
+    emit_void(&mut m, pp_b, Op::Return { value: None });
+
+    let (_main_fn, mb, _mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
+    let base_members = build_class_members_const(&mut m, &[(s_on_active, on_active_fn)]);
+    let base_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: base_ctor,
+            heritage: None,
+            members: base_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let suba_members = build_class_members_const(&mut m, &[(s_load_data, suba_ld)]);
+    let suba_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: suba_ctor,
+            heritage: Some(base_cls),
+            members: suba_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let subb_members = build_class_members_const(&mut m, &[(s_load_data, subb_ld)]);
+    let subb_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: subb_ctor,
+            heritage: Some(base_cls),
+            members: subb_members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+
+    let suba_ld_cl = closure_of(&mut m, mb, suba_ld);
+    let patch_cl = closure_of(&mut m, mb, patch_fn);
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: patch_cl,
+            this: None,
+            args: vec![subb_cls, suba_ld_cl],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let suba_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: suba_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let tag_a_iid = InstId::new(m.insts.len() as u32);
+    let tag_a = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: suba_inst,
+            name: s_tag,
+            value: tag_a,
+        },
+    );
+
+    let subb_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: subb_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let tag_b_iid = InstId::new(m.insts.len() as u32);
+    let tag_b = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: subb_inst,
+            name: s_tag,
+            value: tag_b,
+        },
+    );
+
+    for recv in [suba_inst, subb_inst] {
+        let oa = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: recv,
+                name: s_on_active,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: oa,
+                this: Some(recv),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+    }
+    emit_void(&mut m, mb, Op::Return { value: None });
+
+    let base = CallGraph::build(&m);
+    let cfg = PtaConfig {
+        context_collapse_threshold: Some(0),
+        ..PtaConfig::default()
+    };
+    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let q = oracle.query(suba_tag, suba_tag_iid);
+    assert!(!q.has_unknown);
+    let mut exp = vec![tag_a_iid, tag_b_iid];
+    exp.sort_unstable();
+    assert_eq!(q.sites.iter().collect::<Vec<_>>(), exp);
 }

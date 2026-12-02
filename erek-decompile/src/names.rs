@@ -87,7 +87,7 @@ pub struct DecompileIndex {
     /// the module.
     pub lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>>,
     /// Memoized `ConstId` → sorted `MethodRef` [`FuncId`]s (`#103` `P3-DEC-1`).
-    pub(crate) const_method_refs: ConstMethodRefCache,
+    pub const_method_refs: ConstMethodRefCache,
 }
 
 impl DecompileIndex {

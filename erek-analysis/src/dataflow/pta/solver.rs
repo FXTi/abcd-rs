@@ -9,8 +9,8 @@ use erek_ir::{
     CallKind, ClassId, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
-use crate::callgraph::arkui_state::StorageChannel;
-use crate::callgraph::{ArkUiPropertyIndex, CallGraph};
+use crate::callgraph::reactive::ChannelDomain;
+use crate::callgraph::{CallGraph, ReactiveModelIndex};
 use crate::control::CoroutineIndex;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::dataflow::lex_env::StaticLexEnvIndex;
@@ -26,9 +26,8 @@ use super::scan::{
 };
 use super::this_filter::ThisFilterIndex;
 use super::{
-    Handler, LexKindKey, MAX_EXACT_STORAGE_ALL_WRITES, MAX_EXACT_STORAGE_DYN_WRITES,
-    MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr, Read, Slot,
-    WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
+    Handler, LexKindKey, MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr,
+    Read, Slot, WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
 };
 
 /// Deferred step on the iterative handler-firing stack.
@@ -58,9 +57,9 @@ pub(super) struct Pta<'m> {
     pub(super) env_stack_at: Vec<Arc<EnvState>>,
     pub(super) coroutines: CoroutineIndex,
     pub(super) static_lex_env: StaticLexEnvIndex,
-    pub(super) arkui: ArkUiPropertyIndex,
+    pub(super) reactive: Arc<ReactiveModelIndex>,
     pub(super) global_dyn_written: bool,
-    /// Demand-driven `(func, PackedCtx::NONE)` activation mode in whole-app `OhosHarness` runs.
+    /// Demand-driven `(func, PackedCtx::NONE)` activation mode in whole-app `LifecycleHarness` runs.
     pub(super) demand_base_ctx: bool,
     /// Whether internal multi-record ESM exports are sealed against external callers.
     pub(super) seal_internal_esm_exports: bool,
@@ -125,24 +124,24 @@ pub(super) struct Pta<'m> {
     pub(super) external_super_class_sites: DetHashSet<InstId>,
     /// Constructors whose sole `DefineClass` site(s) extend a clean external base class (`#98`).
     pub(super) external_super_ctors: DetHashSet<FuncId>,
-    /// Constructors whose `DefineClass` site(s) directly extend an ArkUI SDK view base class.
+    /// Constructors whose `DefineClass` site(s) directly extend a reactive SDK view base class.
     pub(super) sdk_view_super_ctors: DetHashSet<FuncId>,
-    /// Constructors whose `DefineClass` site(s) directly extend an OHOS lifecycle SDK base class.
+    /// Constructors whose `DefineClass` site(s) directly extend a host lifecycle base class.
     pub(super) sdk_lifecycle_super_ctors: DetHashSet<FuncId>,
     /// Whether `module` contains `func_main_0`, `<cctor>`, or an explicit `harness_func`.
     pub(super) has_named_main_or_harness: bool,
     /// Precomputed receiver-class `this` filter index for polymorphic instance method calls.
     pub(super) this_filter: ThisFilterIndex,
-    /// Confirmed `LocalStorage` instance `ObjLoc`s (`GetShared`, `new LocalStorage`, `this.storage`).
-    pub(super) local_storage_locs: DetHashSet<ObjLoc>,
-    /// Two-way `AppStorage` / `LocalStorage` wrapper locations → `(channel, key, is_recorded)`.
+    /// Confirmed channel domain 1 instance `ObjLoc`s (`GetShared`, `new channel handle`, `this.storage`).
+    pub(super) channel_handle_locs: DetHashMap<ObjLoc, ChannelDomain>,
+    /// Two-way storage channel wrapper locations → `(channel, key, is_recorded)`.
     pub(super) storage_link_wrappers:
-        DetHashMap<ObjLoc, BTreeSet<(StorageChannel, Option<Sym>, bool)>>,
-    /// Per-channel flag indicating whether `ObjLoc::ArkUiStorageDyn(ch, _)` uses the thresholded canary model.
+        DetHashMap<ObjLoc, BTreeSet<(ChannelDomain, Option<Sym>, bool)>>,
+    /// Per-channel flag indicating whether `ObjLoc::WildcardChannel(ch, _)` uses the thresholded canary model.
     pub(super) mega_dyn_storage_channel: [bool; 2],
-    /// Per-channel `[false, true]` flags indicating whether `ObjLoc::ArkUiStorageDyn(ch, _)` canary has been seeded.
+    /// Per-channel `[false, true]` flags indicating whether `ObjLoc::WildcardChannel(ch, _)` canary has been seeded.
     pub(super) mega_dyn_canary_seeded: [[bool; 2]; 2],
-    /// Per-channel flag indicating whether `ObjLoc::ArkUiStorageAll(ch, _)` is active.
+    /// Per-channel flag indicating whether `ObjLoc::ChannelCatchAll(ch, _)` is active.
     pub(super) dyn_storage_read_active: [bool; 2],
     /// Buffered non-mega `(val_ptr, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
     pub(super) pending_storage_all_edges: [Vec<(Ptr, bool)>; 2],
@@ -198,7 +197,7 @@ pub(super) struct Pta<'m> {
     pub(super) named_loads_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
     /// Already-fired non-own `Slot::Named(prop)` stores per `(ObjLoc, prop)` for dynamic setter re-arming.
     pub(super) named_stores_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
-    /// ArkUI reactive wrapper cell locations (`ObservedProperty*PU`, `SynchedProperty*PU`, …).
+    /// reactive reactive wrapper cell locations (reactive state wrapper, synced property wrapper, …).
     pub(super) wrapper_locs: DetHashSet<ObjLoc>,
     /// `@Consume(alias)` wrapper locations → `(alias, is_recorded)` for bidirectional provider sync.
     pub(super) consume_wrapper_aliases: DetHashMap<ObjLoc, (Sym, bool)>,
@@ -585,8 +584,17 @@ impl<'m> Pta<'m> {
         let pure_builtins = PureBuiltinGuard::build(module, &written_globals, global_dyn_written);
         let coroutines = CoroutineIndex::build(module);
         let static_lex_env = StaticLexEnvIndex::build(module, links);
-        let arkui = ArkUiPropertyIndex::build_with_lex_env(module, links, &static_lex_env);
-        for acc in arkui.class_accessors() {
+        let reactive = match config.reactive_model.clone() {
+            Some(m) => m,
+            None => Arc::new(
+                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                    module,
+                    links,
+                    &static_lex_env,
+                ),
+            ),
+        };
+        for acc in reactive.class_accessors() {
             accessor_props.insert(acc.prop);
         }
         let mut numeric_accessor_syms: Vec<Sym> = accessor_props
@@ -610,7 +618,7 @@ impl<'m> Pta<'m> {
             if !sites_entry.contains(&cls_iid) {
                 sites_entry.push(cls_iid);
             }
-            if arkui.is_direct_sdk_view_class(cls_iid) {
+            if reactive.is_direct_sdk_view_class(cls_iid) {
                 external_super_class_sites.insert(cls_iid);
                 non_external_ctors.insert(ctor);
                 external_super_ctors.remove(&ctor);
@@ -619,7 +627,7 @@ impl<'m> Pta<'m> {
                 if !non_sdk_view_ctors.contains(&ctor) {
                     sdk_view_super_ctors.insert(ctor);
                 }
-            } else if arkui.is_direct_sdk_lifecycle_class(cls_iid) {
+            } else if reactive.is_direct_sdk_lifecycle_class(cls_iid) {
                 external_super_class_sites.insert(cls_iid);
                 non_external_ctors.insert(ctor);
                 external_super_ctors.remove(&ctor);
@@ -664,7 +672,7 @@ impl<'m> Pta<'m> {
             module,
             links,
             base,
-            &arkui,
+            &reactive,
             &env_stack_at,
             &lex_captured_mutated,
             &ctor_class_sites,
@@ -682,13 +690,14 @@ impl<'m> Pta<'m> {
             }
         }
 
-        let mega_dyn_storage_channel = StorageChannel::ALL.map(|ch| {
-            arkui.storage_write_site_count(ch) > MAX_EXACT_STORAGE_ALL_WRITES
-                || arkui.dyn_storage_write_pressure(ch, base) > MAX_EXACT_STORAGE_DYN_WRITES
+        let mega_dyn_storage_channel = ChannelDomain::ALL.map(|ch| {
+            reactive.channel_write_site_count(ch) > config.canary_policy.max_exact_catchall_writes
+                || reactive.dyn_channel_write_pressure(ch, base)
+                    > config.canary_policy.max_exact_wildcard_writes
         });
         let dyn_storage_read_active = [
-            arkui.has_any_dyn_storage_read(StorageChannel::App),
-            arkui.has_any_dyn_storage_read(StorageChannel::Local),
+            reactive.has_any_dyn_channel_read(ChannelDomain::DOMAIN_0),
+            reactive.has_any_dyn_channel_read(ChannelDomain::DOMAIN_1),
         ];
         let stringify_has_static_open_hazard = pure_builtins.has_proxy_mention;
 
@@ -700,7 +709,7 @@ impl<'m> Pta<'m> {
             env_stack_at,
             coroutines,
             static_lex_env,
-            arkui,
+            reactive,
             global_dyn_written,
             demand_base_ctx: false,
             seal_internal_esm_exports: false,
@@ -736,7 +745,7 @@ impl<'m> Pta<'m> {
             sdk_lifecycle_super_ctors,
             has_named_main_or_harness,
             this_filter,
-            local_storage_locs: DetHashSet::default(),
+            channel_handle_locs: DetHashMap::default(),
             storage_link_wrappers: DetHashMap::default(),
             mega_dyn_storage_channel,
             mega_dyn_canary_seeded: [[false; 2]; 2],
@@ -1258,7 +1267,7 @@ impl<'m> Pta<'m> {
                         }
                         self.fire_stack
                             .push(FireStep::AddEdge(value, Ptr::Field(loc, slot)));
-                        if !matches!(slot, Slot::Private(_) | Slot::ArkUiWrapperVal)
+                        if !matches!(slot, Slot::Private(_) | Slot::ReactiveCellVal)
                             && self.own_written_slots.entry(loc).or_default().insert(slot)
                         {
                             match slot {
@@ -1271,7 +1280,7 @@ impl<'m> Pta<'m> {
                                 Slot::Dynamic => {
                                     self.drain_filter_this_wild_waiters(loc);
                                 }
-                                Slot::Private(_) | Slot::ArkUiWrapperVal => {}
+                                Slot::Private(_) | Slot::ReactiveCellVal => {}
                             }
                         }
                         let rearm = self.note_bucket_rearms(loc, slot);
@@ -1318,7 +1327,7 @@ impl<'m> Pta<'m> {
                                     self.register_deferred(value, Handler::ActivateEscaped);
                                 }
                             }
-                            Slot::ArkUiWrapperVal => {}
+                            Slot::ReactiveCellVal => {}
                         },
                         Obj::Unknown => {
                             self.register_deferred(value, Handler::TaintEscape);
@@ -1368,7 +1377,7 @@ impl<'m> Pta<'m> {
                                             .filter(|s| {
                                                 !matches!(
                                                     s,
-                                                    Slot::Private(_) | Slot::ArkUiWrapperVal
+                                                    Slot::Private(_) | Slot::ReactiveCellVal
                                                 )
                                             })
                                             .collect()
@@ -1477,7 +1486,7 @@ impl<'m> Pta<'m> {
                                     b.iter()
                                         .copied()
                                         .filter(|s| {
-                                            !matches!(s, Slot::Private(_) | Slot::ArkUiWrapperVal)
+                                            !matches!(s, Slot::Private(_) | Slot::ReactiveCellVal)
                                         })
                                         .collect()
                                 })
@@ -1568,7 +1577,7 @@ impl<'m> Pta<'m> {
                                                 Ptr::GlobalDynamic,
                                             ));
                                         }
-                                        Slot::Private(_) | Slot::ArkUiWrapperVal => {}
+                                        Slot::Private(_) | Slot::ReactiveCellVal => {}
                                     }
                                 }
                                 if self.tainted_locs.contains(&src_loc) {
@@ -1819,15 +1828,15 @@ impl<'m> Pta<'m> {
                         }
                     }
                 }
-                Handler::ArkUiInitWrapper { .. }
-                | Handler::ArkUiProvide { .. }
-                | Handler::ArkUiUnwrapVal { .. }
-                | Handler::ArkUiWriteThroughWrapper { .. }
-                | Handler::ArkUiWrapperGet { .. }
-                | Handler::ArkUiWrapperSet { .. }
+                Handler::ReactiveInitWrapper { .. }
+                | Handler::ReactiveProvide { .. }
+                | Handler::ReactiveUnwrapVal { .. }
+                | Handler::ReactiveWriteThroughWrapper { .. }
+                | Handler::ReactiveWrapperGet { .. }
+                | Handler::ReactiveWrapperSet { .. }
                 | Handler::AttachAccessor { .. }
-                | Handler::ArkUiCall(_) => {
-                    self.fire_arkui_handler(id, handler, o);
+                | Handler::ReactiveCall(_) => {
+                    self.fire_reactive_handler(id, handler, o);
                 }
                 Handler::ActivateEscaped => {
                     self.activate_escaped_obj_deferred(o);
@@ -1861,7 +1870,7 @@ impl<'m> Pta<'m> {
                 Handler::FilterThis { dst, prop, callee } => {
                     self.fire_filter_this_handler(id, dst, prop, callee, o);
                 }
-                Handler::ArkUiStorageInitObj { .. } | Handler::ArkUiDynamicStorageCall { .. } => {
+                Handler::ChannelInitObj { .. } | Handler::DynamicChannelHandleCall { .. } => {
                     self.fire_storage_handler(id, handler, o);
                 }
                 Handler::JsonStringifyVal {

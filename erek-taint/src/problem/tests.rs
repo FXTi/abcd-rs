@@ -613,11 +613,12 @@ fn normal_vs_exceptional_exit_and_harness_heap_isolation_regressions() {
         .insts
         .extend([iid_t_mod, iid_t_prop, iid_t_ret]);
 
-    // Synthetic `__erek_ohos_harness__` calling `fid_a`, `fid_b`, `fid_caller`, and `fid_top`.
-    let h_sym = m.sym.intern("__erek_ohos_harness__");
+    // Synthetic `__erek_lifecycle_harness__` calling `fid_a`, `fid_b`, `fid_caller`, and `fid_top`.
+    let h_sym = m.sym.intern("__erek_lifecycle_harness__");
     let h_fid = FuncId::new(m.functions.len() as u32);
     let mut fd_h = FunctionData::new(cid_host, h_sym, FunctionKind::Function);
     fd_h.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd_h.role = erek_ir::FuncRole::SyntheticHarness;
     let bh = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd_h.blocks.push(bh);
@@ -1350,7 +1351,7 @@ fn heap_fact_reader_cone_matches_uncached_predicate_across_multi_component_modul
 }
 
 #[test]
-fn dead_unreachable_functions_do_not_poison_cones_and_arkui_date_summaries_hold() {
+fn dead_unreachable_functions_do_not_poison_cones_and_platform_date_summaries_hold() {
     use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots};
     use erek_ir::ModuleVarKind;
     use erek_ir::module::{EsModule, ExportDecl, ImportDecl, ModuleRequest};
@@ -1635,6 +1636,15 @@ fn dead_unreachable_functions_do_not_poison_cones_and_arkui_date_summaries_hold(
     .into_parts();
     assert!(stats.root_sliced);
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
+    #[derive(Debug)]
+    struct NonEscapeTestRules;
+    impl crate::platform::PlatformNameRules for NonEscapeTestRules {
+        fn is_non_escaping_call(&self, cand: &str, arg_count: usize, arg0_non_heap: bool) -> bool {
+            (cand.ends_with(".pop") && arg_count == 0)
+                || (cand == "If.branchId" && arg_count == 1 && arg0_non_heap)
+        }
+    }
+
     let reg = SummaryRegistry::with_builtins();
     let cfg = TaintConfig {
         sources: vec![crate::driver::SourceSpec::GlobalLoad {
@@ -1643,6 +1653,11 @@ fn dead_unreachable_functions_do_not_poison_cones_and_arkui_date_summaries_hold(
         sinks: vec![crate::driver::SinkSpec::Call {
             name: "print".to_owned(),
         }],
+        platform_model: Some(
+            crate::platform::test_support::TestHostModel::new()
+                .with_name_rules(std::sync::Arc::new(NonEscapeTestRules))
+                .into_arc(),
+        ),
         ..TaintConfig::default()
     };
     let prob = TaintProblem::new_with_links(&m, links, &cg, oracle, &reg, &cfg);
@@ -1669,7 +1684,7 @@ fn dead_unreachable_functions_do_not_poison_cones_and_arkui_date_summaries_hold(
             .is_some_and(|idx| idx.unk_named_wild_funcs.is_empty()),
         "deadFn LoadPropDyn must NOT poison unk_named_wild_funcs"
     );
-    assert!(TaintProblem::is_primitive_or_fresh_summary("Date.now"));
+    assert!(prob.is_primitive_or_fresh_summary("Date.now", 0));
     assert_eq!(prob.fresh_result_site(v_date_now_res), Some(iid_date_now));
     assert!(prob.is_known_non_escaping_void_call(
         fid_main_a,

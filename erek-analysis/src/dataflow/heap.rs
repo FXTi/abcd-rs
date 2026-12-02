@@ -605,6 +605,13 @@ pub struct SingletonSiteClassifier {
 impl SingletonSiteClassifier {
     /// Precompute loop-block and single-execution-function bitsets over `module`
     /// and `callgraph`.
+    ///
+    /// # Note
+    ///
+    /// Constructs an internal [`ModuleLinkTable`] with
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
+    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`ModuleLinkTable::build_with_policy`] and call [`Self::build_with_links`].
     #[must_use]
     pub fn build(module: &Module, callgraph: &CallGraph) -> Self {
         Self::build_with_harness(module, callgraph, None)
@@ -767,6 +774,14 @@ impl SingletonSiteClassifier {
     }
 
     /// Build a classifier directly from `module` (computing [`CallGraph::build`]).
+    ///
+    /// # Note
+    ///
+    /// Constructs an internal [`ModuleLinkTable`] with
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
+    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`ModuleLinkTable::build_with_policy`] and call [`CallGraph::build_with_links`]
+    /// + [`Self::build_with_links`].
     #[must_use]
     pub fn from_module(module: &Module) -> Self {
         let links = ModuleLinkTable::build(module);
@@ -993,12 +1008,12 @@ fn is_direct_func_def_val(module: &Module, v: ValueId) -> Option<FuncId> {
 }
 
 /// Conservatively classify functions that may be invoked as constructors,
-/// methods, getters/setters, generators, OHOS lifecycle components, or escaped
-/// first-class closures (any use other than closed global function bindings or
-/// the `callee` operand of a resolved / closed-global [`Op::Call`]).
+/// methods, getters/setters, generators, or escaped first-class closures
+/// (any use other than closed global function bindings or the `callee` operand
+/// of a resolved / closed-global [`Op::Call`]).
 fn analyze_closure_callability(
     module: &Module,
-    links: &ModuleLinkTable,
+    _links: &ModuleLinkTable,
     callgraph: &CallGraph,
     loop_blocks: &[bool],
     harness_func: Option<FuncId>,
@@ -1045,20 +1060,6 @@ fn analyze_closure_callability(
                     crate::module_link::is_synthetic_harness_func(module, mfid, harness_func)
                         || crate::module_link::is_singleton_init_func(module, f);
                 if !is_init_or_harness && let Some(slot) = escaped.get_mut(mfid.index()) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-
-    // OHOS discovered components (Ability / ExtensionAbility / ArkUI View methods).
-    for comp in crate::ohos_lifecycle::discover_components(module, links, None) {
-        if let Some(slot) = escaped.get_mut(comp.ctor.index()) {
-            *slot = true;
-        }
-        for fids in comp.methods.values() {
-            for &mfid in fids {
-                if let Some(slot) = escaped.get_mut(mfid.index()) {
                     *slot = true;
                 }
             }

@@ -176,9 +176,12 @@ pub struct CallbackGap {
     /// boolean does not taint the result array).
     pub return_to_result: Option<FieldChain>,
     /// Spawn a synthetic gap call edge into resolved callback bodies even
-    /// when `enter` is empty (e.g. ArkUI `observeComponentCreation2` and
-    /// `Button.onClick` closures that read/write `Heap(this_site)` state).
+    /// when `enter` is empty (e.g. declarative component render or event
+    /// closures that read/write `Heap(this_site)` state).
     pub spawn_always: bool,
+    /// Additional `(obj_param_index, prop_name)` object-property callbacks
+    /// resolved at the call site and spawned alongside `param`.
+    pub prop_callbacks: Vec<(u16, Box<str>)>,
 }
 
 /// One propagation rule of a summary.
@@ -209,6 +212,13 @@ pub struct Summary {
     /// works off `param` alone; the full propagator consumes
     /// `enter` / `return_to_result` when the callback value resolves.
     pub callback: Option<CallbackGap>,
+    /// Whether the callable returns a primitive scalar (string/number/boolean),
+    /// never a user heap reference.
+    pub returns_primitive: bool,
+    /// Whether the callable has `JSON.stringify`-like serialization semantics
+    /// (primitive string return, 1-arg non-escaping fast path when no `toJSON`
+    /// hazard exists, and custom `replacer` hazard on `argc >= 2`).
+    pub json_stringify_like: bool,
 }
 
 impl Summary {
@@ -220,6 +230,8 @@ impl Summary {
             clears: Vec::new(),
             exclusive: false,
             callback: None,
+            returns_primitive: false,
+            json_stringify_like: false,
         }
     }
 
@@ -255,6 +267,20 @@ impl Summary {
         self
     }
 
+    /// Mark the callable as returning a primitive scalar (never a heap object).
+    #[must_use]
+    pub fn with_returns_primitive(mut self) -> Self {
+        self.returns_primitive = true;
+        self
+    }
+
+    /// Mark the callable as having `JSON.stringify`-like serialization semantics.
+    #[must_use]
+    pub fn with_json_stringify_like(mut self) -> Self {
+        self.json_stringify_like = true;
+        self
+    }
+
     /// Mark the callback gap: the builtin invokes argument `param` with
     /// elements of the base. On its own this enables only the mini-gap
     /// tag; add [`Summary::gap_enter`] / [`Summary::gap_return`] rules
@@ -265,6 +291,7 @@ impl Summary {
             enter: Vec::new(),
             return_to_result: None,
             spawn_always: false,
+            prop_callbacks: Vec::new(),
         });
         self
     }
@@ -277,7 +304,19 @@ impl Summary {
             enter: Vec::new(),
             return_to_result: None,
             spawn_always: true,
+            prop_callbacks: Vec::new(),
         });
+        self
+    }
+
+    /// Also resolve and spawn callbacks stored on `args[obj_param].<prop_name>`
+    /// at the summary call site. No-op unless [`Summary::callback`] or
+    /// [`Summary::spawn_callback`] was set first.
+    #[must_use]
+    pub fn gap_prop_callback(mut self, obj_param: u16, prop_name: &str) -> Self {
+        if let Some(cb) = self.callback.as_mut() {
+            cb.prop_callbacks.push((obj_param, prop_name.into()));
+        }
         self
     }
 
@@ -377,6 +416,15 @@ impl SummaryRegistry {
         if let Some(&sym) = self.by_name.get(name) {
             self.builtin_keys.insert((sym, arity));
         }
+    }
+
+    /// Register a framework/SDK summary supplied by a [`crate::platform::TaintPlatformModel`].
+    ///
+    /// Shares the same precedence tier as [`Self::with_builtins`]: concrete internal
+    /// function bodies take precedence over framework summaries unless overridden
+    /// via [`Self::register`].
+    pub fn register_framework(&mut self, name: &str, arity: Option<usize>, summary: Summary) {
+        self.register_builtin(name, arity, summary);
     }
 
     /// Register a summary under `(name, arity)` (`None` = variadic).
@@ -618,20 +666,15 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
                 .flow(Param(0), Return)
                 .exclusive(),
         ),
-        // JSON.stringify: value taint → the JSON string (both global & @ohos.util.json).
+        // JSON.stringify: value taint → the JSON string.
         (
             "JSON.stringify",
             None,
             Summary::new("canonical; value taint → JSON string")
                 .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        (
-            "@ohos.util.json.stringify",
-            None,
-            Summary::new("canonical; value taint → JSON string")
-                .flow(Param(0), Return)
-                .exclusive(),
+                .exclusive()
+                .with_returns_primitive()
+                .with_json_stringify_like(),
         ),
         // Object.keys: the own-key set derives from the object.
         (
@@ -1067,42 +1110,6 @@ pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
             Summary::new("fulfilled Promise taint passes through finally")
                 .flow(Base, Return)
                 .callback(0),
-        ),
-        // ── ArkUI declarative component & animation primitives ───────
-        (
-            "ViewPU.create",
-            Some(1),
-            Summary::new("ArkUI ViewPU component creation; void"),
-        ),
-        (
-            "ViewV2.create",
-            Some(1),
-            Summary::new("ArkUI ViewV2 component creation; void"),
-        ),
-        (
-            "View.create",
-            Some(1),
-            Summary::new("ArkUI View component creation; void"),
-        ),
-        (
-            "BaseCustomDialog.create",
-            Some(1),
-            Summary::new("ArkUI BaseCustomDialog creation; void"),
-        ),
-        (
-            "SubscriberManager.Get",
-            Some(0),
-            Summary::new("ArkUI SubscriberManager singleton; pure bookkeeping"),
-        ),
-        (
-            "Context.animateTo",
-            None,
-            Summary::new("ArkUI Context.animateTo closure").spawn_callback(1),
-        ),
-        (
-            "Context.animateToImmediately",
-            None,
-            Summary::new("ArkUI Context.animateToImmediately closure").spawn_callback(1),
         ),
     ]
 }

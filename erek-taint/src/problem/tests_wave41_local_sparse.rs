@@ -1,8 +1,8 @@
 //! Wave 41 L1 regression tests:
 //! 1. Dense-vs-sparse exactness (`disable_sparse_for_test = true` vs `false`) and
-//!    non-operand `Local(v)` sparse irrelevance across ArkUI component methods
-//!    (`ViewPU.create`, `observeComponentCreation2`, `@Provide` `addProvidedVar`,
-//!    `new LocalStorage({ k: src })`, and `wrapper.get()`).
+//!    non-operand `Local(v)` sparse irrelevance across reactive component methods
+//!    (`BaseView.create`, `observeComponentCreation2`, `addProvidedVar`,
+//!    `new ScopedStore({ k: src })`, and `wrapper.get()`).
 //! 2. Dead `Local(v)` pruning across subsequent non-aliasing `Op::Call` instructions
 //!    even when `v` shares a Rung-2 PTA site with `this`, while preserving true
 //!    `local_alias_evidence` through `LoadProp`, `forEachUpdateFunction`, and
@@ -68,7 +68,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -185,22 +185,40 @@ fn call_sink(m: &mut Module, bid: BlockId, sink_sym: Sym, arg: ValueId) -> InstI
 
 fn build_rung2_parts<'m>(
     m: &'m Module,
-) -> (CallGraph, ModuleLinkTable, ClassPropStores, Oracle<'m>) {
+    cfg: &TaintConfig,
+) -> (
+    CallGraph,
+    ModuleLinkTable,
+    ClassPropStores,
+    Oracle<'m>,
+    Option<std::sync::Arc<erek_analysis::callgraph::ReactiveModelIndex>>,
+) {
     let links = ModuleLinkTable::build(m);
     let prop_stores = ClassPropStores::build(m);
-    let base_cg = CallGraph::build_with_links(m, &links);
+    let rm = cfg
+        .platform_model
+        .as_ref()
+        .map(|pm| std::sync::Arc::new(pm.build_reactive_model(m, &links)));
+    let base_cg = match &rm {
+        Some(r) => CallGraph::build_with_reactive(m, &links, r),
+        None => CallGraph::build_with_links(m, &links),
+    };
+    let pta_cfg = PtaConfig {
+        reactive_model: rm.clone(),
+        ..PtaConfig::default()
+    };
     let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &PtaConfig::default(), None).into_parts();
+        analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
-    (cg, links, prop_stores, oracle)
+    (cg, links, prop_stores, oracle, rm)
 }
 
 #[test]
-fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
-    let (mut m, cid) = mk_esm_module("Lwave41/ArkUiRenderSparse;");
-    let s_vpu = m.sym.intern("ViewPU");
-    let s_obs_prop = m.sym.intern("ObservedPropertySimplePU");
-    let s_ls = m.sym.intern("LocalStorage");
+fn reactive_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
+    let (mut m, cid) = mk_esm_module("Lwave41/ReactiveRenderSparse;");
+    let s_vpu = m.sym.intern("BaseView");
+    let s_obs_prop = m.sym.intern("StateCell");
+    let s_ls = m.sym.intern("ScopedStore");
     let s_create = m.sym.intern("create");
     let s_obs2 = m.sym.intern("observeComponentCreation2");
     let s_add_prov = m.sym.intern("addProvidedVar");
@@ -234,7 +252,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     let (child_ctor, b_cc) = add_fn_in(&mut m, cid, "ChildComp", FunctionKind::Constructor, 3);
     let p_cc_this = m.functions[child_ctor.index()].params[2];
     let v_ctok_c = load_const(&mut m, b_cc, c_tok);
-    let (_, v_cons_w) = call_method(
+    let (init_cons_iid, v_cons_w) = call_method(
         &mut m,
         b_cc,
         p_cc_this,
@@ -272,11 +290,11 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         },
         true,
     );
-    let (_, v_cval) = call_method(&mut m, b_cr, v_cw, s_get, Vec::new(), true);
+    let (c_wget_iid, v_cval) = call_method(&mut m, b_cr, v_cw, s_get, Vec::new(), true);
     let _ = call_sink(&mut m, b_cr, s_sink_cons, v_cval);
     let _ = push_op(&mut m, b_cr, Op::Return { value: None }, false);
 
-    // Render closure passed to `this.observeComponentCreation2(cb, ViewPU)`.
+    // Render closure passed to `this.observeComponentCreation2(cb, BaseView)`.
     let (obs_cb, b_ocb) = add_fn_in(&mut m, cid, "obsCb", FunctionKind::Arrow, 5);
     let v_noop_cb = get_global(&mut m, b_ocb, s_noop);
     let v_one_cb = load_const(&mut m, b_ocb, c_one);
@@ -293,14 +311,14 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     );
     let _ = push_op(&mut m, b_ocb, Op::Return { value: None }, false);
 
-    // Parent component constructor: off-operand `v_prov_init` wrapped in `ObservedPropertySimplePU`,
+    // Parent component constructor: off-operand `v_prov_init` wrapped in `StateCell`,
     // followed by non-aliasing calls before `this.addProvidedVar("tok", w)`.
     let (parent_ctor, b_pc) = add_fn_in(&mut m, cid, "ParentComp", FunctionKind::Constructor, 3);
     let p_pc_this = m.functions[parent_ctor.index()].params[2];
     let v_prov_init = get_global(&mut m, b_pc, s_src_prov);
     let v_obs_cls = get_global(&mut m, b_pc, s_obs_prop);
     let v_ptok = load_const(&mut m, b_pc, c_tok);
-    let (_, v_pw) = push_op(
+    let (pw_iid, v_pw) = push_op(
         &mut m,
         b_pc,
         Op::Call {
@@ -311,7 +329,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         },
         true,
     );
-    let _ = push_op(
+    let (p_store_iid, _) = push_op(
         &mut m,
         b_pc,
         Op::StoreProp {
@@ -362,7 +380,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     );
 
     // Parent `initialRender`: holds `v_live` and `v_dead` across `observeComponentCreation2`,
-    // `ViewPU.create`, `wrapper.get()`, and `new LocalStorage({ lsKey: SRC_LS })`.
+    // `BaseView.create`, `wrapper.get()`, and `new ScopedStore({ lsKey: SRC_LS })`.
     let (parent_render, b_pr) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
     let p_pr_this = m.functions[parent_render.index()].params[2];
     let v_live = get_global(&mut m, b_pr, s_src_live);
@@ -416,7 +434,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     let c_cr_m = m.consts.push(Const::method_ref(child_render));
     let c_cnt1 = m.consts.push(Const::Int32(1));
     let child_members = m.consts.push_array(vec![c_cr_n, c_cr_m, c_cnt1]);
-    let (_, v_child_cls) = push_op(
+    let (child_cls_iid, v_child_cls) = push_op(
         &mut m,
         b_pr,
         Op::DefineClass(Box::new(DefineClassData {
@@ -467,19 +485,19 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         true,
     );
     let v_k_ls = load_const(&mut m, b_pr, c_ls_key);
-    let (_, v_ls_got) = call_method(&mut m, b_pr, v_ls_inst, s_get, vec![v_k_ls], true);
+    let (ls_get_iid, v_ls_got) = call_method(&mut m, b_pr, v_ls_inst, s_get, vec![v_k_ls], true);
     let _ = call_sink(&mut m, b_pr, s_sink_ls, v_ls_got);
     let _ = call_sink(&mut m, b_pr, s_sink_live, v_live);
     let _ = call_sink(&mut m, b_pr, s_sink_dead_chk, v_one_pr);
     let _ = push_op(&mut m, b_pr, Op::Return { value: None }, false);
 
-    // Module `func_main_0` instantiates `ParentComp` and calls `ViewPU.create`.
+    // Module `func_main_0` instantiates `ParentComp` and calls `BaseView.create`.
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let v_vpu_m = get_global(&mut m, b_main, s_vpu);
     let c_pr_n = m.consts.push(Const::String(s_init_render));
     let c_pr_m = m.consts.push(Const::method_ref(parent_render));
     let parent_members = m.consts.push_array(vec![c_pr_n, c_pr_m, c_cnt1]);
-    let (_, v_parent_cls) = push_op(
+    let (parent_cls_iid, v_parent_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
@@ -512,8 +530,99 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     );
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
+    let ctx_tok = crate::reactive::context_sym(s_tok);
+    let ls_chan = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_1, s_ls_key);
+    let model1 = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use crate::platform::test_support::{consume_wrapper_site, observed_wrapper_site};
+            use erek_analysis::callgraph::reactive::{
+                ChannelApiCall, ContextProvideSite, ViewRenderCall,
+            };
+            rm.wrapper_calls.insert(
+                pw_iid,
+                observed_wrapper_site(parent_ctor, Some(v_prov_init)),
+            );
+            rm.wrapper_calls
+                .insert(init_cons_iid, consume_wrapper_site(child_ctor, s_tok));
+            let prov_site = ContextProvideSite {
+                func: parent_ctor,
+                call_inst: add_prov_iid,
+                alias: s_tok,
+                value: v_pw,
+            };
+            rm.provide_calls_by_inst.insert(add_prov_iid, prov_site);
+            rm.providers_by_alias
+                .entry(s_tok)
+                .or_default()
+                .push(prov_site);
+            rm.view_render_calls.insert(
+                obs2_iid,
+                ViewRenderCall::ObserveComponent {
+                    cb: v_ocb_fn,
+                    view_class: Some(v_vpu_pr),
+                },
+            );
+            rm.channel_api_calls.insert(
+                ls_new_iid,
+                ChannelApiCall::NewHandle {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_1,
+                    init_obj: Some(v_ls_obj),
+                },
+            );
+            rm.channel_api_calls.insert(
+                ls_get_iid,
+                ChannelApiCall::Read {
+                    domain: crate::reactive::ChannelDomain::DOMAIN_1,
+                    key: Some(s_ls_key),
+                },
+            );
+            rm.all_channel_writer_funcs[1] = Box::new([parent_render]);
+            rm.dyn_channel_writer_funcs[1] = Box::new([parent_render]);
+            rm.channel_write_site_count[1] = 1;
+            rm.dyn_channel_write_site_count[1] = 1;
+        })
+        .with_taint(move |_ctx, idx| {
+            idx.wrapper_sites.extend([pw_iid, init_cons_iid]);
+            idx.wrapper_val_sites.extend([v_pw, v_cons_w, v_cw, v_pr_w]);
+            idx.wrapper_init_args.insert(pw_iid, v_prov_init);
+            idx.wrapper_owner_props
+                .insert(pw_iid, vec![(p_store_iid, p_pc_this, s_dunder_tok)]);
+            idx.wrapper_get_calls.insert(c_wget_iid, v_cw);
+            idx.wrapper_get_calls.insert(wget_iid, v_pr_w);
+            idx.bookkeeping_noop_calls.insert(add_prov_iid);
+            idx.writable_channel_props
+                .insert((cid, Some(parent_cls_iid), s_dunder_tok), vec![ctx_tok]);
+            idx.readable_channel_props
+                .insert((cid, Some(child_cls_iid), s_dunder_tok), vec![ctx_tok]);
+            idx.readable_wrapper_vals.insert(v_cw, vec![ctx_tok]);
+            idx.channel_write_calls
+                .insert(add_prov_iid, vec![(ctx_tok, v_prov_init)]);
+            idx.channel_value_operands
+                .push((ctx_tok, add_prov_iid, v_prov_init));
+            idx.channel_global_readers.push((ctx_tok, child_render));
+            idx.domain_1_handle_new_calls.insert(ls_new_iid);
+            idx.handle_new_inits.insert(
+                ls_new_iid,
+                (crate::reactive::ChannelDomain::DOMAIN_1, v_ls_obj),
+            );
+            idx.channel_read_calls.insert(ls_get_iid, ls_chan);
+            idx.channel_global_readers.push((ls_chan, parent_render));
+        })
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            idx.render_closure_calls.insert(
+                obs2_iid,
+                crate::reactive::RenderClosureInfo {
+                    kind: crate::reactive::RenderClosureKind::ObserveComponent,
+                    cb_funcs: vec![obs_cb],
+                },
+            );
+            gap_edges.entry(obs2_iid).or_default().push(obs_cb);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model1),
         sources: vec![
             SourceSpec::GlobalLoad {
                 name: "SRC_PROV".to_owned(),
@@ -565,10 +674,10 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     assert!(sparse.stats.sites_body_step <= dense.stats.sites_body_step);
     assert!(sparse.stats.sites_native_keep <= dense.stats.sites_native_keep);
 
-    // Without synthetic `__erek_ohos_harness__`, user-function reconciliation makes
+    // Without synthetic `__erek_lifecycle_harness__`, user-function reconciliation makes
     // `summary_misses` and fallback `stats` 100% identical between sparse and dense.
     let mut no_harness_cfg = cfg.clone();
-    no_harness_cfg.ohos_lifecycle = false;
+    no_harness_cfg.lifecycle_harness = false;
     let (dense_nh, _) = run_taint_with_sparse_for_test(&m, &no_harness_cfg, false);
     let (sparse_nh, _) = run_taint_with_sparse_for_test(&m, &no_harness_cfg, true);
     assert_eq!(sparse_nh.hits.len(), dense_nh.hits.len());
@@ -583,8 +692,8 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     // Direct white-box verification of `modeled_call_bits`, `lazy_pop_uses`, and
     // non-operand `Local(v)` sparse irrelevance.
     let reg = SummaryRegistry::with_builtins();
-    let (cg, links, prop_stores, oracle) = build_rung2_parts(&m);
-    let prob = TaintProblem::new_with_indexed(
+    let (cg, links, prop_stores, oracle, rm) = build_rung2_parts(&m, &cfg);
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
         Cow::Owned(links),
         prop_stores,
@@ -593,6 +702,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         &reg,
         &cfg,
         None,
+        rm,
     );
 
     for modeled in [
@@ -602,11 +712,11 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         view_create_iid,
         ls_new_iid,
     ] {
-        assert!(prob.arkui.is_modeled_arkui_call(modeled));
+        assert!(prob.reactive.is_modeled_reactive_call(modeled));
     }
-    assert!(!prob.arkui.is_modeled_arkui_call(after_prov_iid));
+    assert!(!prob.reactive.is_modeled_reactive_call(after_prov_iid));
 
-    // Off-operand `v_prov_init` stays live at `addProvidedVar` via `finalize_arkui_tables`
+    // Off-operand `v_prov_init` stays live at `addProvidedVar` via `finalize_tables`
     // and is pruned immediately after `addProvidedVar`.
     assert!(prob.should_retain_local_at(v_prov_init, add_prov_iid));
     assert!(!prob.should_retain_local_at(v_prov_init, after_prov_iid));
@@ -615,13 +725,19 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     assert!(prob.is_sparse_relevant(&m, parent_ctor, add_prov_iid, FactId(1), &prov_fact));
 
     // Non-operand `Local(v_live)` is NOT sparse-relevant at `observeComponentCreation2`,
-    // `wrapper.get()`, `ViewPU.create`, or `new LocalStorage(...)`!
+    // `wrapper.get()`, `BaseView.create`, or `new ScopedStore(...)`!
     let live_fact = Fact::of(TaintFact::local(v_live));
     let _ = prob.sparse_fact_class(&m, parent_render, FactId(2), &live_fact);
-    for irrel_arkui_call in [obs2_iid, wget_iid, view_create_iid, ls_new_iid] {
+    for irrel_reactive_call in [obs2_iid, wget_iid, view_create_iid, ls_new_iid] {
         assert!(
-            !prob.is_sparse_relevant(&m, parent_render, irrel_arkui_call, FactId(2), &live_fact),
-            "non-operand Local(v_live) must skip modeled ArkUI call {irrel_arkui_call:?}"
+            !prob.is_sparse_relevant(
+                &m,
+                parent_render,
+                irrel_reactive_call,
+                FactId(2),
+                &live_fact
+            ),
+            "non-operand Local(v_live) must skip modeled reactive call {irrel_reactive_call:?}"
         );
     }
     // Dead `Local(v_dead)` is pruned before reaching `observeComponentCreation2`.
@@ -631,7 +747,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
 #[test]
 fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_watch_aliases() {
     let (mut m, cid) = mk_esm_module("Lwave41/DeadLocalAliasPruning;");
-    let s_vpu = m.sym.intern("ViewPU");
+    let s_vpu = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
     let s_decl_watch = m.sym.intern("declareWatch");
     let s_foreach = m.sym.intern("forEachUpdateFunction");
@@ -843,7 +959,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
     let post_load_sink_iid = call_sink(&mut m, b_ld1, s_sink_load, v_read_sec);
     let _ = push_op(&mut m, b_ld1, Op::Return { value: None }, false);
 
-    // ArkUI component exercising `declareWatch` + `forEachUpdateFunction` alias evidence.
+    // Reactive component exercising `declareWatch` + `forEachUpdateFunction` alias evidence.
     let (f_watch_cb, b_wcb) = add_fn_in(&mut m, cid, "onWatch", FunctionKind::Function, 4);
     let p_w_this = m.functions[f_watch_cb.index()].params[2];
     let (_, v_w_sec) = push_op(
@@ -910,7 +1026,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         },
         true,
     );
-    let _ = call_method(
+    let (dw_call_iid, _) = call_method(
         &mut m,
         b_cpc,
         p_cpc_this,
@@ -1041,8 +1157,48 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
     let _ = call_method(&mut m, b_main, v_vpu_m, s_create, vec![v_comp_inst], false);
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
+    let model2 = crate::platform::test_support::TestHostModel::new()
+        .with_reactive_model(move |_m, _links, rm| {
+            use erek_analysis::callgraph::reactive::{DeclareWatchCall, ViewRenderCall};
+            rm.declare_watch_calls.insert(
+                dw_call_iid,
+                DeclareWatchCall {
+                    recv: p_cpc_this,
+                    cb: v_wfn,
+                },
+            );
+            rm.view_render_calls.insert(
+                fe_call_iid,
+                ViewRenderCall::ForEachUpdate {
+                    arr: v_arr_orig,
+                    generators: Box::new([v_fe_fn]),
+                },
+            );
+        })
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            idx.declare_watch_calls.insert(
+                dw_call_iid,
+                crate::reactive::DeclareWatchInfo {
+                    recv_this: p_cpc_this,
+                    prop_arg: v_cprop,
+                    watch_funcs: vec![f_watch_cb],
+                },
+            );
+            idx.foreach_update_calls.insert(
+                fe_call_iid,
+                crate::reactive::ForEachUpdateInfo {
+                    arr: v_arr_orig,
+                    gen_funcs: vec![f_fe_item],
+                },
+            );
+            gap_edges.entry(dw_call_iid).or_default().push(f_watch_cb);
+            gap_edges.entry(fe_call_iid).or_default().push(f_fe_item);
+        })
+        .into_arc();
+
     let cfg = TaintConfig {
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(model2),
         sources: vec![
             SourceSpec::GlobalLoad {
                 name: "SRC_LOAD_ALIAS".to_owned(),
@@ -1082,8 +1238,8 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
     }
 
     let reg = SummaryRegistry::with_builtins();
-    let (cg, links, prop_stores, oracle) = build_rung2_parts(&m);
-    let prob = TaintProblem::new_with_indexed(
+    let (cg, links, prop_stores, oracle, rm) = build_rung2_parts(&m, &cfg);
+    let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
         Cow::Owned(links),
         prop_stores,
@@ -1092,6 +1248,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         &reg,
         &cfg,
         None,
+        rm,
     );
 
     // 1. Dead `v_dead` sharing PTA site with `v_live_peer` is pruned at ALL 8 non-aliasing calls!

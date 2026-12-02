@@ -32,20 +32,22 @@
 mod path_replay;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use erek_analysis::callgraph::CallGraph;
-use erek_analysis::dataflow::Rung1AliasOracle;
+use erek_analysis::callgraph::{CallGraph, ChannelCanaryPolicy, ReactiveModelIndex};
 use erek_analysis::dataflow::heap::{DEFAULT_MAX_FIELD_CHAIN, Rung0AliasOracle};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsConfig, IfdsResult, IfdsSolver};
 use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle};
-use erek_analysis::module_link::ModuleLinkTable;
-use erek_analysis::ohos_lifecycle::{OhosHarness, plan_entry_model};
+use erek_analysis::dataflow::{Rung1AliasOracle, StaticLexEnvIndex};
+use erek_analysis::lifecycle::{LifecycleHarness, plan_module_init_entries};
+use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
 use erek_ir::{FuncId, InstId, Loc, Module, Op};
 
 use crate::fact::{Fact, TaintFact};
 use crate::gap::GapCallGraph;
-use crate::names::{ClassPropStores, call_base_value, callee_name_candidates_indexed};
+use crate::names::{ClassPropStores, call_base_value, callee_name_candidates_indexed_with_rules};
 use crate::oracle::Oracle;
+use crate::platform::{PlatformNameRules, TaintPlatformModel};
 use crate::problem::TaintProblem;
 use crate::summary::{RegistryStats, Summary, SummaryRegistry};
 
@@ -72,14 +74,13 @@ pub enum SourceSpec {
     /// value (and, when invoked with a trailing `(err, data)` / `(data)`
     /// callback closure, enters taint onto the callback's data parameter).
     CallReturn {
-        /// Canonical or qualified callee name (e.g.
-        /// `"@ohos.pasteboard.SystemPasteboard.getData"`).
+        /// Canonical or qualified callee name (e.g. `"sdk.clipboard.getData"`).
         name: String,
     },
     /// Every ES module import binding from `specifier` (optionally restricted
     /// to `import_name`) is tainted at load.
     ModuleImport {
-        /// Module specifier (e.g. `"@ohos.deviceInfo"` or `"./secret"`).
+        /// Module specifier (e.g. `"@ext.deviceInfo"` or `"./secret"`).
         specifier: String,
         /// Exported binding name; `None` matches all bindings from `specifier`.
         import_name: Option<String>,
@@ -104,21 +105,21 @@ pub struct TaintConfig {
     pub sources: Vec<SourceSpec>,
     /// Sinks.
     pub sinks: Vec<SinkSpec>,
-    /// Register the top-20 corpus builtins (default true).
+    /// Register standard ECMAScript builtins and any active [`Self::platform_model`]
+    /// framework summaries (default `true`).
     pub builtin_summaries: bool,
     /// Additional user summaries `(name, arity, summary)`.
     pub extra_summaries: Vec<(String, Option<usize>, Summary)>,
     /// Seed every function with the zero fact (dummy-main coverage:
     /// functions unreachable from the sources through the call graph are
-    /// still analyzed for global-source tagging). Default true.
+    /// still analyzed for global-source tagging). Default `true`.
     pub seed_all_functions: bool,
-    /// Propagate return flows past initial seeds (unbalanced returns). Default true.
+    /// Propagate return flows past initial seeds (unbalanced returns). Default `true`.
     pub follow_returns_past_seeds: bool,
     /// The native/unknown fallback's identity heuristic: tainted
-    /// operand ⇒ tainted return. Default true.
+    /// operand ⇒ tainted return. Default `true`.
     pub native_identity: bool,
-    /// The access-path k-limit (default
-    /// [`DEFAULT_MAX_FIELD_CHAIN`] = 5).
+    /// The access-path k-limit (default [`DEFAULT_MAX_FIELD_CHAIN`] = 5).
     pub max_field_chain: usize,
     /// The alias-oracle rung (`design/analysis.md`): 0 = local
     /// def chains; 1 = the on-demand backward `points_to` engine
@@ -133,15 +134,15 @@ pub struct TaintConfig {
     /// ([`erek_analysis::dataflow::pta::PtaConfig::step_budget`]);
     /// `None` (the default) uses the engine default. A budget cut
     /// degrades the run to the rung-1 pipeline, recorded loudly in
-    /// [`TaintReport::alias_rung_used`] — the knob exists so operators
-    /// facing a pathological module (and tests pinning the degrade arm)
-    /// can exercise it without a 25M-step module.
+    /// [`TaintReport::alias_rung_used`].
     pub pta_step_budget: Option<usize>,
-    /// Synthesize OpenHarmony Stage/FA Ability, ExtensionAbility, ArkUI `ViewPU`,
-    /// and multi-record `func_main_0` lifecycle harness when applicable
-    /// (default `true`; no-op on plain single-module JS inputs).
-    pub ohos_lifecycle: bool,
-    /// Optional `module.json` / `config.json` text for `srcEntry` discovery.
+    /// Synthesize steady-state component lifecycle and multi-record `func_main_0`
+    /// entry harness when applicable (default `true`; no-op on plain single-module JS inputs).
+    pub lifecycle_harness: bool,
+    /// Optional pluggable [`TaintPlatformModel`] supplying SDK naming rules,
+    /// specifier policy, lifecycle entry planning, and reactive taint indexing (`None` by default).
+    pub platform_model: Option<Arc<dyn TaintPlatformModel>>,
+    /// Optional bundle manifest JSON text for platform entry discovery.
     pub manifest_json: Option<String>,
     /// Optional IFDS tabulation step budget (`None` = unbounded, the default; `#99`).
     /// When reached with pending work remaining, [`TaintReport::ifds_capped`] is
@@ -162,10 +163,20 @@ impl Default for TaintConfig {
             max_field_chain: DEFAULT_MAX_FIELD_CHAIN,
             alias_rung: 2,
             pta_step_budget: None,
-            ohos_lifecycle: true,
+            lifecycle_harness: true,
+            platform_model: None,
             manifest_json: None,
             ifds_step_budget: None,
         }
+    }
+}
+
+impl TaintConfig {
+    #[inline]
+    pub(crate) fn name_rules(&self) -> Option<&dyn PlatformNameRules> {
+        self.platform_model
+            .as_deref()
+            .map(TaintPlatformModel::name_rules)
     }
 }
 
@@ -235,31 +246,46 @@ pub struct TaintReport {
     pub ifds_capped: bool,
 }
 
+fn build_default_reactive_model(module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
+    let lex_env = StaticLexEnvIndex::build(module, links);
+    ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
+}
+
 /// Pre-linked, optionally lifecycle-augmented [`Module`] ready for taint analysis (`#71`, `#74`).
 ///
-/// Builds [`ModuleLinkTable`] once, appends the OpenHarmony lifecycle harness
-/// in-place when `config.ohos_lifecycle` discovers components or multi-record
-/// initializers (extending `links` incrementally via [`ModuleLinkTable::extend_appended`]),
-/// and drops symbol/constant deduplication hash tables on owned modules before
-/// points-to and IFDS tabulation run.
+/// Builds [`ModuleLinkTable`] once using the configured [`SpecifierPolicy`],
+/// appends the synthesized [`LifecycleHarness`] in-place when `config.lifecycle_harness`
+/// discovers components or multi-record initializers (extending `links` incrementally
+/// via [`ModuleLinkTable::extend_appended`]), caches the whole-module
+/// [`ReactiveModelIndex`], and drops symbol/constant deduplication hash tables on
+/// owned modules before points-to and IFDS tabulation run.
 ///
 /// Rendering [`SinkHit::fact`] against [`Self::module`] preserves every symbol
-/// interned during harness synthesis (`"context"`, `"__ohos_want__"`, etc.),
-/// preventing `<sym N>` fallback strings (`#74`).
+/// interned during harness synthesis, preventing `<sym N>` fallback strings (`#74`).
 #[derive(Clone, Debug)]
 pub struct PreparedModule<'m> {
     module: Cow<'m, Module>,
     links: ModuleLinkTable,
-    harness: Option<OhosHarness>,
+    harness: Option<LifecycleHarness>,
+    reactive_model: Arc<ReactiveModelIndex>,
+    platform_model: Option<Arc<dyn TaintPlatformModel>>,
 }
 
 impl PreparedModule<'static> {
     /// Prepare an owned [`Module`] in-place with zero `Module::clone()` (`#71`).
     #[must_use]
     pub fn owned(mut module: Module, config: &TaintConfig) -> Self {
-        let mut links = ModuleLinkTable::build(&module);
-        let harness = if config.ohos_lifecycle {
-            let plan = plan_entry_model(&module, &links, config.manifest_json.as_deref());
+        let platform_model = config.platform_model.clone();
+        let policy = platform_model.as_deref().map_or(
+            SpecifierPolicy::STANDARD,
+            TaintPlatformModel::specifier_policy,
+        );
+        let mut links = ModuleLinkTable::build_with_policy(&module, None, policy);
+        let harness = if config.lifecycle_harness {
+            let plan = match platform_model.as_deref() {
+                Some(model) => model.plan_entry(&module, &links, config.manifest_json.as_deref()),
+                None => plan_module_init_entries(&module, &links),
+            };
             if plan.needs_harness() {
                 let h = plan.append(&mut module);
                 links.extend_appended(&module);
@@ -270,48 +296,80 @@ impl PreparedModule<'static> {
         } else {
             None
         };
+        let reactive_model = Arc::new(match platform_model.as_deref() {
+            Some(model) => model.build_reactive_model(&module, &links),
+            None => build_default_reactive_model(&module, &links),
+        });
         module.sym.drop_index();
         module.consts.drop_index();
         Self {
             module: Cow::Owned(module),
             links,
             harness,
+            reactive_model,
+            platform_model,
         }
     }
 }
 
 impl<'m> PreparedModule<'m> {
-    /// Prepare a borrowed [`Module`], cloning ONLY when `config.ohos_lifecycle`
+    /// Prepare a borrowed [`Module`], cloning ONLY when `config.lifecycle_harness`
     /// requires synthesizing an entry harness (`#71`).
     #[must_use]
     pub fn borrowed(module: &'m Module, config: &TaintConfig) -> Self {
-        let mut links = ModuleLinkTable::build(module);
-        if config.ohos_lifecycle {
-            let plan = plan_entry_model(module, &links, config.manifest_json.as_deref());
+        let platform_model = config.platform_model.clone();
+        let policy = platform_model.as_deref().map_or(
+            SpecifierPolicy::STANDARD,
+            TaintPlatformModel::specifier_policy,
+        );
+        let mut links = ModuleLinkTable::build_with_policy(module, None, policy);
+        if config.lifecycle_harness {
+            let plan = match platform_model.as_deref() {
+                Some(model) => model.plan_entry(module, &links, config.manifest_json.as_deref()),
+                None => plan_module_init_entries(module, &links),
+            };
             if plan.needs_harness() {
                 let mut owned = module.clone();
                 let h = plan.append(&mut owned);
                 links.extend_appended(&owned);
+                let reactive_model = Arc::new(match platform_model.as_deref() {
+                    Some(model) => model.build_reactive_model(&owned, &links),
+                    None => build_default_reactive_model(&owned, &links),
+                });
                 owned.sym.drop_index();
                 owned.consts.drop_index();
                 Self {
                     module: Cow::Owned(owned),
                     links,
                     harness: Some(h),
+                    reactive_model,
+                    platform_model,
                 }
             } else {
                 let h = plan.into_noop_harness(module);
+                let reactive_model = Arc::new(match platform_model.as_deref() {
+                    Some(model) => model.build_reactive_model(module, &links),
+                    None => build_default_reactive_model(module, &links),
+                });
                 Self {
                     module: Cow::Borrowed(module),
                     links,
                     harness: Some(h),
+                    reactive_model,
+                    platform_model,
                 }
             }
         } else {
+            let reactive_model = Arc::new(match platform_model.as_deref() {
+                Some(model) => model.build_reactive_model(module, &links),
+                None => build_default_reactive_model(module, &links),
+            });
             Self {
                 module: Cow::Borrowed(module),
                 links,
                 harness: None,
+                reactive_model,
+                platform_model,
             }
         }
     }
@@ -329,11 +387,25 @@ impl<'m> PreparedModule<'m> {
         self.module.into_owned()
     }
 
-    /// Borrow the OpenHarmony lifecycle harness metadata, when `ohos_lifecycle` ran.
+    /// Borrow the synthesized [`LifecycleHarness`] metadata, when `lifecycle_harness` ran.
     #[must_use]
     #[inline]
-    pub fn harness(&self) -> Option<&OhosHarness> {
+    pub fn harness(&self) -> Option<&LifecycleHarness> {
         self.harness.as_ref()
+    }
+
+    /// Borrow the prebuilt whole-module [`ReactiveModelIndex`].
+    #[must_use]
+    #[inline]
+    pub fn reactive_model(&self) -> &Arc<ReactiveModelIndex> {
+        &self.reactive_model
+    }
+
+    /// Borrow the pinned [`TaintPlatformModel`], if one was attached during preparation.
+    #[must_use]
+    #[inline]
+    pub fn platform_model(&self) -> Option<&Arc<dyn TaintPlatformModel>> {
+        self.platform_model.as_ref()
     }
 
     /// Borrow the prebuilt cross-module ES linkage index.
@@ -386,9 +458,20 @@ fn run_taint_prepared_full_inner(
     config: &TaintConfig,
     disable_sparse_for_test: bool,
 ) -> (TaintReport, IfdsResult<Fact>) {
+    let mut effective_cfg;
+    let config: &TaintConfig = if config.platform_model.is_none()
+        && let Some(pm) = prepared.platform_model()
+    {
+        effective_cfg = config.clone();
+        effective_cfg.platform_model = Some(Arc::clone(pm));
+        &effective_cfg
+    } else {
+        config
+    };
     let work_mod = prepared.module();
     let links = prepared.links();
     let harness = prepared.harness();
+    let reactive_model = prepared.reactive_model();
     let harness_fid = harness.and_then(|h| h.func).or_else(|| {
         work_mod
             .functions
@@ -401,22 +484,24 @@ fn run_taint_prepared_full_inner(
     let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
 
     let prop_stores = ClassPropStores::build(work_mod);
-    let mut base_graph = Some(CallGraph::build_with_links(work_mod, links));
-    // The alias ladder (`design/analysis.md`):
-    // - rung 0 solves against the base graph with def-chain answers;
-    // - rung 1 builds the on-demand engine over the BASE graph and
-    //   refines the graph once with the engine's points_to (one
-    //   engine, two consumers; one pass, no fixed point);
-    // - rung 2 runs adaptive whole-module PTA (`1-CFA` collapsing high-fan-in
-    //   callees above `DEFAULT_CONTEXT_COLLAPSE_THRESHOLD` into `0-CFA`, with a
-    //   whole-module `0-CFA` fallback before degrading to rung 1; `#98`).
+    let mut base_graph = Some(CallGraph::build_with_reactive(
+        work_mod,
+        links,
+        reactive_model,
+    ));
     let rung2_parts = if config.alias_rung == 2
         && let Some(bg) = base_graph.as_ref()
     {
+        let canary_policy = config.platform_model.as_deref().map_or_else(
+            ChannelCanaryPolicy::default,
+            TaintPlatformModel::canary_policy,
+        );
         let pta_config = PtaConfig {
             step_budget: config
                 .pta_step_budget
                 .unwrap_or(erek_analysis::dataflow::pta::DEFAULT_STEP_BUDGET),
+            reactive_model: Some(Arc::clone(reactive_model)),
+            canary_policy,
             harness_func: harness_fid,
             ..PtaConfig::default()
         };
@@ -431,7 +516,7 @@ fn run_taint_prepared_full_inner(
             drop(outcome);
             let fallback_0cfa = PtaConfig {
                 context_collapse_threshold: Some(0),
-                ..pta_config
+                ..pta_config.clone()
             };
             outcome = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
                 work_mod,
@@ -453,7 +538,11 @@ fn run_taint_prepared_full_inner(
     if rung2_parts.is_some() {
         base_graph = None;
     } else if base_graph.is_none() {
-        base_graph = Some(CallGraph::build_with_links(work_mod, links));
+        base_graph = Some(CallGraph::build_with_reactive(
+            work_mod,
+            links,
+            reactive_model,
+        ));
     }
 
     let (refined, oracle, rung_used, pta_root_sliced) = match (config.alias_rung, rung2_parts) {
@@ -493,7 +582,13 @@ fn run_taint_prepared_full_inner(
         unreachable!("either refined or base_graph is always populated");
     };
     let mut registry = if config.builtin_summaries {
-        SummaryRegistry::with_builtins()
+        let mut reg = SummaryRegistry::with_builtins();
+        if let Some(model) = config.platform_model.as_deref() {
+            for (name, arity, summary) in model.framework_summaries() {
+                reg.register_framework(name, arity, summary);
+            }
+        }
+        reg
     } else {
         SummaryRegistry::new()
     };
@@ -501,7 +596,7 @@ fn run_taint_prepared_full_inner(
         registry.register(name, *arity, summary.clone());
     }
 
-    let mut problem = TaintProblem::new_with_indexed(
+    let mut problem = TaintProblem::new_with_indexed_and_reactive(
         work_mod,
         Cow::Borrowed(links),
         prop_stores,
@@ -510,6 +605,7 @@ fn run_taint_prepared_full_inner(
         &registry,
         config,
         harness_fid,
+        Some(Arc::clone(reactive_model)),
     );
     #[cfg(test)]
     if disable_sparse_for_test {
@@ -517,9 +613,6 @@ fn run_taint_prepared_full_inner(
     }
     #[cfg(not(test))]
     let _ = disable_sparse_for_test;
-    // Callback-gap layer: the eager scan's callback edges ride the
-    // solver's call-graph oracle (the base graph itself is untouched —
-    // sink collection and path reconstruction keep consuming it).
     let gap_graph = GapCallGraph::new(callgraph, problem.gap_edges())
         .with_extra_edges(problem.require_module_edges());
     let solver = IfdsSolver::new(
@@ -628,6 +721,7 @@ fn collect_hits(
     if config.sinks.is_empty() {
         return Vec::new();
     }
+    let name_rules = config.name_rules();
     let zero = Fact::Zero;
     let mut hits = Vec::new();
     for (iid, edge) in callgraph.sites() {
@@ -646,10 +740,11 @@ fn collect_hits(
         else {
             continue;
         };
-        let mut names = callee_name_candidates_indexed(
+        let mut names = callee_name_candidates_indexed_with_rules(
             module,
             problem.links(),
             Some(problem.prop_stores()),
+            name_rules,
             edge.caller,
             *callee,
         );

@@ -13,10 +13,10 @@ use erek_ir::{
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::names::{call_base_value, peel_movs_fast, resolve_namespace_classes_cached};
+use crate::reactive::{
+    LAZY_BRIDGE_VAL_TAG, is_context_sym, is_domain_0_sym, is_domain_1_sym, matches_channel_sym,
+};
 
-use super::arkui::{is_app_storage_sym, is_local_storage_sym, is_provide_sym};
-use super::arkui_ohos::matches_channel_sym;
-use super::arkui_view::LAZY_BRIDGE_VAL_TAG;
 use super::indexes::is_global_object;
 use super::lex_env::{
     LEX_ENV_WILDCARD_ID, is_synthetic_slot_sym, lex_slot_sym, normalize_lex_env_id,
@@ -40,26 +40,26 @@ const TAG_LOCAL_KILLABLE: u64 = 0x60 << 56;
 const TAG_LOCAL_PARAM_FIELD: u64 = 0x61 << 56;
 
 pub(super) const CALL_SPREAD: u8 = 1 << 0;
-pub(super) const CALL_ARKUI: u8 = 1 << 1;
+pub(super) const CALL_REACTIVE: u8 = 1 << 1;
 pub(super) const CALL_SUMMARY: u8 = 1 << 2;
 pub(super) const CALL_GAP: u8 = 1 << 3;
 pub(super) const CALL_SINK: u8 = 1 << 4;
 pub(super) const CALL_VARIADIC: u8 = 1 << 5;
 pub(super) const CALL_SOURCE_CB: u8 = 1 << 6;
 
-pub(super) const ARKUI_DECLARE_WATCH: u16 = 1 << 0;
-pub(super) const ARKUI_FOREACH_UPDATE: u16 = 1 << 1;
-pub(super) const ARKUI_LAZY_CREATE: u16 = 1 << 2;
-pub(super) const ARKUI_SDK_SUPER_CTOR: u16 = 1 << 3;
-pub(super) const ARKUI_LOCAL_STORAGE_NEW_INIT: u16 = 1 << 4;
-pub(super) const ARKUI_HANDLE_GET: u16 = 1 << 5;
-pub(super) const ARKUI_HANDLE_SET: u16 = 1 << 6;
-pub(super) const ARKUI_WRAPPER_INIT_OR_RAW_OR_GET: u16 = 1 << 7;
-pub(super) const ARKUI_CHANNEL_READ: u16 = 1 << 8;
-pub(super) const ARKUI_WRAPPER_GET: u16 = 1 << 9;
-pub(super) const ARKUI_CHANNEL_WRITE: u16 = 1 << 10;
-pub(super) const ARKUI_WRAPPER_SET: u16 = 1 << 11;
-pub(super) const ARKUI_PARAM_SYNC: u16 = 1 << 12;
+pub(super) const REACTIVE_DECLARE_WATCH: u16 = 1 << 0;
+pub(super) const REACTIVE_FOREACH_UPDATE: u16 = 1 << 1;
+pub(super) const REACTIVE_LAZY_CREATE: u16 = 1 << 2;
+pub(super) const REACTIVE_SDK_SUPER_CTOR: u16 = 1 << 3;
+pub(super) const REACTIVE_HANDLE_NEW_INIT: u16 = 1 << 4;
+pub(super) const REACTIVE_HANDLE_GET: u16 = 1 << 5;
+pub(super) const REACTIVE_HANDLE_SET: u16 = 1 << 6;
+pub(super) const REACTIVE_WRAPPER_INIT_OR_RAW_OR_GET: u16 = 1 << 7;
+pub(super) const REACTIVE_CHANNEL_READ: u16 = 1 << 8;
+pub(super) const REACTIVE_WRAPPER_GET: u16 = 1 << 9;
+pub(super) const REACTIVE_CHANNEL_WRITE: u16 = 1 << 10;
+pub(super) const REACTIVE_WRAPPER_SET: u16 = 1 << 11;
+pub(super) const REACTIVE_PARAM_SYNC: u16 = 1 << 12;
 
 const INLINE_CALLEES_CAP: usize = 8;
 
@@ -101,7 +101,7 @@ impl CallDirectObsSpec {
 
 pub(super) struct CallSparseInfo {
     pub(super) flags: u8,
-    pub(super) arkui_mask: u16,
+    pub(super) reactive_mask: u16,
     pub(super) direct_obs: CallDirectObsSpec,
     pub(super) callees: Box<[FuncId]>,
 }
@@ -154,10 +154,10 @@ pub(super) struct FuncSparseIndex {
     phi_feeders: DetHashMap<ValueId, Box<[InstId]>>,
     pub(super) global_by_sym: DetHashMap<Sym, Box<[InstId]>>,
     pub(super) dyn_global_insts: Box<[InstId]>,
-    pub(super) arkui_channel_insts: Box<[(InstId, Sym)]>,
-    has_provide_channel_inst: bool,
-    has_app_storage_channel_inst: bool,
-    has_local_storage_channel_inst: bool,
+    pub(super) reactive_channel_insts: Box<[(InstId, Sym)]>,
+    has_context_channel_inst: bool,
+    has_domain_0_channel_inst: bool,
+    has_domain_1_channel_inst: bool,
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), Box<[InstId]>>,
     pub(super) lexvar_by_slot: DetHashMap<u16, Box<[InstId]>>,
     pub(super) call_info: DetHashMap<InstId, CallSparseInfo>,
@@ -216,12 +216,12 @@ impl FuncSparseIndex {
         if self.global_by_sym.contains_key(&sym) || !self.dyn_global_insts.is_empty() {
             return true;
         }
-        let check_chan = (is_provide_sym(sym) && self.has_provide_channel_inst)
-            || (is_app_storage_sym(sym) && self.has_app_storage_channel_inst)
-            || (is_local_storage_sym(sym) && self.has_local_storage_channel_inst);
+        let check_chan = (is_context_sym(sym) && self.has_context_channel_inst)
+            || (is_domain_0_sym(sym) && self.has_domain_0_channel_inst)
+            || (is_domain_1_sym(sym) && self.has_domain_1_channel_inst);
         check_chan
             && self
-                .arkui_channel_insts
+                .reactive_channel_insts
                 .iter()
                 .any(|&(_, want)| matches_channel_sym(want, sym))
     }
@@ -238,22 +238,22 @@ impl FuncSparseIndex {
         if Self::contains_sorted(&self.dyn_global_insts, inst) {
             return true;
         }
-        let check_chan = (is_provide_sym(sym) && self.has_provide_channel_inst)
-            || (is_app_storage_sym(sym) && self.has_app_storage_channel_inst)
-            || (is_local_storage_sym(sym) && self.has_local_storage_channel_inst);
+        let check_chan = (is_context_sym(sym) && self.has_context_channel_inst)
+            || (is_domain_0_sym(sym) && self.has_domain_0_channel_inst)
+            || (is_domain_1_sym(sym) && self.has_domain_1_channel_inst);
         if !check_chan {
             return false;
         }
         let Ok(mut pos) = self
-            .arkui_channel_insts
+            .reactive_channel_insts
             .binary_search_by_key(&inst, |&(iid, _)| iid)
         else {
             return false;
         };
-        while pos > 0 && self.arkui_channel_insts[pos - 1].0 == inst {
+        while pos > 0 && self.reactive_channel_insts[pos - 1].0 == inst {
             pos -= 1;
         }
-        for &(iid, want) in &self.arkui_channel_insts[pos..] {
+        for &(iid, want) in &self.reactive_channel_insts[pos..] {
             if iid != inst {
                 break;
             }
@@ -284,7 +284,7 @@ impl FuncSparseIndex {
         match self.call_info.get(&call) {
             Some(info) => (
                 info.flags,
-                info.arkui_mask,
+                info.reactive_mask,
                 info.direct_obs,
                 CalleeBuf::from_slice(&info.callees),
             ),
@@ -366,10 +366,10 @@ impl<'m> TaintProblem<'m> {
                 phi_feeders: DetHashMap::default(),
                 global_by_sym: DetHashMap::default(),
                 dyn_global_insts: Box::new([]),
-                arkui_channel_insts: Box::new([]),
-                has_provide_channel_inst: false,
-                has_app_storage_channel_inst: false,
-                has_local_storage_channel_inst: false,
+                reactive_channel_insts: Box::new([]),
+                has_context_channel_inst: false,
+                has_domain_0_channel_inst: false,
+                has_domain_1_channel_inst: false,
                 modvar_by_slot: DetHashMap::default(),
                 lexvar_by_slot: DetHashMap::default(),
                 call_info: DetHashMap::default(),
@@ -385,7 +385,7 @@ impl<'m> TaintProblem<'m> {
 
         let n_funcs = module.functions.len();
         let func_cid = self.links.func_class(func).unwrap_or(fd.class_id);
-        let func_csite = self.arkui.func_class_site(func);
+        let func_csite = self.reactive.func_class_site(func);
 
         let mut handler_firsts_by_block: HashMap<BlockId, Vec<InstId>> = HashMap::new();
         for tr in &fd.try_regions {
@@ -413,7 +413,7 @@ impl<'m> TaintProblem<'m> {
         let mut raw_phi_feeders: DetHashMap<ValueId, Vec<InstId>> = DetHashMap::default();
         let mut raw_global_by_sym: DetHashMap<Sym, Vec<InstId>> = DetHashMap::default();
         let mut dyn_global_insts: Vec<InstId> = Vec::new();
-        let mut arkui_channel_insts: Vec<(InstId, Sym)> = Vec::new();
+        let mut reactive_channel_insts: Vec<(InstId, Sym)> = Vec::new();
         let mut raw_modvar_by_slot: DetHashMap<(ClassId, u32), Vec<InstId>> = DetHashMap::default();
         let mut raw_lexvar_by_slot: DetHashMap<u16, Vec<InstId>> = DetHashMap::default();
         let mut call_info: DetHashMap<InstId, CallSparseInfo> = DetHashMap::default();
@@ -536,12 +536,12 @@ impl<'m> TaintProblem<'m> {
                                 raw_global_by_sym.entry(*name).or_default().push(iid);
                             }
                             if let Some(syms) = self
-                                .arkui
+                                .reactive
                                 .readable_channel_props
                                 .get(&(func_cid, func_csite, *name))
                             {
                                 for &s in syms {
-                                    arkui_channel_insts.push((iid, s));
+                                    reactive_channel_insts.push((iid, s));
                                 }
                             }
                             let ns_classes = resolve_namespace_classes_cached(
@@ -615,20 +615,21 @@ impl<'m> TaintProblem<'m> {
                     }
                     Op::Call { args, kind, .. } => {
                         if has_res {
-                            if let Some(&rsym) = self.arkui.channel_read_calls.get(&iid) {
-                                arkui_channel_insts.push((iid, rsym));
+                            if let Some(&rsym) = self.reactive.channel_read_calls.get(&iid) {
+                                reactive_channel_insts.push((iid, rsym));
                             }
-                            if let Some(h_sites) = self.arkui.handle_get_sites_at(iid) {
+                            if let Some(h_sites) = self.reactive.handle_get_sites_at(iid) {
                                 for &hs in h_sites {
-                                    if let Some(info) = self.arkui.storage_handle_info(hs) {
-                                        arkui_channel_insts.push((iid, info.channel_sym));
+                                    if let Some(info) = self.reactive.channel_handle_info(hs) {
+                                        reactive_channel_insts.push((iid, info.channel_sym));
                                     }
                                 }
                             }
-                            if let Some(&recv_w) = self.arkui.wrapper_get_calls.get(&iid) {
-                                if let Some(syms) = self.arkui.readable_wrapper_vals.get(&recv_w) {
+                            if let Some(&recv_w) = self.reactive.wrapper_get_calls.get(&iid) {
+                                if let Some(syms) = self.reactive.readable_wrapper_vals.get(&recv_w)
+                                {
                                     for &s in syms {
-                                        arkui_channel_insts.push((iid, s));
+                                        reactive_channel_insts.push((iid, s));
                                     }
                                 }
                                 if let Some(ValueDef::Inst(liid)) =
@@ -636,19 +637,19 @@ impl<'m> TaintProblem<'m> {
                                     && let Some(Op::LoadProp { name, .. }) =
                                         module.inst(liid).map(|i| &i.op)
                                     && let Some(syms) = self
-                                        .arkui
+                                        .reactive
                                         .readable_channel_props
                                         .get(&(func_cid, func_csite, *name))
                                 {
                                     for &s in syms {
-                                        arkui_channel_insts.push((iid, s));
+                                        reactive_channel_insts.push((iid, s));
                                     }
                                 }
                             }
                         }
 
                         let mut cals: Vec<FuncId> = Vec::new();
-                        let is_spec_thin = self.arkui.is_specialized_thin_storage_call(iid);
+                        let is_spec_thin = self.reactive.is_specialized_thin_channel_call(iid);
                         let mut push_cal = |c: FuncId, is_gap: bool| {
                             if !is_gap && is_spec_thin {
                                 return;
@@ -684,8 +685,8 @@ impl<'m> TaintProblem<'m> {
                         ) {
                             flags |= CALL_SPREAD;
                         }
-                        if self.arkui.is_modeled_arkui_call(iid) {
-                            flags |= CALL_ARKUI;
+                        if self.reactive.is_modeled_reactive_call(iid) {
+                            flags |= CALL_REACTIVE;
                         }
                         let cls = self
                             .site_class
@@ -786,8 +787,8 @@ impl<'m> TaintProblem<'m> {
                             } else {
                                 CallDirectObsSpec::NONE
                             };
-                            let arkui_mask = if (flags & CALL_ARKUI) != 0 {
-                                self.compute_arkui_call_mask(iid)
+                            let reactive_mask = if (flags & CALL_REACTIVE) != 0 {
+                                self.compute_reactive_call_mask(iid)
                             } else {
                                 0
                             };
@@ -795,7 +796,7 @@ impl<'m> TaintProblem<'m> {
                                 iid,
                                 CallSparseInfo {
                                     flags,
-                                    arkui_mask,
+                                    reactive_mask,
                                     direct_obs,
                                     callees: cals.into_boxed_slice(),
                                 },
@@ -938,7 +939,7 @@ impl<'m> TaintProblem<'m> {
                                 iid,
                                 CallSparseInfo {
                                     flags: flags | CALL_SUMMARY,
-                                    arkui_mask: 0,
+                                    reactive_mask: 0,
                                     direct_obs,
                                     callees: cals.into_boxed_slice(),
                                 },
@@ -952,18 +953,18 @@ impl<'m> TaintProblem<'m> {
 
         dyn_global_insts.sort_unstable();
         dyn_global_insts.dedup();
-        arkui_channel_insts.sort_by_key(|&(iid, sym)| (iid, sym.raw()));
-        arkui_channel_insts.dedup();
-        let mut has_provide_channel_inst = false;
-        let mut has_app_storage_channel_inst = false;
-        let mut has_local_storage_channel_inst = false;
-        for &(_, s) in &arkui_channel_insts {
-            if is_provide_sym(s) {
-                has_provide_channel_inst = true;
-            } else if is_app_storage_sym(s) {
-                has_app_storage_channel_inst = true;
-            } else if is_local_storage_sym(s) {
-                has_local_storage_channel_inst = true;
+        reactive_channel_insts.sort_by_key(|&(iid, sym)| (iid, sym.raw()));
+        reactive_channel_insts.dedup();
+        let mut has_context_channel_inst = false;
+        let mut has_domain_0_channel_inst = false;
+        let mut has_domain_1_channel_inst = false;
+        for &(_, s) in &reactive_channel_insts {
+            if is_context_sym(s) {
+                has_context_channel_inst = true;
+            } else if is_domain_0_sym(s) {
+                has_domain_0_channel_inst = true;
+            } else if is_domain_1_sym(s) {
+                has_domain_1_channel_inst = true;
             }
         }
         all_callees_vec.sort_unstable();
@@ -1024,10 +1025,10 @@ impl<'m> TaintProblem<'m> {
             phi_feeders: finalize_inst_map(raw_phi_feeders),
             global_by_sym: finalize_inst_map(raw_global_by_sym),
             dyn_global_insts: dyn_global_insts.into_boxed_slice(),
-            arkui_channel_insts: arkui_channel_insts.into_boxed_slice(),
-            has_provide_channel_inst,
-            has_app_storage_channel_inst,
-            has_local_storage_channel_inst,
+            reactive_channel_insts: reactive_channel_insts.into_boxed_slice(),
+            has_context_channel_inst,
+            has_domain_0_channel_inst,
+            has_domain_1_channel_inst,
             modvar_by_slot: finalize_inst_map(raw_modvar_by_slot),
             lexvar_by_slot: finalize_inst_map(raw_lexvar_by_slot),
             call_info,
@@ -1417,7 +1418,7 @@ impl<'m> TaintProblem<'m> {
                 tf.fields.is_empty()
                     || self.can_cut_first(&tf.fields, FieldKey::Named(*name))
                     || self
-                        .arkui
+                        .reactive
                         .bridged_peers_of(*name)
                         .iter()
                         .any(|&p| self.can_cut_first(&tf.fields, FieldKey::Named(p)))
@@ -1480,7 +1481,7 @@ impl<'m> TaintProblem<'m> {
                 }
                 let cut_matches = self.can_cut_first(&tf.fields, FieldKey::Named(*name))
                     || self
-                        .arkui
+                        .reactive
                         .bridged_peers_of(*name)
                         .iter()
                         .any(|&peer| self.can_cut_first(&tf.fields, FieldKey::Named(peer)));
@@ -1490,7 +1491,7 @@ impl<'m> TaintProblem<'m> {
                 {
                     return true;
                 }
-                if !sites.is_empty() && !self.arkui.readable_channel_props.is_empty() {
+                if !sites.is_empty() && !self.reactive.readable_channel_props.is_empty() {
                     let (func_cid, func_csite) = {
                         let b = self.func_sparse_index.borrow();
                         match b.get(func.index()).and_then(Option::as_deref) {
@@ -1499,7 +1500,7 @@ impl<'m> TaintProblem<'m> {
                         }
                     };
                     if let Some(syms) = self
-                        .arkui
+                        .reactive
                         .readable_channel_props
                         .get(&(func_cid, func_csite, *name))
                         && !self.is_immutable_builtin_numeric_load(inst)
@@ -1701,55 +1702,55 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
-    fn compute_arkui_call_mask(&self, call: InstId) -> u16 {
-        if self.arkui.declare_watch_at(call).is_some() {
-            return ARKUI_DECLARE_WATCH;
+    fn compute_reactive_call_mask(&self, call: InstId) -> u16 {
+        if self.reactive.declare_watch_at(call).is_some() {
+            return REACTIVE_DECLARE_WATCH;
         }
-        if self.arkui.render_closure_at(call).is_some()
-            || self.arkui.is_animate_to_call(call)
-            || self.arkui.lazy_pop_at(call).is_some()
+        if self.reactive.render_closure_at(call).is_some()
+            || self.reactive.is_animate_to_call(call)
+            || self.reactive.lazy_pop_at(call).is_some()
         {
             return 0;
         }
-        if self.arkui.foreach_update_at(call).is_some() {
-            return ARKUI_FOREACH_UPDATE;
+        if self.reactive.foreach_update_at(call).is_some() {
+            return REACTIVE_FOREACH_UPDATE;
         }
-        if self.arkui.lazy_create_at(call).is_some() {
-            return ARKUI_LAZY_CREATE;
+        if self.reactive.lazy_create_at(call).is_some() {
+            return REACTIVE_LAZY_CREATE;
         }
         let mut mask = 0u16;
-        if self.arkui.sdk_super_ctor_this(call).is_some() {
-            mask |= ARKUI_SDK_SUPER_CTOR;
+        if self.reactive.sdk_super_ctor_this(call).is_some() {
+            mask |= REACTIVE_SDK_SUPER_CTOR;
         }
-        if self.arkui.local_storage_new_init_at(call).is_some() {
-            mask |= ARKUI_LOCAL_STORAGE_NEW_INIT;
+        if self.reactive.handle_new_init_at(call).is_some() {
+            mask |= REACTIVE_HANDLE_NEW_INIT;
         }
-        if self.arkui.handle_get_sites_at(call).is_some() {
-            mask |= ARKUI_HANDLE_GET;
+        if self.reactive.handle_get_sites_at(call).is_some() {
+            mask |= REACTIVE_HANDLE_GET;
         }
-        if self.arkui.handle_set_call(call).is_some() {
-            mask |= ARKUI_HANDLE_SET;
+        if self.reactive.handle_set_call(call).is_some() {
+            mask |= REACTIVE_HANDLE_SET;
         }
-        if self.arkui.wrapper_init_arg(call).is_some()
-            || self.arkui.get_raw_object_calls.contains_key(&call)
-            || self.arkui.wrapper_get_calls.contains_key(&call)
+        if self.reactive.wrapper_init_arg(call).is_some()
+            || self.reactive.get_raw_object_calls.contains_key(&call)
+            || self.reactive.wrapper_get_calls.contains_key(&call)
         {
-            mask |= ARKUI_WRAPPER_INIT_OR_RAW_OR_GET;
+            mask |= REACTIVE_WRAPPER_INIT_OR_RAW_OR_GET;
         }
-        if self.arkui.channel_read_calls.contains_key(&call) {
-            mask |= ARKUI_CHANNEL_READ;
+        if self.reactive.channel_read_calls.contains_key(&call) {
+            mask |= REACTIVE_CHANNEL_READ;
         }
-        if self.arkui.wrapper_get_calls.contains_key(&call) {
-            mask |= ARKUI_WRAPPER_GET;
+        if self.reactive.wrapper_get_calls.contains_key(&call) {
+            mask |= REACTIVE_WRAPPER_GET;
         }
-        if self.arkui.channel_write_calls.contains_key(&call) {
-            mask |= ARKUI_CHANNEL_WRITE;
+        if self.reactive.channel_write_calls.contains_key(&call) {
+            mask |= REACTIVE_CHANNEL_WRITE;
         }
-        if self.arkui.wrapper_set_call(call).is_some() {
-            mask |= ARKUI_WRAPPER_SET;
+        if self.reactive.wrapper_set_call(call).is_some() {
+            mask |= REACTIVE_WRAPPER_SET;
         }
-        if self.arkui.param_sync_call(call).is_some() {
-            mask |= ARKUI_PARAM_SYNC;
+        if self.reactive.param_sync_call(call).is_some() {
+            mask |= REACTIVE_PARAM_SYNC;
         }
         mask
     }
@@ -1765,7 +1766,7 @@ impl<'m> TaintProblem<'m> {
         inst: InstId,
         call_inst: &erek_ir::Inst,
         flags: u8,
-        arkui_mask: u16,
+        reactive_mask: u16,
         spec: CallDirectObsSpec,
         sites: HeapKey,
         tf: &TaintFact,
@@ -1794,13 +1795,13 @@ impl<'m> TaintProblem<'m> {
             return true;
         }
 
-        if (flags & CALL_ARKUI) != 0
-            && arkui_mask != 0
-            && self.is_arkui_call_relevant_for_heap(
+        if (flags & CALL_REACTIVE) != 0
+            && reactive_mask != 0
+            && self.is_reactive_call_relevant_for_heap(
                 module,
                 func,
                 inst,
-                arkui_mask,
+                reactive_mask,
                 call_inst.result,
                 sites,
                 tf,
@@ -1852,7 +1853,7 @@ impl<'m> TaintProblem<'m> {
         sites: HeapKey,
         tf: &TaintFact,
     ) -> bool {
-        let (flags, arkui_mask, spec) = {
+        let (flags, reactive_mask, spec) = {
             let b = self.func_sparse_index.borrow();
             let Some(Some(fidx)) = b.get(func.index()) else {
                 return true;
@@ -1860,11 +1861,19 @@ impl<'m> TaintProblem<'m> {
             fidx.call_info
                 .get(&inst)
                 .map_or((0, 0, CallDirectObsSpec::NONE), |info| {
-                    (info.flags, info.arkui_mask, info.direct_obs)
+                    (info.flags, info.reactive_mask, info.direct_obs)
                 })
         };
         self.is_heap_call_direct_observer_with_spec(
-            module, func, inst, call_inst, flags, arkui_mask, spec, sites, tf,
+            module,
+            func,
+            inst,
+            call_inst,
+            flags,
+            reactive_mask,
+            spec,
+            sites,
+            tf,
         )
     }
 
@@ -1882,7 +1891,7 @@ impl<'m> TaintProblem<'m> {
         fact_id: FactId,
         tf: &TaintFact,
     ) -> bool {
-        let (flags, arkui_mask, spec, cals_buf) = {
+        let (flags, reactive_mask, spec, cals_buf) = {
             let b = self.func_sparse_index.borrow();
             let Some(Some(fidx)) = b.get(func.index()) else {
                 return true;
@@ -1893,7 +1902,15 @@ impl<'m> TaintProblem<'m> {
             return false;
         }
         if self.is_heap_call_direct_observer_with_spec(
-            module, func, inst, call_inst, flags, arkui_mask, spec, sites, tf,
+            module,
+            func,
+            inst,
+            call_inst,
+            flags,
+            reactive_mask,
+            spec,
+            sites,
+            tf,
         ) {
             return true;
         }
@@ -1905,29 +1922,29 @@ impl<'m> TaintProblem<'m> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "borrows pre-fetched call site and precomputed arkui_mask"
+        reason = "borrows pre-fetched call site and precomputed reactive_mask"
     )]
-    fn is_arkui_call_relevant_for_heap(
+    fn is_reactive_call_relevant_for_heap(
         &self,
         module: &Module,
         func: FuncId,
         call: InstId,
-        arkui_mask: u16,
+        reactive_mask: u16,
         result: Option<ValueId>,
         sites: HeapKey,
         tf: &TaintFact,
     ) -> bool {
-        if arkui_mask == 0 {
+        if reactive_mask == 0 {
             return false;
         }
-        if (arkui_mask & ARKUI_DECLARE_WATCH) != 0
-            && let Some(dw) = self.arkui.declare_watch_at(call)
+        if (reactive_mask & REACTIVE_DECLARE_WATCH) != 0
+            && let Some(dw) = self.reactive.declare_watch_at(call)
         {
             return (!tf.fields.is_empty() && self.heap_may_reach(sites, dw.recv_this, call))
                 || self.operand_matches_fact(dw.prop_arg, tf, call);
         }
-        if (arkui_mask & ARKUI_FOREACH_UPDATE) != 0
-            && let Some(fe) = self.arkui.foreach_update_at(call)
+        if (reactive_mask & REACTIVE_FOREACH_UPDATE) != 0
+            && let Some(fe) = self.reactive.foreach_update_at(call)
         {
             return (self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
                 && self.heap_may_reach(sites, fe.arr, call))
@@ -1935,70 +1952,70 @@ impl<'m> TaintProblem<'m> {
                     .site()
                     .is_some_and(|s| self.summary_container_reaches(s, fe.arr, call, true));
         }
-        if (arkui_mask & ARKUI_LAZY_CREATE) != 0
-            && let Some(lf_create) = self.arkui.lazy_create_at(call)
+        if (reactive_mask & REACTIVE_LAZY_CREATE) != 0
+            && let Some(lf_create) = self.reactive.lazy_create_at(call)
         {
             return !lf_create.unpaired_gen_funcs.is_empty()
                 && (sites.intersects(&lf_create.get_data_ret_sites)
                     || (lf_create.get_data_funcs.is_empty()
                         && self.operand_matches_fact(lf_create.data_source, tf, call)));
         }
-        if (arkui_mask & ARKUI_SDK_SUPER_CTOR) != 0
+        if (reactive_mask & REACTIVE_SDK_SUPER_CTOR) != 0
             && result.is_some()
-            && let Some(own_this) = self.arkui.sdk_super_ctor_this(call)
+            && let Some(own_this) = self.reactive.sdk_super_ctor_this(call)
             && self.operand_matches_fact(own_this, tf, call)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_LOCAL_STORAGE_NEW_INIT) != 0
-            && let Some(init_obj) = self.arkui.local_storage_new_init_at(call)
+        if (reactive_mask & REACTIVE_HANDLE_NEW_INIT) != 0
+            && let Some((_, init_obj)) = self.reactive.handle_new_init_at(call)
             && self.operand_matches_fact(init_obj, tf, call)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_HANDLE_GET) != 0
+        if (reactive_mask & REACTIVE_HANDLE_GET) != 0
             && result.is_some()
-            && let Some(h_sites) = self.arkui.handle_get_sites_at(call)
+            && let Some(h_sites) = self.reactive.handle_get_sites_at(call)
             && h_sites.iter().any(|&hs| {
                 sites.contains(hs)
                     || self
-                        .arkui
-                        .storage_handle_info(hs)
+                        .reactive
+                        .channel_handle_info(hs)
                         .is_some_and(|i| self.channel_fact_matches(i.channel_sym, tf))
             })
         {
             return true;
         }
-        if (arkui_mask & ARKUI_HANDLE_SET) != 0
-            && let Some((_, val_v)) = self.arkui.handle_set_call(call)
+        if (reactive_mask & REACTIVE_HANDLE_SET) != 0
+            && let Some((_, val_v)) = self.reactive.handle_set_call(call)
             && self.operand_matches_fact(val_v, tf, call)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_WRAPPER_INIT_OR_RAW_OR_GET) != 0
+        if (reactive_mask & REACTIVE_WRAPPER_INIT_OR_RAW_OR_GET) != 0
             && result.is_some()
             && let Some(init_v) = self
-                .arkui
+                .reactive
                 .wrapper_init_arg(call)
-                .or_else(|| self.arkui.get_raw_object_calls.get(&call).copied())
-                .or_else(|| self.arkui.wrapper_get_calls.get(&call).copied())
+                .or_else(|| self.reactive.get_raw_object_calls.get(&call).copied())
+                .or_else(|| self.reactive.wrapper_get_calls.get(&call).copied())
             && self.operand_matches_fact(init_v, tf, call)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_CHANNEL_READ) != 0
+        if (reactive_mask & REACTIVE_CHANNEL_READ) != 0
             && result.is_some()
-            && let Some(&rsym) = self.arkui.channel_read_calls.get(&call)
+            && let Some(&rsym) = self.reactive.channel_read_calls.get(&call)
             && self.channel_fact_matches(rsym, tf)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_WRAPPER_GET) != 0
+        if (reactive_mask & REACTIVE_WRAPPER_GET) != 0
             && result.is_some()
-            && let Some(&recv_w) = self.arkui.wrapper_get_calls.get(&call)
+            && let Some(&recv_w) = self.reactive.wrapper_get_calls.get(&call)
         {
             if self
-                .arkui
+                .reactive
                 .readable_wrapper_vals
                 .get(&recv_w)
                 .is_some_and(|syms| syms.iter().any(|&s| self.channel_fact_matches(s, tf)))
@@ -2016,7 +2033,7 @@ impl<'m> TaintProblem<'m> {
                     }
                 };
                 if self
-                    .arkui
+                    .reactive
                     .readable_channel_props
                     .get(&(func_cid, func_csite, *name))
                     .is_some_and(|syms| syms.iter().any(|&s| self.channel_fact_matches(s, tf)))
@@ -2025,14 +2042,14 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        if (arkui_mask & ARKUI_CHANNEL_WRITE) != 0
-            && let Some(writes) = self.arkui.channel_write_calls.get(&call)
+        if (reactive_mask & REACTIVE_CHANNEL_WRITE) != 0
+            && let Some(writes) = self.reactive.channel_write_calls.get(&call)
         {
             for &(csym, val_v) in writes {
                 if self.operand_matches_fact(val_v, tf, call) {
                     return true;
                 }
-                if is_provide_sym(csym) {
+                if is_context_sym(csym) {
                     let pv = peel_movs_fast(module, val_v);
                     if let Some(ValueDef::Inst(liid)) = module.value(pv).map(|v| v.def)
                         && let Some(Op::LoadProp { object, .. }) = module.inst(liid).map(|i| &i.op)
@@ -2043,14 +2060,14 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        if (arkui_mask & ARKUI_WRAPPER_SET) != 0
-            && let Some((_, val_v)) = self.arkui.wrapper_set_call(call)
+        if (reactive_mask & REACTIVE_WRAPPER_SET) != 0
+            && let Some((_, val_v)) = self.reactive.wrapper_set_call(call)
             && self.operand_matches_fact(val_v, tf, call)
         {
             return true;
         }
-        if (arkui_mask & ARKUI_PARAM_SYNC) != 0
-            && let Some(ps) = self.arkui.param_sync_call(call)
+        if (reactive_mask & REACTIVE_PARAM_SYNC) != 0
+            && let Some(ps) = self.reactive.param_sync_call(call)
             && self.operand_matches_fact(ps.val, tf, call)
         {
             return true;
@@ -2094,7 +2111,7 @@ impl<'m> TaintProblem<'m> {
                     Op::LoadProp { name, .. } => {
                         *name != prop
                             && !is_synthetic_slot_sym(*name)
-                            && !self.arkui.bridged_peers_of(*name).contains(&prop)
+                            && !self.reactive.bridged_peers_of(*name).contains(&prop)
                     }
                     Op::StoreProp { name, value, .. }
                     | Op::StoreOwnPropName { name, value, .. } => {
@@ -2135,9 +2152,10 @@ impl<'m> TaintProblem<'m> {
                     {
                         true
                     } else {
-                        self.arkui.is_modeled_arkui_call(inst)
-                            && self
-                                .is_arkui_call_relevant_for_non_operand_local(module, inst, v, pv)
+                        self.reactive.is_modeled_reactive_call(inst)
+                            && self.is_reactive_call_relevant_for_non_operand_local(
+                                module, inst, v, pv,
+                            )
                     }
                 }
                 Op::LoadProp { object: obj, name } => {
@@ -2146,7 +2164,7 @@ impl<'m> TaintProblem<'m> {
                     } else if let Some(prop) = non_synth_first_prop
                         && *name != prop
                         && !is_synthetic_slot_sym(*name)
-                        && !self.arkui.bridged_peers_of(*name).contains(&prop)
+                        && !self.reactive.bridged_peers_of(*name).contains(&prop)
                     {
                         if self.local_alias_evidence(v, *obj, inst) {
                             bypassed_use = true;

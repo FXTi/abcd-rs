@@ -759,7 +759,7 @@ fn ifds_zero_sources_do_not_cross_multiply_incoming_facts() {
     use erek_ir::op::ModuleVarKind;
 
     let mut m = mk_module();
-    let s_dev = m.sym.intern("@ohos.deviceInfo");
+    let s_dev = m.sym.intern("@ext.deviceInfo");
     let s_odid = m.sym.intern("ODID");
     let c0_name = m.classes[0].name;
     m.classes[0].role = erek_ir::ClassRole::ModuleRecord;
@@ -847,7 +847,7 @@ fn ifds_zero_sources_do_not_cross_multiply_incoming_facts() {
                 name: "HOST_SECRET".to_owned(),
             },
             SourceSpec::ModuleImport {
-                specifier: "@ohos.deviceInfo".to_owned(),
+                specifier: "@ext.deviceInfo".to_owned(),
                 import_name: None,
             },
             SourceSpec::CallReturn {
@@ -1642,7 +1642,7 @@ fn large_bundle_demand_pta_roots_and_zero_needed_slice_unrelated_subgraphs() {
             name: "print".to_owned(),
         }],
         alias_rung: 2,
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
         ..TaintConfig::default()
     };
     let report = erek_taint::run_taint(&m, &cfg);

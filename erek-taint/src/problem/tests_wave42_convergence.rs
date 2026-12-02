@@ -101,7 +101,7 @@ fn add_fn_in(
         }
     } else if name == "<cctor>" {
         fd.role = FuncRole::ClassStaticInit;
-    } else if name == "__erek_ohos_harness__" {
+    } else if name == "__erek_lifecycle_harness__" {
         fd.role = FuncRole::SyntheticHarness;
     }
     for i in 0..n_params {
@@ -333,7 +333,7 @@ fn match_flow_endpoint_sticky_wildcard_prefix_matches_3_field_summary_and_reject
             name: "sink_sticky".to_owned(),
         }],
         extra_summaries: vec![("readDeep3".to_owned(), Some(0), sum3)],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
     let (_, _, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
@@ -561,7 +561,7 @@ fn global_lane_scope_key_tag_isolation_and_260_user_call_roots_non_saturation() 
         sinks: vec![SinkSpec::Call {
             name: "sink_260".to_owned(),
         }],
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         ..TaintConfig::default()
     };
 
@@ -635,12 +635,12 @@ fn global_lane_scope_key_tag_isolation_and_260_user_call_roots_non_saturation() 
 }
 
 /// Case 3: Late `min_seeded_pos` lowering + `take_reopened_unbalanced_funcs` re-enqueues an
-/// already-settled unbalanced exit to an earlier OHOS entry caller, and `batch_eff_pos_for_pid`
+/// already-settled unbalanced exit to an earlier lifecycle entry caller, and `batch_eff_pos_for_pid`
 /// isolates later roots in a multi-root `PROJ_ROOT_BATCH_TAG`.
 #[test]
 fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowering() {
-    let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/pages/ReopenEntryOrder;");
-    let s_abil = m.sym.intern("UIAbility");
+    let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/ReopenEntryOrder;");
+    let s_abil = m.sym.intern("HostAbility");
     let s_on_create = m.sym.intern("onCreate");
     let s_on_fg = m.sym.intern("onForeground");
     let s_on_bg = m.sym.intern("onBackground");
@@ -803,7 +803,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
     let sink_bg_iid = call_sink(&mut m, b_bg, s_sink_late, v_ret_bg);
     let _ = push_op(&mut m, b_bg, Op::Return { value: None }, false);
 
-    // `func_main_0` defines `AppAbil extends UIAbility` in module-init entry block!
+    // `func_main_0` defines `AppAbil extends HostAbility` in module-init entry block!
     // Actually, to exercise acyclic `b_entry` (`has_entry_order = true`), put sequential calls in `func_main_0`
     // AND let `AppAbil` register lifecycle methods, plus let's also test an explicit acyclic harness!
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
@@ -832,7 +832,8 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
     let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
 
     let cfg = TaintConfig {
-        ohos_lifecycle: true,
+        lifecycle_harness: true,
+        platform_model: Some(crate::platform::test_support::TestHostModel::arc()),
         sources: vec![
             SourceSpec::GlobalLoad {
                 name: "SRC_EARLY_DELAYED".to_owned(),
@@ -862,7 +863,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
     let (h_fid, h_entry) = add_fn_in(
         &mut m2,
         cid,
-        "__erek_ohos_harness__",
+        "__erek_lifecycle_harness__",
         FunctionKind::Function,
         3,
     );
@@ -938,7 +939,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
     // Solve acyclic harness with sparse (`GlobalLane` active) vs dense:
     // 1) When ONLY `SRC_LATE_FAST` (pos 2) is tainted, `f_fg` (pos 1 < 2) MUST NOT hit!
     let cfg_late_only = TaintConfig {
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_LATE_FAST".to_owned(),
         }],
@@ -1043,7 +1044,7 @@ fn call_return_skipped_summary_and_dead_branch_summary_exact_dense_parity() {
             sinks: vec![SinkSpec::Call {
                 name: "sink_token".to_owned(),
             }],
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -1102,7 +1103,7 @@ fn call_return_skipped_summary_and_dead_branch_summary_exact_dense_parity() {
 
         let cfg = TaintConfig {
             alias_rung: 0,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             sources: vec![SourceSpec::GlobalLoad {
                 name: "SRC_BRANCH".to_owned(),
             }],
@@ -1236,7 +1237,7 @@ fn call_return_skipped_summary_and_dead_branch_summary_exact_dense_parity() {
             .exclusive();
         let cfg = TaintConfig {
             alias_rung: 0,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             sources: vec![SourceSpec::GlobalLoad {
                 name: "SRC_LASTUSE".to_owned(),
             }],
@@ -1474,7 +1475,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
         let cfg = TaintConfig {
             alias_rung: rung,
             max_field_chain: 5,
-            ohos_lifecycle: false,
+            lifecycle_harness: false,
             sources: vec![SourceSpec::GlobalLoad {
                 name: "SRC_SECRET".to_owned(),
             }],
@@ -1500,7 +1501,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
     let cfg2 = TaintConfig {
         alias_rung: 2,
         max_field_chain: 5,
-        ohos_lifecycle: false,
+        lifecycle_harness: false,
         sources: vec![SourceSpec::GlobalLoad {
             name: "SRC_SECRET".to_owned(),
         }],

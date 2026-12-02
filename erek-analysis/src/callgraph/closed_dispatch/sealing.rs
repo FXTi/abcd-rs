@@ -9,10 +9,6 @@ use erek_ir::{
 };
 
 use super::ClosedDispatchOracle;
-use super::arkui_sealing::{
-    caller_escapes_call_result, func_escaped_as_val_for_ret, is_bound_declare_watch_cb_operand,
-    is_non_mutating_arkui_call, is_non_mutating_clean_builtin_call, is_safe_view_render_class_arg,
-};
 use super::eval::{
     ClosedClassInfo, ClosedObjLitInfo, MAX_CLOSED_PROV, edge_is_pruned_exceptional,
     is_definitely_primitive_val, is_fresh_plain_alloc_val, is_nullish_const_val,
@@ -20,8 +16,13 @@ use super::eval::{
 };
 use super::harvest::{AccessorAttachCand, ApplyCallSite, ClosedHarvest, MemberAttachCand};
 use super::pta_sealing::{compute_pta_mutated_sites, is_proxy_callee};
+use super::reactive_sealing::{
+    caller_escapes_call_result, func_escaped_as_val_for_ret, is_bound_declare_watch_cb_operand,
+    is_non_mutating_clean_builtin_call, is_non_mutating_reactive_call,
+    is_safe_view_render_class_arg,
+};
 use crate::callgraph::CallGraph;
-use crate::callgraph::arkui_state::ArkUiPropertyIndex;
+use crate::callgraph::reactive::ReactiveModelIndex;
 use crate::control::CoroutineIndex;
 use crate::dataflow::callable::{
     FuncBitSet, ParamBinding, classify_dyn_prop_key, definitely_not_callable, param_binding,
@@ -40,7 +41,7 @@ pub(super) fn seal_carriers_and_instances(
     links: &ModuleLinkTable,
     static_lex_env: &StaticLexEnvIndex,
     _coroutines: &CoroutineIndex,
-    arkui: &ArkUiPropertyIndex,
+    reactive: &ReactiveModelIndex,
     callgraph: &CallGraph,
     oracle: &dyn ClosedDispatchOracle,
     harness_fid: Option<FuncId>,
@@ -350,7 +351,7 @@ pub(super) fn seal_carriers_and_instances(
                             | CallKind::Super
                             | CallKind::SuperArrow),
                     } => {
-                        if arkui.is_observed_decorator_call(iid)
+                        if reactive.is_observed_decorator_call(iid)
                             && let Some(r) = inst.result
                             && let [arg0] = args.as_slice()
                             && let Some(cs) = val_cls.get(arg0).cloned()
@@ -896,7 +897,7 @@ pub(super) fn seal_carriers_and_instances(
                                         this,
                                         args,
                                         kind: CallKind::Direct | CallKind::Dynamic,
-                                    } if arkui.is_observed_decorator_call(iid)
+                                    } if reactive.is_observed_decorator_call(iid)
                                         && *callee != v
                                         && *this != Some(v)
                                         && args.as_slice() == [v] =>
@@ -906,7 +907,10 @@ pub(super) fn seal_carriers_and_instances(
                                     Op::Call {
                                         kind: CallKind::Direct | CallKind::Dynamic,
                                         ..
-                                    } if is_safe_view_render_class_arg(module, arkui, iid, v) => {
+                                    } if is_safe_view_render_class_arg(
+                                        module, reactive, iid, v,
+                                    ) =>
+                                    {
                                         true
                                     }
                                     Op::Call {
@@ -925,10 +929,13 @@ pub(super) fn seal_carriers_and_instances(
                                                 ) if (peel_movs(module, *object)
                                                     == peel_movs(module, v)
                                                     || val_cls.get(object) == Some(cs))
-                                                    && !matches!(
-                                                        module.sym.resolve(*name),
-                                                        Some("call" | "apply" | "bind")
-                                                    )
+                                                    && module
+                                                        .sym
+                                                        .resolve(*name)
+                                                        .is_none_or(|s| {
+                                                            crate::builtins::classify_function_proto_method(s)
+                                                                .is_none()
+                                                        })
                                             )
                                     ),
                                     _ => false,
@@ -1038,10 +1045,10 @@ pub(super) fn seal_carriers_and_instances(
                                     ) && ctor_owner[fi]
                                         .and_then(|c| classes.get(c as usize))
                                         .is_some_and(|cls| {
-                                            arkui.is_sdk_base_subclass(cls.def_inst)
+                                            reactive.is_sdk_base_subclass(cls.def_inst)
                                         }))
-                                        || arkui.sdk_super_method_call(iid).is_some()
-                                        || arkui.is_new_local_storage_call(iid)
+                                        || reactive.sdk_super_method_call(iid).is_some()
+                                        || reactive.is_new_channel_handle_call(iid)
                                         || args.iter().enumerate().all(|(ai, &av)| {
                                             av != v || lit_forwarded_call_args.contains(&(iid, ai))
                                         })) =>
@@ -1064,10 +1071,13 @@ pub(super) fn seal_carriers_and_instances(
                                             ) if (peel_movs(module, *object)
                                                 == peel_movs(module, v)
                                                 || val_lit.get(object) == Some(ls))
-                                                && !matches!(
-                                                    module.sym.resolve(*name),
-                                                    Some("call" | "apply" | "bind")
-                                                )
+                                                && module
+                                                    .sym
+                                                    .resolve(*name)
+                                                    .is_none_or(|s| {
+                                                        crate::builtins::classify_function_proto_method(s)
+                                                            .is_none()
+                                                    })
                                         )
                                 ),
                                 _ => false,
@@ -1103,7 +1113,7 @@ pub(super) fn seal_carriers_and_instances(
         }
     }
 
-    // Pass 3: `class_inst_sealed` via `inst_mutator_funcs` cone (recognizing ArkUI
+    // Pass 3: `class_inst_sealed` via `inst_mutator_funcs` cone (recognizing reactive
     // wrappers, `loadDocument`, `registerNamedRoute`, and `finalizeConstruction` polyfill).
     if n_classes > 0 {
         let mut inst_mutator_funcs = FuncBitSet::new(n_funcs);
@@ -1117,7 +1127,7 @@ pub(super) fn seal_carriers_and_instances(
             'scan_m: for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
-                    if class_attach_insts.contains(&iid) || arkui.is_polyfill_reflect_set(iid) {
+                    if class_attach_insts.contains(&iid) || reactive.is_polyfill_reflect_set(iid) {
                         continue;
                     }
                     let Some(inst) = module.inst(iid) else {
@@ -1173,7 +1183,7 @@ pub(super) fn seal_carriers_and_instances(
                         Op::Call {
                             callee, this, args, ..
                         } => {
-                            if let Some(psc) = arkui.view_param_sync_call(iid) {
+                            if let Some(psc) = reactive.view_param_sync_call(iid) {
                                 if psc.prop.is_none()
                                     && !definitely_not_callable(module, psc.value)
                                     && !is_fresh_plain_alloc_val(module, psc.recv)
@@ -1325,7 +1335,7 @@ pub(super) fn seal_carriers_and_instances(
         let pta_mutated_sites_opt = compute_pta_mutated_sites(
             module,
             links,
-            arkui,
+            reactive,
             callgraph,
             oracle,
             &class_attach_insts,
@@ -1376,9 +1386,6 @@ pub(super) fn seal_carriers_and_instances(
                             | "isInteger"
                             | "isSafeInteger"
                             | "now"
-                            | "create"
-                            | "animateTo"
-                            | "animateToImmediately"
                     )
                 )
             };
@@ -1424,7 +1431,7 @@ pub(super) fn seal_carriers_and_instances(
                 if Some(fid) == harness_fid || fd.blocks.is_empty() {
                     continue;
                 }
-                let caller_in_mut_cone = !arkui.is_route_factory_func(fid)
+                let caller_in_mut_cone = !reactive.is_route_factory_func(fid)
                     && (func_escaped_as_val_for_ret(module, fid, callgraph)
                         || callgraph.callers_of(fid).iter().any(|&ciid| {
                             !callgraph
@@ -1435,7 +1442,7 @@ pub(super) fn seal_carriers_and_instances(
                                         || func_writes_shared_nonprim[cf.index()]
                                         || caller_escapes_call_result(
                                             module,
-                                            arkui,
+                                            reactive,
                                             callgraph,
                                             &global_written_syms,
                                             &shadowed_clean_builtin_props,
@@ -1605,7 +1612,7 @@ pub(super) fn seal_carriers_and_instances(
                         for &ui in u_list {
                             if ui == iid
                                 || !seen_ui.insert(ui)
-                                || is_non_mutating_arkui_call(module, arkui, ui)
+                                || is_non_mutating_reactive_call(module, reactive, ui)
                             {
                                 continue;
                             }
@@ -1817,7 +1824,7 @@ pub(super) fn seal_carriers_and_instances(
         }
     }
 
-    // Pass 4: escaped callables, torn-off property names, unsealed ArkUI wrappers,
+    // Pass 4: escaped callables, torn-off property names, unsealed reactive wrappers,
     // and baseline `CallKind::Apply` open-`this` method flags.
     let mut func_escaped_as_val = FuncBitSet::new(n_funcs);
     for afid in attached_accessor_funcs {
@@ -1845,7 +1852,7 @@ pub(super) fn seal_carriers_and_instances(
 
     let mut unsealed_wrappers: HashSet<InstId> = HashSet::new();
     let mut wrapper_val_map: HashMap<ValueId, InstId> = HashMap::new();
-    for (w_iid, _) in arkui.wrapper_calls_iter() {
+    for (w_iid, _) in reactive.wrapper_calls_iter() {
         if let Some(r) = module.inst(w_iid).and_then(|i| i.result) {
             wrapper_val_map.insert(r, w_iid);
         }
@@ -1905,9 +1912,9 @@ pub(super) fn seal_carriers_and_instances(
                             }
                             Op::LoadProp { object, .. } if *object == ov => true,
                             Op::Call { .. }
-                                if arkui.provide_call(iid).is_some()
-                                    || arkui.wrapper_call(iid).is_some()
-                                    || arkui.wrapper_method_call(iid).is_some() =>
+                                if reactive.provide_call(iid).is_some()
+                                    || reactive.wrapper_call(iid).is_some()
+                                    || reactive.wrapper_method_call(iid).is_some() =>
                             {
                                 true
                             }
@@ -1968,7 +1975,7 @@ pub(super) fn seal_carriers_and_instances(
                             let pov = peel_movs(module, ov);
                             if let Some(ValueDef::Inst(oiid)) = module.value(pov).map(|v| v.def)
                                 && !sealed_proto_loads.contains_key(&oiid)
-                                && !is_bound_declare_watch_cb_operand(module, arkui, iid, ov)
+                                && !is_bound_declare_watch_cb_operand(module, reactive, iid, ov)
                                 && let Some(
                                     Op::LoadProp { name, .. }
                                     | Op::LoadSuper {

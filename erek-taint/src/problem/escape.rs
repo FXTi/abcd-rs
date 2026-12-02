@@ -2,6 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use erek_analysis::builtins::{
+    is_container_extract_ecma_builtin, is_pure_callback_gap_ecma_builtin,
+};
 use erek_analysis::callgraph::{func_or_lit_defines_prop, is_closed_local_cb_arg};
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
@@ -10,6 +13,7 @@ use erek_ir::{CallKind, Const, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, Va
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::call_base_value;
 use crate::oracle::Oracle;
+use crate::reactive::RenderClosureKind;
 use crate::summary::Endpoint;
 
 use super::channel::{ESCAPED_SITE_WILDCARD_ID, escaped_wildcard_owner, is_escaped_wildcard_site};
@@ -247,9 +251,9 @@ impl<'m> TaintProblem<'m> {
                                 {
                                     continue;
                                 }
-                                let benign_arkui_callee = callee_hit
+                                let benign_reactive_callee = callee_hit
                                     && this_hit
-                                    && self.arkui.is_non_escaping_view_call(iid)
+                                    && self.reactive.is_non_escaping_view_call(iid)
                                     && self
                                         .module
                                         .value(crate::names::peel_movs_fast(self.module, *callee))
@@ -276,14 +280,14 @@ impl<'m> TaintProblem<'m> {
                                                     })
                                             )
                                         });
-                                let eff_callee_hit = callee_hit && !benign_arkui_callee;
+                                let eff_callee_hit = callee_hit && !benign_reactive_callee;
                                 if !eff_callee_hit {
-                                    if self.arkui.is_bookkeeping_noop_call(iid)
-                                        || self.arkui.is_view_create_call(iid)
+                                    if self.reactive.is_bookkeeping_noop_call(iid)
+                                        || self.reactive.is_view_create_call(iid)
                                     {
                                         continue;
                                     }
-                                    if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                    if let Some(ps) = self.reactive.param_sync_call(iid) {
                                         if tracked.contains(&ps.val) {
                                             if is_owner_local_alloc(ps.recv_this) {
                                                 if !stored_into_container {
@@ -297,10 +301,10 @@ impl<'m> TaintProblem<'m> {
                                         }
                                         continue;
                                     }
-                                    if let Some(rc) = self.arkui.render_closure_at(iid) {
+                                    if let Some(rc) = self.reactive.render_closure_at(iid) {
                                         let cb_idx = match rc.kind {
-                                            super::arkui_view::RenderClosureKind::ObserveComponent => 0,
-                                            super::arkui_view::RenderClosureKind::IfElseBranch => 1,
+                                            RenderClosureKind::ObserveComponent => 0,
+                                            RenderClosureKind::IfElseBranch => 1,
                                         };
                                         if !stored_into_container
                                             && args.iter().enumerate().all(|(ai, av)| {
@@ -310,7 +314,7 @@ impl<'m> TaintProblem<'m> {
                                             continue;
                                         }
                                     }
-                                    if self.arkui.foreach_update_at(iid).is_some()
+                                    if self.reactive.foreach_update_at(iid).is_some()
                                         && !stored_into_container
                                         && args
                                             .iter()
@@ -319,7 +323,7 @@ impl<'m> TaintProblem<'m> {
                                     {
                                         continue;
                                     }
-                                    if let Some(dw) = self.arkui.declare_watch_at(iid)
+                                    if let Some(dw) = self.reactive.declare_watch_at(iid)
                                         && !stored_into_container
                                         && !this_hit
                                         && !tracked.contains(&dw.prop_arg)
@@ -335,7 +339,7 @@ impl<'m> TaintProblem<'m> {
                                 if !stored_into_container
                                     && !callee_hit
                                     && !this_hit
-                                    && self.arkui.lazy_create_at(iid).is_some()
+                                    && self.reactive.lazy_create_at(iid).is_some()
                                     && args
                                         .iter()
                                         .enumerate()
@@ -346,7 +350,7 @@ impl<'m> TaintProblem<'m> {
                                 if !stored_into_container
                                     && !callee_hit
                                     && !this_hit
-                                    && self.arkui.is_animate_to_call(iid)
+                                    && self.reactive.is_animate_to_call(iid)
                                     && args.len() >= 2
                                     && args[2..].iter().all(|av| !tracked.contains(av))
                                 {
@@ -356,7 +360,7 @@ impl<'m> TaintProblem<'m> {
                                             site_inst.op,
                                             Op::DefineFunc { .. } | Op::AllocClosure { .. }
                                         )
-                                        && self.arkui.animate_to_callbacks(iid).is_some_and(
+                                        && self.reactive.animate_to_callbacks(iid).is_some_and(
                                             |cbs| {
                                                 !cbs.is_empty()
                                                     && cbs.iter().all(|&cf| {
@@ -404,8 +408,12 @@ impl<'m> TaintProblem<'m> {
                                 {
                                     return LocalSiteEscape::Escapes;
                                 }
-                                let SiteClass::Summary { name, .. } =
-                                    self.compute_class(iid, true).0
+                                let SiteClass::Summary {
+                                    name,
+                                    returns_primitive,
+                                    json_stringify_like,
+                                    ..
+                                } = self.compute_class(iid, true).0
                                 else {
                                     return LocalSiteEscape::Escapes;
                                 };
@@ -450,12 +458,12 @@ impl<'m> TaintProblem<'m> {
                                 if sum.callback.is_some() {
                                     return LocalSiteEscape::Escapes;
                                 }
-                                if Self::is_json_stringify_summary(&name)
+                                if json_stringify_like
                                     && !self.is_non_escaping_json_stringify(args, Some(site))
                                 {
                                     return LocalSiteEscape::Escapes;
                                 }
-                                if !Self::is_primitive_or_fresh_summary(&name) {
+                                if !(returns_primitive || name.as_ref() == "Object.keys") {
                                     if arg_hit {
                                         let mutates_base = sum.flows.iter().any(|f| {
                                             matches!(f.to, Endpoint::Base | Endpoint::Field(_))
@@ -498,14 +506,7 @@ impl<'m> TaintProblem<'m> {
                                             }
                                             changed |= tracked.insert(rv);
                                         } else if this_hit
-                                            && matches!(
-                                                name.as_ref(),
-                                                "Array.prototype.pop"
-                                                    | "Array.prototype.shift"
-                                                    | "Map.prototype.get"
-                                                    | "Object.values"
-                                                    | "Object.entries"
-                                            )
+                                            && is_container_extract_ecma_builtin(&name)
                                         {
                                             if stored_into_container {
                                                 changed |= tracked.insert(rv);
@@ -553,85 +554,25 @@ impl<'m> TaintProblem<'m> {
         ans
     }
 
+    /// Whether a registered summary returns an ECMA-262 or declared primitive value
+    /// (`string`, `number`, `boolean`, `bigint`, `symbol`, or `undefined`) when
+    /// invoked without `new` (`#99`). Excludes `"Object.keys"` (which returns an `Array`).
+    #[cfg(test)]
     #[inline]
-    pub(super) fn is_json_stringify_summary(name: &str) -> bool {
-        matches!(
-            name,
-            "JSON.stringify" | "@ohos.util.json.stringify" | "@kit.ArkTS.JSON.stringify"
-        )
-    }
-
-    /// Whether a registered summary returns an ECMA-262 primitive value (`string`,
-    /// `number`, `boolean`, `bigint`, `symbol`, or `undefined`) when invoked without
-    /// `new` (`#99`). Excludes `"Object.keys"` (which returns an `Array`).
-    #[inline]
-    pub(super) fn is_primitive_return_summary(name: &str) -> bool {
-        Self::is_json_stringify_summary(name)
-            || matches!(
-                name,
-                "Boolean"
-                    | "Number"
-                    | "String"
-                    | "String.raw"
-                    | "BigInt"
-                    | "Symbol"
-                    | "isNaN"
-                    | "isFinite"
-                    | "Number.isNaN"
-                    | "Number.isFinite"
-                    | "Number.isInteger"
-                    | "Number.isSafeInteger"
-                    | "parseInt"
-                    | "Number.parseInt"
-                    | "parseFloat"
-                    | "Number.parseFloat"
-                    | "Date.now"
-                    | "RegExp.prototype.test"
-                    | "Array.prototype.join"
-                    | "Array.prototype.toString"
-                    | "Array.prototype.indexOf"
-                    | "Array.prototype.lastIndexOf"
-                    | "Array.prototype.includes"
-                    | "Array.isArray"
-                    | "Object.is"
-                    | "Object.hasOwn"
-                    | "Object.prototype.toString"
-                    | "String.prototype.charCodeAt"
-                    | "String.prototype.codePointAt"
-                    | "String.prototype.repeat"
-                    | "String.prototype.slice"
-                    | "String.prototype.substring"
-                    | "String.prototype.substr"
-                    | "String.prototype.trim"
-                    | "String.prototype.trimStart"
-                    | "String.prototype.trimEnd"
-                    | "String.prototype.toLowerCase"
-                    | "String.prototype.toUpperCase"
-                    | "String.prototype.concat"
-                    | "String.prototype.replace"
-                    | "String.prototype.replaceAll"
-                    | "String.prototype.padStart"
-                    | "String.prototype.padEnd"
-                    | "String.prototype.charAt"
-                    | "String.prototype.indexOf"
-                    | "String.prototype.lastIndexOf"
-                    | "String.prototype.includes"
-                    | "String.prototype.startsWith"
-                    | "String.prototype.endsWith"
-                    | "String.prototype.toString"
-                    | "String.prototype.valueOf"
-                    | "encodeURI"
-                    | "encodeURIComponent"
-                    | "decodeURI"
-                    | "decodeURIComponent"
-            )
+    pub(super) fn is_primitive_return_summary(&self, name: &str, argc: usize) -> bool {
+        erek_analysis::builtins::is_primitive_return_ecma_builtin(name)
+            || self
+                .registry
+                .peek(name, argc)
+                .is_some_and(|s| s.returns_primitive || s.json_stringify_like)
     }
 
     /// Whether a registered summary returns only a primitive or fresh key-array
     /// value without retaining or returning object references from its operands.
+    #[cfg(test)]
     #[inline]
-    pub(super) fn is_primitive_or_fresh_summary(name: &str) -> bool {
-        Self::is_primitive_return_summary(name) || name == "Object.keys"
+    pub(super) fn is_primitive_or_fresh_summary(&self, name: &str, argc: usize) -> bool {
+        self.is_primitive_return_summary(name, argc) || name == "Object.keys"
     }
 
     /// Ensure `self.to_json_hazard` (`(to_json_sites, object_proto_has_to_json)`) is populated.
@@ -1433,7 +1374,7 @@ impl<'m> TaintProblem<'m> {
                                                             self.module,
                                                             *object,
                                                         )
-                                                }) && (self.arkui.is_non_escaping_view_call(iid)
+                                                }) && (self.reactive.is_non_escaping_view_call(iid)
                                                     || (matches!(
                                                         site_cls,
                                                         SiteClass::Summary { .. }
@@ -1454,7 +1395,7 @@ impl<'m> TaintProblem<'m> {
                                                             self.module,
                                                             *object,
                                                         )
-                                                }) && (self.arkui.is_non_escaping_view_call(iid)
+                                                }) && (self.reactive.is_non_escaping_view_call(iid)
                                                     || (self.call_has_body_callee(iid)
                                                         && !self.call_resolution_incomplete(iid)))
                                             }
@@ -1464,12 +1405,12 @@ impl<'m> TaintProblem<'m> {
                                 if callee_hit {
                                     return true;
                                 }
-                                if self.arkui.is_bookkeeping_noop_call(iid)
-                                    || self.arkui.is_view_create_call(iid)
+                                if self.reactive.is_bookkeeping_noop_call(iid)
+                                    || self.reactive.is_view_create_call(iid)
                                 {
                                     continue;
                                 }
-                                if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                if let Some(ps) = self.reactive.param_sync_call(iid) {
                                     let val_tracked = tracked_by_func
                                         .get(&cur_fid)
                                         .is_some_and(|s| s.contains(&ps.val));
@@ -1485,10 +1426,10 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(rc) = self.arkui.render_closure_at(iid) {
+                                if let Some(rc) = self.reactive.render_closure_at(iid) {
                                     let cb_idx = match rc.kind {
-                                        super::arkui_view::RenderClosureKind::ObserveComponent => 0,
-                                        super::arkui_view::RenderClosureKind::IfElseBranch => 1,
+                                        RenderClosureKind::ObserveComponent => 0,
+                                        RenderClosureKind::IfElseBranch => 1,
                                     };
                                     let cb_hit = args.get(cb_idx).is_some_and(|av| {
                                         tracked_by_func
@@ -1509,7 +1450,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(fe) = self.arkui.foreach_update_at(iid) {
+                                if let Some(fe) = self.reactive.foreach_update_at(iid) {
                                     let gen_hit = args.iter().enumerate().any(|(ai, av)| {
                                         (ai == 2 || ai == 3)
                                             && tracked_by_func
@@ -1575,7 +1516,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(dw) = self.arkui.declare_watch_at(iid) {
+                                if let Some(dw) = self.reactive.declare_watch_at(iid) {
                                     let extra_hit = args.iter().enumerate().any(|(ai, av)| {
                                         ai >= 2
                                             && tracked_by_func
@@ -1675,7 +1616,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(lf) = self.arkui.lazy_create_at(iid) {
+                                if let Some(lf) = self.reactive.lazy_create_at(iid) {
                                     if callee_hit || this_hit {
                                         return true;
                                     }
@@ -1738,7 +1679,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if self.arkui.is_animate_to_call(iid) {
+                                if self.reactive.is_animate_to_call(iid) {
                                     if !this_hit
                                         && !stored_in_container
                                         && args.len() >= 2
@@ -1752,18 +1693,22 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     return true;
                                 }
-                                if let SiteClass::Summary { name, .. } = site_cls {
+                                if let SiteClass::Summary {
+                                    name,
+                                    returns_primitive,
+                                    json_stringify_like,
+                                    ..
+                                } = site_cls
+                                {
                                     let Some(sum) = self.registry.peek(&name, args.len()) else {
                                         return true;
                                     };
                                     if let Some(cb_spec) = &sum.callback {
-                                        if matches!(
-                                            name.as_ref(),
-                                            "Promise.prototype.then"
-                                                | "Array.prototype.forEach"
-                                                | "Array.prototype.map"
-                                                | "Array.prototype.filter"
-                                        ) && args.len() == 1
+                                        if is_pure_callback_gap_ecma_builtin(&name)
+                                            && cb_spec.param == 0
+                                            && !cb_spec.enter.is_empty()
+                                            && cb_spec.enter.iter().all(|ge| ge.formal == 0)
+                                            && args.len() == 1
                                             && !arg_hit
                                             && this_hit
                                             && cur_depth < MAX_CALL_DEPTH
@@ -1829,8 +1774,12 @@ impl<'m> TaintProblem<'m> {
                                                     local_changed |= cs.insert(rv);
                                                 }
                                             }
-                                            if name.as_ref() == "Array.prototype.filter"
-                                                && let Some(rv) = inst.result
+                                            if sum.flows.iter().any(|f| {
+                                                matches!(
+                                                    f.to,
+                                                    Endpoint::Return | Endpoint::ReturnField(_)
+                                                )
+                                            }) && let Some(rv) = inst.result
                                                 && let Some(cs) = tracked_by_func.get_mut(&cur_fid)
                                             {
                                                 stored_in_container = true;
@@ -1843,12 +1792,12 @@ impl<'m> TaintProblem<'m> {
                                     if self.gap_edges.contains_key(&iid) {
                                         return true;
                                     }
-                                    if Self::is_json_stringify_summary(&name)
+                                    if json_stringify_like
                                         && !self.is_non_escaping_json_stringify(args, Some(site))
                                     {
                                         return true;
                                     }
-                                    if !Self::is_primitive_or_fresh_summary(&name) {
+                                    if !(returns_primitive || name.as_ref() == "Object.keys") {
                                         if arg_hit {
                                             let mutates_base = sum.flows.iter().any(|f| {
                                                 matches!(f.to, Endpoint::Base | Endpoint::Field(_))
@@ -2060,8 +2009,9 @@ impl<'m> TaintProblem<'m> {
         false
     }
 
+    /// Whether allocation site `site` may reach an unmodeled / unknown context in the heap-site escape index.
     #[inline]
-    pub(super) fn site_may_reach_unknown(&self, site: InstId) -> bool {
+    pub fn site_may_reach_unknown(&self, site: InstId) -> bool {
         if is_escaped_wildcard_site(site) {
             return true;
         }
@@ -2119,7 +2069,7 @@ impl<'m> TaintProblem<'m> {
 
     /// Gate state-base facts entering `callee` across any call edge (reader-cone
     /// pruning for monotone `ModuleVar`, `Global`, `LexVar`, and `Heap` state
-    /// across all module sizes and rungs, plus synthetic `__erek_ohos_harness__`
+    /// across all module sizes and rungs, plus synthetic lifecycle harness
     /// component isolation; memoizes non-empty `Heap` checks by `(callee, source_id.0)`).
     pub(super) fn allow_state_into_callee_id(
         &self,

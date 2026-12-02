@@ -1,6 +1,6 @@
 //! Shallow-copy (`Object.assign`, `CopyDataProps`, `CreateObjectWithExcludedKeys`,
-//! `ArraySpread`) vs element-store separation and OHOS telemetry writer
-//! (`@ohos.hiSysEvent.write`) escape regression suite (`#98`).
+//! `ArraySpread`) vs element-store separation and platform telemetry writer
+//! (`@ext.telemetry.write`) escape regression suite (`#98`).
 
 use erek_ir::consts::Const;
 use erek_ir::module::{ClassData, EsModule, FunctionKind, ImportDecl, Modifiers, ModuleRequest};
@@ -94,11 +94,11 @@ fn emit_object_assign(m: &mut Module, b: BlockId, args: Vec<ValueId>) -> ValueId
 }
 
 fn mk_two_esm_records(m: &mut Module, import_telemetry_in_a: bool) -> (ClassId, ClassId) {
-    let req_perf_kit = m.sym.intern("@kit:PerformanceAnalysisKit");
-    let req_bytrace = m.sym.intern("@ohos:bytrace");
-    let hi_sym = m.sym.intern("hiSysEvent");
-    let trace_sym = m.sym.intern("hiTraceMeter");
-    let bytrace_sym = m.sym.intern("bytrace");
+    let req_perf_kit = m.sym.intern("@ext:telemetryKit");
+    let req_tracer = m.sym.intern("@ext:trace");
+    let tel_sym = m.sym.intern("telemetry");
+    let trace_sym = m.sym.intern("traceMeter");
+    let tracer_sym = m.sym.intern("tracer");
     let default_sym = m.sym.intern("default");
     let d_a = m.sym.intern("LrecA;");
     let mut cls_a = ClassData::new(d_a, d_a);
@@ -112,8 +112,8 @@ fn mk_two_esm_records(m: &mut Module, import_telemetry_in_a: bool) -> (ClassId, 
             EsModule {
                 imports: vec![
                     ImportDecl::Regular {
-                        local_name: hi_sym,
-                        import_name: hi_sym,
+                        local_name: tel_sym,
+                        import_name: tel_sym,
                         module_request: req_perf_kit,
                     },
                     ImportDecl::Regular {
@@ -122,9 +122,9 @@ fn mk_two_esm_records(m: &mut Module, import_telemetry_in_a: bool) -> (ClassId, 
                         module_request: req_perf_kit,
                     },
                     ImportDecl::Regular {
-                        local_name: bytrace_sym,
+                        local_name: tracer_sym,
                         import_name: default_sym,
-                        module_request: req_bytrace,
+                        module_request: req_tracer,
                     },
                 ],
                 exports: vec![],
@@ -134,7 +134,7 @@ fn mk_two_esm_records(m: &mut Module, import_telemetry_in_a: bool) -> (ClassId, 
                         lazy: false,
                     },
                     ModuleRequest {
-                        specifier: req_bytrace,
+                        specifier: req_tracer,
                         lazy: false,
                     },
                 ],
@@ -178,18 +178,18 @@ fn store_prop(m: &mut Module, b: BlockId, object: ValueId, name: Sym, value: Val
 }
 
 #[test]
-fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_or_losing_closure_env()
+fn plain_shallow_copy_into_telemetry_hits_sink_without_leaking_to_unknown_dyn_or_losing_closure_env()
  {
-    let run_hisysevent_case = |with_closure_taint: bool| {
+    let run_telemetry_case = |with_closure_taint: bool| {
         let mut m = Module::new();
         let (cid_a, cid_b) = mk_two_esm_records(&mut m, true);
-        let entry_sym = intern(&mut m, "entryFromHap");
+        let entry_sym = intern(&mut m, "entryPayload");
         let params_sym = intern(&mut m, "params");
         let cap_sym = intern(&mut m, "capSecret");
         let write_sym = intern(&mut m, "write");
         let start_trace_sym = intern(&mut m, "startTrace");
 
-        // Async callback `(err) => capturedObj` passed as `args[1]` of `hiSysEvent.write`:
+        // Async callback `(err) => capturedObj` passed as `args[1]` of `@ext.telemetry.write`:
         // private `[[Environment]]` capture alone does not host-escape lexical slots, whereas
         // returning `captured` from the host-invoked callback escapes `cap_obj` -> `cap_inner`.
         let (cb_fid, b_cb, _, _) =
@@ -289,7 +289,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
             (unk_s, cap_s)
         };
 
-        let hisysevent_call_iid;
+        let telemetry_call_iid;
         let (_, b_main_a, _, _) =
             add_static_fn(&mut m, cid_a, "func_main_0", FunctionKind::Function, 0);
         {
@@ -307,9 +307,9 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
             let msg_val = if with_closure_taint { clean } else { taint };
             let cap_val = if with_closure_taint { taint } else { clean };
 
-            // 1. Exact `modules.abc` `ReportToBigDataUtil` pattern:
-            //    `msg = { entryFromHap: msg_val }` -> `v_fresh = Object.assign({}, base, msg)`
-            //    -> `eventInfo = { params: v_fresh }` -> `hiSysEvent.write(eventInfo, cb)`.
+            // 1. Shallow-copy telemetry reporter pattern:
+            //    `msg = { entryPayload: msg_val }` -> `v_fresh = Object.assign({}, base, msg)`
+            //    -> `eventInfo = { params: v_fresh }` -> `telemetry.write(eventInfo, cb)`.
             let msg = alloc_object(&mut m, b_main_a);
             store_prop(&mut m, b_main_a, msg, entry_sym, msg_val);
             let dst = alloc_object(&mut m, b_main_a);
@@ -336,7 +336,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                     kind: LexEnvKind::Plain,
                 },
             );
-            // Pass `DefineFunc` directly (matching real `es2abc` closure bytecode, `keyed: false`)!
+            // Pass `DefineFunc` directly (`keyed: false`)!
             let cb_def = emit(
                 &mut m,
                 b_main_a,
@@ -348,7 +348,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 },
             );
 
-            let hi_mod = emit(
+            let tel_mod = emit(
                 &mut m,
                 b_main_a,
                 Op::LoadModuleVar {
@@ -360,23 +360,23 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 &mut m,
                 b_main_a,
                 Op::LoadProp {
-                    object: hi_mod,
+                    object: tel_mod,
                     name: write_sym,
                 },
             );
-            hisysevent_call_iid = emit_inst(
+            telemetry_call_iid = emit_inst(
                 &mut m,
                 b_main_a,
                 Op::Call {
                     callee: write_fn,
-                    this: Some(hi_mod),
+                    this: Some(tel_mod),
                     args: vec![event_info, cb_def],
                     kind: CallKind::Dynamic,
                 },
             );
 
-            // Also pass a plain telemetry payload to `hiTraceMeter.startTrace` and
-            // `bytrace.startTrace` to verify all OHOS telemetry writers are non-escaping.
+            // Also pass a plain telemetry payload to `traceMeter.startTrace` and
+            // `tracer.startTrace` to verify all platform telemetry writers are non-escaping.
             let trace_payload = alloc_object(&mut m, b_main_a);
             store_prop(&mut m, b_main_a, trace_payload, entry_sym, msg_val);
             for slot_idx in [1u32, 2u32] {
@@ -455,6 +455,40 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
             emit_void(&mut m, b_main_a, Op::Return { value: None });
         }
 
+        #[derive(Debug)]
+        struct TelemetryRules;
+        impl erek_taint::platform::PlatformNameRules for TelemetryRules {
+            fn normalize_specifier<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+                if let Some(rest) = raw.strip_prefix("@ext:") {
+                    std::borrow::Cow::Owned(format!("@ext.{rest}"))
+                } else {
+                    std::borrow::Cow::Borrowed(raw)
+                }
+            }
+            fn canonical_import_alias(&self, spec: &str, import: &str) -> Option<&'static str> {
+                match (spec, import) {
+                    ("@ext.telemetryKit", "telemetry") => Some("@ext.telemetry"),
+                    ("@ext.telemetryKit", "traceMeter") => Some("@ext.traceMeter"),
+                    _ => None,
+                }
+            }
+            fn is_non_escaping_call(
+                &self,
+                cand: &str,
+                _arg_count: usize,
+                _arg0_non_heap: bool,
+            ) -> bool {
+                matches!(
+                    cand,
+                    "@ext.telemetry.write"
+                        | "@ext.telemetryKit.telemetry.write"
+                        | "@ext.traceMeter.startTrace"
+                        | "@ext.telemetryKit.traceMeter.startTrace"
+                        | "@ext.trace.startTrace"
+                )
+            }
+        }
+
         let vrep = erek_ir::verify_module(&m);
         assert!(vrep.is_ok(), "invalid IR: {:?}", vrep.errors);
         let cfg = TaintConfig {
@@ -463,41 +497,46 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
             }],
             sinks: vec![
                 SinkSpec::Call {
-                    name: "@ohos.hiSysEvent.write".to_owned(),
+                    name: "@ext.telemetry.write".to_owned(),
                 },
                 SinkSpec::Call {
                     name: "print".to_owned(),
                 },
             ],
+            platform_model: Some(
+                crate::common::TestHostModel::new()
+                    .with_name_rules(std::sync::Arc::new(TelemetryRules))
+                    .into_arc(),
+            ),
             ..TaintConfig::default()
         };
         let prepared = PreparedModule::borrowed(&m, &cfg);
         let rep = run_taint_prepared(&prepared, &cfg);
         assert_eq!(rep.alias_rung_used, 2);
-        (rep, hisysevent_call_iid, unk_dyn_sink_iid, cap_unk_sink_iid)
+        (rep, telemetry_call_iid, unk_dyn_sink_iid, cap_unk_sink_iid)
     };
 
-    // Sub-run A (`with_closure_taint = false`): taint on `msg.entryFromHap` and `trace_payload`,
-    // clean closure environment -> `@ohos.hiSysEvent.write` sink fires, while `unk_arr[dyn_idx]`
+    // Sub-run A (`with_closure_taint = false`): taint on `msg.entryPayload` and `trace_payload`,
+    // clean closure environment -> `@ext.telemetry.write` sink fires, while `unk_arr[dyn_idx]`
     // does NOT fire (neither `msg`, `v_fresh`, `eventInfo`, nor `trace_payload` escaped!).
-    let (rep_plain, hi_iid, unk_dyn_iid, _) = run_hisysevent_case(false);
+    let (rep_plain, hi_iid, unk_dyn_iid, _) = run_telemetry_case(false);
     assert!(
         rep_plain.hits.iter().any(|h| h.call == hi_iid),
-        "`@ohos.hiSysEvent.write` must still trigger when configured as a sink: {:?}",
+        "`@ext.telemetry.write` must still trigger when configured as a sink: {:?}",
         rep_plain.hits
     );
     assert!(
         !rep_plain.hits.iter().any(|h| h.call == unk_dyn_iid),
-        "plain `{{ entryFromHap: taint }}` shallow-copied into `hiSysEvent.write` must NOT leak to `unknownArr[dynIdx]`: {:?}",
+        "plain `{{ entryPayload: taint }}` shallow-copied into `telemetry.write` must NOT leak to `unknownArr[dynIdx]`: {:?}",
         rep_plain.hits
     );
 
     // Sub-run B (`with_closure_taint = true`): taint on `cap_inner.capSecret` captured inside
-    // `(err) => ...` (`Op::DefineFunc`) passed to `hiSysEvent.write` -> `unk_cap.capSecret` FIRES!
-    let (rep_closure, _, _, cap_unk_iid) = run_hisysevent_case(true);
+    // `(err) => ...` (`Op::DefineFunc`) passed to `telemetry.write` -> `unk_cap.capSecret` FIRES!
+    let (rep_closure, _, _, cap_unk_iid) = run_telemetry_case(true);
     assert!(
         rep_closure.hits.iter().any(|h| h.call == cap_unk_iid),
-        "`cap_obj` captured in `(err) => ...` closure passed to `hiSysEvent.write` MUST still escape: {:?}",
+        "`cap_obj` captured in `(err) => ...` closure passed to `telemetry.write` MUST still escape: {:?}",
         rep_closure.hits
     );
 }

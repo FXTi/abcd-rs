@@ -13,8 +13,8 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, Value
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::oracle::Oracle;
+use crate::reactive::{is_context_sym, is_domain_0_sym, is_domain_1_sym};
 
-use super::arkui::{is_app_storage_sym, is_local_storage_sym, is_provide_sym};
 use super::channel::{
     ACTIVE_USER_CALL_ROOT_TAG, CandInst, ChannelObserverIndex, DYNAMIC_USER_CALL_PUB_TAG,
     DecodedScopeKey, EnterRootsSlice, EntryRoot, FuncInstCfg, HARNESS_PUB_TAG,
@@ -26,7 +26,7 @@ use super::channel::{
 use super::channel_subsumption::CandUcSet;
 use super::indexes::is_any_index_compatible_prop_str;
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym, lex_slot_sym};
-use super::sparse::{CALL_ARKUI, CALL_SPREAD, CallDirectObsSpec};
+use super::sparse::{CALL_REACTIVE, CALL_SPREAD, CallDirectObsSpec};
 use super::{DetHashMap, DetHashSet, FuncBitSet, TaintProblem};
 
 const MAX_USER_ROOT_BLOCKS: usize = 512;
@@ -180,7 +180,7 @@ impl<'m> TaintProblem<'m> {
                     .func(v)
                     .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
         };
-        if !self.arkui.is_specialized_thin_storage_call(call_iid) {
+        if !self.reactive.is_specialized_thin_channel_call(call_iid) {
             for &v in self.callgraph.callees_of_call_at(call_iid) {
                 if is_valid(v) && !self.peek_suppress_body_for_exclusive_summary(call_iid, v) {
                     out.push(v);
@@ -706,9 +706,9 @@ impl<'m> TaintProblem<'m> {
         }
         let mut raw_global_by_sym: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_dyn_global: Vec<CandInst> = Vec::new();
-        let mut raw_arkui_provide: Vec<CandInst> = Vec::new();
-        let mut raw_arkui_app_storage: Vec<CandInst> = Vec::new();
-        let mut raw_arkui_local_storage: Vec<CandInst> = Vec::new();
+        let mut raw_reactive_context: Vec<CandInst> = Vec::new();
+        let mut raw_reactive_domain_0: Vec<CandInst> = Vec::new();
+        let mut raw_reactive_domain_1: Vec<CandInst> = Vec::new();
         let mut raw_modvar_by_slot: DetHashMap<(ClassId, u32), Vec<CandInst>> =
             DetHashMap::default();
         let mut raw_lexvar_by_slot: DetHashMap<u16, Vec<CandInst>> = DetHashMap::default();
@@ -887,7 +887,7 @@ impl<'m> TaintProblem<'m> {
                         raw_dyn_global.push(mk_cand(iid));
                     }
                 }
-                for &(iid, want) in fidx.arkui_channel_insts.iter() {
+                for &(iid, want) in fidx.reactive_channel_insts.iter() {
                     if !module
                         .inst(iid)
                         .is_some_and(|i| reachable_blocks.get(i.block.index()))
@@ -895,12 +895,12 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     }
                     let c = mk_cand(iid);
-                    if is_provide_sym(want) {
-                        raw_arkui_provide.push(c);
-                    } else if is_app_storage_sym(want) {
-                        raw_arkui_app_storage.push(c);
-                    } else if is_local_storage_sym(want) {
-                        raw_arkui_local_storage.push(c);
+                    if is_context_sym(want) {
+                        raw_reactive_context.push(c);
+                    } else if is_domain_0_sym(want) {
+                        raw_reactive_domain_0.push(c);
+                    } else if is_domain_1_sym(want) {
+                        raw_reactive_domain_1.push(c);
                     }
                 }
                 for (&slot_key, insts) in &fidx.modvar_by_slot {
@@ -953,7 +953,7 @@ impl<'m> TaintProblem<'m> {
                             if !has_res || self.is_immutable_builtin_numeric_load(iid) {
                                 continue;
                             }
-                            let peers = self.arkui.bridged_peers_of(*name);
+                            let peers = self.reactive.bridged_peers_of(*name);
                             let (unk_empty, open_unk) = record_deref_sites(
                                 *object,
                                 cand,
@@ -985,7 +985,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             if let Some(syms) = self
-                                .arkui
+                                .reactive
                                 .readable_channel_props
                                 .get(&(func_cid, func_csite, *name))
                             {
@@ -1351,8 +1351,8 @@ impl<'m> TaintProblem<'m> {
                                     raw_unk_esc_unfiltered.push(cand);
                                 }
                             }
-                            if (flags & CALL_ARKUI) != 0 {
-                                if let Some(dw) = self.arkui.declare_watch_at(iid) {
+                            if (flags & CALL_REACTIVE) != 0 {
+                                if let Some(dw) = self.reactive.declare_watch_at(iid) {
                                     let (unk_empty, open_unk) = record_deref_sites(
                                         dw.recv_this,
                                         cand,
@@ -1369,7 +1369,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     record_operand_sites(dw.prop_arg, cand, &mut raw_heap_by_site);
                                 }
-                                if let Some(fe) = self.arkui.foreach_update_at(iid) {
+                                if let Some(fe) = self.reactive.foreach_update_at(iid) {
                                     let (unk_empty, open_unk) = record_deref_sites(
                                         fe.arr,
                                         cand,
@@ -1391,7 +1391,7 @@ impl<'m> TaintProblem<'m> {
                                         &mut raw_heap_by_site,
                                     );
                                 }
-                                if let Some(lf_create) = self.arkui.lazy_create_at(iid)
+                                if let Some(lf_create) = self.reactive.lazy_create_at(iid)
                                     && !lf_create.unpaired_gen_funcs.is_empty()
                                 {
                                     for rs in lf_create.get_data_ret_sites.iter() {
@@ -1409,15 +1409,15 @@ impl<'m> TaintProblem<'m> {
                                         );
                                     }
                                 }
-                                if let Some(own_this) = self.arkui.sdk_super_ctor_this(iid)
+                                if let Some(own_this) = self.reactive.sdk_super_ctor_this(iid)
                                     && has_res
                                 {
                                     record_operand_sites(own_this, cand, &mut raw_heap_by_site);
                                 }
-                                if let Some(init_obj) = self.arkui.local_storage_new_init_at(iid) {
+                                if let Some((_, init_obj)) = self.reactive.handle_new_init_at(iid) {
                                     record_operand_sites(init_obj, cand, &mut raw_heap_by_site);
                                 }
-                                if let Some(h_sites) = self.arkui.handle_get_sites_at(iid)
+                                if let Some(h_sites) = self.reactive.handle_get_sites_at(iid)
                                     && has_res
                                 {
                                     for &hs in h_sites {
@@ -1426,7 +1426,7 @@ impl<'m> TaintProblem<'m> {
                                             .or_default()
                                             .unfiltered
                                             .push(cand);
-                                        if let Some(info) = self.arkui.storage_handle_info(hs) {
+                                        if let Some(info) = self.reactive.channel_handle_info(hs) {
                                             self.for_each_channel_write_heap_site(
                                                 info.channel_sym,
                                                 |ws| {
@@ -1440,22 +1440,24 @@ impl<'m> TaintProblem<'m> {
                                         }
                                     }
                                 }
-                                if let Some((_, val_v)) = self.arkui.handle_set_call(iid) {
+                                if let Some((_, val_v)) = self.reactive.handle_set_call(iid) {
                                     record_operand_sites(val_v, cand, &mut raw_heap_by_site);
                                 }
                                 if has_res
                                     && let Some(init_v) = self
-                                        .arkui
+                                        .reactive
                                         .wrapper_init_arg(iid)
                                         .or_else(|| {
-                                            self.arkui.get_raw_object_calls.get(&iid).copied()
+                                            self.reactive.get_raw_object_calls.get(&iid).copied()
                                         })
-                                        .or_else(|| self.arkui.wrapper_get_calls.get(&iid).copied())
+                                        .or_else(|| {
+                                            self.reactive.wrapper_get_calls.get(&iid).copied()
+                                        })
                                 {
                                     record_operand_sites(init_v, cand, &mut raw_heap_by_site);
                                 }
                                 if has_res
-                                    && let Some(&rsym) = self.arkui.channel_read_calls.get(&iid)
+                                    && let Some(&rsym) = self.reactive.channel_read_calls.get(&iid)
                                 {
                                     self.for_each_channel_write_heap_site(rsym, |ws| {
                                         raw_heap_by_site
@@ -1466,10 +1468,10 @@ impl<'m> TaintProblem<'m> {
                                     });
                                 }
                                 if has_res
-                                    && let Some(&recv_w) = self.arkui.wrapper_get_calls.get(&iid)
+                                    && let Some(&recv_w) = self.reactive.wrapper_get_calls.get(&iid)
                                 {
                                     if let Some(syms) =
-                                        self.arkui.readable_wrapper_vals.get(&recv_w)
+                                        self.reactive.readable_wrapper_vals.get(&recv_w)
                                     {
                                         for &want in syms {
                                             self.for_each_channel_write_heap_site(want, |ws| {
@@ -1486,7 +1488,7 @@ impl<'m> TaintProblem<'m> {
                                         && let Some(Op::LoadProp { name, .. }) =
                                             module.inst(liid).map(|i| &i.op)
                                         && let Some(syms) = self
-                                            .arkui
+                                            .reactive
                                             .readable_channel_props
                                             .get(&(func_cid, func_csite, *name))
                                     {
@@ -1501,10 +1503,10 @@ impl<'m> TaintProblem<'m> {
                                         }
                                     }
                                 }
-                                if let Some(writes) = self.arkui.channel_write_calls.get(&iid) {
+                                if let Some(writes) = self.reactive.channel_write_calls.get(&iid) {
                                     for &(csym, val_v) in writes {
                                         record_operand_sites(val_v, cand, &mut raw_heap_by_site);
-                                        if is_provide_sym(csym) {
+                                        if is_context_sym(csym) {
                                             let pv = peel_movs_fast(module, val_v);
                                             if let Some(ValueDef::Inst(liid)) =
                                                 module.value(pv).map(|v| v.def)
@@ -1529,10 +1531,10 @@ impl<'m> TaintProblem<'m> {
                                         }
                                     }
                                 }
-                                if let Some((_, val_v)) = self.arkui.wrapper_set_call(iid) {
+                                if let Some((_, val_v)) = self.reactive.wrapper_set_call(iid) {
                                     record_operand_sites(val_v, cand, &mut raw_heap_by_site);
                                 }
-                                if let Some(ps) = self.arkui.param_sync_call(iid) {
+                                if let Some(ps) = self.reactive.param_sync_call(iid) {
                                     record_operand_sites(ps.val, cand, &mut raw_heap_by_site);
                                 }
                             }
@@ -1633,9 +1635,9 @@ impl<'m> TaintProblem<'m> {
             proj_emitted_roots: std::cell::RefCell::new(DetHashMap::default()),
             global_by_sym: finalize_grouped_postings(raw_global_by_sym),
             dyn_global_insts: PidGroupedPostings::from_vec(raw_dyn_global),
-            arkui_provide_insts: PidGroupedPostings::from_vec(raw_arkui_provide),
-            arkui_app_storage_insts: PidGroupedPostings::from_vec(raw_arkui_app_storage),
-            arkui_local_storage_insts: PidGroupedPostings::from_vec(raw_arkui_local_storage),
+            reactive_context_insts: PidGroupedPostings::from_vec(raw_reactive_context),
+            reactive_domain_0_insts: PidGroupedPostings::from_vec(raw_reactive_domain_0),
+            reactive_domain_1_insts: PidGroupedPostings::from_vec(raw_reactive_domain_1),
             modvar_by_slot: finalize_grouped_postings(raw_modvar_by_slot),
             lexvar_by_slot: finalize_grouped_postings(raw_lexvar_by_slot),
             heap_by_site: finalize_site_postings(raw_heap_by_site, is_any_index_prop),

@@ -201,9 +201,9 @@ impl<'m> TaintProblem<'m> {
                         }
                         Op::Call { .. } => {
                             if let Some(init_v) = self
-                                .arkui
+                                .reactive
                                 .wrapper_init_arg(iid)
-                                .or_else(|| self.arkui.synched_two_way_init_of(iid))
+                                .or_else(|| self.reactive.synched_two_way_init_of(iid))
                                 && self.fresh_result_site(init_v).is_none()
                             {
                                 let pta_val = {
@@ -223,7 +223,7 @@ impl<'m> TaintProblem<'m> {
                                     });
                                 }
                             }
-                            if let Some(ps) = self.arkui.param_sync_call(iid) {
+                            if let Some(ps) = self.reactive.param_sync_call(iid) {
                                 push_obj_val_store(&mut stores, ps.recv_this, ps.val);
                             }
                         }

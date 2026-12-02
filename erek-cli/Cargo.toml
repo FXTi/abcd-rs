@@ -30,6 +30,7 @@ erek-abc-lower.workspace = true
 erek-analysis.workspace = true
 erek-taint.workspace = true
 erek-decompile.workspace = true
+erek-model-ohos = { workspace = true, features = ["decompile"] }
 rayon.workspace = true
 toml.workspace = true
 

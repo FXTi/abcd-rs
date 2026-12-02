@@ -478,9 +478,9 @@ fn decoy_user_harness_name_is_not_treated_as_singleton_root() {
     let b_main = entry_of(&m, main_fn);
     emit_void(&mut m, b_main, Op::Return { value: None });
 
-    // Uncalled user function literally named `"__erek_ohos_harness__"`:
+    // Uncalled user function literally named `"__erek_lifecycle_harness__"`:
     // with `harness_func == None`, it MUST NOT be treated as a single-exec root!
-    let decoy = add_func_named(&mut m, crate::ohos_lifecycle::OHOS_HARNESS_FUNC);
+    let decoy = add_func_named(&mut m, crate::lifecycle::DEFAULT_LIFECYCLE_HARNESS_FUNC);
     let b_decoy = entry_of(&m, decoy);
     let decoy_obj = alloc_object(&mut m, b_decoy);
     let decoy_site = m.blocks[b_decoy.index()].insts[0];
@@ -496,7 +496,7 @@ fn decoy_user_harness_name_is_not_treated_as_singleton_root() {
     assert!(cls.is_single_execution_func(main_fn));
     assert!(
         !cls.is_single_execution_func(decoy),
-        "decoy user function named __erek_ohos_harness__ must not spoof single_exec_funcs"
+        "decoy user function named __erek_lifecycle_harness__ must not spoof single_exec_funcs"
     );
     assert!(!cls.is_concrete_singleton_site(decoy_site));
 }

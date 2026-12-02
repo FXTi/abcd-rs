@@ -30,6 +30,7 @@ For binding architectural rules and historical design rulings, read:
 | **Semantic SSA IR** | `erek-ir` | *(none — zero internal workspace dependencies)* |
 | **IR Passes & Analysis** | `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile` | `erek-opt`, `erek-analysis` → `erek-ir`; `erek-taint`, `erek-decompile` → `erek-ir`, `erek-analysis` |
 | **Format Converters** | `erek-abc-lift`, `erek-abc-lower` | `erek-abc-lift` → `erek-abc-file`, `erek-ir`, `erek-abc-isa`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa` |
+| **Platform Model Packs** | `erek-model-ohos` | `erek-model-ohos` → `erek-ir`, `erek-analysis`, `erek-taint`, optional `erek-decompile` (`feature = "decompile"`) |
 | **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` (gated behind optional default feature `mimalloc`) |
 | **Excluded C++ Oracles** | `oracles/abc-cpp` (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) | Excluded from default Cargo workspace (`./scripts/test-local.sh oracle`); zero impact on default `cargo build/test --workspace` |
 

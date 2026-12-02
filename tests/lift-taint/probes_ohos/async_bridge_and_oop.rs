@@ -583,7 +583,10 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
 
     let hsp_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hsp_bytes).unwrap()).unwrap();
     let hap_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hap_bytes).unwrap()).unwrap();
-    let merged = merge_ir_modules(&[("shared/hsp", &hsp_ir), ("entry/index", &hap_ir)]);
+    let merged = merge_ir_modules_with_policy(
+        &[("shared/hsp", &hsp_ir), ("entry/index", &hap_ir)],
+        OHOS_SPECIFIER_POLICY,
+    );
 
     assert!(verify_module(&merged).errors.is_empty());
     let rep = run_taint(&merged, &ohos_preset());
@@ -959,7 +962,8 @@ fn probe_ohos_09_oop_inheritance_singleton_field_dispatch_and_normalized_har() {
 
     // Verify Rung 0.5 (`ClassHierarchyIndex`) resolves both `this.repo.forward(...)` across
     // `@normalized:` HAR and inherited `this.send(...)` before any PTA runs.
-    let cg = CallGraph::build(&m);
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let cg = CallGraph::build_with_links(&m, &links);
     assert_eq!(cg.callees_of_call_at(fwd_call_iid), &[oauth_fwd]);
     assert_eq!(cg.callees_of_call_at(send_call_iid), &[base_send]);
 
