@@ -83,6 +83,17 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
             }
+            for (&req_iid, req_cals) in &self.require_module_edges {
+                if req_cals.contains(&curr)
+                    && let Some(inst) = self.module.inst(req_iid)
+                    && let Some(caller_fid) = self.links.func_of_block(inst.block)
+                    && caller_fid.index() < n_funcs
+                    && Some(caller_fid) != self.harness.fid
+                    && reach.set(caller_fid.index())
+                {
+                    queue.push_back(caller_fid);
+                }
+            }
         }
     }
 
@@ -144,6 +155,45 @@ impl<'m> TaintProblem<'m> {
                                     {
                                         for sr in slots {
                                             push_fn(sr.class_id, sr.slot, fid);
+                                        }
+                                    }
+                                }
+                            }
+                            Op::RequireModule { .. } => {
+                                if let Some(info) = self.require_module_info_at(iid) {
+                                    for target_cid in info.owner_classes {
+                                        if let Some(ns_map) =
+                                            self.links.namespace_exports(target_cid)
+                                            && !ns_map.is_empty()
+                                        {
+                                            for slots in ns_map.values() {
+                                                for sr in slots {
+                                                    push_fn(sr.class_id, sr.slot, fid);
+                                                }
+                                            }
+                                        } else if let Some(cls) = self.module.class(target_cid) {
+                                            for &mfid in &cls.methods {
+                                                if let Some(mfd) = self.module.func(mfid) {
+                                                    for &mb in &mfd.blocks {
+                                                        if let Some(mbb) = self.module.block(mb) {
+                                                            for &miid in &mbb.insts {
+                                                                if let Some(Op::StoreModuleVar {
+                                                                    index,
+                                                                    ..
+                                                                }) = self
+                                                                    .module
+                                                                    .inst(miid)
+                                                                    .map(|i| &i.op)
+                                                                {
+                                                                    push_fn(
+                                                                        target_cid, *index, fid,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -378,11 +428,15 @@ impl<'m> TaintProblem<'m> {
     }
 
     pub(super) fn call_has_body_callee(&self, call: InstId) -> bool {
-        self.callgraph.callees_of_call_at(call).iter().any(|c| {
-            self.module
-                .func(*c)
-                .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
-        })
+        self.callgraph
+            .callees_of_call_at(call)
+            .iter()
+            .chain(self.require_module_edges.get(&call).into_iter().flatten())
+            .any(|c| {
+                self.module
+                    .func(*c)
+                    .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+            })
     }
 
     pub(super) fn ensure_closed_dispatch(&self) {
@@ -425,6 +479,12 @@ impl<'m> TaintProblem<'m> {
 
     pub(super) fn call_resolution_incomplete(&self, call: InstId) -> bool {
         let Some(edge) = self.callgraph.edge_at(call) else {
+            if let Some(Op::RequireModule { specifier }) = self.module.inst(call).map(|i| &i.op) {
+                let const_spec = super::indexes::const_string_sym(self.module, *specifier)
+                    .is_some()
+                    || super::indexes::const_uint_specifier(self.module, *specifier).is_some();
+                return !(const_spec && self.require_module_edges.contains_key(&call));
+            }
             return true;
         };
         let callees = self.callgraph.callees_of_call_at(call);
@@ -1448,59 +1508,105 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
-                        Op::GetLexVar { level, .. } => {
-                            if let Some(env) = self.oracle.borrow().lex_env_at(iid, *level) {
-                                for s in env.sites.iter() {
+                        Op::GetLexVar { env, level, .. } => {
+                            if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none()
+                            {
+                                if let Some(env_info) = self.oracle.borrow().lex_env_at(iid, *level)
+                                {
+                                    for s in env_info.sites.iter() {
+                                        push_fn(&mut by_site, s, fid);
+                                    }
+                                    if env_info.has_unknown || env_info.sites.is_empty() {
+                                        let static_sites =
+                                            self.static_lex_env.explicit_sites_at(iid);
+                                        if !static_sites.is_empty() {
+                                            for &s in static_sites {
+                                                push_fn(&mut by_site, s, fid);
+                                            }
+                                        } else {
+                                            has_imprecise_lex = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                                for s in resolved.sites.iter() {
                                     push_fn(&mut by_site, s, fid);
                                 }
-                                if env.has_unknown || env.sites.is_empty() {
-                                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
-                                    if !static_sites.is_empty() {
-                                        for &s in static_sites {
-                                            push_fn(&mut by_site, s, fid);
-                                        }
-                                    } else {
-                                        has_imprecise_lex = true;
-                                    }
+                                if resolved.has_unknown && resolved.sites.is_empty() {
+                                    has_imprecise_lex = true;
                                 }
                             }
                         }
-                        Op::PutLexVar { level, value, .. } => {
+                        Op::PutLexVar {
+                            env, level, value, ..
+                        } => {
                             record_val_sites(*value, &mut by_site);
-                            if let Some(env) = self.oracle.borrow().lex_env_at(iid, *level) {
-                                for s in env.sites.iter() {
-                                    push_fn(&mut by_site, s, fid);
-                                }
-                                if env.has_unknown || env.sites.is_empty() {
-                                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
-                                    if !static_sites.is_empty() {
-                                        for &cs in static_sites {
-                                            push_fn(&mut by_site, cs, fid);
-                                        }
-                                        if is_rung2_oracle {
-                                            let val_known =
-                                                self.oracle.borrow().known_sites_at(*value, iid);
+                            if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none()
+                            {
+                                if let Some(env_info) = self.oracle.borrow().lex_env_at(iid, *level)
+                                {
+                                    for s in env_info.sites.iter() {
+                                        push_fn(&mut by_site, s, fid);
+                                    }
+                                    if env_info.has_unknown || env_info.sites.is_empty() {
+                                        let static_sites =
+                                            self.static_lex_env.explicit_sites_at(iid);
+                                        if !static_sites.is_empty() {
                                             for &cs in static_sites {
-                                                let list = store_edges.entry(cs).or_default();
-                                                for vs in val_known.iter() {
-                                                    if list.last() != Some(&vs) {
-                                                        list.push(vs);
+                                                push_fn(&mut by_site, cs, fid);
+                                            }
+                                            if is_rung2_oracle {
+                                                let val_known = self
+                                                    .oracle
+                                                    .borrow()
+                                                    .known_sites_at(*value, iid);
+                                                for &cs in static_sites {
+                                                    let list = store_edges.entry(cs).or_default();
+                                                    for vs in val_known.iter() {
+                                                        if list.last() != Some(&vs) {
+                                                            list.push(vs);
+                                                        }
                                                     }
                                                 }
                                             }
+                                        } else {
+                                            mark_val_escaped(
+                                                *value,
+                                                iid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
                                         }
-                                    } else {
-                                        mark_val_escaped(
-                                            *value,
-                                            iid,
-                                            &mut escaped_sites,
-                                            &mut esc_queue,
-                                        );
+                                    } else if is_rung2_oracle {
+                                        let val_known =
+                                            self.oracle.borrow().known_sites_at(*value, iid);
+                                        for cs in env_info.sites.iter() {
+                                            let list = store_edges.entry(cs).or_default();
+                                            for vs in val_known.iter() {
+                                                if list.last() != Some(&vs) {
+                                                    list.push(vs);
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                            } else {
+                                let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                                for s in resolved.sites.iter() {
+                                    push_fn(&mut by_site, s, fid);
+                                }
+                                if resolved.sites.is_empty() {
+                                    mark_val_escaped(
+                                        *value,
+                                        iid,
+                                        &mut escaped_sites,
+                                        &mut esc_queue,
+                                    );
                                 } else if is_rung2_oracle {
                                     let val_known =
                                         self.oracle.borrow().known_sites_at(*value, iid);
-                                    for cs in env.sites.iter() {
+                                    for cs in resolved.sites.iter() {
                                         let list = store_edges.entry(cs).or_default();
                                         for vs in val_known.iter() {
                                             if list.last() != Some(&vs) {

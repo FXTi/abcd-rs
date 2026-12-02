@@ -18,5 +18,6 @@ mod opt_merge_empty_phi;
 mod opt_round3_soundness;
 mod opt_sccp_exception_soundness;
 mod opt_sccp_folds;
+mod opt_stage0_switch_and_abi;
 mod opt_try_handler_survives;
 mod opt_v02_ops;

@@ -206,6 +206,21 @@ fn canon_stmt_covers_every_statement_kind() {
     };
     canon_stmt(&mut s, &map);
     assert!(matches!(s, Stmt::Fallback { loc: None, .. }));
+    // Switch canonicalizes discriminant and case expressions.
+    let mut s = Stmt::Switch {
+        disc: tm("a", 5),
+        cases: vec![(tm("a", 6), BlockId::new(1))],
+        default_dest: BlockId::new(2),
+    };
+    canon_stmt(&mut s, &map);
+    assert_eq!(
+        s,
+        Stmt::Switch {
+            disc: tm("#d0", 0),
+            cases: vec![(tm("#d0", 0), BlockId::new(1))],
+            default_dest: BlockId::new(2),
+        }
+    );
     // The catch-all arm leaves the statement alone.
     for s in [
         Stmt::Return(None),

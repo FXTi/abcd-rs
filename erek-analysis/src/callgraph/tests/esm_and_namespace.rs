@@ -17,72 +17,84 @@ fn cross_module_bundle_and_dot_encoded_imported_classes_resolve() {
     let n0 = m.sym.intern("@bundle:com.demo.app/entry/ets/service/Auth");
     let cid0 = ClassId::new(0);
     let s_auth = m.sym.intern("Auth");
-    let mut cls0 = ClassData::new(d0, n0);
-    cls0.es_module = Some(EsModule {
-        imports: vec![],
-        exports: vec![ExportDecl::Local {
-            export_name: s_auth,
-            local_name: s_auth,
-        }],
-        module_requests: vec![],
-    });
-    m.classes.push(cls0);
+    m.classes.push(ClassData::new(d0, n0));
+    set_class_es_module(
+        &mut m,
+        cid0,
+        EsModule {
+            imports: vec![],
+            exports: vec![ExportDecl::Local {
+                export_name: s_auth,
+                local_name: s_auth,
+            }],
+            module_requests: vec![],
+        },
+    );
 
     // Record 1: `@bundle:` page record importing `Auth` via `../service/Auth`
     let d1 = m.sym.intern("L@bundle:com.demo.app/entry/ets/pages/Login;");
     let n1 = m.sym.intern("@bundle:com.demo.app/entry/ets/pages/Login");
     let cid1 = ClassId::new(1);
     let s_req_auth = m.sym.intern("../service/Auth");
-    let mut cls1 = ClassData::new(d1, n1);
-    cls1.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_auth,
-            import_name: s_auth,
-            module_request: s_req_auth,
-        }],
-        exports: vec![],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_auth,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls1);
+    m.classes.push(ClassData::new(d1, n1));
+    set_class_es_module(
+        &mut m,
+        cid1,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_auth,
+                import_name: s_auth,
+                module_request: s_req_auth,
+            }],
+            exports: vec![],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_auth,
+                lazy: false,
+            }],
+        },
+    );
 
     // Record 2: dot-encoded record exporting `Logger`
     let d2 = m.sym.intern("Lentry.src.main.ets.util.Logger;");
     let n2 = m.sym.intern("entry.src.main.ets.util.Logger");
     let cid2 = ClassId::new(2);
     let s_logger = m.sym.intern("Logger");
-    let mut cls2 = ClassData::new(d2, n2);
-    cls2.es_module = Some(EsModule {
-        imports: vec![],
-        exports: vec![ExportDecl::Local {
-            export_name: s_logger,
-            local_name: s_logger,
-        }],
-        module_requests: vec![],
-    });
-    m.classes.push(cls2);
+    m.classes.push(ClassData::new(d2, n2));
+    set_class_es_module(
+        &mut m,
+        cid2,
+        EsModule {
+            imports: vec![],
+            exports: vec![ExportDecl::Local {
+                export_name: s_logger,
+                local_name: s_logger,
+            }],
+            module_requests: vec![],
+        },
+    );
 
     // Record 3: dot-encoded record importing `Logger` via `../util/Logger`
     let d3 = m.sym.intern("Lentry.src.main.ets.pages.Home;");
     let n3 = m.sym.intern("entry.src.main.ets.pages.Home");
     let cid3 = ClassId::new(3);
     let s_req_logger = m.sym.intern("../util/Logger");
-    let mut cls3 = ClassData::new(d3, n3);
-    cls3.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_logger,
-            import_name: s_logger,
-            module_request: s_req_logger,
-        }],
-        exports: vec![],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_logger,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls3);
+    m.classes.push(ClassData::new(d3, n3));
+    set_class_es_module(
+        &mut m,
+        cid3,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_logger,
+                import_name: s_logger,
+                module_request: s_req_logger,
+            }],
+            exports: vec![],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_logger,
+                lazy: false,
+            }],
+        },
+    );
 
     // Populate Record 0 (`Auth`: static `verify`, instance `login`)
     let s_verify = intern(&mut m, "verify");
@@ -340,58 +352,65 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
 
     // Record 0: `./sub` exporting `ping`
     let cid_sub = ClassId::new(0);
-    let mut cls_sub = ClassData::new(
-        m.sym.intern("L@bundle:com.demo/ets/sub;"),
-        m.sym.intern("@bundle:com.demo/ets/sub"),
+    let d_sub = m.sym.intern("L@bundle:com.demo/ets/sub;");
+    let n_sub = m.sym.intern("@bundle:com.demo/ets/sub");
+    m.classes.push(ClassData::new(d_sub, n_sub));
+    set_class_es_module(
+        &mut m,
+        cid_sub,
+        EsModule {
+            imports: vec![],
+            exports: vec![ExportDecl::Local {
+                export_name: s_ping,
+                local_name: s_ping,
+            }],
+            module_requests: vec![],
+        },
     );
-    cls_sub.es_module = Some(EsModule {
-        imports: vec![],
-        exports: vec![ExportDecl::Local {
-            export_name: s_ping,
-            local_name: s_ping,
-        }],
-        module_requests: vec![],
-    });
-    m.classes.push(cls_sub);
 
     // Record 1: `./barrel` doing `export * as ns from "./sub"`
-    let mut cls_barrel = ClassData::new(
-        m.sym.intern("L@bundle:com.demo/ets/barrel;"),
-        m.sym.intern("@bundle:com.demo/ets/barrel"),
+    let cid_barrel = ClassId::new(1);
+    let d_barrel = m.sym.intern("L@bundle:com.demo/ets/barrel;");
+    let n_barrel = m.sym.intern("@bundle:com.demo/ets/barrel");
+    m.classes.push(ClassData::new(d_barrel, n_barrel));
+    set_class_es_module(
+        &mut m,
+        cid_barrel,
+        EsModule {
+            imports: vec![],
+            exports: vec![ExportDecl::Indirect {
+                export_name: s_ns,
+                import_name: s_star,
+                module_request: s_req_sub,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_sub,
+                lazy: false,
+            }],
+        },
     );
-    cls_barrel.es_module = Some(EsModule {
-        imports: vec![],
-        exports: vec![ExportDecl::Indirect {
-            export_name: s_ns,
-            import_name: s_star,
-            module_request: s_req_sub,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_sub,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls_barrel);
 
     // Record 2: `./main` importing `{ ns } from "./barrel"`
     let cid_main = ClassId::new(2);
-    let mut cls_main = ClassData::new(
-        m.sym.intern("L@bundle:com.demo/ets/main;"),
-        m.sym.intern("@bundle:com.demo/ets/main"),
+    let d_main = m.sym.intern("L@bundle:com.demo/ets/main;");
+    let n_main = m.sym.intern("@bundle:com.demo/ets/main");
+    m.classes.push(ClassData::new(d_main, n_main));
+    set_class_es_module(
+        &mut m,
+        cid_main,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_ns,
+                import_name: s_ns,
+                module_request: s_req_barrel,
+            }],
+            exports: vec![],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_barrel,
+                lazy: false,
+            }],
+        },
     );
-    cls_main.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_ns,
-            import_name: s_ns,
-            module_request: s_req_barrel,
-        }],
-        exports: vec![],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_barrel,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls_main);
 
     let (ping_fn, b_ping, _) = add_method_fn(&mut m, cid_sub, "ping", FunctionKind::Function, 0);
     emit_void(&mut m, b_ping, Op::Return { value: None });
@@ -402,6 +421,7 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
         &mut m,
         b_sub_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: ping_fn,
             captures: vec![],
             length: 0,
@@ -430,6 +450,7 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: local_fn,
             captures: vec![],
             length: 0,
@@ -505,4 +526,93 @@ fn deep_mov_chain_over_20_hops_and_export_star_as_ns_resolve() {
     let e_ns_ping = cg.edge_at(call_ns_ping).unwrap();
     assert_eq!(e_ns_ping.targets, CallTargets::Resolved(vec![ping_fn]));
     assert!(e_ns_ping.resolution_complete);
+}
+
+#[test]
+fn cjs_and_metro_require_module_edges_resolve_or_degrade_soundly() {
+    use erek_ir::consts::Const;
+    use erek_ir::module::{ClassData, ModuleRecord, ModuleRecordKind};
+    use erek_ir::{FuncRole, ValueDef};
+
+    let mut m = Module::new();
+    let d_glob = m.sym.intern("L_GLOBAL;");
+    let n_glob = m.sym.intern("_GLOBAL");
+    let mut cls_glob = ClassData::new(d_glob, n_glob);
+    cls_glob.role = erek_ir::ClassRole::Global;
+    m.classes.push(cls_glob);
+    let cid = ClassId::new(0);
+
+    let (cjs_entry, b_cjs, _) =
+        add_method_fn(&mut m, cid, "cjs_factory", FunctionKind::Function, 0);
+    m.func_mut(cjs_entry).unwrap().role = FuncRole::ModuleInit;
+    emit_void(&mut m, b_cjs, Op::Return { value: None });
+
+    let (metro_entry, b_metro, _) =
+        add_method_fn(&mut m, cid, "metro_factory", FunctionKind::Function, 0);
+    m.func_mut(metro_entry).unwrap().role = FuncRole::ModuleInit;
+    emit_void(&mut m, b_metro, Op::Return { value: None });
+
+    let cjs_name = m.sym.intern("pkg/util");
+    let _ = m.add_module_record(ModuleRecord {
+        name: cjs_name,
+        owner_class: None,
+        entry_func: Some(cjs_entry),
+        kind: ModuleRecordKind::Cjs {
+            module_id: Some(42),
+        },
+    });
+    let metro_name = m.sym.intern("metro/77");
+    let _ = m.add_module_record(ModuleRecord {
+        name: metro_name,
+        owner_class: None,
+        entry_func: Some(metro_entry),
+        kind: ModuleRecordKind::Metro { module_id: 77 },
+    });
+
+    let (main_fn, b_main, p_main) =
+        add_method_fn(&mut m, cid, "entry_boot", FunctionKind::Function, 1);
+    m.func_mut(main_fn).unwrap().role = FuncRole::ModuleInit;
+
+    let c_str = m.consts.intern(Const::String(cjs_name));
+    let v_str = emit(&mut m, b_main, Op::LoadConst(c_str));
+    let req_str_v = emit(&mut m, b_main, Op::RequireModule { specifier: v_str });
+    let ValueDef::Inst(req_str_iid) = m.value(req_str_v).unwrap().def else {
+        unreachable!();
+    };
+
+    let c_num = m.consts.intern(Const::Int32(77));
+    let v_num = emit(&mut m, b_main, Op::LoadConst(c_num));
+    let req_num_v = emit(&mut m, b_main, Op::RequireModule { specifier: v_num });
+    let ValueDef::Inst(req_num_iid) = m.value(req_num_v).unwrap().def else {
+        unreachable!();
+    };
+
+    let req_dyn_v = emit(
+        &mut m,
+        b_main,
+        Op::RequireModule {
+            specifier: p_main[3],
+        },
+    );
+    let ValueDef::Inst(req_dyn_iid) = m.value(req_dyn_v).unwrap().def else {
+        unreachable!();
+    };
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let cg = CallGraph::build(&m);
+    let e_str = cg.edge_at(req_str_iid).unwrap();
+    assert_eq!(e_str.targets, CallTargets::Resolved(vec![cjs_entry]));
+    assert!(e_str.resolution_complete);
+    assert_eq!(cg.callers_of(cjs_entry), &[req_str_iid]);
+
+    let e_num = cg.edge_at(req_num_iid).unwrap();
+    assert_eq!(e_num.targets, CallTargets::Resolved(vec![metro_entry]));
+    assert!(e_num.resolution_complete);
+    assert_eq!(cg.callers_of(metro_entry), &[req_num_iid]);
+
+    let e_dyn = cg.edge_at(req_dyn_iid).unwrap();
+    assert_eq!(e_dyn.targets, CallTargets::UnknownCallees);
+    assert!(!e_dyn.resolution_complete);
 }

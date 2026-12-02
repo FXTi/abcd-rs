@@ -11,7 +11,10 @@
 //! returns a sequential emission order that preserves parallel semantics: a
 //! topological sort (emit copies whose destination slot is not the source of
 //! any pending copy), breaking remaining slot cycles through a reserved
-//! temporary slot. [`emit_copy`] maps one resolved slot pair to its bytecode.
+//! temporary slot. [`emit_copy`] maps one resolved slot pair to its bytecode;
+//! `layout` places those resolved sequences before single-successor terminators
+//! (`Branch` / empty `Switch`) or inside per-`(pred, succ)` trampolines for
+//! multi-way `CondBranch` and `Switch` critical edges.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

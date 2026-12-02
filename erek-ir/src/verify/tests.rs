@@ -149,8 +149,8 @@ pub(super) fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId
         b,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: l,
-            right: r,
+            lhs: l,
+            rhs: r,
         },
     )
 }

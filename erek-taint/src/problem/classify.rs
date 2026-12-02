@@ -376,7 +376,7 @@ impl<'m> TaintProblem<'m> {
         let is_call = self
             .module
             .inst(call)
-            .is_some_and(|i| matches!(i.op, Op::Call { .. }));
+            .is_some_and(|i| matches!(i.op, Op::Call { .. } | Op::RequireModule { .. }));
         if !is_call {
             return SiteClass::UnknownKeep;
         }
@@ -417,23 +417,55 @@ impl<'m> TaintProblem<'m> {
         let Some(inst) = self.module.inst(call) else {
             return (SiteClass::UnknownKeep, Vec::new());
         };
-        let Op::Call { callee, args, .. } = &inst.op else {
-            return (SiteClass::UnknownKeep, Vec::new());
-        };
-        let argc = args.len();
         let caller = self
             .links
             .inst_func(self.module, call)
             .unwrap_or(FuncId::new(0));
-        let mut names = callee_name_candidates_indexed(
-            self.module,
-            &self.links,
-            Some(&self.prop_stores),
-            caller,
-            *callee,
-        );
+        let (argc, mut names, is_require) = match &inst.op {
+            Op::Call { callee, args, .. } => (
+                args.len(),
+                callee_name_candidates_indexed(
+                    self.module,
+                    &self.links,
+                    Some(&self.prop_stores),
+                    caller,
+                    *callee,
+                ),
+                false,
+            ),
+            Op::RequireModule { specifier } => {
+                let mut cands = Vec::new();
+                if let Some(info) = self.require_module_info_at(call)
+                    && let Some(spec_s) = info.spec_str
+                {
+                    let norm = crate::names::normalize_sdk_specifier(&spec_s);
+                    if norm != spec_s {
+                        cands.push(norm);
+                    }
+                    cands.push(spec_s);
+                } else if let Some(sym) = const_string_sym(self.module, *specifier)
+                    && let Some(s) = self.module.sym.resolve(sym)
+                {
+                    let norm = crate::names::normalize_sdk_specifier(s);
+                    if norm != s {
+                        cands.push(norm);
+                    }
+                    cands.push(s.to_owned());
+                }
+                cands.push("require".to_owned());
+                (1usize, cands, true)
+            }
+            _ => return (SiteClass::UnknownKeep, Vec::new()),
+        };
         let callees = self.callgraph.callees_of_call_at(call);
-        let has_body = callees.iter().any(|f| {
+        let req_callees = if is_require {
+            self.require_module_edges
+                .get(&call)
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &[][..]
+        };
+        let has_body = callees.iter().chain(req_callees.iter()).any(|f| {
             self.module
                 .func(*f)
                 .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
@@ -441,7 +473,7 @@ impl<'m> TaintProblem<'m> {
         // Resolved callees contribute their FunctionData names (directly
         // resolved internal functions named like a user-summarized callable
         // match too; preloaded builtins yield to concrete user bodies).
-        for f in callees {
+        for f in callees.iter().chain(req_callees.iter()) {
             if let Some(fd) = self.module.func(*f)
                 && let Some(n) = self.module.sym.resolve(fd.name)
                 && !names.iter().any(|x| x == n)
@@ -460,9 +492,13 @@ impl<'m> TaintProblem<'m> {
                 continue;
             }
             let hit = if peek {
-                self.registry.peek(n, argc)
+                self.registry
+                    .peek(n, argc)
+                    .or_else(|| is_require.then(|| self.registry.peek(n, 0)).flatten())
             } else {
-                self.registry.lookup(n, argc)
+                self.registry
+                    .lookup(n, argc)
+                    .or_else(|| is_require.then(|| self.registry.lookup(n, 0)).flatten())
             };
             if let Some(s) = hit {
                 found = Some((n.clone(), s.exclusive));
@@ -475,8 +511,8 @@ impl<'m> TaintProblem<'m> {
                 let effective_exclusive = if has_body {
                     exclusive
                         && !self.call_resolution_incomplete(call)
-                        && callees.iter().all(|&f| {
-                            callees.len() == 1
+                        && callees.iter().chain(req_callees.iter()).all(|&f| {
+                            (callees.len() + req_callees.len()) == 1
                                 || self
                                     .module
                                     .func(f)
@@ -494,8 +530,8 @@ impl<'m> TaintProblem<'m> {
             None => {
                 if has_body {
                     SiteClass::BodyStep
-                } else if let Some(name) =
-                    self.prototype_summary(inst, call, argc, &mut tried, peek)
+                } else if !is_require
+                    && let Some(name) = self.prototype_summary(inst, call, argc, &mut tried, peek)
                 {
                     // Prototype-path applications are additive-only
                     // (exclusive: false) — see the precedence table.
@@ -550,6 +586,7 @@ impl<'m> TaintProblem<'m> {
                 } else {
                     let argc = match self.module.inst(call).map(|i| &i.op) {
                         Some(Op::Call { args, .. }) => Some(args.len()),
+                        Some(Op::RequireModule { .. }) => Some(1),
                         _ => None,
                     };
                     if let Some(argc) = argc
@@ -601,6 +638,7 @@ impl<'m> TaintProblem<'m> {
                 } else {
                     let argc = match self.module.inst(call).map(|i| &i.op) {
                         Some(Op::Call { args, .. }) => Some(args.len()),
+                        Some(Op::RequireModule { .. }) => Some(1),
                         _ => None,
                     };
                     argc.is_some_and(|n| {
@@ -976,11 +1014,9 @@ impl<'m> TaintProblem<'m> {
         }
         if let Some(curr_bb) = module.block(curr_inst.block)
             && curr_bb.insts.last().copied() == Some(curr)
+            && erek_ir::cfg::normal_succs(&curr_inst.op).contains(&succ_inst.block)
         {
-            let (norm_arr, norm_len) = erek_ir::normal_succs_inline(&curr_inst.op);
-            if norm_arr[..norm_len].contains(&succ_inst.block) {
-                return false;
-            }
+            return false;
         }
         true
     }

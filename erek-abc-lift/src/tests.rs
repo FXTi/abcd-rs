@@ -64,6 +64,7 @@ fn lift_file_shrinks_arena_and_per_function_capacities() {
     assert!(erek_ir::verify_module(&m).errors.is_empty());
 
     assert_eq!(m.classes.capacity(), m.classes.len());
+    assert_eq!(m.module_records.capacity(), m.module_records.len());
     assert_eq!(m.functions.capacity(), m.functions.len());
     assert_eq!(m.blocks.capacity(), m.blocks.len());
     assert_eq!(m.insts.capacity(), m.insts.len());
@@ -77,7 +78,9 @@ fn lift_file_shrinks_arena_and_per_function_capacities() {
         assert_eq!(c.fields.capacity(), c.fields.len());
         assert_eq!(c.methods.capacity(), c.methods.len());
         assert_eq!(c.annotations.capacity(), c.annotations.len());
-        if let Some(es) = &c.es_module {
+    }
+    for rec in &m.module_records {
+        if let Some(es) = rec.as_esm() {
             assert_eq!(es.imports.capacity(), es.imports.len());
             assert_eq!(es.exports.capacity(), es.exports.len());
             assert_eq!(es.module_requests.capacity(), es.module_requests.len());
@@ -1230,5 +1233,423 @@ fn legacy_module_slots_scope_names_and_local_vars_seq_vs_parallel_parity() {
             .expect("forced-parallel lift succeeds");
         assert!(erek_ir::verify_module(&par).errors.is_empty());
         assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+    }
+}
+
+#[test]
+fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity() {
+    let mut s = StringPool::new();
+    let global_desc = s.get_or_intern("L_GLOBAL;");
+    let mod_cls_desc = s.get_or_intern("Lapp/Entry;");
+    let mod_cls_name = s.get_or_intern("app/Entry");
+    let json_rec_desc = s.get_or_intern("L_JsonFileContentRecord;");
+    let ann_cls_desc = s.get_or_intern("L_ESConcurrentModuleRequestsAnnotation;");
+    let sendable_ann_desc = s.get_or_intern("L_ESSendableAnnotation;");
+    let call_type_ann_desc = s.get_or_intern("L_ESCallTypeAnnotation;");
+    let call_type_elem = s.get_or_intern("callType");
+    let foreign_es_ann_desc = s.get_or_intern("L_ESSlotNumberAnnotation;");
+    let slot_elem = s.get_or_intern("SlotNumber");
+    let user_cls_desc = s.get_or_intern("Lpkg/Widget;");
+
+    let fn_main = s.get_or_intern("func_main_0");
+    let fn_cctor = s.get_or_intern("<cctor>");
+    let fn_sub = s.get_or_intern("computeDiff");
+    let fn_ext_native = s.get_or_intern("nativeHook");
+    let mod_field = s.get_or_intern(erek_abc_file::MODULE_RECORD_IDX_FIELD);
+    let dep_sid = s.get_or_intern("./dep");
+    let exp_local = s.get_or_intern("val");
+    let exp_name = s.get_or_intern("default");
+
+    // Global class: `func_main_0` (`ModuleInit`) + `nativeHook` (external `ACC_NATIVE`).
+    let global_cls = erek_abc_file::Class {
+        descriptor: global_desc,
+        name: global_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![
+            Method {
+                name: fn_main,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: FileFunctionKind::Function,
+                source_lang: FileSourceLang::EcmaScript,
+                is_external: false,
+                return_type: None,
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 0,
+                    num_args: 3,
+                    code: MethodCode::Decoded(vec![Bytecode::Ldthis, Bytecode::Return]),
+                    entities: MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            },
+            Method {
+                name: fn_ext_native,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::NATIVE,
+                function_kind: FileFunctionKind::None,
+                source_lang: FileSourceLang::EcmaScript,
+                is_external: true,
+                return_type: None,
+                arg_types: vec![Type::I32],
+                body: None,
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            },
+        ],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+
+    // Module-record carrier `Lapp/Entry;`: owns `ModuleData` + `func_main_0` + `@Concurrent`/`@Sendable` `computeDiff`.
+    let mut diff_anns = erek_abc_file::Annotations::default();
+    diff_anns.compile_time.push(FileAnnotation {
+        class_descriptor: ann_cls_desc,
+        elements: Vec::new(),
+    });
+    diff_anns.runtime.push(FileAnnotation {
+        class_descriptor: sendable_ann_desc,
+        elements: Vec::new(),
+    });
+    diff_anns.compile_time_type.push(FileAnnotation {
+        class_descriptor: call_type_ann_desc,
+        elements: vec![AnnotationElem {
+            name: call_type_elem,
+            value: AnnotationValue::U16(0b0001),
+        }],
+    });
+    diff_anns.runtime_type.push(FileAnnotation {
+        class_descriptor: foreign_es_ann_desc,
+        elements: vec![AnnotationElem {
+            name: slot_elem,
+            value: AnnotationValue::U8(4),
+        }],
+    });
+
+    // In `computeDiff`: frame has `num_vregs = 0`, `num_args = 3` (`params[0]` = `this` under `0b0001`,
+    // `params[1]` = `a` in `Reg(1)`, `params[2]` = `b` in `Reg(2)`):
+    // `lda v2` (`acc = b`); `sub2 0, v1` (`v1 - acc` = `a - b` -> `lhs = a`, `rhs = b`).
+    let mod_cls = erek_abc_file::Class {
+        descriptor: mod_cls_desc,
+        name: mod_cls_name,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::ArkTs,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![
+            Method {
+                name: fn_main,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: FileFunctionKind::Function,
+                source_lang: FileSourceLang::ArkTs,
+                is_external: false,
+                return_type: None,
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 0,
+                    num_args: 3,
+                    code: MethodCode::Decoded(vec![Bytecode::Returnundefined]),
+                    entities: MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            },
+            Method {
+                name: fn_sub,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: FileFunctionKind::Function,
+                source_lang: FileSourceLang::ArkTs,
+                is_external: false,
+                return_type: None,
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 0,
+                    num_args: 3,
+                    code: MethodCode::Decoded(vec![
+                        Bytecode::Lda(Reg(2)),
+                        Bytecode::Sub2(Imm(0), Reg(1)),
+                        Bytecode::Return,
+                    ]),
+                    entities: MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: diff_anns,
+                param_annotations: Default::default(),
+                debug: None,
+            },
+        ],
+        fields: vec![Field {
+            name: mod_field,
+            offset: 0,
+            field_type: Type::U32,
+            access_flags: AccessFlags::STATIC,
+            is_external: false,
+            initial_value: Some(FieldValue::ModuleData(ModuleData {
+                source_offset: 0,
+                requests: vec![dep_sid],
+                records: vec![ModuleRecord::LocalExport {
+                    local_name: exp_local,
+                    export_name: exp_name,
+                }],
+            })),
+            annotations: Default::default(),
+        }],
+        annotations: Default::default(),
+    };
+
+    // Metadata class `L_JsonFileContentRecord;` + normal user class `Lpkg/Widget;` with `<cctor>`.
+    let json_rec_cls = erek_abc_file::Class {
+        descriptor: json_rec_desc,
+        name: json_rec_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let ann_decl_cls = erek_abc_file::Class {
+        descriptor: ann_cls_desc,
+        name: ann_cls_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: true,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let user_cls = erek_abc_file::Class {
+        descriptor: user_cls_desc,
+        name: user_cls_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::ArkTs,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![Method {
+            name: fn_cctor,
+            offset: 0,
+            access_flags: AccessFlags::STATIC,
+            function_kind: FileFunctionKind::Function,
+            source_lang: FileSourceLang::ArkTs,
+            is_external: false,
+            return_type: None,
+            arg_types: Vec::new(),
+            body: Some(MethodBody {
+                num_vregs: 0,
+                num_args: 3,
+                code: MethodCode::Decoded(vec![Bytecode::Returnundefined]),
+                entities: MethodEntities::new(),
+                try_blocks: Vec::new(),
+                ic_size: None,
+            }),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        }],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+
+    let file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: s,
+        classes: [
+            (global_desc, global_cls),
+            (mod_cls_desc, mod_cls),
+            (json_rec_desc, json_rec_cls),
+            (ann_cls_desc, ann_decl_cls),
+            (user_cls_desc, user_cls),
+        ]
+        .into_iter()
+        .collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let seq = lift_file_with_options(
+        &file,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .expect("sequential lift succeeds");
+    assert!(erek_ir::verify_module(&seq).errors.is_empty());
+
+    let find_cls = |desc: &str| {
+        seq.classes
+            .iter()
+            .enumerate()
+            .find(|(_, c)| seq.sym.resolve(c.descriptor) == Some(desc))
+            .map(|(idx, c)| (erek_ir::ClassId::new(idx as u32), c))
+            .unwrap()
+    };
+    assert_eq!(find_cls("L_GLOBAL;").1.role, erek_ir::ClassRole::Global);
+    let (entry_cid, entry_cls) = find_cls("Lapp/Entry;");
+    assert_eq!(entry_cls.role, erek_ir::ClassRole::ModuleRecord);
+    assert_eq!(
+        find_cls("L_JsonFileContentRecord;").1.role,
+        erek_ir::ClassRole::Metadata
+    );
+    assert_eq!(
+        find_cls("L_ESConcurrentModuleRequestsAnnotation;").1.role,
+        erek_ir::ClassRole::Metadata
+    );
+    // Foreign `L_ESSlotNumberAnnotation;` stubbed during method annotation lifting is also `Metadata`.
+    assert_eq!(
+        find_cls("L_ESSlotNumberAnnotation;").1.role,
+        erek_ir::ClassRole::Metadata
+    );
+    assert_eq!(find_cls("Lpkg/Widget;").1.role, erek_ir::ClassRole::Normal);
+
+    // ModuleRecord check: `entry_cls.module_record` points to `ModuleRecord` with `owner_class` and `entry_func`.
+    assert_eq!(seq.module_records.len(), 1);
+    let rec = seq
+        .class_module_record(entry_cid)
+        .expect("Lapp/Entry; module_record");
+    assert_eq!(seq.sym.resolve(rec.name), Some("app/Entry"));
+    assert_eq!(rec.owner_class, Some(entry_cid));
+    assert_eq!(rec.entry_func, Some(entry_cls.methods[0]));
+    assert_eq!(
+        seq.functions[entry_cls.methods[0].index()].role,
+        erek_ir::FuncRole::ModuleInit
+    );
+
+    // Function roles, modifiers, frame_abi, and `a - b` operand order.
+    let cctor_fn = find_cls("Lpkg/Widget;").1.methods[0];
+    assert_eq!(
+        seq.functions[cctor_fn.index()].role,
+        erek_ir::FuncRole::ClassStaticInit
+    );
+
+    let native_fn = seq
+        .functions
+        .iter()
+        .find(|f| seq.sym.resolve(f.name) == Some("nativeHook"))
+        .unwrap();
+    assert!(native_fn.modifiers.contains(erek_ir::Modifiers::NATIVE));
+    assert_eq!(native_fn.frame_abi, erek_ir::FrameAbi::DYNAMIC_DEFAULT);
+
+    let diff_fn = &seq.functions[entry_cls.methods[1].index()];
+    assert_eq!(diff_fn.role, erek_ir::FuncRole::Normal);
+    assert_eq!(diff_fn.dialect, erek_ir::Dialect::DynamicEcma);
+    assert!(diff_fn.modifiers.contains(erek_ir::Modifiers::CONCURRENT));
+    assert!(diff_fn.modifiers.contains(erek_ir::Modifiers::SENDABLE));
+    assert_eq!(
+        diff_fn.frame_abi,
+        erek_ir::FrameAbi::from_call_type_bits(0b0001)
+    );
+    let sub_op = seq.blocks[diff_fn.blocks[0].index()]
+        .insts
+        .iter()
+        .map(|&iid| &seq.insts[iid.index()].op)
+        .find(|op| matches!(op, erek_ir::Op::BinaryOp { .. }))
+        .expect("Sub2 BinaryOp");
+    assert_eq!(
+        sub_op,
+        &erek_ir::Op::BinaryOp {
+            op: erek_ir::BinOp::Sub,
+            lhs: diff_fn.params[1],
+            rhs: diff_fn.params[2],
+        }
+    );
+
+    let par = lift_file_forced_parallel(&file, false).expect("parallel lift succeeds");
+    assert!(erek_ir::verify_module(&par).errors.is_empty());
+    assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+}
+
+#[test]
+fn function_kind_concurrent_and_sendable_set_modifiers_without_annotations_seq_and_parallel() {
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let cls = b.add_global_class();
+    let proto = b.create_proto(Type::Void, &[]);
+    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+
+    let m_concurrent =
+        b.class_add_method(cls, "concurrentFn", proto, AccessFlags::STATIC, &code, 0, 3);
+    b.method_set_function_kind(m_concurrent, FileFunctionKind::ConcurrentFunction);
+
+    let m_sendable = b.class_add_method(cls, "sendableFn", proto, AccessFlags::STATIC, &code, 0, 3);
+    b.method_set_function_kind(m_sendable, FileFunctionKind::SendableFunction);
+
+    let m_plain = b.class_add_method(cls, "plainFn", proto, AccessFlags::STATIC, &code, 0, 3);
+    b.method_set_function_kind(m_plain, FileFunctionKind::Function);
+
+    let file = decode(&b.finalize().unwrap()).unwrap();
+    for (_, method) in file.all_methods() {
+        assert!(method.annotations.compile_time.is_empty());
+        assert!(method.annotations.runtime.is_empty());
+        assert!(method.annotations.compile_time_type.is_empty());
+        assert!(method.annotations.runtime_type.is_empty());
+    }
+
+    let seq = lift_file_with_options(
+        &file,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .expect("sequential lift succeeds");
+    assert!(erek_ir::verify_module(&seq).errors.is_empty());
+
+    let par = lift_file_forced_parallel(&file, false).expect("forced-parallel lift succeeds");
+    assert!(erek_ir::verify_module(&par).errors.is_empty());
+    assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+
+    for module in [&seq, &par] {
+        let find_fn = |name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| module.sym.resolve(f.name) == Some(name))
+                .unwrap()
+        };
+        let conc_fd = find_fn("concurrentFn");
+        assert!(conc_fd.annotations.is_empty());
+        assert_eq!(conc_fd.kind, erek_ir::FunctionKind::Function);
+        assert!(conc_fd.modifiers.contains(erek_ir::Modifiers::CONCURRENT));
+        assert!(!conc_fd.modifiers.contains(erek_ir::Modifiers::SENDABLE));
+
+        let send_fd = find_fn("sendableFn");
+        assert!(send_fd.annotations.is_empty());
+        assert_eq!(send_fd.kind, erek_ir::FunctionKind::Function);
+        assert!(send_fd.modifiers.contains(erek_ir::Modifiers::SENDABLE));
+        assert!(!send_fd.modifiers.contains(erek_ir::Modifiers::CONCURRENT));
+
+        let plain_fd = find_fn("plainFn");
+        assert!(!plain_fd.modifiers.contains(erek_ir::Modifiers::CONCURRENT));
+        assert!(!plain_fd.modifiers.contains(erek_ir::Modifiers::SENDABLE));
     }
 }

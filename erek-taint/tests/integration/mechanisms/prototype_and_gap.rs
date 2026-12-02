@@ -558,6 +558,7 @@ fn gap_for_each_enters_callback() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -620,6 +621,7 @@ fn gap_map_return_wires_result_elements() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -690,6 +692,7 @@ fn gap_map_callback_ignoring_param_no_return_flow() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -750,6 +753,7 @@ fn gap_for_each_discards_callback_return_but_runs_body() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -805,6 +809,7 @@ fn gap_exclusive_callback_summary_still_enters() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -974,6 +979,7 @@ fn gap_nested_callbacks_terminate() {
             cb1_entry,
             Op::DefineFunc {
                 body: cb2,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 1,
             },
@@ -1003,6 +1009,7 @@ fn gap_nested_callbacks_terminate() {
         entry,
         Op::DefineFunc {
             body: cb1,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -1096,6 +1103,7 @@ fn gap_mini_gap_tag_binds_first_formal_on_direct_call() {
         join,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },

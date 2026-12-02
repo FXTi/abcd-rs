@@ -18,6 +18,11 @@ fn add_fn(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if name == "<cctor>" {
+        fd.role = erek_ir::FuncRole::ClassStaticInit;
+    }
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bid);
@@ -615,17 +620,23 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
     let mut m = Module::new();
     let rec_sym = m.sym.intern("Lpages;");
     let mut cls_rec = ClassData::new(rec_sym, rec_sym);
+    cls_rec.role = erek_ir::ClassRole::ModuleRecord;
     let ds_exp = m.sym.intern("sharedDs");
-    cls_rec.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: ds_exp,
-            export_name: ds_exp,
-        }],
-    });
     let cid = ClassId::new(0);
     m.classes.push(cls_rec);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: rec_sym,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: ds_exp,
+                export_name: ds_exp,
+            }],
+        }),
+    });
 
     let s_secret = m.sym.intern("SECRET_SRC");
     let s_sink = m.sym.intern("sink");
@@ -665,6 +676,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         &mut m,
         b_arrow,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -685,10 +697,11 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
 
     let (load_a, b_load_a, _) = add_fn(&mut m, cid, "loadDataA", FunctionKind::Async, 3);
     let _ = emit_val(&mut m, b_load_a, Op::AsyncFunctionEnter);
-    emit_void(
+    let _ = emit_val(
         &mut m,
         b_load_a,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -705,6 +718,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         &mut m,
         b_load_a,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: secret_val,
@@ -732,6 +746,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         b_load_a,
         Op::DefineFunc {
             body: local_arrow,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -764,15 +779,17 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         &mut m,
         b_load_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
         },
     );
-    emit_void(
+    let _ = emit_val(
         &mut m,
         b_load_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -781,6 +798,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         &mut m,
         b_load_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1030,32 +1048,44 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
         let exp_cb_sym = m.sym.intern("exportedCb");
 
         let mut cls_a = ClassData::new(a_sym, a_sym);
-        cls_a.es_module = Some(EsModule {
-            module_requests: Vec::new(),
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: exp_cb_sym,
-                export_name: exp_cb_sym,
-            }],
-        });
+        cls_a.role = erek_ir::ClassRole::ModuleRecord;
         let cid_a = ClassId::new(0);
         m.classes.push(cls_a);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: a_sym,
+            owner_class: Some(cid_a),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                module_requests: Vec::new(),
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: exp_cb_sym,
+                    export_name: exp_cb_sym,
+                }],
+            }),
+        });
 
         let mut cls_b = ClassData::new(b_sym, b_sym);
-        cls_b.es_module = Some(EsModule {
-            module_requests: vec![ModuleRequest {
-                specifier: a_req,
-                lazy: false,
-            }],
-            imports: vec![ImportDecl::Regular {
-                module_request: a_req,
-                import_name: exp_cb_sym,
-                local_name: exp_cb_sym,
-            }],
-            exports: Vec::new(),
-        });
+        cls_b.role = erek_ir::ClassRole::ModuleRecord;
         let cid_b = ClassId::new(1);
         m.classes.push(cls_b);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: b_sym,
+            owner_class: Some(cid_b),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: a_req,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    module_request: a_req,
+                    import_name: exp_cb_sym,
+                    local_name: exp_cb_sym,
+                }],
+                exports: Vec::new(),
+            }),
+        });
 
         let s_secret = m.sym.intern("SECRET_SRC");
         let s_sink_a = m.sym.intern("sink_a");
@@ -1073,6 +1103,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
             &mut m,
             b_esc_a,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1148,10 +1179,11 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
                 },
             );
         }
-        emit_void(
+        let _ = emit_val(
             &mut m,
             b_ca_m,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -1168,6 +1200,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
             &mut m,
             b_ca_m,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: secret,
@@ -1179,6 +1212,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
             b_ca_m,
             Op::DefineFunc {
                 body: esc_cb_a,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1252,6 +1286,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
                 b_cb_ab,
                 Op::DefineFunc {
                     body: clean_cb_b,
+                    env: erek_ir::EnvBase::Current,
                     captures: Vec::new(),
                     length: 0,
                 },
@@ -1462,37 +1497,49 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         let s_svc = m.sym.intern("sharedSvc");
 
         let mut cls_h = ClassData::new(spec_h, spec_h);
-        cls_h.es_module = Some(EsModule {
-            module_requests: Vec::new(),
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: s_svc,
-                export_name: s_svc,
-            }],
-        });
+        cls_h.role = erek_ir::ClassRole::ModuleRecord;
         let cid_h = ClassId::new(0);
         m.classes.push(cls_h);
-
-        let mk_consumer_cls = |spec| {
-            let mut cls = ClassData::new(spec, spec);
-            cls.es_module = Some(EsModule {
-                module_requests: vec![ModuleRequest {
-                    specifier: req_h,
-                    lazy: false,
-                }],
-                imports: vec![ImportDecl::Regular {
-                    module_request: req_h,
-                    import_name: s_svc,
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: spec_h,
+            owner_class: Some(cid_h),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                module_requests: Vec::new(),
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
                     local_name: s_svc,
+                    export_name: s_svc,
                 }],
-                exports: Vec::new(),
+            }),
+        });
+
+        let mut add_consumer_cls = |spec| {
+            let cid = ClassId::new(m.classes.len() as u32);
+            let mut cls = ClassData::new(spec, spec);
+            cls.role = erek_ir::ClassRole::ModuleRecord;
+            m.classes.push(cls);
+            m.add_module_record(erek_ir::ModuleRecord {
+                name: spec,
+                owner_class: Some(cid),
+                entry_func: None,
+                kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                    module_requests: vec![ModuleRequest {
+                        specifier: req_h,
+                        lazy: false,
+                    }],
+                    imports: vec![ImportDecl::Regular {
+                        module_request: req_h,
+                        import_name: s_svc,
+                        local_name: s_svc,
+                    }],
+                    exports: Vec::new(),
+                }),
             });
-            cls
+            cid
         };
-        let cid_a = ClassId::new(1);
-        m.classes.push(mk_consumer_cls(spec_a));
-        let cid_b = ClassId::new(2);
-        m.classes.push(mk_consumer_cls(spec_b));
+        let cid_a = add_consumer_cls(spec_a);
+        let cid_b = add_consumer_cls(spec_b);
 
         let s_viewpu = m.sym.intern("ViewPU");
         let s_about = m.sym.intern("aboutToAppear");
@@ -1586,6 +1633,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_then_a,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1616,6 +1664,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_help_a,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1648,6 +1697,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_sib_a,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 4,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1677,10 +1727,11 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         emit_void(&mut m, b_ca_ctor, Op::Return { value: None });
 
         let (ca_load, b_ca_l, _) = add_fn(&mut m, cid_a, "loadDataA", FunctionKind::Function, 3);
-        emit_void(
+        let _ = emit_val(
             &mut m,
             b_ca_l,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -1697,6 +1748,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_ca_l,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: secret,
@@ -1708,6 +1760,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             b_ca_l,
             Op::DefineFunc {
                 body: cb_then_a,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -1764,6 +1817,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             b_ca_l,
             Op::DefineFunc {
                 body: cb_help_a,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1892,6 +1946,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_help_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1920,10 +1975,11 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         let (cb_ctor, b_cb_ctor, _) = add_fn(&mut m, cid_b, "CompB", FunctionKind::Constructor, 3);
         emit_void(&mut m, b_cb_ctor, Op::Return { value: None });
         let (cb_about, b_cb_ab, _) = add_fn(&mut m, cid_b, "aboutB", FunctionKind::Function, 3);
-        emit_void(
+        let _ = emit_val(
             &mut m,
             b_cb_ab,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -1935,6 +1991,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_cb_ab,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: v_clean,
@@ -1946,6 +2003,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             b_cb_ab,
             Op::DefineFunc {
                 body: cb_help_b,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

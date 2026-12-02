@@ -18,9 +18,11 @@
 //!   on-demand backward alias engine ([`dataflow::alias`], rung 1), and the
 //!   whole-module `k=1` context-sensitive pointer analysis ([`dataflow::pta`],
 //!   rung 2, co-evolving with the call graph).
-//! - [`frame`] — the ArkCompiler frame-slot model: identifies which leading
-//!   `params` slots hold the implicit `[func][new.target][this]` values (or
-//!   static ArkTS receiver slots) for interprocedural argument↔parameter binding.
+//! - [`frame`] — the frontend-neutral frame-slot adapter: inspects each
+//!   function's [`erek_ir::Dialect`] and [`erek_ir::FrameAbi`] to identify
+//!   leading implicit `params` slots (`[func][new.target][this]`, `[this]`, or
+//!   `H = 0` static ArkTS frames) for interprocedural argument↔parameter
+//!   binding.
 //! - [`callgraph`] — the on-the-fly call graph: direct calls resolve
 //!   statically; dynamic callees trace backward through
 //!   `Mov`/`Phi`/`LoadConst`/`AllocClosure` definition chains and dynamic/static

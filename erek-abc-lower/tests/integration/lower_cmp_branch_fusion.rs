@@ -150,8 +150,8 @@ fn build_fusion_shape(
         a = builder.emit_val(Op::LoadConst(c7b));
         cmp = builder.emit_val(Op::Compare {
             op: CmpOp::Eq,
-            left: a,
-            right: b,
+            lhs: b,
+            rhs: a,
         });
         customize(&mut builder, &mut extra);
         cond = builder.emit_val(Op::UnaryOp {
@@ -384,11 +384,7 @@ fn photos_hap_live_operands_compare_branch_rewrites_and_relifts_cleanly() {
 
             {
                 let mut builder = V2Builder::new(&mut module, func);
-                let cmp = builder.emit_val(Op::Compare {
-                    op,
-                    left: a,
-                    right: b,
-                });
+                let cmp = builder.emit_val(Op::Compare { op, lhs: a, rhs: b });
                 let cond = match wrap_mode {
                     Some(uop) => builder.emit_val(Op::UnaryOp {
                         op: uop,
@@ -410,16 +406,16 @@ fn photos_hap_live_operands_compare_branch_rewrites_and_relifts_cleanly() {
                 builder.set_insert_block(then_bb);
                 let sum = builder.emit_val(Op::BinaryOp {
                     op: BinOp::Add,
-                    left: a,
-                    right: b,
+                    lhs: a,
+                    rhs: b,
                 });
                 builder.emit_void(Op::Return { value: Some(sum) });
 
                 builder.set_insert_block(else_bb);
                 let diff = builder.emit_val(Op::BinaryOp {
                     op: BinOp::Sub,
-                    left: a,
-                    right: b,
+                    lhs: a,
+                    rhs: b,
                 });
                 builder.emit_void(Op::Return { value: Some(diff) });
             }
@@ -499,8 +495,8 @@ fn try_handler_values_interfere_across_the_exception_edge() {
         builder.set_insert_block(handler);
         let sum = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: s2,
-            right: s1,
+            lhs: s2,
+            rhs: s1,
         });
         builder.emit_void(Op::Return { value: Some(sum) });
         module.functions[func.index()].try_regions.push(TryRegion {
@@ -569,11 +565,7 @@ fn build_cmp_shape(op: CmpOp, av: f64, bv: f64) -> CmpShape {
         a = builder.emit_val(Op::LoadConst(ca));
         let cb = builder.konst(Const::number(bv));
         b = builder.emit_val(Op::LoadConst(cb));
-        cmp = builder.emit_val(Op::Compare {
-            op,
-            left: a,
-            right: b,
-        });
+        cmp = builder.emit_val(Op::Compare { op, lhs: a, rhs: b });
         cond = builder.emit_val(Op::UnaryOp {
             op: UnOp::IsTrue,
             operand: cmp,

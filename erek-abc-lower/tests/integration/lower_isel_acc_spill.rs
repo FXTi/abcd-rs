@@ -32,8 +32,8 @@ fn byvalue_store_reads_the_computed_object_from_its_home() {
         v = builder.create_param();
         p = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: k,
-            right: v,
+            lhs: k,
+            rhs: v,
         });
         builder.emit_void(Op::StorePropDyn {
             object: p,
@@ -88,12 +88,12 @@ fn byvalue_store_reads_the_computed_object_from_its_home() {
     // the register operands are object (R2) and key (R0), the acc
     // carries the value.
     assert!(
-        matches!(codes.get(2), Some(Bytecode::Lda(Reg(0)))),
-        "expected the add's left-operand Lda(R0), got {codes:?}"
+        matches!(codes.get(2), Some(Bytecode::Lda(Reg(1)))),
+        "expected the add's rhs-operand Lda(R1) into acc, got {codes:?}"
     );
     assert!(
-        matches!(codes.get(3), Some(Bytecode::Add2(_, Reg(1)))),
-        "expected Add2 reading R1, got {codes:?}"
+        matches!(codes.get(3), Some(Bytecode::Add2(_, Reg(0)))),
+        "expected Add2 reading lhs from R0, got {codes:?}"
     );
     assert!(
         matches!(codes.get(4), Some(Bytecode::Sta(Reg(2)))),
@@ -166,8 +166,8 @@ fn store_byvalue_with_computed_value_lowers_correctly_end_to_end() {
 
         p = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: q,
-            right: r,
+            lhs: q,
+            rhs: r,
         });
         builder.emit_void(Op::StorePropDyn {
             object: o,
@@ -176,8 +176,8 @@ fn store_byvalue_with_computed_value_lowers_correctly_end_to_end() {
         });
         d = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p,
-            right: r,
+            lhs: p,
+            rhs: r,
         });
         builder.emit_void(Op::Return { value: Some(d) });
     }

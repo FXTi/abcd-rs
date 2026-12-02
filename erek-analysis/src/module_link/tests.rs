@@ -12,6 +12,17 @@ use erek_ir::op::{CallKind, ModuleVarKind};
 use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::verify::verify_module;
 
+fn set_esm_record(m: &mut Module, cid: ClassId, esm: EsModule) {
+    let rec_name = m.classes[cid.index()].name;
+    m.classes[cid.index()].role = ClassRole::ModuleRecord;
+    m.add_module_record(ModuleRecord {
+        name: rec_name,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(esm),
+    });
+}
+
 fn push_fn_with_params(
     m: &mut Module,
     cid: ClassId,
@@ -19,10 +30,16 @@ fn push_fn_with_params(
     kind: FunctionKind,
     total_params: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => FuncRole::ModuleInit,
+        "<cctor>" => FuncRole::ClassStaticInit,
+        _ => FuncRole::Normal,
+    };
     let nsym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, nsym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bid);
@@ -118,123 +135,139 @@ fn direct_indirect_star_json_and_cycle_guard() {
     let s_secret = m.sym.intern("secret");
     let s_def_local = m.sym.intern("def_local");
     let s_default = m.sym.intern("default");
-    m.classes[c_leaf.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_secret,
-                export_name: s_secret,
-            },
-            ExportDecl::Local {
-                local_name: s_def_local,
-                export_name: s_default,
-            },
-        ],
-        module_requests: Vec::new(),
-    });
+    set_esm_record(
+        &mut m,
+        c_leaf,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_secret,
+                    export_name: s_secret,
+                },
+                ExportDecl::Local {
+                    local_name: s_def_local,
+                    export_name: s_default,
+                },
+            ],
+            module_requests: Vec::new(),
+        },
+    );
 
     let s_extra = m.sym.intern("extra");
     let s_rel_barrel = m.sym.intern("./barrel");
-    m.classes[c_cycle.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_extra,
-                export_name: s_extra,
-            },
-            ExportDecl::Star {
-                module_request: s_rel_barrel,
-            },
-        ],
-        module_requests: vec![ModuleRequest {
-            specifier: s_rel_barrel,
-            lazy: false,
-        }],
-    });
+    set_esm_record(
+        &mut m,
+        c_cycle,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_extra,
+                    export_name: s_extra,
+                },
+                ExportDecl::Star {
+                    module_request: s_rel_barrel,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: s_rel_barrel,
+                lazy: false,
+            }],
+        },
+    );
 
     let s_renamed = m.sym.intern("renamed");
     let s_rel_leaf = m.sym.intern("./leaf");
     let s_rel_cycle = m.sym.intern("./cycle");
-    m.classes[c_barrel.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Indirect {
-                export_name: s_renamed,
-                import_name: s_secret,
-                module_request: s_rel_leaf,
-            },
-            ExportDecl::Star {
-                module_request: s_rel_leaf,
-            },
-            ExportDecl::Star {
-                module_request: s_rel_cycle,
-            },
-        ],
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_rel_leaf,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_rel_cycle,
-                lazy: false,
-            },
-        ],
-    });
+    set_esm_record(
+        &mut m,
+        c_barrel,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Indirect {
+                    export_name: s_renamed,
+                    import_name: s_secret,
+                    module_request: s_rel_leaf,
+                },
+                ExportDecl::Star {
+                    module_request: s_rel_leaf,
+                },
+                ExportDecl::Star {
+                    module_request: s_rel_cycle,
+                },
+            ],
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_rel_leaf,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_rel_cycle,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     let s_ohm_barrel = m.sym.intern("@bundle:com.app/entry/ets/barrel");
     let s_rel_json = m.sym.intern("./assets/cfg.json");
     let s_ohos_http = m.sym.intern("@ohos.net.http");
     let s_create_http = m.sym.intern("createHttp");
     let s_ns = m.sym.intern("ns");
-    m.classes[c_main.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_renamed,
-                import_name: s_renamed,
-                module_request: s_ohm_barrel,
-            },
-            ImportDecl::Regular {
-                local_name: s_extra,
-                import_name: s_extra,
-                module_request: s_rel_barrel,
-            },
-            ImportDecl::Regular {
-                local_name: s_default,
-                import_name: s_default,
-                module_request: s_rel_barrel,
-            },
-            ImportDecl::Regular {
-                local_name: s_default,
-                import_name: s_default,
-                module_request: s_rel_json,
-            },
-            ImportDecl::Regular {
-                local_name: s_create_http,
-                import_name: s_create_http,
-                module_request: s_ohos_http,
-            },
-            ImportDecl::Namespace {
-                local_name: s_ns,
-                module_request: s_ohm_barrel,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_ohm_barrel,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_rel_json,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_ohos_http,
-                lazy: false,
-            },
-        ],
-    });
+    set_esm_record(
+        &mut m,
+        c_main,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_renamed,
+                    import_name: s_renamed,
+                    module_request: s_ohm_barrel,
+                },
+                ImportDecl::Regular {
+                    local_name: s_extra,
+                    import_name: s_extra,
+                    module_request: s_rel_barrel,
+                },
+                ImportDecl::Regular {
+                    local_name: s_default,
+                    import_name: s_default,
+                    module_request: s_rel_barrel,
+                },
+                ImportDecl::Regular {
+                    local_name: s_default,
+                    import_name: s_default,
+                    module_request: s_rel_json,
+                },
+                ImportDecl::Regular {
+                    local_name: s_create_http,
+                    import_name: s_create_http,
+                    module_request: s_ohos_http,
+                },
+                ImportDecl::Namespace {
+                    local_name: s_ns,
+                    module_request: s_ohm_barrel,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_ohm_barrel,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_rel_json,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_ohos_http,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // Add `func_main_0` to leaf, cycle, barrel, and main.
     let (f_leaf, b_leaf, _) =
@@ -359,48 +392,56 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
     let s_payload = m.sym.intern("payload");
     let s_rel_lib = m.sym.intern("./lib");
 
-    m.classes[c_lib.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_helper,
-                export_name: s_helper,
-            },
-            ExportDecl::Local {
-                local_name: s_box,
-                export_name: s_box,
-            },
-            ExportDecl::Local {
-                local_name: s_shared,
-                export_name: s_shared,
-            },
-        ],
-        module_requests: Vec::new(),
-    });
-    m.classes[c_app.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_helper,
-                import_name: s_helper,
-                module_request: s_rel_lib,
-            },
-            ImportDecl::Regular {
-                local_name: s_box,
-                import_name: s_box,
-                module_request: s_rel_lib,
-            },
-            ImportDecl::Regular {
-                local_name: s_shared,
-                import_name: s_shared,
-                module_request: s_rel_lib,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_rel_lib,
-            lazy: false,
-        }],
-    });
+    set_esm_record(
+        &mut m,
+        c_lib,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_helper,
+                    export_name: s_helper,
+                },
+                ExportDecl::Local {
+                    local_name: s_box,
+                    export_name: s_box,
+                },
+                ExportDecl::Local {
+                    local_name: s_shared,
+                    export_name: s_shared,
+                },
+            ],
+            module_requests: Vec::new(),
+        },
+    );
+    set_esm_record(
+        &mut m,
+        c_app,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_helper,
+                    import_name: s_helper,
+                    module_request: s_rel_lib,
+                },
+                ImportDecl::Regular {
+                    local_name: s_box,
+                    import_name: s_box,
+                    module_request: s_rel_lib,
+                },
+                ImportDecl::Regular {
+                    local_name: s_shared,
+                    import_name: s_shared,
+                    module_request: s_rel_lib,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_rel_lib,
+                lazy: false,
+            }],
+        },
+    );
 
     // Helper closure body + ExportedBox constructor (`this.payload = arg0`).
     let (f_helper, b_helper, _) =
@@ -433,6 +474,7 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
         b_lib,
         Op::DefineFunc {
             body: f_helper,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -690,11 +732,15 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
                         });
                     }
                 }
-                m1.classes[cid.index()].es_module = Some(EsModule {
-                    imports,
-                    exports,
-                    module_requests: requests,
-                });
+                set_esm_record(
+                    &mut m1,
+                    cid,
+                    EsModule {
+                        imports,
+                        exports,
+                        module_requests: requests,
+                    },
+                );
                 let (_, b, _) =
                     push_fn_with_params(&mut m1, cid, "func_main_0", FunctionKind::Function, 3);
                 if i == 0 {
@@ -806,11 +852,15 @@ fn add_exporting_record(m: &mut Module, raw_record: &str, export_names: &[&str])
             }
         })
         .collect();
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports,
-        module_requests: Vec::new(),
-    });
+    set_esm_record(
+        m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports,
+            module_requests: Vec::new(),
+        },
+    );
 
     let (_, b, _) = push_fn_with_params(m, cid, "func_main_0", FunctionKind::Function, 3);
     let c1 = m.consts.push(Const::number(1.0));
@@ -856,11 +906,15 @@ fn add_importing_record(
         });
         req_syms.push(s_req);
     }
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports,
-        exports: Vec::new(),
-        module_requests,
-    });
+    set_esm_record(
+        m,
+        cid,
+        EsModule {
+            imports,
+            exports: Vec::new(),
+            module_requests,
+        },
+    );
 
     let (_, b, _) = push_fn_with_params(m, cid, "func_main_0", FunctionKind::Function, 3);
     emit_void(m, b, Op::Return { value: None });
@@ -1152,16 +1206,19 @@ fn cyclic_star_exports_preserve_monotone_unresolved_external() {
     let s_shared = m.sym.intern("shared");
     let s_only_ext = m.sym.intern("onlyFromExt");
     let c_leaf = ClassId::new(m.classes.len() as u32);
-    let mut cls_leaf = ClassData::new(d_leaf, n_leaf);
-    cls_leaf.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: s_shared,
-            export_name: s_shared,
-        }],
-        module_requests: Vec::new(),
-    });
-    m.classes.push(cls_leaf);
+    m.classes.push(ClassData::new(d_leaf, n_leaf));
+    set_esm_record(
+        &mut m,
+        c_leaf,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_shared,
+                export_name: s_shared,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
     let (_, b_leaf, _) =
         push_fn_with_params(&mut m, c_leaf, "func_main_0", FunctionKind::Function, 3);
     let u_cid = m.consts.push(Const::Undefined);
@@ -1189,58 +1246,64 @@ fn cyclic_star_exports_preserve_monotone_unresolved_external() {
     let d_a = m.sym.intern("Lapp/a;");
     let n_a = m.sym.intern("app/a");
     let c_a = ClassId::new(m.classes.len() as u32);
-    let mut cls_a = ClassData::new(d_a, n_a);
-    cls_a.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Star {
-                module_request: req_b,
-            },
-            ExportDecl::Star {
-                module_request: req_leaf,
-            },
-        ],
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_b,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_leaf,
-                lazy: false,
-            },
-        ],
-    });
-    m.classes.push(cls_a);
+    m.classes.push(ClassData::new(d_a, n_a));
+    set_esm_record(
+        &mut m,
+        c_a,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Star {
+                    module_request: req_b,
+                },
+                ExportDecl::Star {
+                    module_request: req_leaf,
+                },
+            ],
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_b,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_leaf,
+                    lazy: false,
+                },
+            ],
+        },
+    );
     let (_, b_a, _) = push_fn_with_params(&mut m, c_a, "func_main_0", FunctionKind::Function, 3);
     emit_void(&mut m, b_a, Op::Return { value: None });
 
     let d_b = m.sym.intern("Lapp/b;");
     let n_b = m.sym.intern("app/b");
     let c_b = ClassId::new(m.classes.len() as u32);
-    let mut cls_b = ClassData::new(d_b, n_b);
-    cls_b.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Star {
-                module_request: req_ext,
-            },
-            ExportDecl::Star {
-                module_request: req_a,
-            },
-        ],
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_ext,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_a,
-                lazy: false,
-            },
-        ],
-    });
-    m.classes.push(cls_b);
+    m.classes.push(ClassData::new(d_b, n_b));
+    set_esm_record(
+        &mut m,
+        c_b,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Star {
+                    module_request: req_ext,
+                },
+                ExportDecl::Star {
+                    module_request: req_a,
+                },
+            ],
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_ext,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_a,
+                    lazy: false,
+                },
+            ],
+        },
+    );
     let (_, b_b, _) = push_fn_with_params(&mut m, c_b, "func_main_0", FunctionKind::Function, 3);
     emit_void(&mut m, b_b, Op::Return { value: None });
 
@@ -1248,38 +1311,41 @@ fn cyclic_star_exports_preserve_monotone_unresolved_external() {
     let d_imp = m.sym.intern("Lapp/importer;");
     let n_imp = m.sym.intern("app/importer");
     let c_imp = ClassId::new(m.classes.len() as u32);
-    let mut cls_imp = ClassData::new(d_imp, n_imp);
-    cls_imp.es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_shared,
-                import_name: s_shared,
-                module_request: req_a,
-            },
-            ImportDecl::Regular {
-                local_name: s_shared,
-                import_name: s_shared,
-                module_request: req_b,
-            },
-            ImportDecl::Regular {
-                local_name: s_only_ext,
-                import_name: s_only_ext,
-                module_request: req_a,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_a,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_b,
-                lazy: false,
-            },
-        ],
-    });
-    m.classes.push(cls_imp);
+    m.classes.push(ClassData::new(d_imp, n_imp));
+    set_esm_record(
+        &mut m,
+        c_imp,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_shared,
+                    import_name: s_shared,
+                    module_request: req_a,
+                },
+                ImportDecl::Regular {
+                    local_name: s_shared,
+                    import_name: s_shared,
+                    module_request: req_b,
+                },
+                ImportDecl::Regular {
+                    local_name: s_only_ext,
+                    import_name: s_only_ext,
+                    module_request: req_a,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_a,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_b,
+                    lazy: false,
+                },
+            ],
+        },
+    );
     let (_, b_imp, _) =
         push_fn_with_params(&mut m, c_imp, "func_main_0", FunctionKind::Function, 3);
     emit_void(&mut m, b_imp, Op::Return { value: None });
@@ -1365,7 +1431,7 @@ fn merge_ir_modules_owned_streams_drops_and_matches_structural_eq() {
     let single_owned = merge_ir_modules_owned([("lib/a", m0.clone())]);
     erek_ir::modules_structurally_eq(&single_ref, &single_owned).unwrap();
 
-    // 1-element `--merge-abc` (`es_module.is_some()`) zero-clone fast path.
+    // 1-element `--merge-abc` (`!module_records.is_empty()`) zero-clone fast path.
     let esm_ptr = single_owned.classes.as_ptr();
     let passthrough = merge_ir_modules_owned([("ignored", single_owned)]);
     assert_eq!(
@@ -1437,22 +1503,30 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     // Lone-surrogate export name (`0xD834` in MUTF-8: `ED A0 B4`).
     let s_lossy = m.sym.intern_raw_mutf8(&[0xED, 0xA0, 0xB4]);
     let s_rel = m.sym.intern("./exp");
-    m.classes[0].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: s_lossy,
-            export_name: s_lossy,
-        }],
-        module_requests: Vec::new(),
-    });
-    m.classes[1].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_rel,
-            lazy: false,
-        }],
-    });
+    set_esm_record(
+        &mut m,
+        ClassId::new(0),
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_lossy,
+                export_name: s_lossy,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+    set_esm_record(
+        &mut m,
+        ClassId::new(1),
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_rel,
+                lazy: false,
+            }],
+        },
+    );
 
     let (f0, b0, _) = push_fn_with_params(
         &mut m,
@@ -1569,9 +1643,9 @@ fn dynamic_import_ohpm_subpath_external_sdk_and_unresolved_star_isolation() {
     let add_cls = |m: &mut Module, desc: &str, name: &str, esm: EsModule| {
         let d = m.sym.intern(desc);
         let n = m.sym.intern(name);
-        let mut cd = ClassData::new(d, n);
-        cd.es_module = Some(esm);
-        m.classes.push(cd);
+        let cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ClassData::new(d, n));
+        set_esm_record(m, cid, esm);
     };
     add_cls(
         &mut m,
@@ -1755,9 +1829,9 @@ fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended
     let add_cls = |m: &mut Module, desc: &str, name: &str, esm: EsModule| {
         let d = m.sym.intern(desc);
         let n = m.sym.intern(name);
-        let mut cd = ClassData::new(d, n);
-        cd.es_module = Some(esm);
-        m.classes.push(cd);
+        let cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ClassData::new(d, n));
+        set_esm_record(m, cid, esm);
     };
     add_cls(
         &mut m,
@@ -1851,4 +1925,266 @@ fn dynamic_import_targets_tracks_resolved_insts_across_build_and_extend_appended
         Some(&[ClassId::new(2)][..])
     );
     assert_eq!(links.dynamic_import_targets(di_unk), None);
+}
+
+#[test]
+fn cjs_and_metro_module_records_resolve_require_module_and_merge_cleanly() {
+    use crate::callgraph::CallTargets;
+
+    let mut m_cjs = Module::new();
+    let d_glob = m_cjs.sym.intern("L_GLOBAL;");
+    let n_glob = m_cjs.sym.intern("_GLOBAL");
+    let mut g_cls = ClassData::new(d_glob, n_glob);
+    g_cls.role = ClassRole::Global;
+    m_cjs.classes.push(g_cls);
+
+    let (f_cjs_math, b_math, _) = push_fn_with_params(
+        &mut m_cjs,
+        ClassId::new(0),
+        "cjs_math",
+        FunctionKind::Function,
+        3,
+    );
+    emit_void(&mut m_cjs, b_math, Op::Return { value: None });
+
+    let (f_cjs_entry, b_entry, entry_params) = push_fn_with_params(
+        &mut m_cjs,
+        ClassId::new(0),
+        "cjs_entry",
+        FunctionKind::Function,
+        4,
+    );
+    let s_rel_math = m_cjs.sym.intern("./math");
+    let c_rel_math = m_cjs.consts.push(Const::String(s_rel_math));
+    let (_, v_rel_math) = emit_val(&mut m_cjs, b_entry, Op::LoadConst(c_rel_math));
+    let (req_rel_iid, _) = emit_val(
+        &mut m_cjs,
+        b_entry,
+        Op::RequireModule {
+            specifier: v_rel_math,
+        },
+    );
+    let c_id_10 = m_cjs.consts.push(Const::Int32(10));
+    let (_, v_id_10) = emit_val(&mut m_cjs, b_entry, Op::LoadConst(c_id_10));
+    let (req_id10_iid, _) = emit_val(
+        &mut m_cjs,
+        b_entry,
+        Op::RequireModule { specifier: v_id_10 },
+    );
+    let (req_dyn_iid, _) = emit_val(
+        &mut m_cjs,
+        b_entry,
+        Op::RequireModule {
+            specifier: entry_params[3],
+        },
+    );
+    emit_void(&mut m_cjs, b_entry, Op::Return { value: None });
+
+    let n_math_rec = m_cjs.sym.intern("src/math.js");
+    m_cjs.add_module_record(ModuleRecord {
+        name: n_math_rec,
+        owner_class: None,
+        entry_func: Some(f_cjs_math),
+        kind: ModuleRecordKind::Cjs {
+            module_id: Some(10),
+        },
+    });
+    let n_entry_rec = m_cjs.sym.intern("src/index.js");
+    m_cjs.add_module_record(ModuleRecord {
+        name: n_entry_rec,
+        owner_class: None,
+        entry_func: Some(f_cjs_entry),
+        kind: ModuleRecordKind::Cjs { module_id: None },
+    });
+    assert!(verify_module(&m_cjs).errors.is_empty());
+
+    let links_cjs = ModuleLinkTable::build(&m_cjs);
+    assert_eq!(
+        links_cjs.resolve_require_module(&m_cjs, Some(f_cjs_entry), v_rel_math),
+        vec![f_cjs_math]
+    );
+    assert_eq!(
+        links_cjs.resolve_require_module(&m_cjs, Some(f_cjs_entry), v_id_10),
+        vec![f_cjs_math]
+    );
+    assert!(
+        links_cjs
+            .resolve_require_module(&m_cjs, Some(f_cjs_entry), entry_params[3])
+            .is_empty()
+    );
+
+    let cg_cjs = CallGraph::build(&m_cjs);
+    assert_eq!(cg_cjs.callees_of_call_at(req_rel_iid), &[f_cjs_math]);
+    assert_eq!(cg_cjs.callees_of_call_at(req_id10_iid), &[f_cjs_math]);
+    assert_eq!(
+        cg_cjs.edge_at(req_dyn_iid).map(|e| &e.targets),
+        Some(&CallTargets::UnknownCallees)
+    );
+
+    // Second bundle with a `Metro { module_id: 20 }` segment + owner class.
+    let mut m_metro = Module::new();
+    let d_seg = m_metro.sym.intern("Lmetro/seg20;");
+    let n_seg = m_metro.sym.intern("metro/seg20.js");
+    let mut seg_cls = ClassData::new(d_seg, n_seg);
+    seg_cls.role = ClassRole::ModuleRecord;
+    m_metro.classes.push(seg_cls);
+
+    let (f_metro_20, b_m20, _) = push_fn_with_params(
+        &mut m_metro,
+        ClassId::new(0),
+        "metro_factory_20",
+        FunctionKind::Function,
+        1,
+    );
+    let c_id_20 = m_metro.consts.push(Const::Number(20.0_f64.to_bits()));
+    let (_, v_id_20) = emit_val(&mut m_metro, b_m20, Op::LoadConst(c_id_20));
+    let _ = emit_val(
+        &mut m_metro,
+        b_m20,
+        Op::RequireModule { specifier: v_id_20 },
+    );
+    emit_void(&mut m_metro, b_m20, Op::Return { value: None });
+    m_metro.add_module_record(ModuleRecord {
+        name: n_seg,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: Some(f_metro_20),
+        kind: ModuleRecordKind::Metro { module_id: 20 },
+    });
+    assert!(verify_module(&m_metro).errors.is_empty());
+
+    // Merge `m_cjs` + `m_metro` and verify bidirectional `ClassData::module_record <-> owner_class`
+    // and remapped `entry_func` pass `verify_module` with 0 errors!
+    let merged = merge_ir_modules(&[("cjs_bundle", &m_cjs), ("metro_seg", &m_metro)]);
+    let rep = verify_module(&merged);
+    assert!(rep.errors.is_empty(), "verify errors: {:?}", rep.errors);
+    assert_eq!(merged.module_records.len(), 3);
+
+    let cg_merged = CallGraph::build(&merged);
+    let remapped_metro_fid = FuncId::new(2);
+    // Find the `RequireModule(20)` instruction in `remapped_metro_fid`.
+    let metro_block = merged.func(remapped_metro_fid).unwrap().blocks[0];
+    let metro_req_iid = merged
+        .block(metro_block)
+        .unwrap()
+        .insts
+        .iter()
+        .copied()
+        .find(|&iid| matches!(merged.inst(iid).unwrap().op, Op::RequireModule { .. }))
+        .expect("RequireModule in merged metro factory");
+    assert_eq!(
+        cg_merged.callees_of_call_at(metro_req_iid),
+        &[remapped_metro_fid]
+    );
+}
+
+#[test]
+fn require_module_resolves_decimal_string_id_and_esm_entry_func_by_bare_and_record_name() {
+    use crate::callgraph::CallTargets;
+
+    let mut m = Module::new();
+    let dg = m.sym.intern("L_GLOBAL;");
+    let ng = m.sym.intern("_GLOBAL");
+    let mut gcls = ClassData::new(dg, ng);
+    gcls.role = ClassRole::Global;
+    m.classes.push(gcls);
+
+    // Owner class for an ESM `ModuleRecord` carrying an explicit `entry_func`.
+    let d_esm = m.sym.intern("L@bundle:app/entry/ets/feature/Auth;");
+    let n_esm = m.sym.intern("@bundle:app/entry/ets/feature/Auth");
+    let mut esm_cls = ClassData::new(d_esm, n_esm);
+    esm_cls.role = ClassRole::ModuleRecord;
+    let cid_esm = ClassId::new(1);
+    m.classes.push(esm_cls);
+
+    let (f_metro_42, b_m42, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "metro_42",
+        FunctionKind::Function,
+        0,
+    );
+    emit_void(&mut m, b_m42, Op::Return { value: None });
+
+    let (f_esm_init, b_esm, _) =
+        push_fn_with_params(&mut m, cid_esm, "esm_auth_entry", FunctionKind::Function, 0);
+    m.func_mut(f_esm_init).unwrap().role = FuncRole::ModuleInit;
+    emit_void(&mut m, b_esm, Op::Return { value: None });
+
+    let (f_caller, b_caller, _) = push_fn_with_params(
+        &mut m,
+        ClassId::new(0),
+        "boot_caller",
+        FunctionKind::Function,
+        0,
+    );
+    m.func_mut(f_caller).unwrap().role = FuncRole::ModuleInit;
+
+    // 1) `RequireModule("42")` (decimal string ID) -> `f_metro_42`
+    let s_42 = m.sym.intern("42");
+    let c_42 = m.consts.push(Const::String(s_42));
+    let (_, v_str_42) = emit_val(&mut m, b_caller, Op::LoadConst(c_42));
+    let (req_str_42_iid, _) = emit_val(
+        &mut m,
+        b_caller,
+        Op::RequireModule {
+            specifier: v_str_42,
+        },
+    );
+
+    // 2) `RequireModule("esm/feature/Auth")` (bare record name on `ModuleRecordKind::Esm`) -> `f_esm_init`
+    let rec_esm_sym = m.sym.intern("esm/feature/Auth");
+    let c_bare = m.consts.push(Const::String(rec_esm_sym));
+    let (_, v_bare) = emit_val(&mut m, b_caller, Op::LoadConst(c_bare));
+    let (req_bare_iid, _) = emit_val(&mut m, b_caller, Op::RequireModule { specifier: v_bare });
+
+    // 3) `RequireModule("@bundle:app/entry/ets/feature/Auth")` (owner class name) -> `f_esm_init`
+    let c_bundle = m.consts.push(Const::String(n_esm));
+    let (_, v_bundle) = emit_val(&mut m, b_caller, Op::LoadConst(c_bundle));
+    let (req_bundle_iid, _) = emit_val(
+        &mut m,
+        b_caller,
+        Op::RequireModule {
+            specifier: v_bundle,
+        },
+    );
+    emit_void(&mut m, b_caller, Op::Return { value: None });
+
+    let n_m42 = m.sym.intern("metro/chunk42.js");
+    m.add_module_record(ModuleRecord {
+        name: n_m42,
+        owner_class: None,
+        entry_func: Some(f_metro_42),
+        kind: ModuleRecordKind::Metro { module_id: 42 },
+    });
+    m.add_module_record(ModuleRecord {
+        name: rec_esm_sym,
+        owner_class: Some(cid_esm),
+        entry_func: Some(f_esm_init),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    assert!(verify_module(&m).is_ok());
+
+    let links = ModuleLinkTable::build(&m);
+    assert_eq!(
+        links.resolve_require_module(&m, Some(f_caller), v_str_42),
+        vec![f_metro_42]
+    );
+    assert_eq!(
+        links.resolve_require_module(&m, Some(f_caller), v_bare),
+        vec![f_esm_init]
+    );
+    assert_eq!(
+        links.resolve_require_module(&m, Some(f_caller), v_bundle),
+        vec![f_esm_init]
+    );
+
+    let cg = CallGraph::build_with_links(&m, &links);
+    assert_eq!(cg.callees_of_call_at(req_str_42_iid), &[f_metro_42]);
+    assert_eq!(cg.callees_of_call_at(req_bare_iid), &[f_esm_init]);
+    assert_eq!(cg.callees_of_call_at(req_bundle_iid), &[f_esm_init]);
+    assert_eq!(
+        cg.edge_at(req_bare_iid).map(|e| &e.targets),
+        Some(&CallTargets::Resolved(vec![f_esm_init]))
+    );
 }

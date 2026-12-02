@@ -4,7 +4,7 @@
 //!
 //! 1. **Exception-augmented `[u64]` bitset backward liveness**:
 //!    `O(iter * B * ceil(V / 64))` dataflow over `erek_ir::cfg` (`compute_rpo`,
-//!    `normal_succs_inline`, `ExceptionHandlerMap`), killing
+//!    `normal_succs`, `ExceptionHandlerMap`), killing
 //!    [`ValueDef::ExceptionParam`] at handler entry along every
 //!    [`EdgeKind::Exceptional`] incoming edge while preserving loop-carried
 //!    exception parameters across normal handler loop back-edges.
@@ -29,9 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use erek_ir::cfg::{
-    DomTree, ExceptionHandlerMap, compute_rpo as ir_compute_rpo, normal_succs_inline,
-};
+use erek_ir::cfg::{DomTree, ExceptionHandlerMap, compute_rpo as ir_compute_rpo, normal_succs};
 use erek_ir::{BlockId, EdgeKind, FuncId, InstId, Module, Op, UnOp, ValueDef, ValueId};
 
 use crate::fusion::Suppression;
@@ -273,9 +271,8 @@ pub fn allocate_with_options(
                 .and_then(|&iid| module.inst(iid))
                 .map(|i| &i.op)
             {
-                let (ns, nlen) = normal_succs_inline(term_op);
                 let out = &mut normal_succ_indices[b_idx];
-                for &succ_bb in &ns[..nlen] {
+                for &succ_bb in normal_succs(term_op).as_slice() {
                     if let Some(&si) = bb_to_idx.get(&succ_bb) {
                         has_normal_pred[si] = true;
                         if !out.contains(&si) {
@@ -1708,8 +1705,8 @@ mod tests {
             entry,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: v_exc,
-                right: v_norm,
+                lhs: v_exc,
+                rhs: v_norm,
             },
         );
         emit_void(
@@ -1763,8 +1760,8 @@ mod tests {
             handler,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: phi,
-                right: exc_val,
+                lhs: phi,
+                rhs: exc_val,
             },
         );
         emit_void(&mut m, handler, Op::Return { value: Some(res) });
@@ -1973,8 +1970,8 @@ mod tests {
                         bb,
                         Op::BinaryOp {
                             op: BinOp::Add,
-                            left: p,
-                            right: one,
+                            lhs: p,
+                            rhs: one,
                         },
                     );
                     prev_val = sum;

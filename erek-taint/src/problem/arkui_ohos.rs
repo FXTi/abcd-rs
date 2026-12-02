@@ -356,14 +356,14 @@ fn is_external_sdk_specifier(raw_spec: &str) -> bool {
 
 fn import_decl_at(module: &Module, f_cid: ClassId, index: u32) -> Option<&ImportDecl> {
     let idx = index as usize;
-    if let Some(esm) = module
-        .classes
-        .get(f_cid.index())
-        .and_then(|c| c.es_module.as_ref())
-    {
+    if let Some(esm) = module.class_es_module(f_cid) {
         esm.imports.get(idx)
-    } else {
+    } else if module.classes.get(f_cid.index()).is_none_or(|cls| {
+        cls.role.is_global() || module.sym.resolve(cls.descriptor) == Some("L_GLOBAL;")
+    }) {
         module.imports.get(idx)
+    } else {
+        None
     }
 }
 

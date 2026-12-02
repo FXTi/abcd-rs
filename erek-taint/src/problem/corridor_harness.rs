@@ -90,10 +90,12 @@ impl<'m> TaintProblem<'m> {
                     || (Some(fid) != self.harness.fid
                         && !fd.is_external
                         && !fd.blocks.is_empty()
-                        && matches!(
-                            self.module.sym.resolve(fd.name),
-                            Some("func_main_0" | "<cctor>")
-                        ));
+                        && (fd.role.is_singleton_init()
+                            || (fd.role == erek_ir::FuncRole::Normal
+                                && matches!(
+                                    self.module.sym.resolve(fd.name),
+                                    Some("func_main_0" | "<cctor>")
+                                ))));
                 if is_entry_or_harness_callee && down.set(fi) {
                     seed_q.push_back(fid);
                 }
@@ -175,9 +177,53 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         continue;
                     };
                     match &inst.op {
-                        Op::GetLexVar { level, .. } => {
-                            if p.is_get_lex_var_imprecise(iid, *level, self.is_r2) {
+                        Op::GetLexVar { env, level, .. } => {
+                            if p.is_get_lex_var_imprecise(iid, *env, *level, self.is_r2) {
                                 self.t_imprecise_lex_classes.insert(f_cid);
+                            }
+                        }
+                        Op::RequireModule { .. } => {
+                            if let Some(info) = p.require_module_info_at(iid) {
+                                for &ns_cid in &info.owner_classes {
+                                    if let Some(ns_map) = p.links.namespace_exports(ns_cid)
+                                        && !ns_map.is_empty()
+                                    {
+                                        for slots in ns_map.values() {
+                                            for sr in slots {
+                                                self.t_module_slots.insert((sr.class_id, sr.slot));
+                                            }
+                                        }
+                                    } else {
+                                        if let Some(esm) = p.module.class_es_module(ns_cid) {
+                                            for slot in 0..esm.exports.len() {
+                                                self.t_module_slots.insert((ns_cid, slot as u32));
+                                            }
+                                        }
+                                        if let Some(cls) = p.module.class(ns_cid) {
+                                            for &mfid in &cls.methods {
+                                                if let Some(mfd) = p.module.func(mfid) {
+                                                    for &mb in &mfd.blocks {
+                                                        if let Some(mbb) = p.module.block(mb) {
+                                                            for &miid in &mbb.insts {
+                                                                if let Some(Op::StoreModuleVar {
+                                                                    index,
+                                                                    ..
+                                                                }) = p
+                                                                    .module
+                                                                    .inst(miid)
+                                                                    .map(|i| &i.op)
+                                                                {
+                                                                    self.t_module_slots
+                                                                        .insert((ns_cid, *index));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         Op::LoadModuleVar { index, kind } => {
@@ -566,29 +612,45 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             | Op::StoreGlobalRecord { name, .. }
             | Op::TryStoreGlobal { name, .. } => self.global_sym_read_by_t(*name),
             Op::StoreModuleVar { index, .. } => self.t_module_slots.contains(&(f_cid, *index)),
-            Op::PutLexVar { level, slot, .. } => {
-                let env_opt = p.oracle.borrow().lex_env_at(iid, *level);
-                let static_sites = p.static_lex_env.explicit_sites_at(iid);
+            Op::PutLexVar {
+                env, level, slot, ..
+            } => {
                 let mut has_explicit = false;
-                if let Some(env) = &env_opt
-                    && !env.sites.is_empty()
-                {
-                    has_explicit = true;
-                    if env
-                        .sites
-                        .iter()
-                        .any(|s| self.env_site_reaches_t(s, Some(*slot)))
-                    {
-                        return true;
+                if p.explicit_lex_env.has_explicit_ssa() || env.as_value().is_some() {
+                    let resolved = p.resolve_lex_env_sites(iid, *env, *level);
+                    if !resolved.sites.is_empty() {
+                        has_explicit = !resolved.has_unknown;
+                        if resolved
+                            .sites
+                            .iter()
+                            .any(|s| self.env_site_reaches_t(s, Some(*slot)))
+                        {
+                            return true;
+                        }
                     }
-                }
-                if !static_sites.is_empty() {
-                    has_explicit = true;
-                    if static_sites
-                        .iter()
-                        .any(|&s| self.env_site_reaches_t(s, Some(*slot)))
+                } else {
+                    let env_opt = p.oracle.borrow().lex_env_at(iid, *level);
+                    let static_sites = p.static_lex_env.explicit_sites_at(iid);
+                    if let Some(env_info) = &env_opt
+                        && !env_info.sites.is_empty()
                     {
-                        return true;
+                        has_explicit = true;
+                        if env_info
+                            .sites
+                            .iter()
+                            .any(|s| self.env_site_reaches_t(s, Some(*slot)))
+                        {
+                            return true;
+                        }
+                    }
+                    if !static_sites.is_empty() {
+                        has_explicit = true;
+                        if static_sites
+                            .iter()
+                            .any(|&s| self.env_site_reaches_t(s, Some(*slot)))
+                        {
+                            return true;
+                        }
                     }
                 }
                 !self.is_r2

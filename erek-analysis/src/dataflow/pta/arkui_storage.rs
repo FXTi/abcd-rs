@@ -27,15 +27,17 @@ impl<'m> Pta<'m> {
     pub(super) fn is_storage_recorded(&self, func: FuncId, ctx: PackedCtx) -> bool {
         !ctx.is_none()
             || self.demand_base_ctx
-            || Some(func) == self.config.harness_func
+            || crate::module_link::is_synthetic_harness_func(
+                self.module,
+                func,
+                self.config.harness_func,
+            )
             || self.module.func(func).is_some_and(|fd| {
-                matches!(
-                    self.module.sym.resolve(fd.name),
-                    Some("func_main_0" | "<cctor>")
-                ) || (!self.has_named_main_or_harness
-                    && !fd.is_external
-                    && !fd.blocks.is_empty()
-                    && self.base.callers_of(func).is_empty())
+                crate::module_link::is_singleton_init_func(self.module, fd)
+                    || (!self.has_named_main_or_harness
+                        && !fd.is_external
+                        && !fd.blocks.is_empty()
+                        && self.base.callers_of(func).is_empty())
             })
     }
 

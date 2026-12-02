@@ -659,11 +659,13 @@ impl<'m> TaintProblem<'m> {
                 | Op::Compare { .. }
                 | Op::CondBranch { .. }
                 | Op::Branch { .. }
+                | Op::Switch(_)
                 | Op::ThrowUndefinedIfHole { .. }
                 | Op::ThrowUndefinedIfHoleWithName { .. }
                 | Op::LoadGlobalObject
                 | Op::LoadModuleVar { .. }
                 | Op::GetModuleNamespace { .. }
+                | Op::GetEnv { .. }
                 | Op::NewLexEnv { .. }
                 | Op::NewLexEnvWithName { .. }
                 | Op::PopLexEnv => true,

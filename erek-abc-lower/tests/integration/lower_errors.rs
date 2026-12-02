@@ -422,6 +422,7 @@ fn define_func_with_explicit_captures_is_rejected() {
         let cap = b.sym("captured");
         b.emit_val(Op::DefineFunc {
             // The body id is never traced on the error path.
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
             captures: vec![(cap, p)],
             length: 0,
@@ -1000,4 +1001,26 @@ fn super_spread_with_a_high_callee_and_no_scratch_is_rejected() {
         None,
     );
     assert_routing_error(&err, func, false);
+}
+
+#[test]
+fn explicit_lex_env_value_and_require_module_surface_typed_lower_errors() {
+    let (m_env, f_env) = lower_one_param(|b, p| {
+        b.emit_val(Op::GetEnv {
+            env: erek_ir::EnvBase::Value(p),
+            level: 1,
+        });
+    });
+    assert!(matches!(
+        lower_function(&m_env, f_env),
+        Err(LowerError::ExplicitLexEnvValue { func }) if func == f_env
+    ));
+
+    let (m_req, f_req) = lower_one_param(|b, p| {
+        b.emit_val(Op::RequireModule { specifier: p });
+    });
+    assert!(matches!(
+        lower_function(&m_req, f_req),
+        Err(LowerError::RequireModule { func }) if func == f_req
+    ));
 }

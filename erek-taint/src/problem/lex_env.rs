@@ -2,16 +2,17 @@
 //! symbol namespaces (`PrivateFieldIndex`; `#97`) plus `NewLexEnv` escape-cone
 //! queries (`#99`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use erek_analysis::callgraph::func_or_lit_defines_prop;
 use erek_analysis::dataflow::StaticLexEnvIndex;
-use erek_analysis::dataflow::heap::FieldKey;
+use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
 use erek_ir::{
-    CallKind, ClassId, Const, ConstId, FuncId, FunctionData, FunctionKind, InstId, LexEnvKind,
-    Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, ConstId, EnvBase, FuncId, FunctionData, FunctionKind,
+    InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::fact::TaintFact;
@@ -142,6 +143,7 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
     ) {
         return true;
     }
+    let mut ssa_env_vals: HashSet<ValueId> = HashSet::new();
     for &b in &fd.blocks {
         let Some(bb) = module.block(b) else { continue };
         for &iid in &bb.insts {
@@ -164,6 +166,11 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
                 {
                     return true;
                 }
+                Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } | Op::GetEnv { .. } => {
+                    if let Some(rv) = inst.result {
+                        ssa_env_vals.insert(rv);
+                    }
+                }
                 _ => {}
             }
             let mut has_const_mref = false;
@@ -177,6 +184,68 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
             });
             if has_const_mref {
                 return true;
+            }
+        }
+    }
+    if !ssa_env_vals.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let Some(rv) = inst.result else { continue };
+                    let propagates = match &inst.op {
+                        Op::Mov { src } => ssa_env_vals.contains(src),
+                        Op::Phi { entries } => {
+                            entries.iter().any(|(_, inc)| ssa_env_vals.contains(inc))
+                        }
+                        _ => false,
+                    };
+                    if propagates {
+                        changed |= ssa_env_vals.insert(rv);
+                    }
+                }
+            }
+        }
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { .. }
+                    | Op::Phi { .. }
+                    | Op::GetEnv { .. }
+                    | Op::GetLexVar { .. }
+                    | Op::NewLexEnv { .. }
+                    | Op::NewLexEnvWithName { .. } => {}
+                    Op::PutLexVar { value, .. } => {
+                        if ssa_env_vals.contains(value) {
+                            return true;
+                        }
+                    }
+                    Op::DefineFunc { captures, .. } => {
+                        if captures.iter().any(|&(_, cv)| ssa_env_vals.contains(&cv)) {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        let mut escapes = false;
+                        inst.op.for_each_operand(|ov| {
+                            if ssa_env_vals.contains(&ov) {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -203,6 +272,1012 @@ fn is_pure_callback_gap_summary_name(name: &str) -> bool {
     )
 }
 
+/// Resolved lexical-environment sites (`NewLexEnv` / `NewLexEnvWithName`) and
+/// completeness flag for an `EnvBase` + `level` query (`#107`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ResolvedLexEnvSites {
+    pub(super) sites: AllocSiteSet,
+    pub(super) has_unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LocalFrameItem {
+    Inst(InstId),
+    EntryPlus(FuncId, u16),
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalFrameChain {
+    frames: Vec<BTreeSet<LocalFrameItem>>,
+    overflowed: bool,
+}
+
+impl LocalFrameChain {
+    const MAX_DEPTH: usize = 32;
+
+    fn seed_for_func(fid: FuncId) -> Self {
+        let mut frames = Vec::with_capacity(Self::MAX_DEPTH);
+        for d in (0..Self::MAX_DEPTH).rev() {
+            frames.push(BTreeSet::from([LocalFrameItem::EntryPlus(fid, d as u16)]));
+        }
+        Self {
+            frames,
+            overflowed: false,
+        }
+    }
+
+    fn push_inst(&mut self, iid: InstId) {
+        self.frames
+            .push(BTreeSet::from([LocalFrameItem::Inst(iid)]));
+        if self.frames.len() > Self::MAX_DEPTH {
+            let overflow = self.frames.len() - Self::MAX_DEPTH;
+            for evicted in self.frames.drain(0..overflow) {
+                if evicted.iter().any(|item| {
+                    matches!(
+                        item,
+                        LocalFrameItem::Inst(_)
+                            | LocalFrameItem::EntryPlus(_, 0)
+                            | LocalFrameItem::Unknown
+                    )
+                }) {
+                    self.overflowed = true;
+                }
+            }
+        }
+    }
+
+    fn pop_frame(&mut self) {
+        let _ = self.frames.pop();
+        if self.overflowed {
+            self.frames
+                .insert(0, BTreeSet::from([LocalFrameItem::Unknown]));
+        } else if self.frames.is_empty() {
+            self.overflowed = true;
+            self.frames.push(BTreeSet::from([LocalFrameItem::Unknown]));
+        }
+    }
+
+    fn top(&self) -> Option<&BTreeSet<LocalFrameItem>> {
+        self.frames.last()
+    }
+
+    fn join_into(&mut self, other: &Self) -> bool {
+        if other.frames.is_empty() && !other.overflowed {
+            return false;
+        }
+        if self.frames.is_empty() && !self.overflowed {
+            *self = other.clone();
+            return true;
+        }
+        let max_len = self.frames.len().max(other.frames.len());
+        let mut merged = Vec::with_capacity(max_len);
+        for from_top in (0..max_len).rev() {
+            let mut set = BTreeSet::new();
+            if from_top < self.frames.len() {
+                set.extend(&self.frames[self.frames.len() - 1 - from_top]);
+            } else if self.overflowed {
+                set.insert(LocalFrameItem::Unknown);
+            }
+            if from_top < other.frames.len() {
+                set.extend(&other.frames[other.frames.len() - 1 - from_top]);
+            } else if other.overflowed {
+                set.insert(LocalFrameItem::Unknown);
+            }
+            merged.push(set);
+        }
+        let next_overflowed = self.overflowed || other.overflowed;
+        if self.frames != merged || self.overflowed != next_overflowed {
+            self.frames = merged;
+            self.overflowed = next_overflowed;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalEnvStacks {
+    plain: LocalFrameChain,
+    sendable: LocalFrameChain,
+    patch: LocalFrameChain,
+}
+
+impl LocalEnvStacks {
+    fn seed_for_func(fid: FuncId) -> Self {
+        Self {
+            plain: LocalFrameChain::seed_for_func(fid),
+            sendable: LocalFrameChain::seed_for_func(fid),
+            patch: LocalFrameChain::seed_for_func(fid),
+        }
+    }
+
+    fn chain(&self, kind: LexEnvKind) -> &LocalFrameChain {
+        match kind {
+            LexEnvKind::Plain => &self.plain,
+            LexEnvKind::Sendable => &self.sendable,
+            LexEnvKind::Patch => &self.patch,
+        }
+    }
+
+    fn chain_mut(&mut self, kind: LexEnvKind) -> &mut LocalFrameChain {
+        match kind {
+            LexEnvKind::Plain => &mut self.plain,
+            LexEnvKind::Sendable => &mut self.sendable,
+            LexEnvKind::Patch => &mut self.patch,
+        }
+    }
+
+    fn join_into(&mut self, other: &Self) -> bool {
+        let c1 = self.plain.join_into(&other.plain);
+        let c2 = self.sendable.join_into(&other.sendable);
+        let c3 = self.patch.join_into(&other.patch);
+        c1 || c2 || c3
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ExplicitScopeKey {
+    Inst(InstId),
+    ImplicitFunc(FuncId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EnvHopTask {
+    Base {
+        at_func: FuncId,
+        at_inst: InstId,
+        base: EnvBase,
+        kind: LexEnvKind,
+        hops: u16,
+    },
+    Value {
+        val: ValueId,
+        kind: LexEnvKind,
+        hops: u16,
+    },
+    Inst {
+        site: InstId,
+        kind: LexEnvKind,
+        hops: u16,
+    },
+    FuncEntry {
+        fid: FuncId,
+        kind: LexEnvKind,
+        hops: u16,
+    },
+}
+
+/// Whole-module explicit SSA lexical-environment resolver (`EnvBase::Value` +
+/// `Op::GetEnv`; `#107`, `ADR-26`).
+///
+/// Zero-cost (`empty()`) when the module contains only `EnvBase::Current` and
+/// zero `Op::GetEnv` instructions.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ExplicitLexEnvIndex {
+    has_explicit_ssa: bool,
+    by_inst: HashMap<InstId, ResolvedLexEnvSites>,
+    env_ids_by_inst: HashMap<InstId, Box<[u32]>>,
+    non_site_env_insts: HashSet<InstId>,
+    value_env_sites: HashSet<InstId>,
+    non_lex_escaped_sites: HashSet<InstId>,
+    extra_lex_children: HashMap<FuncId, Vec<FuncId>>,
+}
+
+impl ExplicitLexEnvIndex {
+    pub(super) fn empty() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn has_explicit_ssa(&self) -> bool {
+        self.has_explicit_ssa
+    }
+
+    #[inline]
+    pub(super) fn get(&self, inst: InstId) -> Option<&ResolvedLexEnvSites> {
+        self.by_inst.get(&inst)
+    }
+
+    #[inline]
+    pub(super) fn env_ids_at(&self, inst: InstId) -> &[u32] {
+        self.env_ids_by_inst.get(&inst).map_or(&[], Box::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn has_non_site_env_at(&self, inst: InstId) -> bool {
+        self.non_site_env_insts.contains(&inst)
+    }
+
+    #[inline]
+    pub(super) fn uses_value_env_site(&self, site: InstId) -> bool {
+        self.value_env_sites.contains(&site)
+    }
+
+    #[inline]
+    pub(super) fn site_escapes_non_lex(&self, site: InstId) -> bool {
+        self.non_lex_escaped_sites.contains(&site)
+    }
+
+    #[inline]
+    pub(super) fn is_site_non_lex_escaped(&self, site: InstId) -> bool {
+        self.site_escapes_non_lex(site)
+    }
+
+    #[inline]
+    pub(super) fn extra_children_of(&self, owner: FuncId) -> &[FuncId] {
+        self.extra_lex_children
+            .get(&owner)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn build(module: &Module, links: &ModuleLinkTable) -> Self {
+        let has_explicit_ssa = module.insts.iter().any(|inst| match &inst.op {
+            Op::GetEnv { .. } => true,
+            Op::NewLexEnv { parent, .. } | Op::NewLexEnvWithName { parent, .. } => {
+                parent.as_value().is_some()
+            }
+            Op::GetLexVar { env, .. } | Op::PutLexVar { env, .. } | Op::DefineFunc { env, .. } => {
+                env.as_value().is_some()
+            }
+            _ => false,
+        });
+        if !has_explicit_ssa {
+            return Self::empty();
+        }
+
+        let n_funcs = module.functions.len();
+        let mut val_funcs: Vec<BTreeSet<FuncId>> = vec![BTreeSet::new(); module.values.len()];
+        let mut copy_edges: Vec<Vec<ValueId>> = vec![Vec::new(); module.values.len()];
+        let mut val_queue: VecDeque<ValueId> = VecDeque::new();
+
+        for (vi, val) in module.values.iter().enumerate() {
+            if let ValueDef::Const(cid) = val.def
+                && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
+            {
+                let vid = ValueId::new(vi as u32);
+                val_funcs[vi].insert(*func);
+                val_queue.push_back(vid);
+            }
+        }
+        for fd in &module.functions {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            if let Some(res) = inst.result
+                                && let Some(set) = val_funcs.get_mut(res.index())
+                                && set.insert(*body)
+                            {
+                                val_queue.push_back(res);
+                            }
+                        }
+                        Op::LoadConst(cid) => {
+                            if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
+                                && let Some(res) = inst.result
+                                && let Some(set) = val_funcs.get_mut(res.index())
+                                && set.insert(*func)
+                            {
+                                val_queue.push_back(res);
+                            }
+                        }
+                        Op::Mov { src }
+                        | Op::AllocClosure { func: src }
+                        | Op::CreateGenerator { func: src }
+                        | Op::CreateAsyncGenerator { func: src }
+                        | Op::DefineMethod { func: src, .. } => {
+                            if let Some(res) = inst.result
+                                && let Some(outs) = copy_edges.get_mut(src.index())
+                            {
+                                outs.push(res);
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if let Some(res) = inst.result {
+                                for (_, incoming) in entries {
+                                    if let Some(outs) = copy_edges.get_mut(incoming.index()) {
+                                        outs.push(res);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        while let Some(v) = val_queue.pop_front() {
+            let cur = val_funcs.get(v.index()).cloned().unwrap_or_default();
+            if cur.is_empty() {
+                continue;
+            }
+            let outs = copy_edges.get(v.index()).cloned().unwrap_or_default();
+            for dst in outs {
+                if let Some(dst_set) = val_funcs.get_mut(dst.index()) {
+                    let before = dst_set.len();
+                    dst_set.extend(cur.iter().copied());
+                    if dst_set.len() > before {
+                        val_queue.push_back(dst);
+                    }
+                }
+            }
+        }
+
+        // Precompute `(creator_fid, creator_iid, env_base)` per function.
+        let mut creators_of_func: Vec<Vec<(FuncId, InstId, EnvBase)>> = vec![Vec::new(); n_funcs];
+        let mut const_funcs_buf: Vec<FuncId> = Vec::new();
+        let mut push_creator = |child: FuncId, cfid: FuncId, ciid: InstId, cenv: EnvBase| {
+            let ci = child.index();
+            if ci < n_funcs && child != cfid {
+                let list = &mut creators_of_func[ci];
+                if !list.contains(&(cfid, ciid, cenv)) {
+                    list.push((cfid, ciid, cenv));
+                }
+            }
+        };
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, env, .. } => {
+                            push_creator(*body, fid, iid, *env);
+                        }
+                        Op::DefineGetterSetterByValue { getter, setter, .. } => {
+                            if let Some(fset) = val_funcs.get(getter.index()) {
+                                for &cf in fset {
+                                    push_creator(cf, fid, iid, EnvBase::Current);
+                                }
+                            }
+                            if let Some(fset) = val_funcs.get(setter.index()) {
+                                for &cf in fset {
+                                    push_creator(cf, fid, iid, EnvBase::Current);
+                                }
+                            }
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            push_creator(cls.ctor, fid, iid, EnvBase::Current);
+                            const_funcs_buf.clear();
+                            collect_const_method_refs(module, cls.members, &mut const_funcs_buf);
+                            for &cf in &const_funcs_buf {
+                                push_creator(cf, fid, iid, EnvBase::Current);
+                            }
+                        }
+                        Op::LoadConst(cid) | Op::AllocObject { shape: cid } => {
+                            const_funcs_buf.clear();
+                            collect_const_method_refs(module, *cid, &mut const_funcs_buf);
+                            for &cf in &const_funcs_buf {
+                                push_creator(cf, fid, iid, EnvBase::Current);
+                            }
+                        }
+                        Op::AllocArray { shape: Some(cid) } => {
+                            const_funcs_buf.clear();
+                            collect_const_method_refs(module, *cid, &mut const_funcs_buf);
+                            for &cf in &const_funcs_buf {
+                                push_creator(cf, fid, iid, EnvBase::Current);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Precompute intraprocedural pre-instruction `EnvBase::Current` top frames.
+        let mut pre_inst_stacks: HashMap<InstId, LocalEnvStacks> = HashMap::new();
+        for (fi, fd) in module.functions.iter().enumerate() {
+            if fd.blocks.is_empty() {
+                continue;
+            }
+            let fid = FuncId::new(fi as u32);
+            let exc_map = ExceptionHandlerMap::build(module, fid);
+            let rpo = match fd.entry() {
+                Some(entry) => compute_rpo_with(entry, &fd.blocks, |b| match &exc_map {
+                    Some(em) => augmented_succs_throwing(module, em, b),
+                    None => block_succs(module, b),
+                }),
+                None => continue,
+            };
+            if rpo.is_empty() {
+                continue;
+            }
+            let mut block_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(rpo.len());
+            for (bi, &b) in rpo.iter().enumerate() {
+                block_to_idx.insert(b, bi);
+            }
+            let mut block_in = vec![LocalEnvStacks::default(); rpo.len()];
+            block_in[0] = LocalEnvStacks::seed_for_func(fid);
+            let mut in_work = vec![true; rpo.len()];
+            let mut work: VecDeque<usize> = (0..rpo.len()).collect();
+            while let Some(bi) = work.pop_front() {
+                in_work[bi] = false;
+                let b = rpo[bi];
+                let mut state = block_in[bi].clone();
+                let handlers: &[BlockId] = match &exc_map {
+                    Some(em) => em.handlers_of(b),
+                    None => &[],
+                };
+                if let Some(bb) = module.block(b) {
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        if !handlers.is_empty()
+                            && !inst.op.is_phi()
+                            && inst.op.effects_in(module).may_throw
+                        {
+                            for &hb in handlers {
+                                if let Some(&hbi) = block_to_idx.get(&hb)
+                                    && block_in[hbi].join_into(&state)
+                                    && !in_work[hbi]
+                                {
+                                    in_work[hbi] = true;
+                                    work.push_back(hbi);
+                                }
+                            }
+                        }
+                        match &inst.op {
+                            Op::NewLexEnv {
+                                parent: EnvBase::Current,
+                                kind,
+                                ..
+                            } => {
+                                state.chain_mut(*kind).push_inst(iid);
+                            }
+                            Op::NewLexEnvWithName {
+                                parent: EnvBase::Current,
+                                ..
+                            } => {
+                                state.chain_mut(LexEnvKind::Plain).push_inst(iid);
+                            }
+                            Op::PopLexEnv => {
+                                state.chain_mut(LexEnvKind::Plain).pop_frame();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for sb in block_succs(module, b) {
+                    if let Some(&sbi) = block_to_idx.get(&sb)
+                        && block_in[sbi].join_into(&state)
+                        && !in_work[sbi]
+                    {
+                        in_work[sbi] = true;
+                        work.push_back(sbi);
+                    }
+                }
+            }
+
+            for (bi, &b) in rpo.iter().enumerate() {
+                let mut state = block_in[bi].clone();
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    if matches!(
+                        inst.op,
+                        Op::NewLexEnv { .. }
+                            | Op::NewLexEnvWithName { .. }
+                            | Op::GetEnv { .. }
+                            | Op::GetLexVar { .. }
+                            | Op::PutLexVar { .. }
+                            | Op::DefineFunc { .. }
+                            | Op::DefineClass(_)
+                            | Op::DefineSendableClass(_)
+                            | Op::DefineGetterSetterByValue { .. }
+                            | Op::LoadConst(_)
+                            | Op::AllocObject { .. }
+                            | Op::AllocArray { shape: Some(_) }
+                            | Op::LoadPrivate { .. }
+                            | Op::StorePrivate { .. }
+                            | Op::DefinePrivate { .. }
+                    ) {
+                        pre_inst_stacks.insert(iid, state.clone());
+                    }
+                    match &inst.op {
+                        Op::NewLexEnv {
+                            parent: EnvBase::Current,
+                            kind,
+                            ..
+                        } => {
+                            state.chain_mut(*kind).push_inst(iid);
+                        }
+                        Op::NewLexEnvWithName {
+                            parent: EnvBase::Current,
+                            ..
+                        } => {
+                            state.chain_mut(LexEnvKind::Plain).push_inst(iid);
+                        }
+                        Op::PopLexEnv => {
+                            state.chain_mut(LexEnvKind::Plain).pop_frame();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let solve_query = |init_task: EnvHopTask| -> (BTreeSet<ExplicitScopeKey>, bool, bool) {
+            let mut out_keys: BTreeSet<ExplicitScopeKey> = BTreeSet::new();
+            let mut has_unknown = false;
+            let mut has_non_site_env = false;
+            let mut visited: HashSet<EnvHopTask> = HashSet::new();
+            let mut stack: Vec<EnvHopTask> = vec![init_task];
+            let mut steps = 0usize;
+
+            while let Some(task) = stack.pop() {
+                if !visited.insert(task) {
+                    continue;
+                }
+                steps += 1;
+                if steps > 512 {
+                    has_unknown = true;
+                    has_non_site_env = true;
+                    break;
+                }
+                match task {
+                    EnvHopTask::Base {
+                        at_func,
+                        at_inst,
+                        base,
+                        kind,
+                        hops,
+                    } => match base {
+                        EnvBase::Value(val) => {
+                            stack.push(EnvHopTask::Value { val, kind, hops });
+                        }
+                        EnvBase::Current => {
+                            if let Some(st) = pre_inst_stacks.get(&at_inst) {
+                                let chain = st.chain(kind);
+                                if let Some(top) = chain.top() {
+                                    if top.is_empty() {
+                                        has_unknown = true;
+                                        has_non_site_env = true;
+                                    } else {
+                                        for &item in top {
+                                            match item {
+                                                LocalFrameItem::Inst(s) => {
+                                                    stack.push(EnvHopTask::Inst {
+                                                        site: s,
+                                                        kind,
+                                                        hops,
+                                                    });
+                                                }
+                                                LocalFrameItem::EntryPlus(f, rem) => {
+                                                    stack.push(EnvHopTask::FuncEntry {
+                                                        fid: f,
+                                                        kind,
+                                                        hops: rem.saturating_add(hops),
+                                                    });
+                                                }
+                                                LocalFrameItem::Unknown => {
+                                                    has_unknown = true;
+                                                    has_non_site_env = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    has_unknown = true;
+                                    has_non_site_env = true;
+                                }
+                            } else {
+                                stack.push(EnvHopTask::FuncEntry {
+                                    fid: at_func,
+                                    kind,
+                                    hops,
+                                });
+                            }
+                        }
+                    },
+                    EnvHopTask::Value { val, kind, hops } => {
+                        let pv = crate::names::peel_movs_fast(module, val);
+                        let Some(vinfo) = module.value(pv) else {
+                            has_unknown = true;
+                            continue;
+                        };
+                        match vinfo.def {
+                            ValueDef::Inst(diid) => match module.inst(diid).map(|i| &i.op) {
+                                Some(Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. }) => {
+                                    stack.push(EnvHopTask::Inst {
+                                        site: diid,
+                                        kind,
+                                        hops,
+                                    });
+                                }
+                                Some(Op::GetEnv { env, level }) => {
+                                    let Some(dfid) = links.inst_func(module, diid) else {
+                                        has_unknown = true;
+                                        continue;
+                                    };
+                                    stack.push(EnvHopTask::Base {
+                                        at_func: dfid,
+                                        at_inst: diid,
+                                        base: *env,
+                                        kind: LexEnvKind::Plain,
+                                        hops: hops.saturating_add(*level),
+                                    });
+                                }
+                                Some(Op::Phi { entries }) => {
+                                    if entries.is_empty() {
+                                        has_unknown = true;
+                                    } else {
+                                        for (_, inc) in entries.iter().rev() {
+                                            stack.push(EnvHopTask::Value {
+                                                val: *inc,
+                                                kind,
+                                                hops,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    has_unknown = true;
+                                }
+                            },
+                            ValueDef::Param(_)
+                            | ValueDef::Const(_)
+                            | ValueDef::ExceptionParam(_) => {
+                                has_unknown = true;
+                            }
+                        }
+                    }
+                    EnvHopTask::Inst { site, kind, hops } => {
+                        if hops == 0 {
+                            out_keys.insert(ExplicitScopeKey::Inst(site));
+                        } else {
+                            match module.inst(site).map(|i| &i.op) {
+                                Some(
+                                    Op::NewLexEnv { parent, .. }
+                                    | Op::NewLexEnvWithName { parent, .. },
+                                ) => {
+                                    let Some(sfid) = links.inst_func(module, site) else {
+                                        has_unknown = true;
+                                        continue;
+                                    };
+                                    stack.push(EnvHopTask::Base {
+                                        at_func: sfid,
+                                        at_inst: site,
+                                        base: *parent,
+                                        kind,
+                                        hops: hops - 1,
+                                    });
+                                }
+                                _ => {
+                                    has_unknown = true;
+                                }
+                            }
+                        }
+                    }
+                    EnvHopTask::FuncEntry { fid, kind, hops } => {
+                        if kind == LexEnvKind::Patch {
+                            has_non_site_env = true;
+                            if hops == 0 {
+                                out_keys.insert(ExplicitScopeKey::ImplicitFunc(fid));
+                            } else {
+                                has_unknown = true;
+                            }
+                            continue;
+                        }
+                        let creators = creators_of_func
+                            .get(fid.index())
+                            .map_or(&[][..], Vec::as_slice);
+                        if creators.is_empty() {
+                            has_non_site_env = true;
+                            if hops == 0 {
+                                out_keys.insert(ExplicitScopeKey::ImplicitFunc(fid));
+                            } else {
+                                has_unknown = true;
+                            }
+                        } else {
+                            for &(cfid, ciid, cenv) in creators.iter().rev() {
+                                stack.push(EnvHopTask::Base {
+                                    at_func: cfid,
+                                    at_inst: ciid,
+                                    base: cenv,
+                                    kind,
+                                    hops,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if out_keys.is_empty() {
+                has_unknown = true;
+            }
+            (out_keys, has_unknown, has_non_site_env)
+        };
+
+        let mut scope_key_to_id: BTreeMap<ExplicitScopeKey, u32> = BTreeMap::new();
+        let mut intern_scope_key = |key: ExplicitScopeKey| -> u32 {
+            if let Some(&id) = scope_key_to_id.get(&key) {
+                return id;
+            }
+            let next = (scope_key_to_id.len() as u64).min(0x1FFF_FFFE) as u32;
+            scope_key_to_id.insert(key, next);
+            next
+        };
+
+        let mut by_inst: HashMap<InstId, ResolvedLexEnvSites> = HashMap::new();
+        let mut env_ids_by_inst: HashMap<InstId, Box<[u32]>> = HashMap::new();
+        let mut non_site_env_insts: HashSet<InstId> = HashSet::new();
+        let mut value_env_sites: HashSet<InstId> = HashSet::new();
+        let mut val_to_sites: HashMap<ValueId, BTreeSet<InstId>> = HashMap::new();
+
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => {
+                            if let Some(rv) = inst.result {
+                                val_to_sites.entry(rv).or_default().insert(iid);
+                            }
+                        }
+                        Op::GetEnv { env, level } => {
+                            let (keys, query_has_unknown, has_non_site_env) =
+                                solve_query(EnvHopTask::Base {
+                                    at_func: fid,
+                                    at_inst: iid,
+                                    base: *env,
+                                    kind: LexEnvKind::Plain,
+                                    hops: *level,
+                                });
+                            let mut sites = AllocSiteSet::new();
+                            for &k in &keys {
+                                if let ExplicitScopeKey::Inst(s) = k {
+                                    sites.insert(s);
+                                    value_env_sites.insert(s);
+                                }
+                            }
+                            if let Some(rv) = inst.result {
+                                let entry = val_to_sites.entry(rv).or_default();
+                                for s in sites.iter() {
+                                    entry.insert(s);
+                                }
+                            }
+                            if has_non_site_env {
+                                non_site_env_insts.insert(iid);
+                            }
+                            let sites_has_unknown =
+                                query_has_unknown || has_non_site_env || sites.is_empty();
+                            by_inst.insert(
+                                iid,
+                                ResolvedLexEnvSites {
+                                    sites,
+                                    has_unknown: sites_has_unknown,
+                                },
+                            );
+                        }
+                        Op::GetLexVar {
+                            env, level, kind, ..
+                        }
+                        | Op::PutLexVar {
+                            env, level, kind, ..
+                        } => {
+                            let (keys, query_has_unknown, has_non_site_env) =
+                                solve_query(EnvHopTask::Base {
+                                    at_func: fid,
+                                    at_inst: iid,
+                                    base: *env,
+                                    kind: *kind,
+                                    hops: *level,
+                                });
+                            let mut sites = AllocSiteSet::new();
+                            let mut ids: Vec<u32> = Vec::with_capacity(keys.len());
+                            for &k in &keys {
+                                match k {
+                                    ExplicitScopeKey::Inst(s) => {
+                                        sites.insert(s);
+                                        if env.as_value().is_some() {
+                                            value_env_sites.insert(s);
+                                        }
+                                    }
+                                    ExplicitScopeKey::ImplicitFunc(_) => {}
+                                }
+                                let id = intern_scope_key(k);
+                                if !ids.contains(&id) {
+                                    ids.push(id);
+                                }
+                            }
+                            if !ids.is_empty() && !query_has_unknown {
+                                env_ids_by_inst.insert(iid, ids.into_boxed_slice());
+                            }
+                            if has_non_site_env {
+                                non_site_env_insts.insert(iid);
+                            }
+                            let sites_has_unknown =
+                                query_has_unknown || has_non_site_env || sites.is_empty();
+                            by_inst.insert(
+                                iid,
+                                ResolvedLexEnvSites {
+                                    sites,
+                                    has_unknown: sites_has_unknown,
+                                },
+                            );
+                        }
+                        Op::LoadPrivate { level, .. }
+                        | Op::StorePrivate { level, .. }
+                        | Op::DefinePrivate { level, .. } => {
+                            let (keys, query_has_unknown, has_non_site_env) =
+                                solve_query(EnvHopTask::Base {
+                                    at_func: fid,
+                                    at_inst: iid,
+                                    base: EnvBase::Current,
+                                    kind: LexEnvKind::Plain,
+                                    hops: *level,
+                                });
+                            let mut sites = AllocSiteSet::new();
+                            for &k in &keys {
+                                if let ExplicitScopeKey::Inst(s) = k {
+                                    sites.insert(s);
+                                }
+                            }
+                            if has_non_site_env {
+                                non_site_env_insts.insert(iid);
+                            }
+                            let sites_has_unknown =
+                                query_has_unknown || has_non_site_env || sites.is_empty();
+                            by_inst.insert(
+                                iid,
+                                ResolvedLexEnvSites {
+                                    sites,
+                                    has_unknown: sites_has_unknown,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Propagate `val_to_sites` across `Mov` and `Phi` to detect non-lexical SSA escapes
+        // and cross-function `DefineFunc { env: EnvBase::Value(..) }` lexical children.
+        if !val_to_sites.is_empty() {
+            let mut copy_q: VecDeque<ValueId> = val_to_sites.keys().copied().collect();
+            let mut ssa_copy_outs: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+            for fd in &module.functions {
+                for &b in &fd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        let Some(rv) = inst.result else { continue };
+                        match &inst.op {
+                            Op::Mov { src } => {
+                                ssa_copy_outs.entry(*src).or_default().push(rv);
+                            }
+                            Op::Phi { entries } => {
+                                for (_, inc) in entries {
+                                    ssa_copy_outs.entry(*inc).or_default().push(rv);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            while let Some(v) = copy_q.pop_front() {
+                let Some(cur_sites) = val_to_sites.get(&v).cloned() else {
+                    continue;
+                };
+                if let Some(outs) = ssa_copy_outs.get(&v) {
+                    for &dst in outs {
+                        let dst_set = val_to_sites.entry(dst).or_default();
+                        let before = dst_set.len();
+                        dst_set.extend(cur_sites.iter().copied());
+                        if dst_set.len() > before {
+                            copy_q.push_back(dst);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut non_lex_escaped_sites: HashSet<InstId> = HashSet::new();
+        let mut extra_lex_children: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
+        if !val_to_sites.is_empty() {
+            for (fi, fd) in module.functions.iter().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                for &b in &fd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::Mov { .. }
+                            | Op::Phi { .. }
+                            | Op::GetEnv { .. }
+                            | Op::GetLexVar { .. } => {}
+                            Op::NewLexEnv { parent, .. } | Op::NewLexEnvWithName { parent, .. } => {
+                                if let EnvBase::Value(ev) = parent
+                                    && let Some(sites) = val_to_sites.get(ev)
+                                {
+                                    value_env_sites.extend(sites.iter().copied());
+                                }
+                            }
+                            Op::PutLexVar { env, value, .. } => {
+                                if let EnvBase::Value(ev) = env
+                                    && let Some(sites) = val_to_sites.get(ev)
+                                {
+                                    value_env_sites.extend(sites.iter().copied());
+                                }
+                                if let Some(sites) = val_to_sites.get(value) {
+                                    non_lex_escaped_sites.extend(sites.iter().copied());
+                                }
+                            }
+                            Op::DefineFunc {
+                                body,
+                                env,
+                                captures,
+                                ..
+                            } => {
+                                if let EnvBase::Value(ev) = env
+                                    && let Some(sites) = val_to_sites.get(ev)
+                                {
+                                    for &s in sites {
+                                        value_env_sites.insert(s);
+                                        if let Some(owner_f) = links.inst_func(module, s)
+                                            && owner_f != *body
+                                            && owner_f != fid
+                                        {
+                                            let ch = extra_lex_children.entry(owner_f).or_default();
+                                            if !ch.contains(body) {
+                                                ch.push(*body);
+                                            }
+                                        }
+                                    }
+                                }
+                                for &(_, cv) in captures {
+                                    if let Some(sites) = val_to_sites.get(&cv) {
+                                        non_lex_escaped_sites.extend(sites.iter().copied());
+                                    }
+                                }
+                            }
+                            _ => {
+                                inst.op.for_each_operand(|ov| {
+                                    if let Some(sites) = val_to_sites.get(&ov) {
+                                        non_lex_escaped_sites.extend(sites.iter().copied());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        value_env_sites.extend(non_lex_escaped_sites.iter().copied());
+
+        Self {
+            has_explicit_ssa: true,
+            by_inst,
+            env_ids_by_inst,
+            non_site_env_insts,
+            value_env_sites,
+            non_lex_escaped_sites,
+            extra_lex_children,
+        }
+    }
+}
+
 /// Pre-indexed canonical synthetic [`Sym`]s for `#private` class fields
 /// (`LoadPrivate`, `StorePrivate`, `DefinePrivate`), keyed by
 /// `(Option<NewLexEnv InstId>, owning ClassId, slot)` so private fields never
@@ -216,6 +1291,7 @@ impl PrivateFieldIndex {
         module: &Module,
         links: &ModuleLinkTable,
         lex_env: &StaticLexEnvIndex,
+        explicit_lex_env: &ExplicitLexEnvIndex,
     ) -> Self {
         let mut key_to_sym: BTreeMap<(Option<InstId>, ClassId, u16), Sym> = BTreeMap::new();
         let mut next_priv = 0u32;
@@ -247,15 +1323,22 @@ impl PrivateFieldIndex {
                     };
                     let sites = lex_env.explicit_sites_at(iid);
                     let mut syms = Vec::new();
-                    if sites.is_empty() {
-                        syms.push(intern_priv((None, cid, *slot)));
-                    } else {
-                        for &s in sites {
+                    for &s in sites {
+                        let sym = intern_priv((Some(s), cid, *slot));
+                        if !syms.contains(&sym) {
+                            syms.push(sym);
+                        }
+                    }
+                    if let Some(exp) = explicit_lex_env.get(iid) {
+                        for s in exp.sites.iter() {
                             let sym = intern_priv((Some(s), cid, *slot));
                             if !syms.contains(&sym) {
                                 syms.push(sym);
                             }
                         }
+                    }
+                    if syms.is_empty() {
+                        syms.push(intern_priv((None, cid, *slot)));
                     }
                     by_inst.insert(iid, syms);
                 }
@@ -285,11 +1368,159 @@ impl<'m> TaintProblem<'m> {
         ) || self.oracle.borrow().is_env_site(site)
     }
 
+    #[inline]
+    pub(super) fn lex_env_ids_at(&self, inst: InstId) -> &[u32] {
+        if self.explicit_lex_env.has_explicit_ssa() {
+            return self.explicit_lex_env.env_ids_at(inst);
+        }
+        self.static_lex_env.env_ids_at(inst)
+    }
+
+    /// Resolve `NewLexEnv` / `NewLexEnvWithName` allocation sites and completeness
+    /// for `(iid, env, level)` across `Oracle::lex_env_at`, `StaticLexEnvIndex`,
+    /// `ExplicitLexEnvIndex`, and Rung-2 SSA points-to (`#107`).
+    pub(super) fn resolve_lex_env_sites(
+        &self,
+        iid: InstId,
+        env: EnvBase,
+        level: u16,
+    ) -> ResolvedLexEnvSites {
+        if !self.explicit_lex_env.has_explicit_ssa() && matches!(env, EnvBase::Current) {
+            if let Some(info) = self.oracle.borrow().lex_env_at(iid, level) {
+                if !info.has_unknown && !info.sites.is_empty() {
+                    return ResolvedLexEnvSites {
+                        sites: info.sites,
+                        has_unknown: false,
+                    };
+                }
+                let mut sites = info.sites;
+                let static_sites = self.static_lex_env.explicit_sites_at(iid);
+                for &s in static_sites {
+                    sites.insert(s);
+                }
+                return ResolvedLexEnvSites {
+                    has_unknown: sites.is_empty(),
+                    sites,
+                };
+            }
+            let static_sites = self.static_lex_env.explicit_sites_at(iid);
+            let mut sites = AllocSiteSet::new();
+            for &s in static_sites {
+                sites.insert(s);
+            }
+            return ResolvedLexEnvSites {
+                has_unknown: sites.is_empty(),
+                sites,
+            };
+        }
+
+        let mut sites = AllocSiteSet::new();
+        let mut has_unknown = true;
+        let exp_opt = self.explicit_lex_env.get(iid);
+        let non_site = self.explicit_lex_env.has_non_site_env_at(iid);
+        if let Some(exp) = exp_opt {
+            sites.union_with(&exp.sites);
+            has_unknown = exp.has_unknown;
+        }
+        match env {
+            EnvBase::Current => {
+                if let Some(info) = self.oracle.borrow().lex_env_at(iid, level) {
+                    if !info.has_unknown
+                        && !info.sites.is_empty()
+                        && !non_site
+                        && exp_opt.is_none_or(|e| !e.has_unknown)
+                    {
+                        let mut merged = info.sites;
+                        merged.union_with(&sites);
+                        return ResolvedLexEnvSites {
+                            sites: merged,
+                            has_unknown: false,
+                        };
+                    }
+                    sites.union_with(&info.sites);
+                }
+                for &s in self.static_lex_env.explicit_sites_at(iid) {
+                    sites.insert(s);
+                }
+                if !sites.is_empty() && exp_opt.is_none() && !non_site {
+                    has_unknown = false;
+                }
+            }
+            EnvBase::Value(ev) => {
+                if level == 0 && !self.in_path_replay {
+                    let (known, r2_scanned, r0_info) = {
+                        let oracle = self.oracle.borrow();
+                        (
+                            oracle.known_sites_at(ev, iid),
+                            oracle.rung2_scanned_concrete_sites(ev),
+                            oracle.site_info_at(ev, iid),
+                        )
+                    };
+                    for s in known.iter() {
+                        if self.is_env_alloc_site(s) {
+                            sites.insert(s);
+                        }
+                    }
+                    if let Some(ref sc) = r2_scanned {
+                        let mut any_env = false;
+                        for s in sc.iter() {
+                            if self.is_env_alloc_site(s) {
+                                sites.insert(s);
+                                any_env = true;
+                            }
+                        }
+                        if any_env && !r0_info.has_unknown && !non_site {
+                            has_unknown = false;
+                        }
+                    }
+                    if let Some(cs) = self.closed_param_sites(ev) {
+                        let mut all_env = !cs.is_empty();
+                        for s in cs.iter() {
+                            if self.is_env_alloc_site(s) {
+                                sites.insert(s);
+                            } else {
+                                all_env = false;
+                            }
+                        }
+                        if all_env && !non_site {
+                            has_unknown = false;
+                        }
+                    }
+                }
+            }
+        }
+        if sites.is_empty() || non_site {
+            has_unknown = true;
+        }
+        ResolvedLexEnvSites { sites, has_unknown }
+    }
+
+    /// Whether `PutLexVar` at `iid` with `(env, sites)` should emit `Heap(env_site)`
+    /// slot facts (always on Rung 2; also on Rung 0/1 when `env` is `EnvBase::Value`
+    /// or targets an explicit SSA-captured `NewLexEnv` site; `#107`).
+    #[inline]
+    pub(super) fn should_emit_heap_for_lex_put(
+        &self,
+        env: EnvBase,
+        sites: &AllocSiteSet,
+        is_rung2: bool,
+    ) -> bool {
+        if sites.is_empty() {
+            return false;
+        }
+        is_rung2
+            || env.as_value().is_some()
+            || (self.explicit_lex_env.has_explicit_ssa()
+                && sites
+                    .iter()
+                    .any(|s| self.explicit_lex_env.uses_value_env_site(s)))
+    }
+
     pub(super) fn func_may_hold_env_site(&self, func: FuncId, site: InstId) -> bool {
         if !self.is_env_alloc_site(site) {
             return false;
         }
-        if self.in_path_replay {
+        if self.in_path_replay || self.explicit_lex_env.site_escapes_non_lex(site) {
             return true;
         }
         let Some(owner) = self.links.inst_func(self.module, site) else {
@@ -302,14 +1533,24 @@ impl<'m> TaintProblem<'m> {
     }
 
     #[inline]
-    pub(super) fn is_get_lex_var_imprecise(&self, iid: InstId, level: u16, is_rung2: bool) -> bool {
+    pub(super) fn is_get_lex_var_imprecise(
+        &self,
+        iid: InstId,
+        env: EnvBase,
+        level: u16,
+        is_rung2: bool,
+    ) -> bool {
+        if env.as_value().is_some() || self.explicit_lex_env.has_explicit_ssa() {
+            let res = self.resolve_lex_env_sites(iid, env, level);
+            return res.has_unknown || res.sites.is_empty();
+        }
         if !is_rung2 {
             return true;
         }
         self.oracle
             .borrow()
             .lex_env_at(iid, level)
-            .is_none_or(|env| env.has_unknown || env.sites.is_empty())
+            .is_none_or(|e| e.has_unknown || e.sites.is_empty())
             && self.static_lex_env.explicit_sites_at(iid).is_empty()
     }
 
@@ -379,6 +1620,9 @@ impl<'m> TaintProblem<'m> {
                     });
                 }
             }
+            for &extra_c in self.explicit_lex_env.extra_children_of(fid) {
+                children.push(extra_c);
+            }
             children.retain(|&c| c != fid && Some(c) != self.harness.fid && c.index() < n_funcs);
             children.sort_unstable();
             children.dedup();
@@ -400,27 +1644,21 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     let Op::GetLexVar {
-                        level, slot: gslot, ..
+                        env,
+                        level,
+                        slot: gslot,
+                        ..
                     } = &inst.op
                     else {
                         continue;
                     };
-                    let env_opt = self.oracle.borrow().lex_env_at(iid, *level);
-                    if let Some(ref env) = env_opt {
-                        for s in env.sites.iter() {
-                            push_dedup(&mut by_site_slot, (s, *gslot), fid);
-                            push_dedup(&mut by_site_any, s, fid);
-                        }
-                    }
-                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
-                    for &s in static_sites {
+                    let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                    for s in resolved.sites.iter() {
                         push_dedup(&mut by_site_slot, (s, *gslot), fid);
                         push_dedup(&mut by_site_any, s, fid);
                     }
                     if has_r2_closed {
-                        let ga_clean = env_opt
-                            .as_ref()
-                            .is_some_and(|ga| !ga.has_unknown && !ga.sites.is_empty());
+                        let ga_clean = !resolved.has_unknown && !resolved.sites.is_empty();
                         if ga_clean {
                             let res_scanned = inst.result.is_none_or(|gr| {
                                 self.oracle
@@ -428,18 +1666,18 @@ impl<'m> TaintProblem<'m> {
                                     .rung2_scanned_concrete_sites(gr)
                                     .is_some()
                             });
-                            if !res_scanned && let Some(ref ga) = env_opt {
-                                for s in ga.sites.iter() {
+                            if !res_scanned {
+                                for s in resolved.sites.iter() {
                                     dirty_rung2_site_slots.insert((s, *gslot));
                                 }
                             }
-                        } else if !static_sites.is_empty() {
-                            for &s in static_sites {
+                        } else if !resolved.sites.is_empty() {
+                            for s in resolved.sites.iter() {
                                 dirty_rung2_site_slots.insert((s, *gslot));
                             }
                         }
                     }
-                    if self.is_get_lex_var_imprecise(iid, *level, is_rung2) {
+                    if self.is_get_lex_var_imprecise(iid, *env, *level, is_rung2) {
                         if multi_esm {
                             push_dedup(&mut imp_class_slot, (f_cid_opt, *gslot), fid);
                             push_dedup(&mut imp_class_any, f_cid_opt, fid);
@@ -825,6 +2063,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::PutLexVar {
+                                env,
                                 level,
                                 slot,
                                 value,
@@ -837,6 +2076,7 @@ impl<'m> TaintProblem<'m> {
                                     if cur_fid == owner
                                         || desc.get(cur_fid.index())
                                         || lex_spawned_funcs.contains(&cur_fid)
+                                        || env.as_value().is_some()
                                         || *level != 0
                                         || *kind == LexEnvKind::Patch
                                         || func_disqualifies_local_env_scope(self.module, fd)
@@ -974,6 +2214,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::DefineFunc { .. }
+                            | Op::GetEnv { .. }
                             | Op::GetLexVar { .. }
                             | Op::NewLexEnv { .. }
                             | Op::NewLexEnvWithName { .. }
@@ -1022,6 +2263,7 @@ impl<'m> TaintProblem<'m> {
                             | Op::GetPropIterator { .. }
                             | Op::NextPropName { .. }
                             | Op::CondBranch { .. }
+                            | Op::Switch(_)
                             | Op::Branch { .. }
                             | Op::ThrowUndefinedIfHole { .. }
                             | Op::ThrowUndefinedIfHoleWithName { .. }
@@ -1747,7 +2989,9 @@ impl<'m> TaintProblem<'m> {
             return;
         };
         self.ensure_lex_env_reader_index();
-        let is_main_or_harness = self.is_func_main_0_site(site) || Some(owner) == self.harness.fid;
+        let is_main_or_harness = self.is_func_main_0_site(site)
+            || Some(owner) == self.harness.fid
+            || self.explicit_lex_env.site_escapes_non_lex(site);
         let multi_esm = self.links.has_multi_record_esm();
         let env_cid_opt = self.links.inst_class(self.module, site);
         let desc_opt = (!is_main_or_harness).then(|| self.lexical_descendants_of(owner));

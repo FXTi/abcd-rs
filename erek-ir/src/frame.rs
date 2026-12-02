@@ -1,73 +1,42 @@
-//! Explicit calling-convention and frame-slot contract (`design/ir.md`,
-//! `design/decisions.md` D6, N66/N67).
+//! Explicit per-function calling-convention and frame-slot contract
+//! (`design/ir.md`, `design/decisions.md` D6, N66/N67, `ADR-26` `#107`).
 //!
 //! A callee's [`FunctionData::params`] are the SSA entry parameter slots in
-//! code-header argument order. `erek-ir` supports two explicit execution and
-//! calling-convention dialects ([`crate::Dialect`], carried on
-//! [`crate::Module::dialect`]):
+//! calling-convention order, described directly on each function by
+//! [`FunctionData::dialect`] and [`FunctionData::frame_abi`] (decoded once by
+//! the lifting frontend so IR passes and analyses never inspect container
+//! annotations):
 //!
-//! ## 1. Dynamic ECMAScript / TypeScript / ArkTS 1.1 ([`crate::Dialect::DynamicEcma`])
-//!
-//! In dynamic `.abc` modules (`es2abc`), the LEADING slots of
-//! [`FunctionData::params`] are the vendored implicit frame slots
-//! `[func][new.target][this]`, each present per the callee's
-//! `L_ESCallTypeAnnotation;` `callType` bits (vendor `method_literal.h:59-62`:
-//! `HaveThisBit` = bit 0, `HaveNewTargetBit` = bit 1, `HaveExtraBit` = bit 2,
-//! `HaveFuncBit` = bit 3). When the annotation is absent, the vendored `0xF`
-//! default (`CALL_TYPE_MASK`, `method_literal.h:28`) applies
-//! ([`FrameSlots::DEFAULT`], `H = 3` — all three leading slots present).
-//! Declared source formals follow at `params[H..]`, left-aligned and
-//! `undefined`-padded (`interpreter-inl.cpp:486-494`). Bit 2 (`HaveExtraBit`,
-//! queried via [`FrameSlots::has_extra`]) appends actual argc as a TRAILING
-//! slot at call entry (`interpreter-inl.cpp:490-494`) and never shifts leading
-//! indices.
-//!
-//! The dynamic runtime binds `thisObj` from the `this`-role slot and `ldthis`
-//! reads it back (`EcmaInterpreter::GetThis`, `interpreter-inl.cpp:7907-7912`;
-//! `HANDLE_OPCODE(LDTHIS)`, `interpreter-inl.cpp:6970-6973`), so `ldthis`
-//! lifts to the `this`-role [`crate::ValueDef::Param`] (`params[2]` under the
-//! `0xF` default, never `params[0]`, which holds `func`; N66/N67).
-//!
-//! ## 2. Static ArkTS ([`crate::Dialect::StaticArkTS`])
-//!
-//! In static ArkTS modules (`static_core` / `ets2panda`, `0.1.0.x`, `#36`),
-//! functions carry **zero** hidden ECMAScript closure (`func`) or `new.target`
-//! slots (`vendor` `MethodDataAccessor::EnumerateTypes`,
-//! `method_data_accessor-inl.h:318-330`; `DebugInfoExtractor`,
-//! `debug_info_extractor.cpp:206-208`):
-//!
-//! - **`static` methods / top-level functions**
-//!   (`func.modifiers.contains(Modifiers::STATIC)`): `H = 0` implicit leading
-//!   slots ([`FrameSlots::NONE`]); declared formals start directly at
-//!   `params[0..]` and [`this_param_index`] is `None`.
-//! - **Instance methods and constructors**
-//!   (`!func.modifiers.contains(Modifiers::STATIC)`): [`FrameSlots::STATIC_INSTANCE`]
-//!   (`H = 1`); `params[0]` is the explicit receiver `this` of the owning
-//!   class ([`this_param_index`] = `Some(0)`) and declared formals follow at
-//!   `params[1..]`.
+//! - **3-slot dynamic frame** ([`FrameAbi::DYNAMIC_DEFAULT`], `H = 3`):
+//!   `[func][new.target][this]` at `params[0..3]`, declared formals at
+//!   `params[3..]`, `this` at `params[2]`, and trailing extra-argc enabled
+//!   (`has_extra_argc = true`, `explicit = false`). Explicit call-type bitmasks
+//!   decode via [`FrameAbi::from_call_type_bits`] (`explicit = true`).
+//! - **1-slot receiver frame** ([`FrameAbi::HERMES_DEFAULT`] /
+//!   [`FrameSlots::THIS_ONLY`], `H = 1`): `[this]` at `params[0]` and declared
+//!   formals at `params[1..]` (`has_extra_argc = false`, `explicit = true`).
+//! - **Static ArkTS frame** ([`FrameAbi::for_static_arkts`]): `H = 0`
+//!   ([`FrameSlots::NONE`]) on `static` methods (`params[0..]` are declared
+//!   formals) and `H = 1` ([`FrameSlots::STATIC_INSTANCE`]) on instance methods
+//!   and constructors (`params[0]` = `this`, formals at `params[1..]`).
 
-use crate::consts::Const;
 use crate::function::FunctionData;
-use crate::module::{AnnValue, Dialect, Modifiers, Module};
+use crate::module::{Dialect, Modifiers, Module};
 
 /// The callee's leading implicit parameter slots before declared source formals.
-///
-/// Resolved via [`FrameSlots::of`] from an explicit `L_ESCallTypeAnnotation;`
-/// when present, or from [`Module::dialect`] (`D6`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameSlots {
-    /// Leading closure-object slot (`func`, dynamic `callType` bit 3).
+    /// Leading closure-object slot (`func`).
     pub func: bool,
-    /// Leading `new.target` slot (dynamic `callType` bit 1).
+    /// Leading `new.target` slot.
     pub new_target: bool,
-    /// Leading `this` receiver slot (dynamic `callType` bit 0, or `params[0]`
-    /// on non-static [`Dialect::StaticArkTS`] instance methods/constructors).
+    /// Leading `this` receiver slot.
     pub this: bool,
 }
 
 impl FrameSlots {
-    /// Dynamic ECMAScript annotation-absent default (`0xF & CALL_TYPE_MASK`):
-    /// `func` + `new.target` + `this` all present (`H = 3`, the `es2abc` shape).
+    /// Dynamic 3-slot default (`0xF` mask): `func` + `new.target` + `this` all
+    /// present (`H = 3`).
     pub const DEFAULT: Self = Self {
         func: true,
         new_target: true,
@@ -75,22 +44,26 @@ impl FrameSlots {
     };
 
     /// Zero implicit leading slots (`H = 0`): [`Dialect::StaticArkTS`] `static`
-    /// methods (and dynamic callees with `callType = 0`). Declared formals
-    /// start directly at `params[0]`.
+    /// methods and callees with zero implicit slots. Declared formals start
+    /// directly at `params[0]`.
     pub const NONE: Self = Self {
         func: false,
         new_target: false,
         this: false,
     };
 
-    /// [`Dialect::StaticArkTS`] instance method / constructor frame (`H = 1`):
-    /// no hidden `func` or `new.target` slots, with the receiver `this` at
-    /// `params[0]` and declared formals at `params[1..]`.
-    pub const STATIC_INSTANCE: Self = Self {
+    /// Single `this`-receiver leading slot (`H = 1`): `params[0]` holds `this`
+    /// and declared formals follow at `params[1..]` (shared by Hermes call
+    /// frames and [`Dialect::StaticArkTS`] instance methods/constructors).
+    pub const THIS_ONLY: Self = Self {
         func: false,
         new_target: false,
         this: true,
     };
+
+    /// [`Dialect::StaticArkTS`] instance method / constructor frame (`H = 1`),
+    /// identical in layout to [`Self::THIS_ONLY`].
+    pub const STATIC_INSTANCE: Self = Self::THIS_ONLY;
 
     /// Default leading frame layout for [`Dialect::StaticArkTS`]:
     /// [`Self::NONE`] (`H = 0`) when `is_static_method` is `true`,
@@ -128,115 +101,101 @@ impl FrameSlots {
         }
     }
 
-    /// Decode the raw `u32` `callType` bitmask from an explicit
-    /// `L_ESCallTypeAnnotation;` on `func`, returning `None` when the
-    /// annotation is absent or carries a non-numeric payload.
-    ///
-    /// Supports integer constants ([`Const::Int8`], [`Const::Int32`],
-    /// [`Const::Int64`], [`Const::UInt64`]) as well as finite float constants
-    /// ([`Const::Float32`], [`Const::Number`]), converting floats via
-    /// `(f as i64) as u32` so negative encodings such as `-1.0` preserve
-    /// `0xFFFF_FFFF` rather than saturating to `0`.
+    /// Whether `func` carries a trailing actual-argc slot
+    /// (`func.frame_abi.has_extra_argc`).
     #[must_use]
-    pub fn call_type_bits(module: &Module, func: &FunctionData) -> Option<u32> {
-        for ann in &func.annotations {
-            let is_call_type = module
-                .class(ann.class)
-                .and_then(|c| module.sym.resolve(c.descriptor))
-                == Some("L_ESCallTypeAnnotation;");
-            if !is_call_type {
-                continue;
-            }
-            for (name, value) in &ann.elements {
-                if module.sym.resolve(*name) != Some("callType") {
-                    continue;
-                }
-                let AnnValue::Const(cid) = value else {
-                    continue;
-                };
-                let Some(konst) = module.consts.get(*cid) else {
-                    continue;
-                };
-                let bits = match konst {
-                    Const::Int8(v) => u32::from(*v),
-                    Const::Int32(v) => *v,
-                    Const::Int64(v) => *v as u32,
-                    Const::UInt64(v) => *v as u32,
-                    Const::Float32(raw) => {
-                        let f = f32::from_bits(*raw);
-                        if !f.is_finite() {
-                            continue;
-                        }
-                        (f as i64) as u32
-                    }
-                    Const::Number(raw) => {
-                        let f = f64::from_bits(*raw);
-                        if !f.is_finite() {
-                            continue;
-                        }
-                        (f as i64) as u32
-                    }
-                    _ => continue,
-                };
-                return Some(bits);
-            }
-        }
-        None
+    pub const fn has_extra(_module: &Module, func: &FunctionData) -> bool {
+        func.frame_abi.has_extra_argc
     }
 
-    /// Decode an explicit `L_ESCallTypeAnnotation;` `callType` element on
-    /// `func`, returning `None` when the annotation is absent or unreadable.
+    /// Return `func`'s leading implicit frame slots (`func.frame_abi.slots`).
     #[must_use]
-    pub fn from_call_type_annotation(module: &Module, func: &FunctionData) -> Option<Self> {
-        let bits = Self::call_type_bits(module, func)?;
-        Some(Self {
-            func: bits & 0b1000 != 0,
-            new_target: bits & 0b0010 != 0,
-            this: bits & 0b0001 != 0,
-        })
+    pub const fn of(_module: &Module, func: &FunctionData) -> Self {
+        func.frame_abi.slots
+    }
+}
+
+/// Complete per-function calling-convention descriptor (`#107`, `ADR-26`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameAbi {
+    /// Leading implicit parameter slots preceding declared source formals.
+    pub slots: FrameSlots,
+    /// Whether the frame appends a trailing actual-argument-count slot.
+    pub has_extra_argc: bool,
+    /// Whether this ABI was explicitly declared by the frontend/container
+    /// (`true`) rather than synthesized from an unannotated dynamic fallback
+    /// (`false`).
+    pub explicit: bool,
+}
+
+impl Default for FrameAbi {
+    fn default() -> Self {
+        Self::DYNAMIC_DEFAULT
+    }
+}
+
+impl FrameAbi {
+    /// Unannotated dynamic ECMAScript default (`0xF`: `[func][new.target][this]`,
+    /// `has_extra_argc = true`, `explicit = false`).
+    pub const DYNAMIC_DEFAULT: Self = Self {
+        slots: FrameSlots::DEFAULT,
+        has_extra_argc: true,
+        explicit: false,
+    };
+
+    /// Standard Hermes frame ABI (`H = 1`: `[this]` at `params[0]`,
+    /// `has_extra_argc = false`, `explicit = true`).
+    pub const HERMES_DEFAULT: Self = Self {
+        slots: FrameSlots::THIS_ONLY,
+        has_extra_argc: false,
+        explicit: true,
+    };
+
+    /// Static ArkTS frame ABI (`H = 0` for `static` methods, `H = 1` `[this]`
+    /// for instance methods/constructors; `has_extra_argc = false`,
+    /// `explicit = true`).
+    #[must_use]
+    pub const fn for_static_arkts(is_static_method: bool) -> Self {
+        Self {
+            slots: FrameSlots::for_static_arkts(is_static_method),
+            has_extra_argc: false,
+            explicit: true,
+        }
     }
 
-    /// Whether `func` carries `HaveExtraBit` (`bits & 0b0100 != 0`) for the
-    /// trailing actual-argc slot (`true` under the `0xF` [`Dialect::DynamicEcma`]
-    /// default when unannotated; `false` under [`Dialect::StaticArkTS`]).
+    /// Default [`FrameAbi`] for `(dialect, modifiers)` when no explicit
+    /// call-type bitmask override is present.
     #[must_use]
-    pub fn has_extra(module: &Module, func: &FunctionData) -> bool {
-        if let Some(bits) = Self::call_type_bits(module, func) {
-            return bits & 0b0100 != 0;
+    pub const fn for_dialect(dialect: Dialect, modifiers: Modifiers) -> Self {
+        match dialect {
+            Dialect::DynamicEcma => Self::DYNAMIC_DEFAULT,
+            Dialect::StaticArkTS => Self::for_static_arkts(modifiers.contains(Modifiers::STATIC)),
         }
-        matches!(module.func_dialect(func), Dialect::DynamicEcma)
     }
 
-    /// Resolve `func`'s leading implicit frame slots (`D6`):
-    ///
-    /// 1. Explicit `L_ESCallTypeAnnotation;` `callType` bits win when present.
-    /// 2. Under [`Dialect::StaticArkTS`], `static` methods return
-    ///    [`FrameSlots::NONE`] (`H = 0`) and non-static methods return
-    ///    [`FrameSlots::STATIC_INSTANCE`] (`params[0]` = `this`).
-    /// 3. Under [`Dialect::DynamicEcma`], returns [`FrameSlots::DEFAULT`]
-    ///    (`0xF`, `H = 3` — vendor `method_literal.cpp:51`).
+    /// Decode an explicit 4-bit call-type mask (`bit 0 = this`,
+    /// `bit 1 = new_target`, `bit 2 = has_extra_argc`, `bit 3 = func`) into an
+    /// `explicit = true` [`FrameAbi`].
     #[must_use]
-    pub fn of(module: &Module, func: &FunctionData) -> Self {
-        if let Some(annotated) = Self::from_call_type_annotation(module, func) {
-            return annotated;
-        }
-        match module.func_dialect(func) {
-            Dialect::DynamicEcma => Self::DEFAULT,
-            Dialect::StaticArkTS => {
-                Self::for_static_arkts(func.modifiers.contains(Modifiers::STATIC))
-            }
+    pub const fn from_call_type_bits(bits: u32) -> Self {
+        Self {
+            slots: FrameSlots {
+                func: (bits & 0b1000) != 0,
+                new_target: (bits & 0b0010) != 0,
+                this: (bits & 0b0001) != 0,
+            },
+            has_extra_argc: (bits & 0b0100) != 0,
+            explicit: true,
         }
     }
 }
 
-/// The `params` index of `func`'s `this`-role slot under its [`Dialect`]
-/// frame-slot contract; `None` when the frame carries no `this` slot (e.g.
-/// `callType` without bit 0, or a `static` method in [`Dialect::StaticArkTS`])
-/// or when `func.params` is shorter than the implicit slot prefix (vendor
-/// `method_literal.cpp:96-97` malformed-header fallback).
+/// The `params` index of `func`'s `this`-role slot under its [`FrameAbi`];
+/// `None` when the frame carries no `this` slot or when `func.params` is
+/// shorter than the implicit slot prefix.
 #[must_use]
-pub fn this_param_index(module: &Module, func: &FunctionData) -> Option<usize> {
-    let slots = FrameSlots::of(module, func);
+pub fn this_param_index(_module: &Module, func: &FunctionData) -> Option<usize> {
+    let slots = func.frame_abi.slots;
     let idx = slots.this_index()?;
     if func.params.len() < slots.implicit_count() {
         return None;
@@ -246,28 +205,40 @@ pub fn this_param_index(module: &Module, func: &FunctionData) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
-    use crate::module::{Annotation, ClassData, FunctionKind, SourceLang};
-    use crate::{ClassId, Const, FuncId};
+    use crate::module::{ClassData, FunctionKind, SourceLang};
+    use crate::{ClassId, FuncId};
 
     fn bare_module() -> Module {
         Module::new()
     }
 
     fn bare_func(m: &mut Module, params: usize) -> FuncId {
-        bare_func_in_class(m, ClassId::new(0), Modifiers::NONE, params)
+        bare_func_with_abi(
+            m,
+            ClassId::new(0),
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+            FrameAbi::DYNAMIC_DEFAULT,
+            params,
+        )
     }
 
-    fn bare_func_in_class(
+    fn bare_func_with_abi(
         m: &mut Module,
         class_id: ClassId,
+        dialect: Dialect,
         modifiers: Modifiers,
+        frame_abi: FrameAbi,
         params: usize,
     ) -> FuncId {
         let id = FuncId::new(m.functions.len() as u32);
         let name = m.sym.intern("f");
-        let mut fd = FunctionData::new(class_id, name, FunctionKind::Function);
+        let mut fd = FunctionData::with_dialect(class_id, name, FunctionKind::Function, dialect);
         fd.modifiers = modifiers;
+        fd.frame_abi = frame_abi;
         m.functions.push(fd);
         for _ in 0..params {
             let val = crate::ValueId::new(m.values.len() as u32);
@@ -289,93 +260,91 @@ mod tests {
         id
     }
 
-    fn add_call_type_const(m: &mut Module, f: FuncId, konst: Const) {
-        let descriptor = m.sym.intern("L_ESCallTypeAnnotation;");
-        m.classes.push(ClassData::new(descriptor, descriptor));
-        let class = ClassId::new((m.classes.len() - 1) as u32);
-        let elem = m.sym.intern("callType");
-        let cid = m.consts.push(konst);
-        m.functions[f.index()].annotations.push(Annotation {
-            class,
-            elements: vec![(elem, AnnValue::Const(cid))],
-        });
-    }
-
-    fn add_call_type(m: &mut Module, f: FuncId, bits: u32) {
-        add_call_type_const(m, f, Const::number(f64::from(bits)));
-    }
-
     #[test]
-    fn default_0xf_shape_this_is_params_2() {
+    fn default_dynamic_abi_places_this_at_params_2() {
+        assert_eq!(FrameAbi::default(), FrameAbi::DYNAMIC_DEFAULT);
+        assert_eq!(FrameSlots::THIS_ONLY, FrameSlots::STATIC_INSTANCE);
+
         let mut m = bare_module();
         let f = bare_func(&mut m, 3);
         let fd = &m.functions[f.index()];
-        assert_eq!(FrameSlots::from_call_type_annotation(&m, fd), None);
-        assert_eq!(FrameSlots::call_type_bits(&m, fd), None);
+        assert!(!fd.frame_abi.explicit);
         assert!(FrameSlots::has_extra(&m, fd));
         assert_eq!(FrameSlots::of(&m, fd), FrameSlots::DEFAULT);
         assert_eq!(FrameSlots::DEFAULT.formal_offset(), 3);
         assert_eq!(
             this_param_index(&m, fd),
             Some(2),
-            "0xF default: [func][new.target][this] → this at params[2]"
+            "0xF default: [func][new.target][this] -> this at params[2]"
         );
     }
 
     #[test]
-    fn annotation_without_newtarget_shifts_this() {
+    fn from_call_type_bits_and_hermes_default_decode_all_slot_combinations() {
         let mut m = bare_module();
-        let f = bare_func(&mut m, 2);
-        add_call_type(&mut m, f, 0b1001); // func + this, no new.target, no extra
-        let fd = &m.functions[f.index()];
-        assert_eq!(FrameSlots::call_type_bits(&m, fd), Some(0b1001));
-        assert!(!FrameSlots::has_extra(&m, fd));
-        assert!(FrameSlots::from_call_type_annotation(&m, fd).is_some());
-        assert_eq!(this_param_index(&m, fd), Some(1));
-    }
 
-    #[test]
-    fn annotation_decodes_int32_neg1_and_negative_f64_without_zero_saturation() {
-        let mut m = bare_module();
-        let f_i32 = bare_func(&mut m, 3);
-        add_call_type_const(&mut m, f_i32, Const::Int32((-1i32) as u32));
-        let f_f64 = bare_func(&mut m, 3);
-        add_call_type_const(&mut m, f_f64, Const::number(-1.0));
-        let f_i64 = bare_func(&mut m, 3);
-        add_call_type_const(&mut m, f_i64, Const::Int64(-1));
-        let f_i8 = bare_func(&mut m, 3);
-        add_call_type_const(&mut m, f_i8, Const::Int8(0b0101));
-        let f_u64 = bare_func(&mut m, 3);
-        add_call_type_const(&mut m, f_u64, Const::UInt64(0b1111));
-
-        for fid in [f_i32, f_f64, f_i64, f_u64] {
-            let fd = &m.functions[fid.index()];
-            assert_eq!(
-                FrameSlots::from_call_type_annotation(&m, fd),
-                Some(FrameSlots::DEFAULT),
-                "all-ones (-1) callType must decode to DEFAULT (0xF), not NONE"
-            );
-            assert!(FrameSlots::has_extra(&m, fd));
-        }
-
-        let fd_i8 = &m.functions[f_i8.index()];
-        assert_eq!(
-            FrameSlots::from_call_type_annotation(&m, fd_i8),
-            Some(FrameSlots {
-                func: false,
-                new_target: false,
-                this: true,
-            })
+        // 0b1001: func + this, no new.target, no extra -> this shifts to params[1].
+        let abi_no_nt = FrameAbi::from_call_type_bits(0b1001);
+        assert!(abi_no_nt.explicit);
+        assert!(!abi_no_nt.has_extra_argc);
+        let f_no_nt = bare_func_with_abi(
+            &mut m,
+            ClassId::new(0),
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+            abi_no_nt,
+            2,
         );
-        assert!(FrameSlots::has_extra(&m, fd_i8));
-    }
+        let fd_no_nt = &m.functions[f_no_nt.index()];
+        assert!(!FrameSlots::has_extra(&m, fd_no_nt));
+        assert_eq!(this_param_index(&m, fd_no_nt), Some(1));
 
-    #[test]
-    fn annotation_without_this_bit_has_no_this_slot() {
-        let mut m = bare_module();
-        let f = bare_func(&mut m, 2);
-        add_call_type(&mut m, f, 0b1000); // func only
-        assert_eq!(this_param_index(&m, &m.functions[f.index()]), None);
+        // 0b1000: func only -> no `this` slot.
+        let abi_no_this = FrameAbi::from_call_type_bits(0b1000);
+        let f_no_this = bare_func_with_abi(
+            &mut m,
+            ClassId::new(0),
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+            abi_no_this,
+            2,
+        );
+        assert_eq!(this_param_index(&m, &m.functions[f_no_this.index()]), None);
+
+        // All-ones (u32::MAX / -1i32 as u32) -> full 0xF slots + extra, explicit = true.
+        let abi_all = FrameAbi::from_call_type_bits((-1i32) as u32);
+        assert_eq!(abi_all.slots, FrameSlots::DEFAULT);
+        assert!(abi_all.has_extra_argc);
+        assert!(abi_all.explicit);
+
+        // 0b0101: this + extra only.
+        let abi_this_extra = FrameAbi::from_call_type_bits(0b0101);
+        assert_eq!(abi_this_extra.slots, FrameSlots::THIS_ONLY);
+        assert!(abi_this_extra.has_extra_argc);
+        assert!(abi_this_extra.explicit);
+
+        // HERMES_DEFAULT: H = 1 ([this] at params[0]), no extra, explicit = true.
+        let f_hermes = bare_func_with_abi(
+            &mut m,
+            ClassId::new(0),
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+            FrameAbi::HERMES_DEFAULT,
+            2,
+        );
+        let fd_hermes = &m.functions[f_hermes.index()];
+        assert!(fd_hermes.frame_abi.explicit);
+        assert!(!FrameSlots::has_extra(&m, fd_hermes));
+        assert_eq!(FrameSlots::of(&m, fd_hermes), FrameSlots::THIS_ONLY);
+        assert_eq!(FrameSlots::of(&m, fd_hermes).formal_offset(), 1);
+        assert_eq!(this_param_index(&m, fd_hermes), Some(0));
+
+        // Hash & Eq sanity on FrameAbi.
+        let mut set = HashSet::new();
+        assert!(set.insert(FrameAbi::DYNAMIC_DEFAULT));
+        assert!(set.insert(FrameAbi::HERMES_DEFAULT));
+        assert!(set.insert(abi_all)); // `explicit: true` distinguishes `abi_all` from `DYNAMIC_DEFAULT`!
+        assert_eq!(set.len(), 3);
     }
 
     #[test]
@@ -386,58 +355,119 @@ mod tests {
     }
 
     #[test]
-    fn static_arkts_static_method_has_zero_hidden_slots() {
+    fn static_arkts_static_and_instance_methods_use_per_function_frame_abi() {
         let mut m = Module::with_dialect(Dialect::StaticArkTS);
-        let ark_cls = add_class_with_lang(&mut m, "LArkPkg/ETSGLOBAL;", SourceLang::ArkTS);
-        let f = bare_func_in_class(&mut m, ark_cls, Modifiers::STATIC, 2);
-        let fd = &m.functions[f.index()];
+        let ark_cls = add_class_with_lang(&mut m, "LPkg/StaticMod;", SourceLang::ArkTS);
 
-        assert_eq!(m.func_dialect(fd), Dialect::StaticArkTS);
-        assert!(!FrameSlots::has_extra(&m, fd));
-        let slots = FrameSlots::of(&m, fd);
-        assert_eq!(slots, FrameSlots::NONE);
-        assert_eq!(slots.implicit_count(), 0);
-        assert_eq!(slots.formal_offset(), 0);
-        assert_eq!(slots.this_index(), None);
-        assert_eq!(this_param_index(&m, fd), None);
-    }
+        let f_static = bare_func_with_abi(
+            &mut m,
+            ark_cls,
+            Dialect::StaticArkTS,
+            Modifiers::STATIC,
+            FrameAbi::for_static_arkts(true),
+            2,
+        );
+        let fd_static = &m.functions[f_static.index()];
+        assert_eq!(m.func_dialect(fd_static), Dialect::StaticArkTS);
+        assert!(fd_static.frame_abi.explicit);
+        assert!(!FrameSlots::has_extra(&m, fd_static));
+        let slots_static = FrameSlots::of(&m, fd_static);
+        assert_eq!(slots_static, FrameSlots::NONE);
+        assert_eq!(slots_static.implicit_count(), 0);
+        assert_eq!(slots_static.formal_offset(), 0);
+        assert_eq!(slots_static.this_index(), None);
+        assert_eq!(this_param_index(&m, fd_static), None);
 
-    #[test]
-    fn static_arkts_instance_method_binds_this_at_params_0() {
-        let mut m = Module::with_dialect(Dialect::StaticArkTS);
-        let ark_cls = add_class_with_lang(&mut m, "LArkPkg/Widget;", SourceLang::ArkTS);
-        let inst_fn = bare_func_in_class(&mut m, ark_cls, Modifiers::PUBLIC, 2);
-        let fd = &m.functions[inst_fn.index()];
-
-        let slots = FrameSlots::of(&m, fd);
-        assert_eq!(slots, FrameSlots::STATIC_INSTANCE);
-        assert!(!slots.func);
-        assert!(!slots.new_target);
-        assert!(slots.this);
-        assert_eq!(slots.implicit_count(), 1);
-        assert_eq!(slots.formal_offset(), 1);
-        assert_eq!(this_param_index(&m, fd), Some(0));
+        let widget_cls = add_class_with_lang(&mut m, "LPkg/Widget;", SourceLang::ArkTS);
+        let name = m.sym.intern("render");
+        let mut inst_fd = FunctionData::with_dialect(
+            widget_cls,
+            name,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+        );
+        inst_fd.modifiers = Modifiers::PUBLIC;
+        assert_eq!(inst_fd.frame_abi, FrameAbi::for_static_arkts(false));
+        let inst_fn = FuncId::new(m.functions.len() as u32);
+        m.functions.push(inst_fd);
+        for idx in 0..2u16 {
+            let val = crate::ValueId::new(m.values.len() as u32);
+            m.values.push(crate::Value {
+                def: crate::ValueDef::Param(idx),
+                ty: crate::ty::Ty::Any,
+            });
+            m.functions[inst_fn.index()].params.push(val);
+        }
+        let fd_inst = &m.functions[inst_fn.index()];
+        let slots_inst = FrameSlots::of(&m, fd_inst);
+        assert_eq!(slots_inst, FrameSlots::STATIC_INSTANCE);
+        assert_eq!(slots_inst.implicit_count(), 1);
+        assert_eq!(slots_inst.formal_offset(), 1);
+        assert_eq!(this_param_index(&m, fd_inst), Some(0));
 
         // Malformed 0-param instance method safely returns None instead of panicking.
-        let bad = bare_func_in_class(&mut m, ark_cls, Modifiers::PUBLIC, 0);
+        let bad = bare_func_with_abi(
+            &mut m,
+            widget_cls,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+            FrameAbi::for_static_arkts(false),
+            0,
+        );
         assert_eq!(this_param_index(&m, &m.functions[bad.index()]), None);
     }
 
     #[test]
-    fn dynamic_container_keeps_3_hidden_slots_even_when_source_lang_is_arkts() {
+    fn mixed_module_preserves_each_functions_own_dialect_and_frame_abi() {
         let mut m = bare_module();
-        let es_cls = add_class_with_lang(&mut m, "L_GLOBAL;", SourceLang::EcmaScript);
+        let es_cls = add_class_with_lang(&mut m, "LMain;", SourceLang::EcmaScript);
         let ts_cls = add_class_with_lang(&mut m, "LTsMod;", SourceLang::TypeScript);
-        let dyn_ark_cls = add_class_with_lang(&mut m, "LDynArk;", SourceLang::ArkTS);
-        let es_fn = bare_func_in_class(&mut m, es_cls, Modifiers::STATIC, 4);
-        let ts_fn = bare_func_in_class(&mut m, ts_cls, Modifiers::STATIC, 3);
-        let ark_fn = bare_func_in_class(&mut m, dyn_ark_cls, Modifiers::STATIC, 3);
+        let ark_cls = add_class_with_lang(&mut m, "LDynArk;", SourceLang::ArkTS);
 
-        for fid in [es_fn, ts_fn, ark_fn] {
-            let fd = &m.functions[fid.index()];
-            assert_eq!(m.func_dialect(fd), Dialect::DynamicEcma);
-            assert_eq!(FrameSlots::of(&m, fd), FrameSlots::DEFAULT);
-            assert_eq!(this_param_index(&m, fd), Some(2));
-        }
+        let es_fn = bare_func_with_abi(
+            &mut m,
+            es_cls,
+            Dialect::DynamicEcma,
+            Modifiers::STATIC,
+            FrameAbi::DYNAMIC_DEFAULT,
+            4,
+        );
+        let hermes_fn = bare_func_with_abi(
+            &mut m,
+            ts_cls,
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+            FrameAbi::HERMES_DEFAULT,
+            2,
+        );
+        let static_fn = bare_func_with_abi(
+            &mut m,
+            ark_cls,
+            Dialect::StaticArkTS,
+            Modifiers::STATIC,
+            FrameAbi::for_static_arkts(true),
+            2,
+        );
+
+        assert_eq!(
+            m.func_dialect(&m.functions[es_fn.index()]),
+            Dialect::DynamicEcma
+        );
+        assert_eq!(this_param_index(&m, &m.functions[es_fn.index()]), Some(2));
+
+        assert_eq!(
+            m.func_dialect(&m.functions[hermes_fn.index()]),
+            Dialect::DynamicEcma
+        );
+        assert_eq!(
+            this_param_index(&m, &m.functions[hermes_fn.index()]),
+            Some(0)
+        );
+
+        assert_eq!(
+            m.func_dialect(&m.functions[static_fn.index()]),
+            Dialect::StaticArkTS
+        );
+        assert_eq!(this_param_index(&m, &m.functions[static_fn.index()]), None);
     }
 }

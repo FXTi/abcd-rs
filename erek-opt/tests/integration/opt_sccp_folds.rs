@@ -86,13 +86,13 @@ fn forward_references_fold_on_reevaluation() {
         // Forward-referencing users (patched below).
         let (i_add, _) = b.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: two,
-            right: two,
+            lhs: two,
+            rhs: two,
         });
         let (i_cmp, _) = b.emit(Op::Compare {
             op: CmpOp::Less,
-            left: two,
-            right: two,
+            lhs: two,
+            rhs: two,
         });
         let (i_un, _) = b.emit(Op::UnaryOp {
             op: UnOp::Minus,
@@ -110,13 +110,13 @@ fn forward_references_fold_on_reevaluation() {
         let fwd_mov = b.emit_number(9.0);
         b.module.insts[r_add.index()].op = Op::BinaryOp {
             op: BinOp::Add,
-            left: fwd_add,
-            right: two,
+            lhs: fwd_add,
+            rhs: two,
         };
         b.module.insts[r_cmp.index()].op = Op::Compare {
             op: CmpOp::Less,
-            left: fwd_cmp,
-            right: two,
+            lhs: two,
+            rhs: fwd_cmp,
         };
         b.module.insts[r_un.index()].op = Op::UnaryOp {
             op: UnOp::Minus,
@@ -164,14 +164,14 @@ fn const_defined_operands_resolve() {
         let num_v = b.create_const_value(Const::number(7.0));
         let (ia, _) = b.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: null_v,
-            right: num_v,
+            lhs: null_v,
+            rhs: num_v,
         });
         r_add = ia;
         let (ic, _) = b.emit(Op::Compare {
             op: CmpOp::Less,
-            left: bool_v,
-            right: num_v,
+            lhs: num_v,
+            rhs: bool_v,
         });
         r_cmp = ic;
         b.emit_void(Op::Return { value: None });
@@ -184,7 +184,7 @@ fn const_defined_operands_resolve() {
     assert!(
         matches!(loaded_const(&module, r_add), Some(Const::Number(n)) if f64::from_bits(n) == 7.0)
     );
-    // 7 < 1 is false (vendored operand order: right CMP left).
+    // 7 < true (1) is false (`lhs CMP rhs`).
     assert!(matches!(
         loaded_const(&module, r_cmp),
         Some(Const::Bool(false))
@@ -413,8 +413,8 @@ fn to_number_of_undefined_is_nan() {
         i_add = b
             .emit(Op::BinaryOp {
                 op: BinOp::Add,
-                left: undef,
-                right: null,
+                lhs: undef,
+                rhs: null,
             })
             .0;
         b.emit_void(Op::Return { value: None });
@@ -440,15 +440,15 @@ fn non_foldable_compare_and_non_scalar_consts_stay() {
         i_seq = b
             .emit(Op::Compare {
                 op: CmpOp::StrictEq,
-                left: one,
-                right: two,
+                lhs: one,
+                rhs: two,
             })
             .0;
         i_in = b
             .emit(Op::Compare {
                 op: CmpOp::In,
-                left: one,
-                right: two,
+                lhs: one,
+                rhs: two,
             })
             .0;
         let hole = b.konst(Const::Hole);
@@ -457,7 +457,7 @@ fn non_foldable_compare_and_non_scalar_consts_stay() {
         b.emit_void(Op::Return { value: None });
     }
     let changed = run(&mut module, f);
-    assert!(changed, "StrictEq(2.0, 1.0) folds to false");
+    assert!(changed, "StrictEq(1.0, 2.0) folds to false");
     assert_eq!(
         loaded_const(&module, i_seq),
         Some(Const::Bool(false)),
@@ -531,8 +531,8 @@ fn resultless_phi_and_dangling_ids_are_tolerated() {
         r_bin = b
             .emit(Op::BinaryOp {
                 op: BinOp::Add,
-                left: ValueId::new(9999),
-                right: v1,
+                lhs: ValueId::new(9999),
+                rhs: v1,
             })
             .0;
         b.emit_void(Op::Return { value: None });
@@ -660,8 +660,8 @@ fn bottom_operands_and_non_scalar_const_values() {
         i_add = b
             .emit(Op::BinaryOp {
                 op: BinOp::Add,
-                left: mv,
-                right: one,
+                lhs: mv,
+                rhs: one,
             })
             .0;
         // A const-defined TDZ Hole: Bottom via get_lattice's `_` arm.

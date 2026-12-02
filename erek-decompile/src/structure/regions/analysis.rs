@@ -96,15 +96,23 @@ impl BitSet {
         self.len = new_len;
     }
 
-    pub(super) fn difference(&self, other: &BitSet) -> BitSet {
-        let mut words = Vec::with_capacity(self.words.len());
-        let mut len = 0usize;
-        for (&w, &ow) in self.words.iter().zip(other.words.iter()) {
-            let d = w & !ow;
-            len += d.count_ones() as usize;
-            words.push(d);
+    pub(super) fn union_with(&mut self, other: &BitSet) {
+        let mut new_len = 0usize;
+        for (w, &ow) in self.words.iter_mut().zip(other.words.iter()) {
+            *w |= ow;
+            new_len += w.count_ones() as usize;
         }
-        BitSet { words, len }
+        self.len = new_len;
+    }
+
+    pub(super) fn intersects(&self, other: &BitSet) -> bool {
+        if self.len == 0 || other.len == 0 {
+            return false;
+        }
+        self.words
+            .iter()
+            .zip(other.words.iter())
+            .any(|(&w, &ow)| (w & ow) != 0)
     }
 
     pub(super) fn is_subset(&self, sup: &BitSet) -> bool {
@@ -579,6 +587,16 @@ impl RegionIndex {
                                 stack.push(Step::Enter(*t));
                             }
                         }
+                        RegionNode::Switch { head, arms, .. } => {
+                            if let Some(&bi) = u_idx.get(head) {
+                                block_owner[bi as usize] = Some(id);
+                            }
+                            for &(_, arm_r) in arms.iter().rev() {
+                                parent[arm_r.index()] = Some(id);
+                                depth[arm_r.index()] = next_depth;
+                                stack.push(Step::Enter(arm_r));
+                            }
+                        }
                     }
                 }
                 Step::Exit(id) => {
@@ -597,6 +615,12 @@ impl RegionIndex {
                         } => {
                             1 + then.map_or(0, |t| total_blocks[t.index()])
                                 + otherwise.map_or(0, |o| total_blocks[o.index()])
+                        }
+                        RegionNode::Switch { arms, .. } => {
+                            1 + arms
+                                .iter()
+                                .map(|&(_, arm_r)| total_blocks[arm_r.index()])
+                                .sum::<usize>()
                         }
                     };
                 }

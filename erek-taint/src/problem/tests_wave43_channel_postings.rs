@@ -50,8 +50,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -66,6 +72,11 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = erek_ir::FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -250,6 +261,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         &mut m,
         b_lex,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -260,6 +272,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         &mut m,
         b_lex,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -459,6 +472,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         b_rd,
         Op::DefineFunc {
             body: f_src_cb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -489,6 +503,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -499,6 +514,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_taint,
@@ -511,6 +527,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         b_main,
         Op::DefineFunc {
             body: f_lex_cb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -557,6 +574,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         b_main,
         Op::DefineFunc {
             body: f_reader,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 3,
         },
@@ -833,6 +851,7 @@ fn overflow_260_user_call_roots_factors_proj_case3_base_and_memoizes_base_pids()
             bw,
             Op::DefineFunc {
                 body: f_pub,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -855,6 +874,7 @@ fn overflow_260_user_call_roots_factors_proj_case3_base_and_memoizes_base_pids()
                 bw,
                 Op::DefineFunc {
                     body: f_reader,
+                    env: erek_ir::EnvBase::Current,
                     captures: Vec::new(),
                     length: 0,
                 },
@@ -887,6 +907,7 @@ fn overflow_260_user_call_roots_factors_proj_case3_base_and_memoizes_base_pids()
             b_main,
             Op::DefineFunc {
                 body: fw,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -1020,8 +1041,8 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_log,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: p_msg,
-            right: v_log_c,
+            lhs: p_msg,
+            rhs: v_log_c,
         },
         true,
     );
@@ -1037,8 +1058,8 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_dec,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_decoy_tag,
-            right: v_decoy_tag,
+            lhs: v_decoy_tag,
+            rhs: v_decoy_tag,
         },
         true,
     );
@@ -1048,6 +1069,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_dec,
         Op::DefineFunc {
             body: f_logger,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1094,8 +1116,8 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
                 bm,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: cur,
-                    right: v_step,
+                    lhs: cur,
+                    rhs: v_step,
                 },
                 true,
             )
@@ -1107,6 +1129,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
             bm,
             Op::DefineFunc {
                 body: f_logger,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 2,
             },
@@ -1135,6 +1158,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_main,
         Op::DefineFunc {
             body: f_decoy,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1166,8 +1190,8 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_main,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_seed_src,
-            right: v_one_m,
+            lhs: v_seed_src,
+            rhs: v_one_m,
         },
         true,
     );
@@ -1176,8 +1200,8 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_main,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_s1,
-            right: v_one_m,
+            lhs: v_s1,
+            rhs: v_one_m,
         },
         true,
     );
@@ -1187,6 +1211,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
             b_main,
             Op::DefineFunc {
                 body: fm,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -1210,6 +1235,7 @@ fn logger_helper_with_many_balanced_callers_reconstructs_full_seed_to_sink_path(
         b_main,
         Op::DefineFunc {
             body: f_logger,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1278,17 +1304,23 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
     let d_mod_b = m.sym.intern("Lwave44/ModB;");
     let cid1 = ClassId::new(m.classes.len() as u32);
     let s_exp = m.sym.intern("expSlot0");
-    m.classes[cid0.index()].es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
+    if let Some(erek_ir::ModuleRecordKind::Esm(esm)) =
+        m.module_records.get_mut(0).map(|r| &mut r.kind)
+    {
+        esm.exports.push(ExportDecl::Local {
             export_name: s_exp,
             local_name: s_exp,
-        }],
-    });
+        });
+    }
     let mut c1 = ClassData::new(d_mod_b, d_mod_b);
-    c1.es_module = Some(EsModule::default());
+    c1.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_mod_b,
+        owner_class: Some(cid1),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_src = m.sym.intern("SRC_W44");
     let s_glob = m.sym.intern("G_W44");
@@ -1425,6 +1457,7 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
             h_entry,
             Op::DefineFunc {
                 body: tfn,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1455,6 +1488,7 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
             h_loop,
             Op::DefineFunc {
                 body: pfn,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

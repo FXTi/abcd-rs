@@ -127,8 +127,8 @@ fn high_register_store_and_reload_routes_through_low_scratch() {
         t = builder.emit_val(Op::LoadConst(ct));
         r = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: s,
-            right: t,
+            lhs: t,
+            rhs: s,
         });
         builder.emit_void(Op::Return { value: Some(r) });
     }

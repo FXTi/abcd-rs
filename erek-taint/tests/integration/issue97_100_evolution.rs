@@ -236,33 +236,39 @@ fn arkui_viewpu_state_object_bridge_scalar_and_provide_consume_end_to_end() {
     let def_sym = m.sym.intern("default");
     let pb_local = m.sym.intern("pasteboard");
     let hilog_local = m.sym.intern("hilog");
-    cls_data.es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_pb,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_hilog,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                module_request: req_pb,
-                import_name: def_sym,
-                local_name: pb_local,
-            },
-            ImportDecl::Regular {
-                module_request: req_hilog,
-                import_name: def_sym,
-                local_name: hilog_local,
-            },
-        ],
-        exports: Vec::new(),
-    });
+    cls_data.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(cls_data);
     let cid = ClassId::new(0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: cls_sym,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_pb,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_hilog,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    module_request: req_pb,
+                    import_name: def_sym,
+                    local_name: pb_local,
+                },
+                ImportDecl::Regular {
+                    module_request: req_hilog,
+                    import_name: def_sym,
+                    local_name: hilog_local,
+                },
+            ],
+            exports: Vec::new(),
+        }),
+    });
 
     let items_sym = intern(&mut m, "items");
     let more_sym = intern(&mut m, "moreAlbums");
@@ -1385,20 +1391,26 @@ fn copy_rest_args_array_spread_apply_logger_does_not_escape_heap_fact_to_callers
     let req_hilog = m.sym.intern("@ohos.hilog");
     let def_sym = m.sym.intern("default");
     let hilog_local = m.sym.intern("hilog");
-    cls_data.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: req_hilog,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            module_request: req_hilog,
-            import_name: def_sym,
-            local_name: hilog_local,
-        }],
-        exports: Vec::new(),
-    });
+    cls_data.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(cls_data);
     let cid = ClassId::new(0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: cls_sym,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: req_hilog,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                module_request: req_hilog,
+                import_name: def_sym,
+                local_name: hilog_local,
+            }],
+            exports: Vec::new(),
+        }),
+    });
     let info_sym = intern(&mut m, "info");
     let secret_sym = intern(&mut m, "secret");
 

@@ -304,6 +304,8 @@ impl<'m> Pta<'m> {
             variadic_sinks,
             lex_writers,
             lex_captured_mutated,
+            ssa_escaped_env_sites_by_kind,
+            unknown_target_mutated_active,
             ctor_inst_methods,
             mut const_method_refs,
             collapsed_0cfa,
@@ -359,6 +361,7 @@ impl<'m> Pta<'m> {
             value_syms,
             variadic_sinks,
             lex_captured_mutated,
+            ssa_escaped_env_sites_by_kind,
             ctor_inst_methods,
             collapsed_0cfa,
             counted_collapsed,
@@ -813,7 +816,9 @@ impl<'m> Pta<'m> {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    if let Op::GetLexVar { level, slot, kind } = &inst.op
+                    if let Op::GetLexVar {
+                        level, slot, kind, ..
+                    } = &inst.op
                         && let Some(res_vid) = inst.result
                         && let Some(env_state) = env_stack_at.get(iid.index())
                         && let Some(chain) = env_state.chain(*kind)
@@ -826,6 +831,26 @@ impl<'m> Pta<'m> {
                         let mut nonempty = false;
                         let mut lex_has_mega_canary = false;
                         for &env_site in &entry.sites {
+                            if unknown_target_mutated_active.contains(&(env_site, *slot)) {
+                                has_unknown = true;
+                                pts.for_each_obj(Ptr::LexVarAll(env_site, *slot), |o| {
+                                    nonempty = true;
+                                    if is_mega_canary_obj(&o) {
+                                        lex_has_mega_canary = true;
+                                    }
+                                    match o {
+                                        Obj::Unknown | Obj::GlobalThis | Obj::Proto(_) => {
+                                            has_unknown = true;
+                                        }
+                                        Obj::Site {
+                                            site, keyed: true, ..
+                                        } => lex_sites_buf.push(site),
+                                        Obj::Site { keyed: false, .. } => {
+                                            has_unknown = true;
+                                        }
+                                    }
+                                });
+                            }
                             if let Some(writers) = lex_writers.get(&(env_site, *slot)) {
                                 for &writer_fn in writers {
                                     let w_has_rec = recorded_funcs.contains(&writer_fn);
@@ -908,7 +933,7 @@ impl<'m> Pta<'m> {
                 }
             }
         }
-        drop((pts, scanned, lex_writers));
+        drop((pts, scanned, lex_writers, unknown_target_mutated_active));
 
         let n_vals = module.values.len();
         let val_words = n_vals.div_ceil(64);
@@ -1127,13 +1152,12 @@ fn compute_externally_invocable(
 
     for (fi, fd) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
-        let fname = module.sym.resolve(fd.name);
-        let is_this_harness = is_harness_func(fid, explicit_harness);
+        let is_this_harness = is_harness_func(module, fid, explicit_harness);
         if is_this_harness {
             has_harness = true;
             unrec[fi] = true;
         }
-        if matches!(fname, Some("func_main_0" | "<cctor>")) {
+        if crate::module_link::is_singleton_init_func(module, fd) {
             has_named_main = true;
         }
         for &p in &fd.params {
@@ -1173,7 +1197,7 @@ fn compute_externally_invocable(
             }
         }
         for (fi, fd) in module.functions.iter().enumerate() {
-            if matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>")) {
+            if crate::module_link::is_singleton_init_func(module, fd) {
                 unrec[fi] = true;
             }
         }

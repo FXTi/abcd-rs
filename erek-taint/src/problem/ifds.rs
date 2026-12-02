@@ -131,6 +131,27 @@ impl IfdsProblem for TaintProblem<'_> {
                     }
                 }
             }
+            if matches!(curr_inst.op, Op::RequireModule { .. })
+                && !self.is_exceptional_edge(module, curr, succ)
+                && let Some(result) = curr_inst.result
+            {
+                if self.call_return_sources.contains(&curr) {
+                    out.emit(Fact::of(TaintFact::local(result)));
+                }
+                if let Some(field_spec) = self.require_module_sources.get(&curr) {
+                    match field_spec {
+                        None => out.emit(Fact::of(TaintFact::local(result))),
+                        Some(syms) => {
+                            for &sym in syms {
+                                out.emit(Fact::of(
+                                    TaintFact::local(result)
+                                        .pushed(FieldKey::Named(sym), self.cap()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             self.apply_block_entry_phis_sink(curr_inst.block, succ, source, out);
             return;
         };
@@ -215,32 +236,87 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 self.pass_through_at_sink(source, succ, out);
             }
-            // ── Lexical environment slots (`R10`) ────────────────────
-            Op::GetLexVar { level, slot, .. } => {
+            // ── Lexical environment slots (`R10`, `#107`) ────────────
+            Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } | Op::GetEnv { .. } => {
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::GetLexVar {
+                env, level, slot, ..
+            } => {
                 if let Some(result) = curr_inst.result
                     && self.can_emit_any_local_at(result, Some(succ))
                 {
-                    if let TaintBase::LexVar(eid, f_slot) = fact.base
-                        && f_slot == *slot
-                        && self.can_emit_local_fields(result, &fact.fields)
-                    {
-                        let ids = self.static_lex_env.env_ids_at(curr);
-                        if eid == LEX_ENV_WILDCARD_ID
-                            || ids.is_empty()
-                            || ids.iter().any(|&id| normalize_lex_env_id(id) == eid)
+                    if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none() {
+                        if let TaintBase::LexVar(eid, f_slot) = fact.base
+                            && f_slot == *slot
+                            && self.can_emit_local_fields(result, &fact.fields)
                         {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                            let ids = self.static_lex_env.env_ids_at(curr);
+                            if eid == LEX_ENV_WILDCARD_ID
+                                || ids.is_empty()
+                                || ids.iter().any(|&id| normalize_lex_env_id(id) == eid)
+                            {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                            }
                         }
-                    }
-                    if let TaintBase::Heap(hk) = fact.base
-                        && let Some(env) = self.oracle.borrow().lex_env_at(curr, *level)
-                    {
-                        let hits = if !env.has_unknown && !env.sites.is_empty() {
-                            hk.intersects(&env.sites)
-                        } else {
-                            let static_sites = self.static_lex_env.explicit_sites_at(curr);
-                            if !static_sites.is_empty() {
-                                hk.site().is_some_and(|s| static_sites.contains(&s))
+                        if let TaintBase::Heap(hk) = fact.base
+                            && let Some(env_info) = self.oracle.borrow().lex_env_at(curr, *level)
+                        {
+                            let hits = if !env_info.has_unknown && !env_info.sites.is_empty() {
+                                hk.intersects(&env_info.sites)
+                            } else {
+                                let static_sites = self.static_lex_env.explicit_sites_at(curr);
+                                if !static_sites.is_empty() {
+                                    hk.site().is_some_and(|s| static_sites.contains(&s))
+                                } else {
+                                    let curr_cid = self.links.inst_class(module, curr);
+                                    let curr_fid = self.links.inst_func(module, curr);
+                                    hk.site().is_some_and(|s| {
+                                        curr_fid.is_none_or(|f| self.func_may_hold_env_site(f, s))
+                                            && (!self.links.has_multi_record_esm()
+                                                || self.links.inst_class(module, s) == curr_cid)
+                                    })
+                                }
+                            };
+                            if hits
+                                && let Some(rest) = self
+                                    .cut_first(&fact.fields, FieldKey::Named(lex_slot_sym(*slot)))
+                                && self.can_emit_local_fields(result, &rest)
+                            {
+                                out.emit(Fact::of(
+                                    fact.with_fields(rest).rebased(TaintBase::Local(result)),
+                                ));
+                            }
+                        }
+                    } else {
+                        let resolved = self.resolve_lex_env_sites(curr, *env, *level);
+                        if let TaintBase::LexVar(eid, f_slot) = fact.base
+                            && f_slot == *slot
+                            && self.can_emit_local_fields(result, &fact.fields)
+                        {
+                            let ids = self.lex_env_ids_at(curr);
+                            let matches_id = eid == LEX_ENV_WILDCARD_ID
+                                || ids.is_empty()
+                                || ids.iter().any(|&id| normalize_lex_env_id(id) == eid);
+                            if matches_id {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                            }
+                        }
+                        if let TaintBase::Heap(hk) = fact.base {
+                            let hits = if !resolved.has_unknown && !resolved.sites.is_empty() {
+                                hk.intersects(&resolved.sites)
+                            } else if !resolved.sites.is_empty() {
+                                hk.intersects(&resolved.sites)
+                                    || (resolved.has_unknown && {
+                                        let curr_cid = self.links.inst_class(module, curr);
+                                        let curr_fid = self.links.inst_func(module, curr);
+                                        hk.site().is_some_and(|s| {
+                                            curr_fid
+                                                .is_none_or(|f| self.func_may_hold_env_site(f, s))
+                                                && (!self.links.has_multi_record_esm()
+                                                    || self.links.inst_class(module, s) == curr_cid)
+                                        })
+                                    })
                             } else {
                                 let curr_cid = self.links.inst_class(module, curr);
                                 let curr_fid = self.links.inst_func(module, curr);
@@ -249,35 +325,120 @@ impl IfdsProblem for TaintProblem<'_> {
                                         && (!self.links.has_multi_record_esm()
                                             || self.links.inst_class(module, s) == curr_cid)
                                 })
+                            };
+                            if hits
+                                && let Some(rest) = self
+                                    .cut_first(&fact.fields, FieldKey::Named(lex_slot_sym(*slot)))
+                                && self.can_emit_local_fields(result, &rest)
+                            {
+                                out.emit(Fact::of(
+                                    fact.with_fields(rest).rebased(TaintBase::Local(result)),
+                                ));
                             }
-                        };
-                        if hits
-                            && let Some(rest) =
-                                self.cut_first(&fact.fields, FieldKey::Named(lex_slot_sym(*slot)))
-                            && self.can_emit_local_fields(result, &rest)
-                        {
-                            out.emit(Fact::of(
-                                fact.with_fields(rest).rebased(TaintBase::Local(result)),
-                            ));
                         }
                     }
                 }
                 self.pass_through_at_sink(source, succ, out);
             }
             Op::PutLexVar {
-                level, slot, value, ..
+                env,
+                level,
+                slot,
+                value,
+                ..
             } => {
                 if !is_exceptional && self.operand_matches_fact(*value, fact, curr) {
-                    let keyed_env = self
-                        .oracle
-                        .borrow()
-                        .lex_env_at(curr, *level)
-                        .and_then(|env| {
-                            (!env.has_unknown && !env.sites.is_empty()).then_some(env.sites)
-                        });
-                    match keyed_env {
-                        Some(sites) => {
-                            let emit_sites = if !self.in_path_replay
+                    if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none() {
+                        let keyed_env =
+                            self.oracle
+                                .borrow()
+                                .lex_env_at(curr, *level)
+                                .and_then(|env_info| {
+                                    (!env_info.has_unknown && !env_info.sites.is_empty())
+                                        .then_some(env_info.sites)
+                                });
+                        match keyed_env {
+                            Some(sites) => {
+                                let emit_sites = if !self.in_path_replay
+                                    && !fact.fields.is_empty()
+                                    && let TaintBase::Heap(hk) = fact.base
+                                    && let Some(u) = hk.site()
+                                    && !matches!(
+                                        fact.fields.elements()[0],
+                                        FieldKey::Named(sym) if is_synthetic_slot_sym(sym)
+                                    )
+                                    && self.fresh_result_site(*value).is_none()
+                                    && {
+                                        let cs = self.closed_param_sites(*value);
+                                        self.oracle.borrow().rung2_lex_put_subsumed(
+                                            u,
+                                            *value,
+                                            cs.as_ref(),
+                                        )
+                                    } {
+                                    let mut kept = AllocSiteSet::new();
+                                    for s in sites.iter() {
+                                        if s != u && !self.is_lex_slot_rung2_clean(s, *slot) {
+                                            kept.insert(s);
+                                        }
+                                    }
+                                    kept
+                                } else {
+                                    sites
+                                };
+                                if !emit_sites.is_empty() {
+                                    let mut chain = FieldChain::new()
+                                        .pushed(FieldKey::Named(lex_slot_sym(*slot)), self.cap());
+                                    for &k in fact.fields.elements() {
+                                        chain = chain.pushed(k, self.cap());
+                                    }
+                                    self.emit_heap_sites(&emit_sites, false, &chain, out);
+                                }
+                            }
+                            None => {
+                                if matches!(*self.oracle.borrow(), crate::oracle::Oracle::Rung2(..))
+                                {
+                                    let static_sites = self.static_lex_env.explicit_sites_at(curr);
+                                    if !static_sites.is_empty() {
+                                        let mut env_sites = AllocSiteSet::new();
+                                        for &s in static_sites {
+                                            env_sites.insert(s);
+                                        }
+                                        let mut chain = FieldChain::new().pushed(
+                                            FieldKey::Named(lex_slot_sym(*slot)),
+                                            self.cap(),
+                                        );
+                                        for &k in fact.fields.elements() {
+                                            chain = chain.pushed(k, self.cap());
+                                        }
+                                        self.emit_heap_sites(&env_sites, false, &chain, out);
+                                    }
+                                }
+                                let ids = self.static_lex_env.env_ids_at(curr);
+                                if ids.is_empty() {
+                                    out.emit(Fact::of(
+                                        fact.rebased(TaintBase::LexVar(LEX_ENV_WILDCARD_ID, *slot)),
+                                    ));
+                                } else {
+                                    for &eid in ids {
+                                        out.emit(Fact::of(fact.rebased(TaintBase::LexVar(
+                                            normalize_lex_env_id(eid),
+                                            *slot,
+                                        ))));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let is_rung2 =
+                            matches!(*self.oracle.borrow(), crate::oracle::Oracle::Rung2(..));
+                        let resolved = self.resolve_lex_env_sites(curr, *env, *level);
+                        let emit_heap =
+                            self.should_emit_heap_for_lex_put(*env, &resolved.sites, is_rung2);
+                        if emit_heap {
+                            let emit_sites = if is_rung2
+                                && !resolved.has_unknown
+                                && !self.in_path_replay
                                 && !fact.fields.is_empty()
                                 && let TaintBase::Heap(hk) = fact.base
                                 && let Some(u) = hk.site()
@@ -295,14 +456,14 @@ impl IfdsProblem for TaintProblem<'_> {
                                     )
                                 } {
                                 let mut kept = AllocSiteSet::new();
-                                for s in sites.iter() {
+                                for s in resolved.sites.iter() {
                                     if s != u && !self.is_lex_slot_rung2_clean(s, *slot) {
                                         kept.insert(s);
                                     }
                                 }
                                 kept
                             } else {
-                                sites
+                                resolved.sites.clone()
                             };
                             if !emit_sites.is_empty() {
                                 let mut chain = FieldChain::new()
@@ -310,26 +471,16 @@ impl IfdsProblem for TaintProblem<'_> {
                                 for &k in fact.fields.elements() {
                                     chain = chain.pushed(k, self.cap());
                                 }
-                                self.emit_heap_sites(&emit_sites, false, &chain, out);
+                                self.emit_heap_sites(
+                                    &emit_sites,
+                                    resolved.has_unknown,
+                                    &chain,
+                                    out,
+                                );
                             }
                         }
-                        None => {
-                            if matches!(*self.oracle.borrow(), crate::oracle::Oracle::Rung2(..)) {
-                                let static_sites = self.static_lex_env.explicit_sites_at(curr);
-                                if !static_sites.is_empty() {
-                                    let mut env_sites = AllocSiteSet::new();
-                                    for &s in static_sites {
-                                        env_sites.insert(s);
-                                    }
-                                    let mut chain = FieldChain::new()
-                                        .pushed(FieldKey::Named(lex_slot_sym(*slot)), self.cap());
-                                    for &k in fact.fields.elements() {
-                                        chain = chain.pushed(k, self.cap());
-                                    }
-                                    self.emit_heap_sites(&env_sites, false, &chain, out);
-                                }
-                            }
-                            let ids = self.static_lex_env.env_ids_at(curr);
+                        if resolved.has_unknown || !emit_heap {
+                            let ids = self.lex_env_ids_at(curr);
                             if ids.is_empty() {
                                 out.emit(Fact::of(
                                     fact.rebased(TaintBase::LexVar(LEX_ENV_WILDCARD_ID, *slot)),
@@ -346,6 +497,19 @@ impl IfdsProblem for TaintProblem<'_> {
                     }
                 }
                 self.pass_through_at_sink(source, succ, out);
+            }
+            Op::RequireModule { specifier } => {
+                self.apply_require_module_ctr_or_normal(
+                    module,
+                    curr,
+                    *specifier,
+                    succ,
+                    is_exceptional,
+                    true,
+                    source,
+                    fact,
+                    out,
+                );
             }
             // ── Iterator protocol objects ───────────────────────────
             Op::GetIterator { obj } => {
@@ -768,10 +932,10 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 self.pass_through_at_sink(source, succ, out);
             }
-            Op::DefineFunc { .. } => {
+            Op::DefineFunc { captures, .. } => {
                 let is_capture = fact
                     .local_base()
-                    .is_some_and(|v| curr_inst.op.has_operand(v));
+                    .is_some_and(|v| captures.iter().any(|&(_, cv)| cv == v));
                 if is_capture && let Some(result) = curr_inst.result {
                     out.emit(Fact::of(TaintFact::local(result)));
                 }
@@ -878,6 +1042,14 @@ impl IfdsProblem for TaintProblem<'_> {
             let Some(call_inst) = module.inst(call) else {
                 return;
             };
+            if matches!(call_inst.op, Op::RequireModule { .. }) {
+                if fact.is_state_base()
+                    && self.allow_state_into_callee_id(call, callee, source_id, fact)
+                {
+                    out.pass_through();
+                }
+                return;
+            }
             let Op::Call {
                 callee: callee_val,
                 this,
@@ -1236,7 +1408,10 @@ impl IfdsProblem for TaintProblem<'_> {
         };
 
         if fact.is_state_base() {
-            let is_uncaught_exit = matches!(exit_inst.op, Op::Throw { .. } | Op::Call { .. });
+            let is_uncaught_exit = matches!(
+                exit_inst.op,
+                Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+            );
             let handler_exc = match (call_site, return_site) {
                 (Some(call), Some(rs)) => {
                     let exc = self.exceptional_handler_for_call(call, rs);
@@ -1255,6 +1430,14 @@ impl IfdsProblem for TaintProblem<'_> {
             }
             if self.state_can_leave_callee(call_site, callee, source_id, fact) {
                 out.pass_through();
+            }
+            if !is_uncaught_exit
+                && let Some(call) = call_site
+                && let Some(call_inst) = module.inst(call)
+                && matches!(call_inst.op, Op::RequireModule { .. })
+                && let Some(result) = call_inst.result
+            {
+                self.emit_require_module_exports(module, call, fact, result, return_site, out);
             }
             if let (Op::Throw { value }, Some(exc)) = (&exit_inst.op, handler_exc)
                 && self.operand_matches_fact(*value, fact, exit)
@@ -1420,6 +1603,25 @@ impl IfdsProblem for TaintProblem<'_> {
                         && let Some(result) = call_inst.result
                     {
                         out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                    } else if !fact.fields.is_empty()
+                        && matches!(call_inst.op, Op::RequireModule { .. })
+                        && let Some(result) = call_inst.result
+                        && let Some(fd) = module.func(callee)
+                        && fd.params.contains(&v)
+                    {
+                        if let Some(&FieldKey::Named(first_sym)) = fact.fields.elements().first()
+                            && module.sym.resolve(first_sym) == Some("exports")
+                        {
+                            let mut rest = FieldChain::new();
+                            for &k in &fact.fields.elements()[1..] {
+                                rest = rest.pushed(k, self.cap());
+                            }
+                            out.emit(Fact::of(
+                                fact.with_fields(rest).rebased(TaintBase::Local(result)),
+                            ));
+                        } else {
+                            out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                        }
                     }
                 }
             }
@@ -1437,7 +1639,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 out.emit(Fact::of(fact.rebased(TaintBase::Local(exc))));
             }
-            Op::Call { .. } => {
+            Op::Call { .. } | Op::RequireModule { .. } => {
                 if v != UNCAUGHT_EXCEPTION_VALUE {
                     return;
                 }
@@ -1488,26 +1690,55 @@ impl IfdsProblem for TaintProblem<'_> {
         };
         let Fact::Taint(fact) = source else {
             out.pass_through();
-            if self.call_return_sources.contains(&call)
-                && self
-                    .exceptional_handler_for_call(call, return_site)
-                    .is_none()
+            if self
+                .exceptional_handler_for_call(call, return_site)
+                .is_none()
                 && let Some(result) = call_inst.result
             {
-                out.emit(Fact::of(TaintFact::local(result)));
+                if self.call_return_sources.contains(&call) {
+                    out.emit(Fact::of(TaintFact::local(result)));
+                }
+                if let Some(field_spec) = self.require_module_sources.get(&call) {
+                    match field_spec {
+                        None => out.emit(Fact::of(TaintFact::local(result))),
+                        Some(syms) => {
+                            for &sym in syms {
+                                out.emit(Fact::of(
+                                    TaintFact::local(result)
+                                        .pushed(FieldKey::Named(sym), self.cap()),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
             return;
         };
+        let is_handler_site = self
+            .exceptional_handler_for_call(call, return_site)
+            .is_some();
+        if let Op::RequireModule { specifier } = &call_inst.op {
+            self.apply_require_module_ctr_or_normal(
+                module,
+                call,
+                *specifier,
+                return_site,
+                is_handler_site,
+                false,
+                source,
+                fact,
+                out,
+            );
+            self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
+            return;
+        }
         let Op::Call {
             this, args, kind, ..
         } = &call_inst.op
         else {
             return;
         };
-        let is_handler_site = self
-            .exceptional_handler_for_call(call, return_site)
-            .is_some();
         let on_operand = fact
             .local_base()
             .is_some_and(|v| call_inst.op.has_operand(v));
@@ -1716,12 +1947,15 @@ impl IfdsProblem for TaintProblem<'_> {
         let Some(exit_inst) = module.inst(callee_exit) else {
             return;
         };
-        if !matches!(exit_inst.op, Op::Throw { .. } | Op::Call { .. }) {
+        if !matches!(
+            exit_inst.op,
+            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+        ) {
             return;
         }
         let is_state = fact.is_state_base();
         if !is_state
-            && matches!(exit_inst.op, Op::Call { .. })
+            && matches!(exit_inst.op, Op::Call { .. } | Op::RequireModule { .. })
             && fact.local_base() != Some(UNCAUGHT_EXCEPTION_VALUE)
         {
             return;
@@ -1742,7 +1976,9 @@ impl IfdsProblem for TaintProblem<'_> {
                     ));
                 }
             }
-            Op::Call { .. } if fact.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE) => {
+            Op::Call { .. } | Op::RequireModule { .. }
+                if fact.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE) =>
+            {
                 out.pass_through();
             }
             _ => {}
@@ -1824,12 +2060,18 @@ impl IfdsProblem for TaintProblem<'_> {
         match fact {
             Fact::Zero => true,
             Fact::Taint(tf) => {
-                if !tf.is_state_base() || self.gap_call_sites.contains(&call_site) {
+                if !tf.is_state_base()
+                    || self.gap_call_sites.contains(&call_site)
+                    || matches!(
+                        module.inst(call_site).map(|i| &i.op),
+                        Some(Op::RequireModule { .. })
+                    )
+                {
                     return false;
                 }
                 match &exit_inst.op {
                     Op::Return { .. } => true,
-                    Op::Throw { .. } | Op::Call { .. } => {
+                    Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. } => {
                         if self.in_path_replay {
                             return false;
                         }
@@ -1846,7 +2088,7 @@ impl IfdsProblem for TaintProblem<'_> {
                             return false;
                         }
                         match &exit_inst.op {
-                            Op::Call { .. } => true,
+                            Op::Call { .. } | Op::RequireModule { .. } => true,
                             Op::Throw { value } => {
                                 !self.protected_blocks.get(b_idx)
                                     || !self.operand_matches_fact(*value, tf, exit)
@@ -1970,7 +2212,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 tf.is_state_base()
                     && !self.gap_call_sites.contains(&call_site)
                     && match &exit_inst.op {
-                        Op::Call { .. } => true,
+                        Op::Call { .. } | Op::RequireModule { .. } => true,
                         Op::Throw { value } => !self.operand_matches_fact(*value, tf, exit),
                         _ => false,
                     }
@@ -1999,15 +2241,17 @@ impl IfdsProblem for TaintProblem<'_> {
         let Some(exit_inst) = module.inst(exit) else {
             return false;
         };
-        if matches!(exit_inst.op, Op::Throw { .. } | Op::Call { .. })
-            && !self.has_uncaught_observers_for(callee)
+        if matches!(
+            exit_inst.op,
+            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+        ) && !self.has_uncaught_observers_for(callee)
         {
             return false;
         }
         if fact.is_state_base() {
             let leaves = self.state_can_leave_callee(None, callee, fact_id, fact);
             match &exit_inst.op {
-                Op::Return { .. } | Op::Call { .. } => leaves,
+                Op::Return { .. } | Op::Call { .. } | Op::RequireModule { .. } => leaves,
                 Op::Throw { value } => leaves || self.operand_matches_fact(*value, fact, exit),
                 _ => false,
             }
@@ -2028,11 +2272,226 @@ impl IfdsProblem for TaintProblem<'_> {
                                     }))))
                 }
                 Op::Throw { value } => v == *value || self.operand_matches_fact(*value, fact, exit),
-                Op::Call { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
+                Op::Call { .. } | Op::RequireModule { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
                 _ => false,
             }
         } else {
             false
+        }
+    }
+}
+
+impl<'m> TaintProblem<'m> {
+    pub(super) fn emit_require_module_exports(
+        &self,
+        module: &Module,
+        req_iid: InstId,
+        fact: &TaintFact,
+        result: erek_ir::ValueId,
+        succ: Option<InstId>,
+        out: &mut FlowSink<Fact>,
+    ) {
+        let TaintBase::ModuleVar(f_cid, f_slot) = fact.base else {
+            return;
+        };
+        if !self.can_emit_any_local_at(result, succ) {
+            return;
+        }
+        let Some(info) = self.require_module_info_at(req_iid) else {
+            return;
+        };
+        for target_cid in info.owner_classes {
+            if let Some(ns_map) = self.links.namespace_exports(target_cid)
+                && !ns_map.is_empty()
+            {
+                for (exp_sym, slots) in ns_map {
+                    if !slots
+                        .iter()
+                        .any(|sr| sr.class_id == f_cid && sr.slot == f_slot)
+                    {
+                        continue;
+                    }
+                    if module.sym.resolve(*exp_sym) == Some("default")
+                        && self.can_emit_local_fields(result, &fact.fields)
+                    {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                    }
+                    let mut chain = FieldChain::new().pushed(FieldKey::Named(*exp_sym), self.cap());
+                    for &k in fact.fields.elements() {
+                        chain = chain.pushed(k, self.cap());
+                    }
+                    if self.can_emit_local_fields(result, &chain) {
+                        out.emit(Fact::of(TaintFact {
+                            base: TaintBase::Local(result),
+                            fields: chain,
+                        }));
+                    }
+                }
+            } else if target_cid == f_cid && self.can_emit_local_fields(result, &fact.fields) {
+                out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared RequireModule transfer across normal_flow_out and call_to_return_flow_out"
+    )]
+    pub(super) fn apply_require_module_ctr_or_normal(
+        &self,
+        module: &Module,
+        req_iid: InstId,
+        specifier: erek_ir::ValueId,
+        return_or_succ: InstId,
+        is_handler_site: bool,
+        check_callee_return_state: bool,
+        source: &Fact,
+        fact: &TaintFact,
+        out: &mut FlowSink<Fact>,
+    ) {
+        let Some(req_inst) = module.inst(req_iid) else {
+            return;
+        };
+        let result = req_inst.result;
+        if !is_handler_site && let Some(res) = result {
+            self.emit_require_module_exports(module, req_iid, fact, res, Some(return_or_succ), out);
+            if check_callee_return_state
+                && let Some(entry_funcs) = self.require_module_edges.get(&req_iid)
+            {
+                let matches_entry_return = match &fact.base {
+                    TaintBase::Heap(hk) if !hk.is_empty() => entry_funcs.iter().any(|&ef| {
+                        module.func(ef).is_some_and(|efd| {
+                            efd.blocks.iter().any(|&b| {
+                                module.block(b).is_some_and(|bb| {
+                                    bb.insts.iter().any(|&riid| {
+                                        matches!(
+                                            module.inst(riid).map(|i| &i.op),
+                                            Some(Op::Return { value: Some(rv) })
+                                                if self.heap_may_reach(*hk, *rv, riid)
+                                        )
+                                    })
+                                })
+                            })
+                        })
+                    }),
+                    TaintBase::Global(gsym) => entry_funcs.iter().any(|&ef| {
+                        module.func(ef).is_some_and(|efd| {
+                            efd.blocks.iter().any(|&b| {
+                                module.block(b).is_some_and(|bb| {
+                                    bb.insts.iter().any(|&riid| {
+                                        if let Some(Op::Return { value: Some(rv) }) =
+                                            module.inst(riid).map(|i| &i.op)
+                                        {
+                                            let pv = crate::names::peel_movs_fast(module, *rv);
+                                            matches!(
+                                                module.value(pv).and_then(|v| match v.def {
+                                                    erek_ir::ValueDef::Inst(di) => {
+                                                        module.inst(di).map(|i| &i.op)
+                                                    }
+                                                    _ => None,
+                                                }),
+                                                Some(Op::TryGetGlobal { name, .. }) if name == gsym
+                                            )
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                })
+                            })
+                        })
+                    }),
+                    _ => false,
+                };
+                if matches_entry_return
+                    && self.can_emit_local_result(res, &fact.fields, Some(return_or_succ))
+                {
+                    out.emit(Fact::of(fact.rebased(TaintBase::Local(res))));
+                }
+            }
+        }
+
+        let on_operand = self.operand_matches_fact(specifier, fact, req_iid);
+        let args_slice = [specifier];
+
+        match self.classify(req_iid) {
+            SiteClass::Summary { name, exclusive } => {
+                let has_body = self.call_has_body_callee(req_iid);
+                let prim_return = Self::is_primitive_return_summary(&name);
+                if let Some(summary) = self
+                    .registry
+                    .lookup(&name, 1)
+                    .or_else(|| self.registry.lookup(&name, 0))
+                {
+                    let cleared = (!has_body || exclusive)
+                        && summary
+                            .clears
+                            .iter()
+                            .any(|c| self.match_endpoint(c, fact, &args_slice, None).is_some());
+                    if !cleared {
+                        for flow in &summary.flows {
+                            if let Some((leftover, from_heap)) = self.match_flow_endpoint(
+                                &flow.from,
+                                fact,
+                                &args_slice,
+                                None,
+                                req_iid,
+                                false,
+                            ) {
+                                self.substitute(
+                                    &flow.to,
+                                    &leftover,
+                                    &args_slice,
+                                    None,
+                                    None,
+                                    result,
+                                    is_handler_site,
+                                    from_heap,
+                                    prim_return,
+                                    req_iid,
+                                    out,
+                                );
+                            }
+                        }
+                        if !exclusive
+                            && has_body
+                            && self.call_resolution_incomplete(req_iid)
+                            && self.config.native_identity
+                            && on_operand
+                            && !is_handler_site
+                            && let Some(res) = result
+                        {
+                            out.emit(Fact::of(TaintFact::local(res)));
+                        }
+                        self.pass_through_at_sink(source, return_or_succ, out);
+                    }
+                    if self.applied_seen.borrow_mut().insert(req_iid) {
+                        self.applied.borrow_mut().push((req_iid, name.to_string()));
+                    }
+                } else {
+                    self.pass_through_at_sink(source, return_or_succ, out);
+                }
+            }
+            SiteClass::BodyStep => {
+                self.pass_through_at_sink(source, return_or_succ, out);
+                if self.call_resolution_incomplete(req_iid)
+                    && self.config.native_identity
+                    && on_operand
+                    && !is_handler_site
+                    && let Some(res) = result
+                {
+                    out.emit(Fact::of(TaintFact::local(res)));
+                }
+            }
+            SiteClass::NativeKeep | SiteClass::UnknownKeep => {
+                self.pass_through_at_sink(source, return_or_succ, out);
+                if self.config.native_identity
+                    && on_operand
+                    && !is_handler_site
+                    && let Some(res) = result
+                {
+                    out.emit(Fact::of(TaintFact::local(res)));
+                }
+            }
         }
     }
 }

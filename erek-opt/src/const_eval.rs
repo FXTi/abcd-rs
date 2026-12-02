@@ -1,17 +1,17 @@
-//! Shared ECMA-262 constant-evaluation kernel, branch-folding helper, and
-//! non-recursive SSA utility routines (`design/ir.md`, `design/decisions.md`
-//! `N23`, `N36`–`N42`, `ADR-19`, `#60`, `#93`).
+//! Shared ECMA-262 constant-evaluation kernel, branch/switch-folding helpers,
+//! and non-recursive SSA utility routines (`design/ir.md`, `design/decisions.md`
+//! `N23`, `N37`–`N42`, `ADR-19`, `#60`, `#93`, `#107`).
 //!
 //! Both [`crate::peephole::Peephole`] and [`crate::sccp::Sccp`] evaluate
-//! constants exclusively through this module so their ECMAScript numeric,
-//! bitwise, equality, coercion, truthiness, and branch-rewriting semantics can
-//! never drift.
+//! constants exclusively through this module (in left-to-right `lhs OP rhs`
+//! operand order) so their ECMAScript numeric, bitwise, equality, coercion,
+//! truthiness, and terminator-rewriting semantics can never drift.
 
 use std::collections::{HashMap, HashSet};
 
 use erek_ir::{
     BinOp, BlockId, CmpOp, Const, ConstId, Edge, EdgeKind, FuncId, InstId, LocalScope, Module, Op,
-    Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId,
+    SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
 };
 
 /// Canonical quiet `NaN` bit pattern (`+qNaN`, `#60`).
@@ -412,14 +412,13 @@ pub fn eval_truthiness(
     None
 }
 
-/// Evaluate an [`Op::BinaryOp`] over constant inputs, honoring ArkCompiler's
-/// `vreg OP acc` (`right_vreg OP left_acc`, `N36`) evaluation order, `-0.0`
-/// bit preservation (`N37`), canonical `NaN` bits (`#60`), `ecma_pow` (`**`,
-/// `ADR-19`), and `ToInt32`/`ToUint32` modular wrapping (`N42`).
+/// Evaluate an [`Op::BinaryOp`] over constant inputs (`lhs OP rhs`, `#107`),
+/// honoring `-0.0` bit preservation (`N37`), canonical `NaN` bits (`#60`),
+/// `ecma_pow` (`**`, `ADR-19`), and `ToInt32`/`ToUint32` modular wrapping (`N42`).
 #[must_use]
-pub fn eval_binary_op(op: BinOp, left_acc: &Const, right_vreg: &Const) -> Option<Const> {
-    let a = const_to_number(right_vreg)?;
-    let b = const_to_number(left_acc)?;
+pub fn eval_binary_op(op: BinOp, lhs: &Const, rhs: &Const) -> Option<Const> {
+    let a = const_to_number(lhs)?;
+    let b = const_to_number(rhs)?;
     let res = match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
@@ -469,10 +468,11 @@ fn strings_equal(sym_table: &SymbolTable, a: Sym, b: Sym) -> Option<bool> {
     Some(sym_table.utf16_units(a)? == sym_table.utf16_units(b)?)
 }
 
-/// ECMA-262 §7.2.16 `IsStrictlyEqual(x, y)` (`N40`).
-fn eval_strict_eq(sym_table: &SymbolTable, a: &Const, b: &Const) -> Option<bool> {
-    let va = classify_js_prim(sym_table, a)?;
-    let vb = classify_js_prim(sym_table, b)?;
+/// ECMA-262 §7.2.16 `IsStrictlyEqual(lhs, rhs)` (`N40`, `#107`).
+#[must_use]
+pub fn eval_strict_eq(sym_table: &SymbolTable, lhs: &Const, rhs: &Const) -> Option<bool> {
+    let va = classify_js_prim(sym_table, lhs)?;
+    let vb = classify_js_prim(sym_table, rhs)?;
     match (va, vb) {
         (JsPrimVal::Undefined, JsPrimVal::Undefined) | (JsPrimVal::Null, JsPrimVal::Null) => {
             Some(true)
@@ -494,18 +494,16 @@ fn eval_strict_eq(sym_table: &SymbolTable, a: &Const, b: &Const) -> Option<bool>
     }
 }
 
-/// Evaluate an [`Op::Compare`] over constant inputs, honoring ArkCompiler's
-/// `vreg CMP acc` (`right_vreg CMP left_acc`, `N36`) order, IEEE-754 `===`/`!==`
-/// (`N40`), and the nullish loose-equality non-coercion rule (`N38(iii)` / `N41`).
+/// Evaluate an [`Op::Compare`] over constant inputs (`lhs CMP rhs`, `#107`),
+/// honoring IEEE-754 `===`/`!==` (`N40`) and the nullish loose-equality
+/// non-coercion rule (`N38(iii)` / `N41`).
 #[must_use]
 pub fn eval_compare_op(
     sym_table: &SymbolTable,
     op: CmpOp,
-    left_acc: &Const,
-    right_vreg: &Const,
+    lhs: &Const,
+    rhs: &Const,
 ) -> Option<Const> {
-    let lhs = right_vreg;
-    let rhs = left_acc;
     match op {
         CmpOp::StrictEq => eval_strict_eq(sym_table, lhs, rhs).map(Const::Bool),
         CmpOp::StrictNotEq => eval_strict_eq(sym_table, lhs, rhs).map(|eq| Const::Bool(!eq)),
@@ -654,51 +652,120 @@ pub(crate) fn block_phis(module: &Module, bb: BlockId) -> Vec<InstId> {
         .unwrap_or_default()
 }
 
-/// Rewrite a block-ending [`Op::CondBranch`] (`term_iid` in `bb`) to
-/// `Op::Branch { dest: target }` while keeping predecessor lists and leading
-/// [`Op::Phi`] incoming entries verifier-clean (`N23` / `N27`):
+/// Static evaluation outcome for [`Op::Switch`] against a constant discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwitchEval {
+    /// Every preceding case evaluated to `Some(false)` and either a case
+    /// evaluated to `Some(true)` (`target_bb`) or all cases evaluated to
+    /// `Some(false)` (`default_dest`).
+    Resolved(BlockId),
+    /// Case `idx` evaluated to `None` before any `Some(true)` match, so cases
+    /// `idx..` and `default_dest` remain conservatively reachable and the
+    /// `Switch` cannot be folded to an unconditional jump.
+    UnknownFrom(usize),
+}
+
+/// Evaluate `data` ([`Op::Switch`]) against a constant discriminant `disc_const`
+/// using ECMA-262 `===` ([`eval_strict_eq`]) in case declaration order (`#107`).
+#[must_use]
+pub(crate) fn eval_switch(module: &Module, disc_const: &Const, data: &SwitchData) -> SwitchEval {
+    for (idx, &(case_cid, target_bb)) in data.cases.iter().enumerate() {
+        let Some(case_c) = module.consts.get(case_cid) else {
+            return SwitchEval::UnknownFrom(idx);
+        };
+        match eval_strict_eq(&module.sym, disc_const, case_c) {
+            Some(true) => return SwitchEval::Resolved(target_bb),
+            Some(false) => continue,
+            None => return SwitchEval::UnknownFrom(idx),
+        }
+    }
+    SwitchEval::Resolved(data.default_dest)
+}
+
+/// Rewrite a block-ending [`Op::CondBranch`] or [`Op::Switch`] (`term_iid` in
+/// `bb`) to `Op::Branch { dest: target }` while keeping predecessor lists and
+/// leading [`Op::Phi`] incoming entries verifier-clean (`N23` / `N27`, `#107`):
 ///
-/// - When `dead != target`: removes `Edge { from: bb, kind: EdgeKind::Normal }`
-///   from `dead.preds` and from every leading `Op::Phi` in `dead`.
-/// - When `dead == target` (`CondBranch(c, t, t)`): deduplicates any repeated
-///   `Edge { from: bb, kind: EdgeKind::Normal }` entry on `target.preds` and on
-///   `target`'s leading `Op::Phi`s so `preds` and `Phi` arities stay 1-to-1.
+/// - For every former normal successor `succ != target` (derived from the
+///   deduplicated [`normal_succs`] slice, so `target` keeps its edge even if it
+///   also appeared in an untaken `Switch` arm): removes
+///   `Edge { from: bb, kind: EdgeKind::Normal }` from `succ.preds` and from
+///   every leading `Op::Phi` in `succ`.
+/// - Deduplicates any repeated `Edge { from: bb, kind: EdgeKind::Normal }`
+///   entry on `target.preds` and on `target`'s leading `Op::Phi`s so `preds`
+///   and `Phi` arities stay 1-to-1.
+/// - Refuses to fold when dropping `succ == entry` would leave a reachable
+///   zero-predecessor `Op::Phi` on `entry` (`N27`).
 ///
-/// If `cond` was produced by an instruction with observable effects (such as a
-/// throwing call or getter load), that producer instruction remains intact in
-/// `bb` ahead of `Branch { dest: target }`, and `Adce` preserves it via
-/// `Effects::is_removable_if_unused()`.
-pub(crate) fn fold_cond_branch_to_jump(
+/// If the condition or discriminant was produced by an instruction with
+/// observable effects (such as a throwing call or getter load), that producer
+/// instruction remains intact in `bb` ahead of `Branch { dest: target }`, and
+/// `Adce` preserves it via `Effects::is_removable_if_unused()`.
+pub(crate) fn fold_terminator_to_jump(
     module: &mut Module,
+    entry: BlockId,
     bb: BlockId,
     term_iid: InstId,
     target: BlockId,
-    dead: BlockId,
 ) -> bool {
+    let Some(old_succs) = module.inst(term_iid).map(|inst| normal_succs(&inst.op)) else {
+        return false;
+    };
+    for &succ in old_succs.as_slice() {
+        if succ != target
+            && succ == entry
+            && !block_phis(module, entry).is_empty()
+            && module.block(entry).is_some_and(|b| b.preds.len() <= 1)
+        {
+            return false;
+        }
+    }
     let Some(inst) = module.inst_mut(term_iid) else {
         return false;
     };
+    if matches!(inst.op, Op::Branch { dest } if dest == target) {
+        return false;
+    }
     inst.op = Op::Branch { dest: target };
+
     let norm_edge = Edge {
         from: bb,
         kind: EdgeKind::Normal,
     };
-    if dead != target {
-        if let Some(dead_block) = module.block_mut(dead) {
-            dead_block.preds.retain(|e| *e != norm_edge);
-        }
-        for phi_id in block_phis(module, dead) {
-            if let Some(phi_inst) = module.inst_mut(phi_id)
-                && let Op::Phi { entries } = &mut phi_inst.op
-            {
-                entries.retain(|(edge, _)| *edge != norm_edge);
+    for &succ in old_succs.as_slice() {
+        if succ != target {
+            if let Some(dead_block) = module.block_mut(succ) {
+                dead_block.preds.retain(|e| *e != norm_edge);
+            }
+            for phi_id in block_phis(module, succ) {
+                if let Some(phi_inst) = module.inst_mut(phi_id)
+                    && let Op::Phi { entries } = &mut phi_inst.op
+                {
+                    entries.retain(|(edge, _)| *edge != norm_edge);
+                }
             }
         }
-    } else {
-        if let Some(target_block) = module.block_mut(target) {
+    }
+
+    if let Some(target_block) = module.block_mut(target) {
+        let mut seen_norm = false;
+        target_block.preds.retain(|e| {
+            if *e == norm_edge {
+                if seen_norm {
+                    return false;
+                }
+                seen_norm = true;
+            }
+            true
+        });
+    }
+    for phi_id in block_phis(module, target) {
+        if let Some(phi_inst) = module.inst_mut(phi_id)
+            && let Op::Phi { entries } = &mut phi_inst.op
+        {
             let mut seen_norm = false;
-            target_block.preds.retain(|e| {
-                if *e == norm_edge {
+            entries.retain(|(edge, _)| {
+                if *edge == norm_edge {
                     if seen_norm {
                         return false;
                     }
@@ -706,22 +773,6 @@ pub(crate) fn fold_cond_branch_to_jump(
                 }
                 true
             });
-        }
-        for phi_id in block_phis(module, target) {
-            if let Some(phi_inst) = module.inst_mut(phi_id)
-                && let Op::Phi { entries } = &mut phi_inst.op
-            {
-                let mut seen_norm = false;
-                entries.retain(|(edge, _)| {
-                    if *edge == norm_edge {
-                        if seen_norm {
-                            return false;
-                        }
-                        seen_norm = true;
-                    }
-                    true
-                });
-            }
         }
     }
     true
@@ -941,6 +992,54 @@ mod tests {
         assert_eq!(
             const_to_boolean(&sym, &Const::method_ref(FuncId::new(0))),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn eval_switch_honors_strict_eq_order_signed_zero_nan_and_unknown_cases() {
+        let mut module = Module::new();
+        let c_pos_zero = module.consts.push(Const::number(0.0));
+        let c_nan = module.consts.push(Const::number(f64::NAN));
+        let c_hole = module.consts.push(Const::Hole);
+        let c_two = module.consts.push(Const::number(2.0));
+
+        let b0 = BlockId::new(1);
+        let b1 = BlockId::new(2);
+        let b2 = BlockId::new(3);
+        let b_def = BlockId::new(4);
+
+        let data = SwitchData {
+            discriminant: ValueId::new(0),
+            cases: vec![(c_pos_zero, b0), (c_nan, b1), (c_two, b2)],
+            default_dest: b_def,
+        };
+        assert_eq!(
+            eval_switch(&module, &Const::number(-0.0), &data),
+            SwitchEval::Resolved(b0)
+        );
+        assert_eq!(
+            eval_switch(&module, &Const::number(f64::NAN), &data),
+            SwitchEval::Resolved(b_def)
+        );
+        assert_eq!(
+            eval_switch(&module, &Const::Int32(2), &data),
+            SwitchEval::Resolved(b2)
+        );
+
+        let data_with_hole = SwitchData {
+            discriminant: ValueId::new(0),
+            cases: vec![(c_pos_zero, b0), (c_hole, b1), (c_two, b2)],
+            default_dest: b_def,
+        };
+        // Match before `Const::Hole` resolves immediately.
+        assert_eq!(
+            eval_switch(&module, &Const::number(0.0), &data_with_hole),
+            SwitchEval::Resolved(b0)
+        );
+        // `Const::Hole` reached before any match yields `UnknownFrom(1)`.
+        assert_eq!(
+            eval_switch(&module, &Const::number(2.0), &data_with_hole),
+            SwitchEval::UnknownFrom(1)
         );
     }
 }

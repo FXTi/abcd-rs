@@ -666,14 +666,16 @@ impl SingletonSiteClassifier {
         let mut single_exec_funcs = vec![false; num_funcs];
 
         // Determine whether `module` carries canonical top-level entry roots
-        // (`func_main_0`, `<cctor>`, or an explicit `harness_func`). Synthetic
+        // (`FuncRole::ModuleInit` / `ClassStaticInit` / `SyntheticHarness`, legacy
+        // `func_main_0` / `<cctor>`, or an explicit `harness_func`). Synthetic
         // unit-test modules with none of those roots treat unescaped 0-caller
         // `FunctionKind::Function` roots as single-execution entries.
         let has_named_init_root = harness_func.is_some()
             || module.functions.iter().any(|fd| {
                 !fd.is_external
                     && !fd.blocks.is_empty()
-                    && matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>"))
+                    && (fd.role == erek_ir::FuncRole::SyntheticHarness
+                        || crate::module_link::is_singleton_init_func(module, fd))
             });
 
         let mut queue = VecDeque::new();
@@ -686,8 +688,8 @@ impl SingletonSiteClassifier {
                 continue;
             }
             let is_root = if has_named_init_root {
-                Some(fid) == harness_func
-                    || matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>"))
+                crate::module_link::is_synthetic_harness_func(module, fid, harness_func)
+                    || crate::module_link::is_singleton_init_func(module, fd)
             } else {
                 fd.kind == FunctionKind::Function
             };
@@ -715,17 +717,26 @@ impl SingletonSiteClassifier {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    let Op::Call { callee: cal_v, .. } = &inst.op else {
-                        continue;
-                    };
                     let mut targets: BTreeSet<FuncId> = BTreeSet::new();
-                    if let Some(edge) = callgraph.edge_at(iid)
-                        && let CallTargets::Resolved(ts) = &edge.targets
-                    {
-                        targets.extend(ts.iter().copied());
-                    }
-                    if let Some(vf) = val_funcs.get(cal_v.index()) {
-                        targets.extend(vf.iter().copied());
+                    match &inst.op {
+                        Op::Call { callee: cal_v, .. } => {
+                            if let Some(edge) = callgraph.edge_at(iid)
+                                && let CallTargets::Resolved(ts) = &edge.targets
+                            {
+                                targets.extend(ts.iter().copied());
+                            }
+                            if let Some(vf) = val_funcs.get(cal_v.index()) {
+                                targets.extend(vf.iter().copied());
+                            }
+                        }
+                        Op::RequireModule { .. } => {
+                            if let Some(edge) = callgraph.edge_at(iid)
+                                && let CallTargets::Resolved(ts) = &edge.targets
+                            {
+                                targets.extend(ts.iter().copied());
+                            }
+                        }
+                        _ => continue,
                     }
                     for callee in targets {
                         let ci = callee.index();
@@ -1011,27 +1022,30 @@ fn analyze_closure_callability(
         }
     }
 
-    // Static ArkTS class methods may be dispatched virtually or externally.
-    if module.dialect == erek_ir::Dialect::StaticArkTS {
-        for cls in &module.classes {
-            let desc = module.sym.resolve(cls.descriptor).unwrap_or("");
-            if desc != "L_GLOBAL;"
-                && desc != "LETSGLOBAL;"
-                && !desc.ends_with("/ETSGLOBAL;")
-                && cls.es_module.is_none()
-            {
-                for &mfid in &cls.methods {
-                    let mname = module
-                        .func(mfid)
-                        .and_then(|f| module.sym.resolve(f.name))
-                        .unwrap_or("");
-                    if mname != "func_main_0"
-                        && mname != "<cctor>"
-                        && Some(mfid) != harness_func
-                        && let Some(slot) = escaped.get_mut(mfid.index())
-                    {
-                        *slot = true;
-                    }
+    // Static ArkTS class methods may be dispatched virtually or externally;
+    // check `module.func_dialect(f)` per function so mixed-dialect merged modules
+    // (`DynamicEcma` + `StaticArkTS`) preserve escape soundness (`P3-2`, `#107`).
+    for (ci, cls) in module.classes.iter().enumerate() {
+        let cid = erek_ir::ClassId::new(ci as u32);
+        let desc = module.sym.resolve(cls.descriptor).unwrap_or("");
+        if !crate::module_link::is_global_class(module, cls)
+            && !cls.role.is_module_record()
+            && desc != "LETSGLOBAL;"
+            && !desc.ends_with("/ETSGLOBAL;")
+            && module.class_module_record(cid).is_none()
+        {
+            for &mfid in &cls.methods {
+                let Some(f) = module.func(mfid) else {
+                    continue;
+                };
+                if module.func_dialect(f) != erek_ir::Dialect::StaticArkTS {
+                    continue;
+                }
+                let is_init_or_harness =
+                    crate::module_link::is_synthetic_harness_func(module, mfid, harness_func)
+                        || crate::module_link::is_singleton_init_func(module, f);
+                if !is_init_or_harness && let Some(slot) = escaped.get_mut(mfid.index()) {
+                    *slot = true;
                 }
             }
         }

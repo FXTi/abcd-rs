@@ -26,13 +26,16 @@ pub fn mk_module() -> Module {
 
 /// A fresh named function with one (entry) block, wired into class 0.
 pub fn add_func_named(m: &mut Module, name: &str) -> FuncId {
+    let raw = name;
     let name = m.sym.intern(name);
     let id = FuncId::new(m.functions.len() as u32);
-    m.functions.push(FunctionData::new(
-        ClassId::new(0),
-        name,
-        FunctionKind::Function,
-    ));
+    let mut fd = FunctionData::new(ClassId::new(0), name, FunctionKind::Function);
+    if raw == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if raw == "<cctor>" {
+        fd.role = erek_ir::FuncRole::ClassStaticInit;
+    }
+    m.functions.push(fd);
     m.classes[0].methods.push(id);
     add_block(m, id); // entry
     id
@@ -159,15 +162,15 @@ pub fn entry_of(m: &Module, f: FuncId) -> BlockId {
     m.func(f).unwrap().blocks[0]
 }
 
-/// `left + right`.
+/// `lhs + rhs`.
 pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
     emit(
         m,
         b,
         Op::BinaryOp {
             op: erek_ir::BinOp::Add,
-            left: l,
-            right: r,
+            lhs: l,
+            rhs: r,
         },
     )
 }
@@ -250,6 +253,7 @@ pub fn closure_of(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
         b,
         Op::DefineFunc {
             body,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },

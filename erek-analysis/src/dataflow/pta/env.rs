@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use erek_ir::{FuncId, InstId, Module, Op};
+use erek_ir::{EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId};
 
 use crate::dataflow::heap::AllocSiteSet;
 
@@ -40,6 +40,14 @@ pub(super) struct EnvChain {
 
 impl EnvChain {
     #[inline]
+    pub(super) fn unknown() -> Self {
+        Self {
+            frames: Vec::new(),
+            truncated_outer: true,
+        }
+    }
+
+    #[inline]
     pub(super) fn at_level(&self, level: u16) -> Option<&EnvEntry> {
         let lvl = level as usize;
         if lvl < self.frames.len() {
@@ -63,6 +71,26 @@ impl EnvChain {
             let overflow = self.frames.len() - max_depth;
             self.frames.drain(0..overflow);
             self.truncated_outer = true;
+        }
+    }
+
+    pub(super) fn with_pushed_site(&self, site: InstId, max_depth: usize) -> Self {
+        let mut out = self.clone();
+        out.push_site(site, max_depth);
+        out
+    }
+
+    pub(super) fn hopped(&self, level: u16) -> Self {
+        let lvl = level as usize;
+        if lvl == 0 {
+            return self.clone();
+        }
+        if lvl >= self.frames.len() {
+            return Self::unknown();
+        }
+        Self {
+            frames: self.frames[..self.frames.len() - lvl].to_vec(),
+            truncated_outer: self.truncated_outer,
         }
     }
 
@@ -118,13 +146,21 @@ impl EnvState {
 fn step_env_inst(op: &Op, iid: InstId, max_depth: usize, state: &mut EnvState) -> bool {
     match op {
         Op::NewLexEnv {
-            kind: erek_ir::LexEnvKind::Sendable,
+            parent: EnvBase::Current,
+            kind: LexEnvKind::Sendable,
             ..
         } => {
             state.sendable.push_site(iid, max_depth);
             true
         }
-        Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => {
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            ..
+        }
+        | Op::NewLexEnvWithName {
+            parent: EnvBase::Current,
+            ..
+        } => {
             state.plain.push_site(iid, max_depth);
             true
         }
@@ -134,6 +170,33 @@ fn step_env_inst(op: &Op, iid: InstId, max_depth: usize, state: &mut EnvState) -
         }
         _ => false,
     }
+}
+
+/// Whether `val` wraps a `DefineFunc { env: EnvBase::Value(_), .. }` closure
+/// whose captured environment comes from an explicit SSA value rather than
+/// `EnvBase::Current`.
+fn closure_uses_explicit_env_val(module: &Module, mut val: ValueId) -> bool {
+    let mut visiting = BTreeSet::new();
+    while visiting.insert(val) {
+        let Some(ValueDef::Inst(iid)) = module.value(val).map(|v| v.def) else {
+            return false;
+        };
+        match module.inst(iid).map(|i| &i.op) {
+            Some(
+                Op::Mov { src }
+                | Op::AllocClosure { func: src }
+                | Op::CreateGenerator { func: src }
+                | Op::CreateAsyncGenerator { func: src }
+                | Op::DefineMethod { func: src, .. },
+            ) => val = *src,
+            Some(Op::DefineFunc {
+                env: EnvBase::Value(_),
+                ..
+            }) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Precomputed CFG metadata for one function in `env_analysis`.
@@ -166,6 +229,7 @@ pub(super) fn env_analysis(
 ) -> EnvAnalysisOut {
     let mut env_sites = vec![false; module.insts.len()];
     let mut has_lex_ops = vec![false; module.functions.len()];
+    let mut has_ssa_env = vec![false; module.functions.len()];
     let mut inst_reached = vec![false; module.insts.len()];
     let mut inst_owner: Vec<Option<usize>> = vec![None; module.insts.len()];
     let mut capture_points: BTreeMap<FuncId, BTreeSet<InstId>> = BTreeMap::new();
@@ -200,8 +264,7 @@ pub(super) fn env_analysis(
             if let Some(&last_iid) = bb.insts.last()
                 && let Some(last_inst) = module.inst(last_iid)
             {
-                let (targets, count) = erek_ir::normal_succs_inline(&last_inst.op);
-                for &t in &targets[..count] {
+                for &t in &erek_ir::cfg::normal_succs(&last_inst.op) {
                     if func_block_set.contains(&t) && !out.contains(&t) {
                         out.push(t);
                     }
@@ -257,33 +320,61 @@ pub(super) fn env_analysis(
                     }
                 }
                 match &inst.op {
-                    Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => {
+                    Op::NewLexEnv { parent, .. } | Op::NewLexEnvWithName { parent, .. } => {
                         if let Some(slot) = env_sites.get_mut(iid.index()) {
                             *slot = true;
                         }
                         has_lex_ops[fi] = true;
+                        if matches!(parent, EnvBase::Value(_)) {
+                            has_ssa_env[fi] = true;
+                        }
                     }
                     Op::PopLexEnv => {
                         has_lex_ops[fi] = true;
                     }
+                    Op::GetEnv { .. } => {
+                        has_lex_ops[fi] = true;
+                        has_ssa_env[fi] = true;
+                    }
+                    Op::GetLexVar {
+                        env: EnvBase::Value(_),
+                        ..
+                    }
+                    | Op::PutLexVar {
+                        env: EnvBase::Value(_),
+                        ..
+                    } => {
+                        has_lex_ops[fi] = true;
+                        has_ssa_env[fi] = true;
+                    }
                     Op::AllocClosure { func }
                     | Op::CreateGenerator { func }
                     | Op::CreateAsyncGenerator { func } => {
-                        if let Some(body) = closure_body(module, *func) {
+                        if !closure_uses_explicit_env_val(module, *func)
+                            && let Some(body) = closure_body(module, *func)
+                        {
                             capture_points.entry(body).or_default().insert(iid);
                         }
                     }
-                    Op::DefineFunc { body, .. } => {
+                    Op::DefineFunc { body, env, .. } => {
                         capture_points.entry(*body).or_default().insert(iid);
+                        if matches!(env, EnvBase::Value(_)) {
+                            has_lex_ops[fi] = true;
+                            has_ssa_env[fi] = true;
+                        }
                     }
                     Op::DefineMethod { func, .. } => {
-                        if let Some(body) = callable_body(module, *func) {
+                        if !closure_uses_explicit_env_val(module, *func)
+                            && let Some(body) = callable_body(module, *func)
+                        {
                             capture_points.entry(body).or_default().insert(iid);
                         }
                     }
                     Op::DefineGetterSetterByValue { getter, setter, .. } => {
                         for &inner in [getter, setter] {
-                            if let Some(body) = callable_body(module, inner) {
+                            if !closure_uses_explicit_env_val(module, inner)
+                                && let Some(body) = callable_body(module, inner)
+                            {
                                 capture_points.entry(body).or_default().insert(iid);
                             }
                         }
@@ -322,6 +413,36 @@ pub(super) fn env_analysis(
     let empty_state = Arc::new(EnvState::default());
     let mut func_stacks: Vec<Arc<EnvState>> = vec![Arc::clone(&empty_state); module.insts.len()];
 
+    let lookup_val_chain = |val_env: &HashMap<ValueId, EnvChain>, v: ValueId| -> Option<EnvChain> {
+        if let Some(c) = val_env.get(&v) {
+            return Some(c.clone());
+        }
+        match module.value(v).map(|val| val.def) {
+            Some(ValueDef::Inst(def_iid)) => match module.inst(def_iid).map(|i| &i.op) {
+                Some(
+                    Op::NewLexEnv { .. }
+                    | Op::NewLexEnvWithName { .. }
+                    | Op::GetEnv { .. }
+                    | Op::Mov { .. }
+                    | Op::Phi { .. },
+                ) => None,
+                _ => Some(EnvChain::unknown()),
+            },
+            _ => Some(EnvChain::unknown()),
+        }
+    };
+
+    let join_val_chain =
+        |val_env: &mut HashMap<ValueId, EnvChain>, dst: ValueId, incoming: &EnvChain| -> bool {
+            match val_env.get_mut(&dst) {
+                None => {
+                    val_env.insert(dst, incoming.clone());
+                    true
+                }
+                Some(cur) => cur.join_into(incoming),
+            }
+        };
+
     // Recompute one function's instruction stacks in `func_stacks` given its
     // entry capture state, returning `Err(())` if `step_budget` is exceeded.
     let compute_func_stacks = |fi: usize,
@@ -354,8 +475,10 @@ pub(super) fn env_analysis(
 
         // Phase 1: RPO worklist seeding `entry_state` into `in_state[entry]`
         // (`cfg.rpo[0]`) BEFORE joining predecessor / pre-throw handler edges.
+        let ssa_env = has_ssa_env[fi];
         let n_rpo = cfg.rpo.len();
         let mut in_state: Vec<Option<EnvState>> = vec![None; n_rpo];
+        let mut val_env: HashMap<ValueId, EnvChain> = HashMap::new();
         in_state[0] = Some(entry_state.clone());
         let mut worklist: BTreeSet<usize> = BTreeSet::from([0]);
 
@@ -389,6 +512,7 @@ pub(super) fn env_analysis(
             let Some(mut state) = in_state[rpo_idx].clone() else {
                 continue;
             };
+            let mut val_changed = false;
             let handlers = cfg
                 .exc_map
                 .as_ref()
@@ -404,12 +528,78 @@ pub(super) fn env_analysis(
                     }
                 }
                 step_env_inst(&inst.op, iid, max_depth, &mut state);
+                if ssa_env && let Some(res) = inst.result {
+                    match &inst.op {
+                        Op::NewLexEnv { parent, kind, .. } => match *parent {
+                            EnvBase::Current => {
+                                if let Some(ch) = state.chain(*kind) {
+                                    let next = ch.clone();
+                                    val_changed |= join_val_chain(&mut val_env, res, &next);
+                                }
+                            }
+                            EnvBase::Value(pv) => {
+                                if let Some(base_ch) = lookup_val_chain(&val_env, pv) {
+                                    let next = base_ch.with_pushed_site(iid, max_depth);
+                                    val_changed |= join_val_chain(&mut val_env, res, &next);
+                                }
+                            }
+                        },
+                        Op::NewLexEnvWithName { parent, .. } => match *parent {
+                            EnvBase::Current => {
+                                let next = state.plain.clone();
+                                val_changed |= join_val_chain(&mut val_env, res, &next);
+                            }
+                            EnvBase::Value(pv) => {
+                                if let Some(base_ch) = lookup_val_chain(&val_env, pv) {
+                                    let next = base_ch.with_pushed_site(iid, max_depth);
+                                    val_changed |= join_val_chain(&mut val_env, res, &next);
+                                }
+                            }
+                        },
+                        Op::GetEnv { env, level } => match *env {
+                            EnvBase::Current => {
+                                let next = state.plain.hopped(*level);
+                                val_changed |= join_val_chain(&mut val_env, res, &next);
+                            }
+                            EnvBase::Value(ev) => {
+                                if let Some(base_ch) = lookup_val_chain(&val_env, ev) {
+                                    let next = base_ch.hopped(*level);
+                                    val_changed |= join_val_chain(&mut val_env, res, &next);
+                                }
+                            }
+                        },
+                        Op::Mov { src } => {
+                            if let Some(src_ch) = lookup_val_chain(&val_env, *src) {
+                                val_changed |= join_val_chain(&mut val_env, res, &src_ch);
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if entries.is_empty() {
+                                val_changed |=
+                                    join_val_chain(&mut val_env, res, &EnvChain::unknown());
+                            } else {
+                                for (_, inc) in entries {
+                                    if let Some(inc_ch) = lookup_val_chain(&val_env, *inc) {
+                                        val_changed |= join_val_chain(&mut val_env, res, &inc_ch);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if val_changed {
+                for (pos, slot) in in_state.iter().enumerate() {
+                    if slot.is_some() {
+                        worklist.insert(pos);
+                    }
+                }
             }
             if let Some(&last_iid) = bb.insts.last()
                 && let Some(last_inst) = module.inst(last_iid)
             {
-                let (targets, count) = erek_ir::normal_succs_inline(&last_inst.op);
-                for &succ in &targets[..count] {
+                for &succ in &erek_ir::cfg::normal_succs(&last_inst.op) {
                     join_edge(succ, &state, &mut in_state, &mut worklist);
                 }
             }
@@ -431,7 +621,50 @@ pub(super) fn env_analysis(
                     continue;
                 };
                 if let Some(slot) = func_stacks.get_mut(iid.index()) {
-                    *slot = Arc::clone(&cur_arc);
+                    if ssa_env {
+                        match &inst.op {
+                            Op::GetLexVar {
+                                env: EnvBase::Value(ev),
+                                kind,
+                                ..
+                            }
+                            | Op::PutLexVar {
+                                env: EnvBase::Value(ev),
+                                kind,
+                                ..
+                            } => {
+                                let ev_ch = lookup_val_chain(&val_env, *ev)
+                                    .unwrap_or_else(EnvChain::unknown);
+                                let overridden = match *kind {
+                                    LexEnvKind::Sendable => EnvState {
+                                        plain: state.plain.clone(),
+                                        sendable: ev_ch,
+                                    },
+                                    LexEnvKind::Plain | LexEnvKind::Patch => EnvState {
+                                        plain: ev_ch,
+                                        sendable: state.sendable.clone(),
+                                    },
+                                };
+                                *slot = Arc::new(overridden);
+                            }
+                            Op::DefineFunc {
+                                env: EnvBase::Value(ev),
+                                ..
+                            } => {
+                                let ev_ch = lookup_val_chain(&val_env, *ev)
+                                    .unwrap_or_else(EnvChain::unknown);
+                                *slot = Arc::new(EnvState {
+                                    plain: ev_ch.clone(),
+                                    sendable: ev_ch,
+                                });
+                            }
+                            _ => {
+                                *slot = Arc::clone(&cur_arc);
+                            }
+                        }
+                    } else {
+                        *slot = Arc::clone(&cur_arc);
+                    }
                 }
                 if step_env_inst(&inst.op, iid, max_depth, &mut state) {
                     cur_arc = if state == EnvState::default() {

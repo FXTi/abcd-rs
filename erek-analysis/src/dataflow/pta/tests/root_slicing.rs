@@ -13,54 +13,63 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
     // Record 0: exporter (`export const sharedBox = { item: payload }`).
     let d0 = m.sym.intern("L@bundle:app/entry/ets/exporter;");
     let n0 = m.sym.intern("@bundle:app/entry/ets/exporter");
-    let mut c0 = ClassData::new(d0, n0);
     let box_sym = m.sym.intern("sharedBox");
-    c0.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: box_sym,
-            export_name: box_sym,
-        }],
-        module_requests: Vec::new(),
-    });
-    m.classes.push(c0);
+    m.classes.push(ClassData::new(d0, n0));
     let cid_exporter = ClassId::new(0);
+    set_class_es_module(
+        &mut m,
+        cid_exporter,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: box_sym,
+                export_name: box_sym,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
 
     // Record 1: unreferenced module + 25 dead functions.
     let d1 = m.sym.intern("L@bundle:app/entry/ets/unused;");
     let n1 = m.sym.intern("@bundle:app/entry/ets/unused");
-    let mut c1 = ClassData::new(d1, n1);
     let unused_sym = m.sym.intern("unusedExport");
-    c1.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: unused_sym,
-            export_name: unused_sym,
-        }],
-        module_requests: Vec::new(),
-    });
-    m.classes.push(c1);
+    m.classes.push(ClassData::new(d1, n1));
     let cid_unused = ClassId::new(1);
+    set_class_es_module(
+        &mut m,
+        cid_unused,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: unused_sym,
+                export_name: unused_sym,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
 
     // Record 2: entry module importing `./exporter`.
     let d2 = m.sym.intern("L@bundle:app/entry/ets/entry;");
     let n2 = m.sym.intern("@bundle:app/entry/ets/entry");
     let req_exporter = m.sym.intern("./exporter");
-    let mut c2 = ClassData::new(d2, n2);
-    c2.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: box_sym,
-            import_name: box_sym,
-            module_request: req_exporter,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: req_exporter,
-            lazy: false,
-        }],
-    });
-    m.classes.push(c2);
+    m.classes.push(ClassData::new(d2, n2));
     let cid_entry = ClassId::new(2);
+    set_class_es_module(
+        &mut m,
+        cid_entry,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: box_sym,
+                import_name: box_sym,
+                module_request: req_exporter,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: req_exporter,
+                lazy: false,
+            }],
+        },
+    );
 
     let item_sym = intern(&mut m, "item");
     let field_sym = intern(&mut m, "field");
@@ -162,6 +171,7 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
         &mut m,
         cb_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -177,6 +187,7 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
         &mut m,
         eb,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: lex_obj,
@@ -247,6 +258,7 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
         &mut m,
         eb,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: sdk_cb,
             captures: Vec::new(),
             length: 0,
@@ -536,30 +548,36 @@ fn root_sliced_pta_activates_namespace_exports_define_method_and_fits_256k_stack
             let d0 = m.sym.intern("L@bundle:app/entry/ets/ns_mod;");
             let n0 = m.sym.intern("@bundle:app/entry/ets/ns_mod");
             let val_sym = m.sym.intern("nsVal");
-            let mut c0 = ClassData::new(d0, n0);
-            c0.es_module = Some(EsModule {
-                imports: Vec::new(),
-                exports: vec![ExportDecl::Local {
-                    local_name: val_sym,
-                    export_name: val_sym,
-                }],
-                module_requests: Vec::new(),
-            });
-            m.classes.push(c0);
+            m.classes.push(ClassData::new(d0, n0));
+            set_class_es_module(
+                &mut m,
+                ClassId::new(0),
+                EsModule {
+                    imports: Vec::new(),
+                    exports: vec![ExportDecl::Local {
+                        local_name: val_sym,
+                        export_name: val_sym,
+                    }],
+                    module_requests: Vec::new(),
+                },
+            );
 
             let d1 = m.sym.intern("L@bundle:app/entry/ets/main_mod;");
             let n1 = m.sym.intern("@bundle:app/entry/ets/main_mod");
             let req_ns = m.sym.intern("./ns_mod");
-            let mut c1 = ClassData::new(d1, n1);
-            c1.es_module = Some(EsModule {
-                imports: Vec::new(),
-                exports: Vec::new(),
-                module_requests: vec![ModuleRequest {
-                    specifier: req_ns,
-                    lazy: false,
-                }],
-            });
-            m.classes.push(c1);
+            m.classes.push(ClassData::new(d1, n1));
+            set_class_es_module(
+                &mut m,
+                ClassId::new(1),
+                EsModule {
+                    imports: Vec::new(),
+                    exports: Vec::new(),
+                    module_requests: vec![ModuleRequest {
+                        specifier: req_ns,
+                        lazy: false,
+                    }],
+                },
+            );
 
             let (_ns_init, ns_b, _) = add_record_fn(&mut m, ClassId::new(0), "func_main_0", 0);
             let ns_exported_obj = alloc_object(&mut m, ns_b);

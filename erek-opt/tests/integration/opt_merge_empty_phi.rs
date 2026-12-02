@@ -48,7 +48,7 @@ use common::{EMPTY_OBJECT, Halt, Machine, V2Builder, empty_phis};
 /// phi result v_14, object value v_12).
 fn build_namespace_shape() -> (Module, FuncId, BlockId, BlockId, BlockId, ValueId, ValueId) {
     let mut module = Module::new();
-    let func = V2Builder::create_function(&mut module, "func_main_0", FunctionKind::Function);
+    let func = V2Builder::create_function(&mut module, "entry", FunctionKind::Function);
     let bb_2;
     let bb_3;
     let v_12;

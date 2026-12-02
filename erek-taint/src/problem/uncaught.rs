@@ -100,7 +100,10 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if !matches!(
+                        self.module.inst(iid).map(|i| &i.op),
+                        Some(Op::Call { .. } | Op::RequireModule { .. })
+                    ) {
                         continue;
                     }
                     for &c in self.callgraph.callees_of_call_at(iid) {
@@ -112,6 +115,13 @@ impl<'m> TaintProblem<'m> {
                         for &cb in cbs {
                             if is_valid_callee(cb) && observer_cone.set(cb.index()) {
                                 queue.push_back(cb);
+                            }
+                        }
+                    }
+                    if let Some(rcs) = self.require_module_edges.get(&iid) {
+                        for &rc in rcs {
+                            if is_valid_callee(rc) && observer_cone.set(rc.index()) {
+                                queue.push_back(rc);
                             }
                         }
                     }
@@ -132,7 +142,10 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if !matches!(
+                        self.module.inst(iid).map(|i| &i.op),
+                        Some(Op::Call { .. } | Op::RequireModule { .. })
+                    ) {
                         continue;
                     }
                     for &sub in self.callgraph.callees_of_call_at(iid) {
@@ -144,6 +157,13 @@ impl<'m> TaintProblem<'m> {
                         for &cb in cbs {
                             if is_valid_callee(cb) && observer_cone.set(cb.index()) {
                                 queue.push_back(cb);
+                            }
+                        }
+                    }
+                    if let Some(rcs) = self.require_module_edges.get(&iid) {
+                        for &rc in rcs {
+                            if is_valid_callee(rc) && observer_cone.set(rc.index()) {
+                                queue.push_back(rc);
                             }
                         }
                     }

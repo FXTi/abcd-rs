@@ -156,6 +156,10 @@ impl<'m> TaintProblem<'m> {
         }
         if self.callgraph.callers_of(callee).is_empty()
             && !self.rev_gap_callers.contains_key(&callee)
+            && !self
+                .require_module_edges
+                .values()
+                .any(|fs| fs.contains(&callee))
         {
             return false;
         }
@@ -165,8 +169,10 @@ impl<'m> TaintProblem<'m> {
         let Some(exit_inst) = module.inst(exit) else {
             return false;
         };
-        if matches!(exit_inst.op, Op::Throw { .. } | Op::Call { .. })
-            && !self.has_uncaught_observers_for(callee)
+        if matches!(
+            exit_inst.op,
+            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+        ) && !self.has_uncaught_observers_for(callee)
         {
             return false;
         }
@@ -193,7 +199,7 @@ impl<'m> TaintProblem<'m> {
                                 || module.func(callee).is_some_and(|fd| fd.params.contains(&v))))
                 }
                 Op::Throw { value } => v == *value || self.operand_matches_fact(*value, fact, exit),
-                Op::Call { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
+                Op::Call { .. } | Op::RequireModule { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
                 _ => false,
             }
         } else {
@@ -243,7 +249,10 @@ impl<'m> TaintProblem<'m> {
         }
         if !self.in_path_replay
             && let Some(exit_inst) = module.inst(exit)
-            && matches!(exit_inst.op, Op::Throw { .. } | Op::Call { .. })
+            && matches!(
+                exit_inst.op,
+                Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+            )
             && !self.has_uncaught_observers_for(callee)
         {
             return false;
@@ -447,6 +456,10 @@ impl<'m> TaintProblem<'m> {
     ) -> bool {
         if !self.callgraph.callers_of(caller_fid).is_empty()
             || self.rev_gap_callers.contains_key(&caller_fid)
+            || self
+                .require_module_edges
+                .values()
+                .any(|fs| fs.contains(&caller_fid))
         {
             self.ensure_strict_caller_ancestors(caller_fid);
             let up_obs = match tf.fields.elements().first() {
@@ -1057,7 +1070,11 @@ impl<'m> TaintProblem<'m> {
 
         let ans = if !self.state_can_leave_callee(None, caller_fid, fact_id, tf)
             || (self.callgraph.callers_of(caller_fid).is_empty()
-                && !self.rev_gap_callers.contains_key(&caller_fid))
+                && !self.rev_gap_callers.contains_key(&caller_fid)
+                && !self
+                    .require_module_edges
+                    .values()
+                    .any(|fs| fs.contains(&caller_fid)))
         {
             false
         } else {
@@ -1219,6 +1236,14 @@ impl<'m> TaintProblem<'m> {
                 push_caller(cf);
             }
         }
+        for (&req_iid, req_cals) in &self.require_module_edges {
+            if req_cals.contains(&caller)
+                && let Some(inst) = self.module.inst(req_iid)
+                && let Some(cf) = self.links.func_of_block(inst.block)
+            {
+                push_caller(cf);
+            }
+        }
 
         while let Some(curr) = queue.pop_front() {
             for &call_iid in self.callgraph.callers_of(curr) {
@@ -1234,6 +1259,18 @@ impl<'m> TaintProblem<'m> {
             }
             if let Some(gap_callers) = self.rev_gap_callers.get(&curr) {
                 for &cf in gap_callers {
+                    if Some(cf) == self.harness.fid {
+                        reaches_harness = true;
+                    } else if cf.index() < n_funcs && reach.set(cf.index()) {
+                        queue.push_back(cf);
+                    }
+                }
+            }
+            for (&req_iid, req_cals) in &self.require_module_edges {
+                if req_cals.contains(&curr)
+                    && let Some(inst) = self.module.inst(req_iid)
+                    && let Some(cf) = self.links.func_of_block(inst.block)
+                {
                     if Some(cf) == self.harness.fid {
                         reaches_harness = true;
                     } else if cf.index() < n_funcs && reach.set(cf.index()) {
@@ -1340,10 +1377,16 @@ impl<'m> TaintProblem<'m> {
                 | Op::CreateObjectWithExcludedKeys { obj: recv, .. } => {
                     check_unk_recv(*recv);
                 }
-                Op::GetLexVar { level, .. } => {
-                    if let Some(env) = self.oracle.borrow().lex_env_at(iid, *level) {
-                        direct_sites.union_with(&env.sites);
-                        if env.has_unknown || env.sites.is_empty() {
+                Op::GetLexVar { env, level, .. } => {
+                    if self.explicit_lex_env.has_explicit_ssa() || env.as_value().is_some() {
+                        let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                        direct_sites.union_with(&resolved.sites);
+                        if resolved.has_unknown || resolved.sites.is_empty() {
+                            has_imprecise_lex_read = true;
+                        }
+                    } else if let Some(env_info) = self.oracle.borrow().lex_env_at(iid, *level) {
+                        direct_sites.union_with(&env_info.sites);
+                        if env_info.has_unknown || env_info.sites.is_empty() {
                             let st = self.static_lex_env.explicit_sites_at(iid);
                             if st.is_empty() {
                                 has_imprecise_lex_read = true;
@@ -1355,6 +1398,20 @@ impl<'m> TaintProblem<'m> {
                         }
                     } else {
                         has_imprecise_lex_read = true;
+                    }
+                }
+                Op::RequireModule { .. } => {
+                    if let Some(r_subs) = self.require_module_edges.get(&iid) {
+                        for &sub in r_subs {
+                            if let Some(sfd) = self.module.func(sub)
+                                && !sfd.is_external
+                                && !sfd.blocks.is_empty()
+                                && !self.suppress_body_for_exclusive_summary(iid, sub)
+                                && !calls.contains(&(iid, sub))
+                            {
+                                calls.push((iid, sub));
+                            }
+                        }
                     }
                 }
                 Op::Call { args, kind, .. } => {
@@ -1448,6 +1505,27 @@ impl<'m> TaintProblem<'m> {
                 back_q.push_back(edge.caller);
             }
         }
+        for (fi, fd) in self.module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            if Some(fid) == self.harness.fid || down.get(fi) || fd.is_external {
+                continue;
+            }
+            for &b in &fd.blocks {
+                let Some(bb) = self.module.block(b) else {
+                    continue;
+                };
+                if bb.insts.iter().any(|&iid| {
+                    matches!(
+                        self.module.inst(iid).map(|i| &i.op),
+                        Some(Op::RequireModule { .. })
+                    ) && self.is_sink_call_site(iid)
+                }) && down.set(fi)
+                {
+                    back_q.push_back(fid);
+                    break;
+                }
+            }
+        }
         self.expand_backward_callers(&mut down, &mut back_q);
 
         let forward_closure = |seed_down: &FuncBitSet| -> FuncBitSet {
@@ -1467,7 +1545,10 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     for &iid in &bb.insts {
-                        if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                        if !matches!(
+                            self.module.inst(iid).map(|i| &i.op),
+                            Some(Op::Call { .. } | Op::RequireModule { .. })
+                        ) {
                             continue;
                         }
                         for &v in self.callgraph.callees_of_call_at(iid) {
@@ -1480,6 +1561,16 @@ impl<'m> TaintProblem<'m> {
                         }
                         if let Some(g_cals) = self.gap_edges.get(&iid) {
                             for &v in g_cals {
+                                if Some(v) != self.harness.fid
+                                    && v.index() < n_funcs
+                                    && corr.set(v.index())
+                                {
+                                    fwd_q.push_back(v);
+                                }
+                            }
+                        }
+                        if let Some(r_cals) = self.require_module_edges.get(&iid) {
+                            for &v in r_cals {
                                 if Some(v) != self.harness.fid
                                     && v.index() < n_funcs
                                     && corr.set(v.index())
@@ -1607,7 +1698,10 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if !matches!(
+                        self.module.inst(iid).map(|i| &i.op),
+                        Some(Op::Call { .. } | Op::RequireModule { .. })
+                    ) {
                         continue;
                     }
                     let mut visit_callee = |v: FuncId| {
@@ -1631,6 +1725,11 @@ impl<'m> TaintProblem<'m> {
                     }
                     if let Some(g_cals) = self.gap_edges.get(&iid) {
                         for &v in g_cals {
+                            visit_callee(v);
+                        }
+                    }
+                    if let Some(r_cals) = self.require_module_edges.get(&iid) {
+                        for &v in r_cals {
                             visit_callee(v);
                         }
                     }

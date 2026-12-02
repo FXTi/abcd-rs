@@ -474,8 +474,8 @@ fn s32_finally_fold() {
         h1,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: v22,
-            right: undef_h1,
+            lhs: v22,
+            rhs: undef_h1,
         },
     );
     let eqt = istrue(&mut m, h1, eq);
@@ -507,15 +507,15 @@ fn s32_finally_fold() {
             ],
         },
     );
-    // join: `if (hole != e$1) { throw e$1; } else { return; }`.
+    // join: `if (e$1 != hole) { throw e$1; } else { return; }`.
     let hole_j = load_const(&mut m, join, Const::Hole);
     let neq = emit(
         &mut m,
         join,
         Op::Compare {
             op: CmpOp::NotEq,
-            left: hole_j,
-            right: exc1,
+            lhs: exc1,
+            rhs: hole_j,
         },
     );
     let neqt = istrue(&mut m, join, neq);
@@ -614,8 +614,8 @@ fn s33_finally_fold_bails_without_copy() {
         h1,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: v22,
-            right: undef_h1,
+            lhs: v22,
+            rhs: undef_h1,
         },
     );
     let eqt = istrue(&mut m, h1, eq);
@@ -651,8 +651,8 @@ fn s33_finally_fold_bails_without_copy() {
         join,
         Op::Compare {
             op: CmpOp::NotEq,
-            left: hole_j,
-            right: exc1,
+            lhs: exc1,
+            rhs: hole_j,
         },
     );
     let neqt = istrue(&mut m, join, neq);
@@ -722,6 +722,7 @@ fn s34_scope_fold() {
         &mut m,
         b,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             scope_names: names,
         },
@@ -731,6 +732,7 @@ fn s34_scope_fold() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c1,
@@ -742,6 +744,7 @@ fn s34_scope_fold() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: c2,
@@ -752,6 +755,7 @@ fn s34_scope_fold() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -761,6 +765,7 @@ fn s34_scope_fold() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -802,6 +807,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         b,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             scope_names: names,
         },
@@ -811,6 +817,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c1,
@@ -822,6 +829,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: c2,
@@ -836,6 +844,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         t,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c3,
@@ -848,6 +857,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         j,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -857,6 +867,7 @@ fn s35_scope_fold_partial() {
         &mut m,
         j,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1061,6 +1072,7 @@ fn s38_arrow_recovery() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: arrow,
             captures: vec![],
             length: 0,
@@ -1288,6 +1300,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 3,
             scope_names: names,
         },
@@ -1297,6 +1310,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c1,
@@ -1308,6 +1322,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: c2,
@@ -1321,6 +1336,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c3,
@@ -1331,6 +1347,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1340,6 +1357,7 @@ fn s42_scope_fold_restore_no_redeclare() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1432,8 +1450,8 @@ fn parallel_phi_sum_down() {
         b_hdr,
         Op::Compare {
             op: CmpOp::Greater,
-            left: z,
-            right: v_n,
+            lhs: v_n,
+            rhs: z,
         },
     );
     cond_on(&mut m, b_hdr, gt, b_latch, b_exit);
@@ -1445,8 +1463,8 @@ fn parallel_phi_sum_down() {
         b_latch,
         Op::BinaryOp {
             op: BinOp::Sub,
-            left: one,
-            right: v_n,
+            lhs: v_n,
+            rhs: one,
         },
     );
     emit_void(&mut m, b_latch, Op::Branch { dest: b_hdr });
@@ -1530,8 +1548,8 @@ fn parallel_phi_fibonacci_cycle() {
         b_hdr,
         Op::Compare {
             op: CmpOp::Greater,
-            left: z,
-            right: v_i,
+            lhs: v_i,
+            rhs: z,
         },
     );
     cond_on(&mut m, b_hdr, gt, b_latch, b_exit);
@@ -1546,8 +1564,8 @@ fn parallel_phi_fibonacci_cycle() {
         b_latch,
         Op::BinaryOp {
             op: BinOp::Sub,
-            left: one,
-            right: v_i,
+            lhs: v_i,
+            rhs: one,
         },
     );
     let ab = add(&mut m, b_latch, v_a, v_b);

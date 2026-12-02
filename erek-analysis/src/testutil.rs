@@ -7,7 +7,7 @@
 
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
-use erek_ir::module::{ClassData, FunctionKind};
+use erek_ir::module::{ClassData, FuncRole, FunctionKind};
 use erek_ir::op::BinOp;
 use erek_ir::ty::Ty;
 use erek_ir::{
@@ -29,13 +29,16 @@ pub fn add_func(m: &mut Module) -> FuncId {
 
 /// A fresh named function with one (entry) block, wired into class 0.
 pub fn add_func_named(m: &mut Module, name: &str) -> FuncId {
+    let role = match name {
+        "func_main_0" => FuncRole::ModuleInit,
+        "<cctor>" => FuncRole::ClassStaticInit,
+        _ => FuncRole::Normal,
+    };
     let name = m.sym.intern(name);
     let id = FuncId::new(m.functions.len() as u32);
-    m.functions.push(FunctionData::new(
-        ClassId::new(0),
-        name,
-        FunctionKind::Function,
-    ));
+    let mut fd = FunctionData::new(ClassId::new(0), name, FunctionKind::Function);
+    fd.role = role;
+    m.functions.push(fd);
     m.classes[0].methods.push(id);
     add_block(m, id); // entry
     id
@@ -138,15 +141,15 @@ pub fn entry_of(m: &Module, f: FuncId) -> BlockId {
     m.func(f).unwrap().blocks[0]
 }
 
-/// `left + right`.
+/// `lhs + rhs`.
 pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
     emit(
         m,
         b,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: l,
-            right: r,
+            lhs: l,
+            rhs: r,
         },
     )
 }
@@ -187,6 +190,22 @@ pub fn alloc_object(m: &mut Module, b: BlockId) -> ValueId {
 /// An `AllocArray` site (empty array).
 pub fn alloc_array(m: &mut Module, b: BlockId) -> ValueId {
     emit(m, b, Op::AllocArray { shape: None })
+}
+
+/// Attach an [`erek_ir::EsModule`] record to an existing `ClassId` on `m`.
+pub fn set_class_es_module(m: &mut Module, cid: ClassId, esm: erek_ir::EsModule) {
+    let name = m.classes[cid.index()].name;
+    m.classes[cid.index()].role = erek_ir::ClassRole::ModuleRecord;
+    if let Some(mrid) = m.classes[cid.index()].module_record {
+        m.module_records[mrid.index()].kind = erek_ir::ModuleRecordKind::Esm(esm);
+    } else {
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
+    }
 }
 
 /// A `Const::Undefined` value (entry-defined).

@@ -1,14 +1,18 @@
 //! Unit tests for [`crate::remap`]: iterative `Const`/`Ty`/`Signature`/`Op`
-//! ID visitors, [`FragmentRemapper`] arena shifting, and structural module
-//! equivalence ([`modules_structurally_eq`]).
+//! ID visitors, [`FragmentRemapper`] arena shifting (including [`ModuleRecord`]
+//! emission), and structural module equivalence ([`modules_structurally_eq`]).
 
 use std::sync::Arc;
 
 use super::*;
 use crate::consts::{LitMethodKind, TypedArrayTag};
+use crate::frame::FrameAbi;
 use crate::function::{EdgeKind, Loc};
-use crate::module::{Dialect, FunctionKind, Modifiers, SourceLang};
-use crate::op::{BinOp, DefineClassData};
+use crate::module::{
+    ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, ModuleRecord, ModuleRecordKind,
+    SourceLang,
+};
+use crate::op::{BinOp, DefineClassData, EnvBase, LexEnvKind, SwitchData};
 use crate::ty::DynPrim;
 use crate::verify::verify_module;
 
@@ -93,18 +97,71 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
     assert_eq!(after_classes[0], 1000);
     assert_eq!(after_classes[256], 1256);
     assert_eq!(after_classes[257], 1900);
+
+    // 3. `EnvBase` & `Switch` ID visitors (`ValueId`, `ConstId`, `BlockId`).
+    let mut put_lex = Op::PutLexVar {
+        env: EnvBase::Value(ValueId::new(3)),
+        level: 1,
+        slot: 2,
+        value: ValueId::new(9),
+        kind: LexEnvKind::Plain,
+    };
+    let mut seen_vals = Vec::new();
+    put_lex.for_each_operand(|v| seen_vals.push(v));
+    assert_eq!(seen_vals, vec![ValueId::new(3), ValueId::new(9)]);
+    put_lex.for_each_operand_mut(|v| *v = ValueId::new(v.raw() + 10));
+    assert_eq!(
+        put_lex,
+        Op::PutLexVar {
+            env: EnvBase::Value(ValueId::new(13)),
+            level: 1,
+            slot: 2,
+            value: ValueId::new(19),
+            kind: LexEnvKind::Plain,
+        }
+    );
+
+    let mut sw = Op::Switch(Box::new(SwitchData {
+        discriminant: ValueId::new(4),
+        cases: vec![
+            (ConstId::new(1), BlockId::new(10)),
+            (ConstId::new(2), BlockId::new(20)),
+        ],
+        default_dest: BlockId::new(30),
+    }));
+    let mut sw_targets = Vec::new();
+    sw.for_each_block_target(|b| sw_targets.push(b));
+    assert_eq!(
+        sw_targets,
+        vec![BlockId::new(10), BlockId::new(20), BlockId::new(30)]
+    );
+    sw.for_each_block_target_mut(|b| *b = BlockId::new(b.raw() + 5));
+    sw.for_each_const_id_mut(|c| *c = ConstId::new(c.raw() + 50));
+    sw.for_each_operand_mut(|v| *v = ValueId::new(v.raw() + 100));
+    assert_eq!(
+        sw,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: ValueId::new(104),
+            cases: vec![
+                (ConstId::new(51), BlockId::new(15)),
+                (ConstId::new(52), BlockId::new(25)),
+            ],
+            default_dest: BlockId::new(35),
+        }))
+    );
 }
 
 // ── FragmentRemapper & arena shifting ────────────────────────────────────
 
 fn build_rich_module() -> Module {
     let mut m = Module::new();
-    let g_desc = m.sym.intern("L_GLOBAL;");
-    let g_name = m.sym.intern("_GLOBAL");
+    let g_desc = m.sym.intern("LMain;");
+    let g_name = m.sym.intern("Main");
     let lone_sym = m.sym.intern_raw_mutf8(&[0xED, 0xA0, 0xB4]);
-    let fn_name = m.sym.intern("entry");
+    let fn_name = m.sym.intern("entry_init");
     let sf_sym = m.sym.intern("entry.ts");
     let spec_sym = m.sym.intern("./dep");
+    let metro_sym = m.sym.intern("metro:42");
     let loc_sym = m.sym.intern("x");
     let prop_sym = m.sym.intern("prop");
 
@@ -113,6 +170,7 @@ fn build_rich_module() -> Module {
     let c_arr = m.consts.push_array(vec![c_num, c_str]);
 
     let mut cls = ClassData::new(g_desc, g_name);
+    cls.role = ClassRole::Global;
     cls.modifiers = Modifiers::PUBLIC;
     cls.source_lang = SourceLang::TypeScript;
     cls.source_file = Some(sf_sym);
@@ -128,21 +186,6 @@ fn build_rich_module() -> Module {
                 (prop_sym, AnnValue::Const(c_str)),
                 (loc_sym, AnnValue::Field(ClassId::new(0), FieldId::new(0))),
             ],
-        }],
-    });
-    cls.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: loc_sym,
-            import_name: prop_sym,
-            module_request: spec_sym,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: loc_sym,
-            export_name: prop_sym,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: spec_sym,
-            lazy: true,
         }],
     });
     m.classes.push(cls);
@@ -171,6 +214,8 @@ fn build_rich_module() -> Module {
     });
 
     let mut fd = FunctionData::new(ClassId::new(0), fn_name, FunctionKind::Function);
+    fd.role = FuncRole::ModuleInit;
+    fd.frame_abi = FrameAbi::from_call_type_bits(0b1111);
     fd.sig = Some(Signature {
         return_ty: Some(Ty::Static(StaticTy::Reference(ClassId::new(0)))),
         param_tys: vec![Ty::Any],
@@ -214,8 +259,8 @@ fn build_rich_module() -> Module {
     m.insts.push(Inst {
         op: Op::BinaryOp {
             op: BinOp::Add,
-            left: fd.params[0],
-            right: fic_vid,
+            lhs: fd.params[0],
+            rhs: fic_vid,
         },
         result: Some(add_vid),
         block: b0,
@@ -224,16 +269,64 @@ fn build_rich_module() -> Module {
             column: Some(4),
         }),
     });
-    let ret0_iid = InstId::new(1);
+
+    let env_iid = InstId::new(1);
+    let env_vid = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Inst(env_iid),
+        ty: Ty::Any,
+    });
+    m.insts.push(Inst {
+        op: Op::GetEnv {
+            env: EnvBase::Current,
+            level: 0,
+        },
+        result: Some(env_vid),
+        block: b0,
+        loc: None,
+    });
+
+    let req_iid = InstId::new(2);
+    let req_vid = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Inst(req_iid),
+        ty: Ty::Any,
+    });
+    m.insts.push(Inst {
+        op: Op::RequireModule { specifier: add_vid },
+        result: Some(req_vid),
+        block: b0,
+        loc: None,
+    });
+
+    let lex_iid = InstId::new(3);
+    let lex_vid = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Inst(lex_iid),
+        ty: Ty::Any,
+    });
+    m.insts.push(Inst {
+        op: Op::GetLexVar {
+            env: EnvBase::Value(env_vid),
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+        result: Some(lex_vid),
+        block: b0,
+        loc: None,
+    });
+
+    let ret0_iid = InstId::new(4);
     m.insts.push(Inst {
         op: Op::Return {
-            value: Some(add_vid),
+            value: Some(req_vid),
         },
         result: None,
         block: b0,
         loc: None,
     });
-    let ret1_iid = InstId::new(2);
+    let ret1_iid = InstId::new(5);
     m.insts.push(Inst {
         op: Op::Return {
             value: Some(exc_vid),
@@ -242,7 +335,9 @@ fn build_rich_module() -> Module {
         block: b1,
         loc: None,
     });
-    m.blocks[0].insts.extend([add_iid, ret0_iid]);
+    m.blocks[0]
+        .insts
+        .extend([add_iid, env_iid, req_iid, lex_iid, ret0_iid]);
     m.blocks[1].insts.push(ret1_iid);
 
     fd.debug = Some(DebugData {
@@ -275,18 +370,49 @@ fn build_rich_module() -> Module {
     let fid = FuncId::new(0);
     m.functions.push(fd);
     m.classes[0].methods.push(fid);
+
+    let esm_id = m.add_module_record(ModuleRecord {
+        name: g_name,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: Some(fid),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: loc_sym,
+                import_name: prop_sym,
+                module_request: spec_sym,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: loc_sym,
+                export_name: prop_sym,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: spec_sym,
+                lazy: true,
+            }],
+        }),
+    });
+    assert_eq!(m.classes[0].module_record, Some(esm_id));
+
+    let _metro_id = m.add_module_record(ModuleRecord {
+        name: metro_sym,
+        owner_class: None,
+        entry_func: Some(fid),
+        kind: ModuleRecordKind::Metro { module_id: 42 },
+    });
+
     assert!(verify_module(&m).is_ok());
     m
 }
 
 #[test]
-fn fragment_remapper_shifts_function_arenas_and_verifies() {
+fn fragment_remapper_shifts_function_and_module_record_arenas_and_verifies() {
     let base = build_rich_module();
 
     // Build a destination module pre-populated with dummy prefix entries in every
-    // arena so every ID space (`Sym`, `ConstId`, `BlockId`, `InstId`, `ValueId`) shifts!
+    // arena so every ID space (`Sym`, `ConstId`, `ModuleRecordId`, `BlockId`,
+    // `InstId`, `ValueId`) shifts!
     let mut dst = Module::new();
-    let _pad_sym0 = dst.sym.intern("__pad_sym_0");
+    let pad_sym0 = dst.sym.intern("__pad_sym_0");
     let _pad_sym1 = dst.sym.intern("__pad_sym_1");
     let mut sym_map = Vec::with_capacity(base.sym.len());
     for i in 0..base.sym.len() {
@@ -316,9 +442,17 @@ fn fragment_remapper_shifts_function_arenas_and_verifies() {
         const_map[i] = actual;
     }
 
+    // Seed a dummy `Cjs` module record at index 0 in `dst` so `module_record_offset = 1`!
+    let _pad_mrec = dst.add_module_record(ModuleRecord {
+        name: pad_sym0,
+        owner_class: None,
+        entry_func: None,
+        kind: ModuleRecordKind::Cjs { module_id: Some(0) },
+    });
+
     // `verify_module` allows unreferenced arena entries, so shifting offsets
-    // tests that every `FunctionData`, `Block`, `Inst`, `Value`, `DebugData`, and
-    // `TryRegion` reference moves in lockstep!
+    // tests that every `FunctionData`, `Block`, `Inst`, `Value`, `DebugData`,
+    // `ModuleRecord`, and `TryRegion` reference moves in lockstep!
     dst.blocks.push(Block::default());
     dst.insts.push(Inst {
         op: Op::Unreachable,
@@ -340,6 +474,8 @@ fn fragment_remapper_shifts_function_arenas_and_verifies() {
         const_map: Some(&const_map),
         class_map: None,
         func_map: None,
+        module_record_map: None,
+        module_record_offset: dst.module_records.len() as u32,
         block_offset: dst.blocks.len() as u32,
         inst_offset: dst.insts.len() as u32,
         value_offset: dst.values.len() as u32,
@@ -347,11 +483,17 @@ fn fragment_remapper_shifts_function_arenas_and_verifies() {
 
     let mut cloned_cls = base.classes[0].clone();
     cloned_cls.remap_ids(&mut remapper);
+    assert_eq!(cloned_cls.module_record, Some(ModuleRecordId::new(1)));
     dst.classes.push(cloned_cls);
 
     let mut cloned_fn = base.functions[0].clone();
     cloned_fn.remap_ids(&mut remapper);
     dst.functions.push(cloned_fn);
+
+    for rec in &base.module_records {
+        let _ = remapper.emit_module_record(&mut dst, rec.clone());
+    }
+    assert_eq!(dst.classes[0].module_record, Some(ModuleRecordId::new(1)));
 
     for b in &base.blocks {
         let mut nb = b.clone();
@@ -369,7 +511,7 @@ fn fragment_remapper_shifts_function_arenas_and_verifies() {
         dst.values.push(nv);
     }
 
-    // Also test `DefineClass` op remapping (`FuncId`, `ConstId`, `ValueId`).
+    // Also test `DefineClass` + `Switch` op remapping (`FuncId`, `ConstId`, `BlockId`, `ValueId`).
     let mut dc_op = Op::DefineClass(Box::new(DefineClassData {
         ctor: FuncId::new(0),
         heritage: Some(ValueId::new(0)),
@@ -386,6 +528,21 @@ fn fragment_remapper_shifts_function_arenas_and_verifies() {
             members: const_map[2],
             member_attrs: Vec::new(),
             count: 1,
+        }))
+    );
+
+    let mut sw_op = Op::Switch(Box::new(SwitchData {
+        discriminant: ValueId::new(0),
+        cases: vec![(ConstId::new(0), BlockId::new(0))],
+        default_dest: BlockId::new(1),
+    }));
+    sw_op.remap_ids(&mut remapper);
+    assert_eq!(
+        sw_op,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: ValueId::new(2),
+            cases: vec![(const_map[0], BlockId::new(1))],
+            default_dest: BlockId::new(2),
         }))
     );
 
@@ -444,16 +601,52 @@ fn modules_structurally_eq_accepts_identical_and_pinpoints_mismatches() {
             .contains("consts[0] mismatch")
     );
 
-    // 4. Bundled `es_module` mismatch.
+    // 4. Standalone `module_records` (`Esm` & `Metro`) and `ClassRole` mismatch.
     let mut m_esm = a.clone();
-    m_esm.classes[0].es_module.as_mut().unwrap().module_requests[0].lazy = false;
+    m_esm.module_records[0]
+        .as_esm_mut()
+        .unwrap()
+        .module_requests[0]
+        .lazy = false;
     assert!(
         modules_structurally_eq(&a, &m_esm)
             .unwrap_err()
-            .contains("classes[0].es_module.module_requests[0] mismatch")
+            .contains("module_records[0].kind.Esm.module_requests[0] mismatch")
     );
 
-    // 5. Function `try_regions` mismatch.
+    let mut m_metro = a.clone();
+    m_metro.module_records[1].kind = ModuleRecordKind::Metro { module_id: 99 };
+    assert!(
+        modules_structurally_eq(&a, &m_metro)
+            .unwrap_err()
+            .contains("module_records[1].kind.Metro.module_id mismatch")
+    );
+
+    let mut m_crole = a.clone();
+    m_crole.classes[0].role = ClassRole::Normal;
+    assert!(
+        modules_structurally_eq(&a, &m_crole)
+            .unwrap_err()
+            .contains("classes[0].role mismatch")
+    );
+
+    // 5. Function `frame_abi`, `role`, and `try_regions` mismatch.
+    let mut m_fabi = a.clone();
+    m_fabi.functions[0].frame_abi = FrameAbi::HERMES_DEFAULT;
+    assert!(
+        modules_structurally_eq(&a, &m_fabi)
+            .unwrap_err()
+            .contains("functions[0].frame_abi")
+    );
+
+    let mut m_frole = a.clone();
+    m_frole.functions[0].role = FuncRole::Normal;
+    assert!(
+        modules_structurally_eq(&a, &m_frole)
+            .unwrap_err()
+            .contains("functions[0].role mismatch")
+    );
+
     let mut m_try = a.clone();
     m_try.functions[0].try_regions[0].catches[0].type_class = None;
     assert!(
@@ -466,8 +659,8 @@ fn modules_structurally_eq_accepts_identical_and_pinpoints_mismatches() {
     let mut m_inst = a.clone();
     m_inst.insts[0].op = Op::BinaryOp {
         op: BinOp::Sub,
-        left: m_inst.functions[0].params[0],
-        right: m_inst.functions[0].frame_init_consts[0],
+        lhs: m_inst.functions[0].params[0],
+        rhs: m_inst.functions[0].frame_init_consts[0],
     };
     assert!(
         modules_structurally_eq(&a, &m_inst)

@@ -67,6 +67,7 @@ pub fn op_name(op: &Op) -> &'static str {
         NewLexEnv { .. } => "NewLexEnv",
         NewLexEnvWithName { .. } => "NewLexEnvWithName",
         PopLexEnv => "PopLexEnv",
+        GetEnv { .. } => "GetEnv",
         GetLexVar { .. } => "GetLexVar",
         PutLexVar { .. } => "PutLexVar",
         TryGetGlobal { .. } => "TryGetGlobal",
@@ -77,6 +78,7 @@ pub fn op_name(op: &Op) -> &'static str {
         StoreModuleVar { .. } => "StoreModuleVar",
         GetModuleNamespace { .. } => "GetModuleNamespace",
         DynamicImport { .. } => "DynamicImport",
+        RequireModule { .. } => "RequireModule",
         Call { .. } => "Call",
         DefineFunc { .. } => "DefineFunc",
         DefineClass(_) => "DefineClass",
@@ -119,6 +121,7 @@ pub fn op_name(op: &Op) -> &'static str {
         StoreSuper { .. } => "StoreSuper",
         Branch { .. } => "Branch",
         CondBranch { .. } => "CondBranch",
+        Switch(_) => "Switch",
         Return { .. } => "Return",
         Phi { .. } => "Phi",
         Unreachable => "Unreachable",
@@ -153,6 +156,7 @@ pub fn fitness_of(op: &Op) -> Fitness {
         | TryStoreGlobal { .. }
         | GetModuleNamespace { .. }
         | DynamicImport { .. }
+        | RequireModule { .. }
         | Throw { .. }
         | Await { .. }
         | AwaitUncaught { .. }
@@ -165,6 +169,7 @@ pub fn fitness_of(op: &Op) -> Fitness {
         | StoreSuper { .. }
         | Branch { .. }
         | CondBranch { .. }
+        | Switch(_)
         | Return { .. }
         | Unreachable
         | Debugger => Fitness::Trivial,

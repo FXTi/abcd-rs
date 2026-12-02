@@ -519,8 +519,14 @@ fn dialect_static_arkts_vs_dynamic_ecma_abi_without_es_annotations() {
 
     let f_stat = FuncId::new(0);
     let s_sym = static_m.sym.intern("sum");
-    let mut fd_stat = FunctionData::new(ClassId::new(0), s_sym, FunctionKind::Function);
+    let mut fd_stat = FunctionData::with_dialect(
+        ClassId::new(0),
+        s_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+    );
     fd_stat.modifiers |= Modifiers::STATIC;
+    fd_stat.frame_abi = erek_ir::FrameAbi::for_static_arkts(true);
     static_m.functions.push(fd_stat);
     static_m.classes[0].methods.push(f_stat);
     let bs = add_block(&mut static_m, f_stat);
@@ -586,8 +592,8 @@ fn is_true_precedence_and_condition_peeling() {
         b0,
         Op::Compare {
             op: CmpOp::Less,
-            left: b,
-            right: a,
+            lhs: a,
+            rhs: b,
         },
     );
     let it1 = emit(
@@ -640,8 +646,8 @@ fn is_true_precedence_and_condition_peeling() {
         b0,
         Op::BinaryOp {
             op: BinOp::Exp,
-            left: b,
-            right: it3,
+            lhs: it3,
+            rhs: b,
         },
     );
 
@@ -651,8 +657,8 @@ fn is_true_precedence_and_condition_peeling() {
         b0,
         Op::Compare {
             op: CmpOp::Less,
-            left: b,
-            right: a,
+            lhs: a,
+            rhs: b,
         },
     );
     let cond = emit(
@@ -775,6 +781,7 @@ fn nested_closure_private_names_fallback_and_static_private_sanitization() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 0,
                 kind: LexEnvKind::Plain,
             },
@@ -856,6 +863,7 @@ fn nested_closure_private_names_fallback_and_static_private_sanitization() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -864,6 +872,7 @@ fn nested_closure_private_names_fallback_and_static_private_sanitization() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_arrow,
                 captures: vec![],
                 length: 1,
@@ -1021,6 +1030,7 @@ fn arkui_preserves_live_undefined_temp_in_func_main_0() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_txt_obs,
                 captures: vec![],
                 length: 2,
@@ -1510,8 +1520,8 @@ fn strict_eq_folds_to_switch_while_loose_eq_stays_if_else() {
             b0,
             Op::Compare {
                 op: cmp_op,
-                left: n1,
-                right: x,
+                lhs: x,
+                rhs: n1,
             },
         );
         emit_void(
@@ -1532,8 +1542,8 @@ fn strict_eq_folds_to_switch_while_loose_eq_stays_if_else() {
             b1,
             Op::Compare {
                 op: cmp_op,
-                left: n2,
-                right: x,
+                lhs: x,
+                rhs: n2,
             },
         );
         emit_void(
@@ -1668,36 +1678,46 @@ fn esm_side_effect_request_order_quoted_export_import_collision_and_ohmurl_4_and
     {
         let mut m = Module::new();
         let d4 = m.sym.intern("L@normalized:N&&entry&ets/util/Four;");
-        let mut c4 = ClassData::new(d4, d4);
+        let c4 = ClassData::new(d4, d4);
         let s_x = m.sym.intern("x");
-        c4.es_module = Some(EsModule {
-            imports: vec![],
-            exports: vec![ExportDecl::Local {
-                local_name: s_x,
-                export_name: s_x,
-            }],
-            module_requests: vec![],
-        });
         m.classes.push(c4);
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name: d4,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_x,
+                    export_name: s_x,
+                }],
+                module_requests: vec![],
+            }),
+        });
 
         let d5 = m
             .sym
             .intern("L@normalized:N&entry&com.demo&ets/pages/Five&1.0.0;");
-        let mut c5 = ClassData::new(d5, d5);
+        let c5 = ClassData::new(d5, d5);
         let req4 = m.sym.intern("@normalized:N&&entry&ets/util/Four&");
-        c5.es_module = Some(EsModule {
-            imports: vec![ImportDecl::Regular {
-                local_name: s_x,
-                import_name: s_x,
-                module_request: req4,
-            }],
-            exports: vec![],
-            module_requests: vec![ModuleRequest {
-                specifier: req4,
-                lazy: false,
-            }],
-        });
         m.classes.push(c5);
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name: d5,
+            owner_class: Some(ClassId::new(1)),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_x,
+                    import_name: s_x,
+                    module_request: req4,
+                }],
+                exports: vec![],
+                module_requests: vec![ModuleRequest {
+                    specifier: req4,
+                    lazy: false,
+                }],
+            }),
+        });
 
         for ci in 0..2u32 {
             let fid = FuncId::new(ci);
@@ -1772,6 +1792,7 @@ fn stmt_parens_lexical_block_scoping_and_fallback_may_throw() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: v9,
@@ -1815,6 +1836,7 @@ fn stmt_parens_lexical_block_scoping_and_fallback_may_throw() {
         &mut m,
         b0,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             scope_names: scope_arr,
         },
@@ -1824,6 +1846,7 @@ fn stmt_parens_lexical_block_scoping_and_fallback_may_throw() {
         &mut m,
         b0,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v1,
@@ -1834,6 +1857,7 @@ fn stmt_parens_lexical_block_scoping_and_fallback_may_throw() {
         &mut m,
         b0,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: f_cap_writer,
             captures: vec![],
             length: 0,

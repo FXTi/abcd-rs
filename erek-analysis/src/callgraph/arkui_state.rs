@@ -1715,7 +1715,8 @@ impl ArkUiPropertyIndex {
                             | Op::BinaryOp { .. }
                             | Op::TestProp { .. }
                             | Op::CondBranch { .. }
-                            | Op::Branch { .. } => true,
+                            | Op::Branch { .. }
+                            | Op::Switch(_) => true,
                             Op::PutLexVar { kind, .. } => {
                                 *kind != LexEnvKind::Patch && !lex_env.env_ids_at(iid).is_empty()
                             }

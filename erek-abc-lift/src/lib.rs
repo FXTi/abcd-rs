@@ -6,10 +6,15 @@
 //! this crate is the boundary between the `.abc`/ISA container layer and the
 //! semantic IR:
 //!
-//! - **Dialect & class metadata (`D3`)** — [`erek_abc_file::Dialect`] maps
-//!   directly onto [`erek_ir::Module::dialect`], and every [`erek_ir::ClassData`]
-//!   header (including `es_module`, `scope_names`, `annotations`, and `fields`)
-//!   plus standalone module records are published before lifting method bodies.
+//! - **Dialect, frame ABI & class metadata (`D3`, `#107`)** —
+//!   [`erek_abc_file::Dialect`] maps onto [`erek_ir::Module::dialect`] and
+//!   per-function [`erek_ir::FunctionData::dialect`]; [`erek_ir::FrameAbi`],
+//!   [`erek_ir::FuncRole`], and semantic [`erek_ir::Modifiers`] (`NATIVE`,
+//!   `CONCURRENT`, `SENDABLE`) populate per function; and every
+//!   [`erek_ir::ClassData`] header (including [`erek_ir::ClassRole`],
+//!   `module_record`, `scope_names`, `annotations`, and `fields`) plus
+//!   standalone [`erek_ir::Module::module_records`] are published before
+//!   lifting method bodies.
 //! - **Entity resolution → [`erek_ir::SymbolTable`] + [`FuncId`]** — strings
 //!   intern losslessly as content-keyed [`Sym`]s (UTF-8 or raw MUTF-8 bytes);
 //!   method references resolve via dense [`erek_abc_file::MethodIdx`] slots into
@@ -18,10 +23,12 @@
 //!   trees (including nested arrays, literal-buffer refs, and inline typed
 //!   primitive/string arrays), with method references lifted to
 //!   [`Const::MethodRef`].
-//! - **Module records → [`erek_ir::EsModule`] / [`erek_ir::ImportDecl`] / [`erek_ir::ExportDecl`]** —
+//! - **Module records → [`erek_ir::ModuleRecord`] / [`erek_ir::EsModule`]** —
 //!   standalone `_ESModuleRecord` and `--merge-abc` `moduleRecordIdx`
 //!   field blobs (`FieldValue::ModuleData`) parse into declarations with
-//!   `module_request_idx` resolved to specifier [`Sym`]s;
+//!   `module_request_idx` resolved to specifier [`Sym`]s (`--merge-abc` records
+//!   register in [`erek_ir::Module::module_records`] with `owner_class` and
+//!   `entry_func` linked to `func_main_0`);
 //!   `moduleRequestPhaseIdx` blobs pair per-record into
 //!   [`erek_ir::ModuleRequest`]`{specifier, lazy}`;
 //!   `_ESScopeNamesRecord` and `--merge-abc` `scopeNames` fields populate
@@ -49,8 +56,9 @@
 //!   (`#100`), followed by dead-island pruning of unreachable blocks and
 //!   completely unreachable try regions (`N18`).
 //! - **Opcode coverage** — every modern (`9.0.0.0`..`24.0.0.0`) and legacy
-//!   (`0.0.0.2`) bytecode opcode maps into the 94-op IR taxonomy (see
-//!   `translate.rs` for the full opcode mapping).
+//!   (`0.0.0.2`) bytecode opcode maps into the 97-op IR taxonomy (normalizing
+//!   Panda `vreg OP acc` to canonical `lhs OP rhs` and attaching
+//!   [`erek_ir::EnvBase::Current`] to lexical-scope ops; see `translate.rs`).
 //!
 //! Library rule: no panics on data; every malformed or unsupported input
 //! returns a typed [`LiftError`].
@@ -297,6 +305,7 @@ pub(crate) trait LiftBackend<'f> {
     type Arenas: IrArenas;
 
     fn file(&self) -> &'f File;
+    fn backend_dialect(&self) -> erek_ir::Dialect;
     fn arenas(&self) -> &Self::Arenas;
     fn arenas_mut(&mut self) -> &mut Self::Arenas;
     fn backend_method_count(&self) -> usize;
@@ -440,9 +449,11 @@ impl<'f> Lifter<'f> {
         }
         let descriptor = self.sym_of_file_sid(sid)?;
         let cid = ClassId::new(self.module.classes.len() as u32);
-        self.module
-            .classes
-            .push(erek_ir::ClassData::new(descriptor, descriptor));
+        let mut cls = erek_ir::ClassData::new(descriptor, descriptor);
+        if let Some(desc_str) = self.file.strings.as_str(sid) {
+            cls.role = metadata::classify_class_role(desc_str, erek_ir::Modifiers::NONE, false);
+        }
+        self.module.classes.push(cls);
         self.class_module_slots.push(OnceLock::new());
         self.class_to_id.insert(sid, cid);
         Some(cid)
@@ -466,6 +477,11 @@ impl<'f> LiftBackend<'f> for Lifter<'f> {
     #[inline]
     fn file(&self) -> &'f File {
         self.file
+    }
+
+    #[inline]
+    fn backend_dialect(&self) -> erek_ir::Dialect {
+        self.module.dialect
     }
 
     #[inline]
@@ -560,6 +576,7 @@ impl<'f> LiftBackend<'f> for Lifter<'f> {
         metadata::resolve_legacy_module_slots(
             class_id,
             &self.module.classes,
+            &self.module.module_records,
             &self.class_module_slots,
             &self.module.imports,
             &self.module.exports,
@@ -696,19 +713,24 @@ fn lift_file_impl(
                 .unwrap_or_else(|| lf.sym("<unnamed>"));
             lf.method_names.push(name);
             let kind = metadata::function_kind(method);
-            lf.module.functions.push(FunctionData::new(cid, name, kind));
+            let dialect = lf.module.dialect;
+            let mut fd = FunctionData::with_dialect(cid, name, kind, dialect);
+            fd.role = metadata::func_role(file, method);
+            fd.modifiers = metadata::translate_method_modifiers(file, method);
+            fd.frame_abi = metadata::method_frame_abi(file, method, dialect, fd.modifiers);
+            lf.module.functions.push(fd);
         }
         for (fi, _field) in class.fields.iter().enumerate() {
             lf.field_ids.push((cid, FieldId::new(fi as u32)));
         }
     }
 
-    // Pass 2a — lift all class headers (`ClassData` with `es_module`,
-    // `scope_names`, `annotations`, `fields`, and `methods`) plus standalone
-    // `_ESModuleRecord` / `_ModuleRequestPhaseRecord` / `_ESScopeNamesRecord`
-    // tables BEFORE lifting any method body (`D3`). This ensures enclosing
-    // `ClassData` (`source_lang` for `FrameSlots`, `es_module` slot tables for
-    // legacy `0.0.0.2` module-var opcodes, and `scope_names`) is populated
+    // Pass 2a — lift all class headers (`ClassData` with `role`, `module_record`
+    // + `Module::module_records`, `scope_names`, `annotations`, `fields`, and
+    // `methods`) plus standalone `_ESModuleRecord` / `_ModuleRequestPhaseRecord`
+    // / `_ESScopeNamesRecord` tables BEFORE lifting any method body (`D3`,
+    // `#107`). This ensures enclosing `ClassData` (`module_record` slot tables
+    // for legacy `0.0.0.2` module-var opcodes and `scope_names`) is populated
     // immediately when translating methods.
     let mut func_base = 0u32;
     let mut class_schedule: Vec<(ClassId, &erek_abc_file::Class, u32)> =
@@ -745,13 +767,16 @@ fn lift_file_impl(
             cls.fields.shrink_to_fit();
             cls.methods.shrink_to_fit();
             cls.annotations.shrink_to_fit();
-            if let Some(es) = &mut cls.es_module {
+        }
+        for rec in &mut lf.module.module_records {
+            if let Some(es) = rec.as_esm_mut() {
                 es.imports.shrink_to_fit();
                 es.exports.shrink_to_fit();
                 es.module_requests.shrink_to_fit();
             }
         }
         lf.module.classes.shrink_to_fit();
+        lf.module.module_records.shrink_to_fit();
         lf.module.functions.shrink_to_fit();
         lf.module.blocks.shrink_to_fit();
         lf.module.insts.shrink_to_fit();
@@ -772,13 +797,16 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     method: &'f Method,
     _func_id: FuncId,
 ) -> Result<FunctionData, LiftError> {
+    let dialect = lf.backend_dialect();
     let name = lf
         .backend_sym_of_file_sid(method.name)
         .unwrap_or_else(|| lf.backend_sym("<unnamed>"));
     let kind = metadata::function_kind(method);
-    let mut fd = FunctionData::new(class_id, name, kind);
+    let mut fd = FunctionData::with_dialect(class_id, name, kind, dialect);
+    fd.role = metadata::func_role(lf.file(), method);
     fd.sig = metadata::signature(lf, method);
-    fd.modifiers = metadata::modifiers(method.access_flags);
+    fd.modifiers = metadata::translate_method_modifiers(lf.file(), method);
+    fd.frame_abi = metadata::method_frame_abi(lf.file(), method, dialect, fd.modifiers);
     fd.is_external = method.is_external;
     fd.annotations = metadata::lift_annotations(lf, &method.annotations);
 
@@ -1385,7 +1413,7 @@ fn prune_non_throwing_exceptional_edges<A: IrArenas>(
 }
 
 /// N18 dead-island sweep: remove blocks unreachable over the fixed point of
-/// `Normal` terminator edges (`erek_ir::normal_succs_inline`) and lexical
+/// `Normal` terminator edges ([`erek_ir::cfg::normal_succs`]) and lexical
 /// [`TryRegion`] coverage — whenever any block in `region.protected` is
 /// reachable, all `region.catches` handlers stay reachable (`ADR-24` `X5`)
 /// without adding non-throwing [`EdgeKind::Exceptional`] edges to `Block.preds`.
@@ -1427,9 +1455,9 @@ fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, block_b
             .insts
             .last()
             .and_then(|&iid| arenas.insts().get(iid.index()))
-            .map(|inst| erek_ir::normal_succs_inline(&inst.op))
-            .unwrap_or(([BlockId::new(0); 2], 0));
-        for &succ in &normal.0[..normal.1] {
+            .map(|inst| erek_ir::cfg::normal_succs(&inst.op))
+            .unwrap_or_default();
+        for &succ in normal.as_slice() {
             if let Some(si) = rel_of(succ)
                 && !reachable[si]
             {

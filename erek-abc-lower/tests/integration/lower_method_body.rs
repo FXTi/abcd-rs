@@ -411,6 +411,7 @@ fn out_of_range_method_reference_is_a_hard_error() {
     {
         let mut builder = V2Builder::new(&mut module, func);
         builder.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(99),
             captures: Vec::new(),
             length: 0,

@@ -11,9 +11,46 @@ pub(in crate::structure) enum Follow {
     Tail,
     /// The next region's first-executed block.
     Entry(BlockId),
-    /// Unknown (an [`RegionNode::Alternates`] or irreducible node
-    /// follows) — clean loop forms disabled.
+    /// A multi-entry [`RegionNode::Irreducible`] node follows directly.
+    Irreducible(RegionId),
+    /// Unknown (an [`RegionNode::Alternates`] node follows) — clean loop
+    /// forms disabled.
     Unknown,
+}
+
+/// Target of a Ramsey forward labeled-block merge in [`Ctx::step_seq`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::structure) enum RamseyTarget {
+    /// A concrete entry block (`L$<idx>`).
+    Block(BlockId),
+    /// A multi-entry [`RegionNode::Irreducible`] region (`L$irr<idx>`).
+    Irreducible(RegionId),
+}
+
+/// Active Ramsey scope targeting a forward [`RegionNode::Irreducible`] node.
+#[derive(Clone, Debug)]
+pub(in crate::structure) struct IrrScope {
+    /// Target [`RegionNode::Irreducible`] region ID.
+    pub(in crate::structure) irr_id: RegionId,
+    /// Labeled wrapper (`L$irr<idx>`) whose exit lands directly at `irr_id`.
+    pub(in crate::structure) label: String,
+}
+
+/// Pre-allocated state-machine metadata for one local [`RegionNode::Irreducible`]
+/// node inside a [`Frame`].
+#[derive(Clone, Debug)]
+pub(in crate::structure) struct IrrNodePlan {
+    /// Hoisted state variable name (`s$0`, `s$1`, …).
+    pub(in crate::structure) state_var: String,
+    /// Dispatch `while (true)` loop label (`D$0`, `D$1`, …).
+    pub(in crate::structure) dispatch_label: String,
+    /// Ramsey forward-entry label (`L$irr0`, `L$irr1`, …).
+    pub(in crate::structure) entry_label: String,
+    /// Catch temporary name (`e$0`, `e$1`, …).
+    pub(in crate::structure) catch_tmp: String,
+    /// `Some(entry)` when the frame's own entry block lies inside `blocks`;
+    /// `None` when reached only via incoming edges (`let s$k;` + `if (s$k !== undefined)`).
+    pub(in crate::structure) initial_entry: Option<BlockId>,
 }
 
 /// Where a duplicated cross-arm tail ends ([`Ctx::cross_arm_dup`]).
@@ -251,6 +288,9 @@ pub(in crate::structure) struct Frame {
     pub(in crate::structure) plan_of_memo: HashMap<BlockId, Option<usize>>,
     pub(in crate::structure) arm_scopes: Vec<ArmScope>,
     pub(in crate::structure) arm_bodies: Vec<ArmBody>,
+    pub(in crate::structure) irr_plans: HashMap<RegionId, IrrNodePlan>,
+    pub(in crate::structure) irr_of_block: HashMap<BlockId, RegionId>,
+    pub(in crate::structure) irr_scopes: Vec<IrrScope>,
     /// Blocks whose terminator a consumer (loop header/latch) took.
     pub(in crate::structure) skip_blocks: HashSet<BlockId>,
     /// How many times each plan was wrapped (>1 = split).
@@ -315,6 +355,9 @@ impl Frame {
             plan_of_memo: HashMap::new(),
             arm_scopes: Vec::new(),
             arm_bodies: Vec::new(),
+            irr_plans: HashMap::new(),
+            irr_of_block: HashMap::new(),
+            irr_scopes: Vec::new(),
             skip_blocks: HashSet::new(),
             wrap_counts: HashMap::new(),
             cross_arm,
@@ -380,6 +423,13 @@ impl Frame {
                             }
                         }
                     }
+                    RegionNode::Switch { arms, .. } => {
+                        for &(_, arm_r) in arms.iter().rev() {
+                            if !self.blocks_memo.contains_key(&arm_r) {
+                                stack.push((arm_r, false));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -412,6 +462,15 @@ impl Frame {
                     out.insert(*head);
                     let children: [Option<RegionId>; 2] = [*then, *otherwise];
                     for c in children.into_iter().flatten() {
+                        if let Some(cb) = self.blocks_memo.get(&c) {
+                            out.extend(cb.iter().copied());
+                        }
+                    }
+                }
+                RegionNode::Switch { head, arms, .. } => {
+                    out.insert(*head);
+                    let arm_ids: Vec<RegionId> = arms.iter().map(|&(_, r)| r).collect();
+                    for c in arm_ids {
                         if let Some(cb) = self.blocks_memo.get(&c) {
                             out.extend(cb.iter().copied());
                         }
@@ -456,6 +515,13 @@ impl Frame {
                         for c in [otherwise, then].into_iter().flatten() {
                             if !self.cov_memo.contains_key(c) {
                                 stack.push((*c, false));
+                            }
+                        }
+                    }
+                    RegionNode::Switch { arms, .. } => {
+                        for &(_, arm_r) in arms.iter().rev() {
+                            if !self.cov_memo.contains_key(&arm_r) {
+                                stack.push((arm_r, false));
                             }
                         }
                     }
@@ -504,6 +570,21 @@ impl Frame {
                     let mut acc = hc;
                     for c in [then, otherwise].into_iter().flatten() {
                         let cc = self.cov_memo.get(&c).copied().unwrap_or(Cov::Uniform(None));
+                        if acc != cc {
+                            acc = Cov::Mixed;
+                        }
+                    }
+                    acc
+                }
+                RegionNode::Switch { head, arms, .. } => {
+                    let hc = Cov::Uniform(self.plan_of(head));
+                    let mut acc = hc;
+                    for (_, arm_r) in arms {
+                        let cc = self
+                            .cov_memo
+                            .get(&arm_r)
+                            .copied()
+                            .unwrap_or(Cov::Uniform(None));
                         if acc != cc {
                             acc = Cov::Mixed;
                         }

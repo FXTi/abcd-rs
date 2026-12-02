@@ -732,6 +732,7 @@ fn names_guards_and_const_callee_names() {
         entry,
         Op::DefineFunc {
             body: named[1],
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },

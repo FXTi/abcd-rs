@@ -507,10 +507,7 @@ impl<'m> Pta<'m> {
             }
         }
         for (fi, fd) in self.module.functions.iter().enumerate() {
-            if matches!(
-                self.module.sym.resolve(fd.name),
-                Some("func_main_0" | "<cctor>")
-            ) {
+            if crate::module_link::is_singleton_init_func(self.module, fd) {
                 let fid = FuncId::new(fi as u32);
                 if !harness_direct_callees.contains(&fid) {
                     self.activate(fid, PackedCtx::NONE);
@@ -1169,6 +1166,7 @@ impl<'m> Pta<'m> {
                     | Op::StoreModuleVar { .. }
                     | Op::PutLexVar { .. }
                     | Op::Call { .. }
+                    | Op::RequireModule { .. }
                     | Op::Throw { .. }
                     | Op::Await { .. }
                     | Op::AwaitUncaught { .. }

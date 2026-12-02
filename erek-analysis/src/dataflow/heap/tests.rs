@@ -282,6 +282,7 @@ fn concrete_singleton_classifier_gates_loops_multi_call_helpers_and_escaped_clos
         b_entry,
         Op::DefineFunc {
             body: escaped_cb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -665,4 +666,129 @@ fn value_has_local_phi_matches_resolve_alloc_sites_has_phi() {
             resolve_alloc_sites(&m, v).has_phi
         );
     }
+}
+
+#[test]
+fn mixed_dialect_merged_module_marks_static_arkts_methods_escaped() {
+    use crate::module_link::merge_ir_modules;
+    use erek_ir::module::{ClassData, ClassRole, Dialect, FuncRole, SourceLang};
+    use erek_ir::{ClassId, FunctionData, Modifiers};
+
+    // Module 0: `DynamicEcma` module (`m_dyn.dialect == Dialect::DynamicEcma`).
+    let mut m_dyn = Module::new();
+    let dg = m_dyn.sym.intern("L_GLOBAL;");
+    let ng = m_dyn.sym.intern("_GLOBAL");
+    let mut gcls = ClassData::new(dg, ng);
+    gcls.role = ClassRole::Global;
+    m_dyn.classes.push(gcls);
+    let dyn_main = add_func_named(&mut m_dyn, "func_main_0");
+    m_dyn.func_mut(dyn_main).unwrap().modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    let b_dyn = entry_of(&m_dyn, dyn_main);
+    let dyn_singleton_obj = alloc_object(&mut m_dyn, b_dyn);
+    emit_void(&mut m_dyn, b_dyn, Op::Return { value: None });
+
+    // Module 1: `StaticArkTS` class `Widget` with `<cctor>` + virtual/instance method `run`
+    // invoked once from `<cctor>` (if `run` were not marked escaped, `<cctor> -> run` would
+    // falsely classify `run` as single-execution when merged into `DynamicEcma` module 0!).
+    let mut m_ark = Module::with_dialect(Dialect::StaticArkTS);
+    let w_desc = m_ark.sym.intern("Lpkg/Widget;");
+    let w_name = m_ark.sym.intern("pkg.Widget");
+    let mut w_cls = ClassData::new(w_desc, w_name);
+    w_cls.source_lang = SourceLang::ArkTS;
+    let w_cid = ClassId::new(0);
+    m_ark.classes.push(w_cls);
+
+    let run_sym = m_ark.sym.intern("run");
+    let run_fid = FuncId::new(m_ark.functions.len() as u32);
+    let mut run_fd =
+        FunctionData::with_dialect(w_cid, run_sym, FunctionKind::Function, Dialect::StaticArkTS);
+    run_fd.modifiers = Modifiers::PUBLIC;
+    m_ark.functions.push(run_fd);
+    m_ark.classes[0].methods.push(run_fid);
+    let b_run = add_block(&mut m_ark, run_fid);
+    let _p_this = add_param(&mut m_ark, run_fid, 0);
+    let run_obj = alloc_object(&mut m_ark, b_run);
+    emit_void(
+        &mut m_ark,
+        b_run,
+        Op::Return {
+            value: Some(run_obj),
+        },
+    );
+
+    let cctor_sym = m_ark.sym.intern("<cctor>");
+    let cctor_fid = FuncId::new(m_ark.functions.len() as u32);
+    let mut cctor_fd = FunctionData::with_dialect(
+        w_cid,
+        cctor_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+    );
+    cctor_fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    cctor_fd.role = FuncRole::ClassStaticInit;
+    cctor_fd.frame_abi = erek_ir::FrameAbi::for_static_arkts(true);
+    m_ark.functions.push(cctor_fd);
+    m_ark.classes[0].methods.push(cctor_fid);
+    let b_cctor = add_block(&mut m_ark, cctor_fid);
+    let cctor_obj = alloc_object(&mut m_ark, b_cctor);
+    let run_ref_c = m_ark.consts.push(Const::method_ref(run_fid));
+    let run_ref_v = ValueId::new(m_ark.values.len() as u32);
+    m_ark.values.push(erek_ir::function::Value {
+        def: ValueDef::Const(run_ref_c),
+        ty: erek_ir::Ty::Any,
+    });
+    m_ark
+        .func_mut(cctor_fid)
+        .unwrap()
+        .frame_init_consts
+        .push(run_ref_v);
+    let _ = emit(
+        &mut m_ark,
+        b_cctor,
+        Op::Call {
+            callee: run_ref_v,
+            this: Some(cctor_obj),
+            args: Vec::new(),
+            kind: erek_ir::CallKind::Direct,
+        },
+    );
+    emit_void(&mut m_ark, b_cctor, Op::Return { value: None });
+
+    let merged = merge_ir_modules(&[("dyn_entry", &m_dyn), ("static_widget", &m_ark)]);
+    assert_eq!(merged.dialect, Dialect::DynamicEcma);
+    assert!(erek_ir::verify_module(&merged).is_ok());
+
+    let cg = CallGraph::build(&merged);
+    let clf = SingletonSiteClassifier::build(&merged, &cg);
+
+    // Function 0 (`dyn_main`), Function 1 (`Widget.run`), Function 2 (`Widget.<cctor>`).
+    let merged_dyn_alloc = match merged.value(dyn_singleton_obj).unwrap().def {
+        ValueDef::Inst(i) => i,
+        _ => unreachable!(),
+    };
+    let merged_run_fid = FuncId::new(1);
+    let merged_cctor_fid = FuncId::new(2);
+    let find_alloc = |fid: FuncId| -> InstId {
+        let bb = merged.func(fid).unwrap().blocks[0];
+        merged
+            .block(bb)
+            .unwrap()
+            .insts
+            .iter()
+            .copied()
+            .find(|&iid| matches!(merged.inst(iid).unwrap().op, Op::AllocObject { .. }))
+            .expect("AllocObject")
+    };
+    let merged_run_alloc = find_alloc(merged_run_fid);
+    let merged_cctor_alloc = find_alloc(merged_cctor_fid);
+
+    assert!(clf.is_concrete_singleton_site(merged_dyn_alloc));
+    assert!(
+        clf.is_concrete_singleton_site(merged_cctor_alloc),
+        "StaticArkTS <cctor> remains a concrete singleton initializer"
+    );
+    assert!(
+        !clf.is_concrete_singleton_site(merged_run_alloc),
+        "StaticArkTS class method in a mixed DynamicEcma+StaticArkTS module must be marked escaped"
+    );
 }

@@ -221,7 +221,7 @@ impl<'m> PathIndex<'m> {
                     if matches!(inst.op, Op::Return { .. } | Op::Throw { .. }) {
                         exits.push(iid);
                     }
-                    if matches!(inst.op, Op::Call { .. }) {
+                    if matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. }) {
                         if !block_has_catch_all.contains(&inst.block) {
                             uncaught_calls.push(iid);
                         }
@@ -465,8 +465,10 @@ pub(super) fn reconstruct_path(
             // nested uncaught `Op::Call` sites so multi-frame exception paths reconstruct
             // every callee frame back to the originating `Throw`.
             let mut via_uncaught_call = false;
-            if matches!(module.inst(n).map(|i| &i.op), Some(Op::Call { .. }))
-                && Some(dst_id) != zero_id
+            if matches!(
+                module.inst(n).map(|i| &i.op),
+                Some(Op::Call { .. } | Op::RequireModule { .. })
+            ) && Some(dst_id) != zero_id
             {
                 let is_uncaught_sentinel = dst_local == Some(UNCAUGHT_EXCEPTION_VALUE);
                 let is_uncaught_state = !is_uncaught_sentinel
@@ -668,14 +670,17 @@ fn can_inst_mint_fact(
                 }
             }
             if *v == UNCAUGHT_EXCEPTION_VALUE {
-                return matches!(p_inst.op, Op::Throw { .. } | Op::Call { .. });
+                return matches!(
+                    p_inst.op,
+                    Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
+                );
             }
             match &p_inst.op {
                 Op::ArraySpread { dst, .. } | Op::CopyDataProps { dst, .. } => *dst == *v,
                 Op::SetObjectWithProto { obj, .. } | Op::DefineMethod { object: obj, .. } => {
                     *obj == *v
                 }
-                Op::Call { .. } => {
+                Op::Call { .. } | Op::RequireModule { .. } => {
                     p_inst.op.has_operand(*v)
                         || crate::names::call_base_value(module, p_inst) == Some(*v)
                 }
@@ -701,7 +706,8 @@ fn can_inst_mint_fact(
             | Op::StoreOwnPropIdx { .. }
             | Op::StorePropDyn { .. }
             | Op::StoreOwnPropDyn { .. }
-            | Op::Call { .. } => true,
+            | Op::Call { .. }
+            | Op::RequireModule { .. } => true,
             _ => false,
         },
         crate::fact::TaintBase::ModuleVar(_, _) => matches!(
@@ -713,6 +719,8 @@ fn can_inst_mint_fact(
                 | Op::StoreOwnPropIdx { .. }
                 | Op::StorePropDyn { .. }
                 | Op::StoreOwnPropDyn { .. }
+                | Op::Call { .. }
+                | Op::RequireModule { .. }
         ),
         crate::fact::TaintBase::LexVar(_, slot) => {
             matches!(p_inst.op, Op::PutLexVar { slot: s, .. } if s == *slot)
@@ -736,6 +744,7 @@ fn can_inst_mint_fact(
                 | Op::CopyRestArgs { .. }
                 | Op::DefineMethod { .. }
                 | Op::Call { .. }
+                | Op::RequireModule { .. }
         ),
     }
 }
@@ -771,7 +780,10 @@ fn has_sparse_intraproc_arrival(
             {
                 return true;
             }
-            if !matches!(module.inst(p).map(|i| &i.op), Some(Op::Call { .. })) && visited.insert(p)
+            if !matches!(
+                module.inst(p).map(|i| &i.op),
+                Some(Op::Call { .. } | Op::RequireModule { .. })
+            ) && visited.insert(p)
             {
                 queue.push_back(p);
             }
@@ -896,10 +908,19 @@ fn collect_sparse_intraproc_or_return_preds(
             return false;
         }
         replay_buf.clear();
-        if matches!(module.inst(p).map(|i| &i.op), Some(Op::Call { .. })) {
-            problem.call_to_return_flow(module, p, succ, &Fact::Zero, replay_buf);
-        } else {
-            problem.normal_flow(module, p, succ, &Fact::Zero, replay_buf);
+        match module.inst(p).map(|i| &i.op) {
+            Some(Op::Call { .. }) => {
+                problem.call_to_return_flow(module, p, succ, &Fact::Zero, replay_buf);
+            }
+            Some(Op::RequireModule { .. }) => {
+                problem.call_to_return_flow(module, p, succ, &Fact::Zero, replay_buf);
+                if !replay_buf.contains(dst_f) {
+                    problem.normal_flow(module, p, succ, &Fact::Zero, replay_buf);
+                }
+            }
+            _ => {
+                problem.normal_flow(module, p, succ, &Fact::Zero, replay_buf);
+            }
         }
         replay_buf.contains(dst_f)
     };
@@ -957,8 +978,10 @@ fn collect_sparse_intraproc_or_return_preds(
     let mut visited_insts: HashSet<InstId> = HashSet::from([n]);
     let mut bfs_q: VecDeque<InstId> = VecDeque::new();
     for p in inst_preds(module, index, n) {
-        if !matches!(module.inst(p).map(|i| &i.op), Some(Op::Call { .. }))
-            && visited_insts.insert(p)
+        if !matches!(
+            module.inst(p).map(|i| &i.op),
+            Some(Op::Call { .. } | Op::RequireModule { .. })
+        ) && visited_insts.insert(p)
         {
             bfs_q.push_back(p);
         }
@@ -1015,8 +1038,10 @@ fn collect_sparse_intraproc_or_return_preds(
             local_fields_empty && module.inst(iid).and_then(|i| i.result) == dst_local
         };
         for p in step_preds {
-            if !matches!(module.inst(p).map(|i| &i.op), Some(Op::Call { .. }))
-                && !stops_local_def(p)
+            if !matches!(
+                module.inst(p).map(|i| &i.op),
+                Some(Op::Call { .. } | Op::RequireModule { .. })
+            ) && !stops_local_def(p)
                 && visited_insts.insert(p)
             {
                 bfs_q.push_back(p);

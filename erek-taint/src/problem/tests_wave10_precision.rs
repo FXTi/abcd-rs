@@ -15,8 +15,11 @@ use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
-use erek_ir::op::{DefineClassData, ModuleVarKind};
+use erek_ir::module::{
+    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, ImportDecl, ModuleRecord,
+    ModuleRecordKind, ModuleRequest,
+};
+use erek_ir::op::{DefineClassData, EnvBase, ModuleVarKind};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData,
@@ -42,6 +45,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -185,26 +200,39 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
     let s_common_ab = m.sym.intern("CommonAbility");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_ohos_uiab,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            local_name: s_uiab,
-            import_name: s_default,
-            module_request: s_ohos_uiab,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: s_common_ab,
-            export_name: s_default,
-        }],
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_ohos_uiab,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_uiab,
+                import_name: s_default,
+                module_request: s_ohos_uiab,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: s_common_ab,
+                export_name: s_default,
+            }],
+        }),
+    });
     let d_peer = m.sym.intern("Lentry/src/main/ets/PeerModule;");
+    let cid_peer = ClassId::new(1);
     let mut c_peer = ClassData::new(d_peer, d_peer);
-    c_peer.es_module = Some(EsModule::default());
+    c_peer.role = ClassRole::ModuleRecord;
     m.classes.push(c_peer);
+    m.add_module_record(ModuleRecord {
+        name: d_peer,
+        owner_class: Some(cid_peer),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_on_create = m.sym.intern("onCreate");
     let s_on_wsc = m.sym.intern("onWindowStageCreate");
@@ -264,6 +292,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_rcap,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -285,6 +314,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_oc,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -294,6 +324,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_oc,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_w_picker,
@@ -306,6 +337,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         b_oc,
         Op::DefineFunc {
             body: f_read_cap,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -322,6 +354,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_awse,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -360,6 +393,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_wsc,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -369,6 +403,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         &mut m,
         b_wsc,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: p_wsc_this,
@@ -381,6 +416,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         b_wsc,
         Op::DefineFunc {
             body: f_arrow_wse,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -404,6 +440,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
         b_wsc,
         Op::DefineFunc {
             body: f_leak_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -598,25 +635,37 @@ fn constants_class_with_hole_heritage_and_branching_func_main_0_isolates_app_sto
     let s_branch_val = m.sym.intern("branchOnlyVal");
     let s_probe_val = m.sym.intern("branchFallbackProbe");
 
-    m.classes[cid_const.index()].es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            export_name: s_constants,
-            local_name: s_constants,
-        }],
+    m.classes[cid_const.index()].role = ClassRole::ModuleRecord;
+    m.add_module_record(ModuleRecord {
+        name: d_const,
+        owner_class: Some(cid_const),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                export_name: s_constants,
+                local_name: s_constants,
+            }],
+        }),
     });
-    m.classes[cid_feat.index()].es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_const_req,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            local_name: s_constants,
-            import_name: s_constants,
-            module_request: s_const_req,
-        }],
-        exports: Vec::new(),
+    m.classes[cid_feat.index()].role = ClassRole::ModuleRecord;
+    m.add_module_record(ModuleRecord {
+        name: d_feat,
+        owner_class: Some(cid_feat),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_const_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_constants,
+                import_name: s_constants,
+                module_request: s_const_req,
+            }],
+            exports: Vec::new(),
+        }),
     });
 
     let c_hole = m.consts.push(Const::Hole);
@@ -777,6 +826,7 @@ fn constants_class_with_hole_heritage_and_branching_func_main_0_isolates_app_sto
         b_fmain,
         Op::DefineFunc {
             body: f_feat,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -854,32 +904,38 @@ fn one_arg_json_stringify_keeps_select_params_unescaped_while_propagating_taint_
     let s_hilog = m.sym.intern("hilog");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_kit_arkts,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_kit_perf,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_json,
-                import_name: s_json,
-                module_request: s_kit_arkts,
-            },
-            ImportDecl::Regular {
-                local_name: s_hilog,
-                import_name: s_hilog,
-                module_request: s_kit_perf,
-            },
-        ],
-        exports: Vec::new(),
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_kit_arkts,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_kit_perf,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_json,
+                    import_name: s_json,
+                    module_request: s_kit_arkts,
+                },
+                ImportDecl::Regular {
+                    local_name: s_hilog,
+                    import_name: s_hilog,
+                    module_request: s_kit_perf,
+                },
+            ],
+            exports: Vec::new(),
+        }),
+    });
 
     let s_stringify = m.sym.intern("stringify");
     let s_info = m.sym.intern("info");
@@ -971,6 +1027,7 @@ fn one_arg_json_stringify_keeps_select_params_unescaped_while_propagating_taint_
         b_main,
         Op::DefineFunc {
             body: f_parse,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },

@@ -353,8 +353,8 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
             let p1 = b.create_param();
             let sum = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: p0,
-                right: p1,
+                lhs: p0,
+                rhs: p1,
             });
             b.emit_void(Op::Return { value: Some(sum) });
         }
@@ -405,8 +405,8 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
         let p1 = b.create_param();
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::Less,
-            left: p0,
-            right: p1,
+            lhs: p0,
+            rhs: p1,
         });
         b.emit_void(Op::CondBranch {
             cond: cmp,
@@ -423,8 +423,8 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
         });
         let v_true = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: coerced,
-            right: p1,
+            lhs: coerced,
+            rhs: p1,
         });
         b.emit_void(Op::Branch { dest: b_merge });
 
@@ -433,8 +433,8 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
         let v_seven = b.emit_val(Op::LoadConst(c1));
         let v_false = b.emit_val(Op::BinaryOp {
             op: BinOp::Sub,
-            left: p1,
-            right: v_seven,
+            lhs: p1,
+            rhs: v_seven,
         });
         b.emit_void(Op::Branch { dest: b_merge });
 
@@ -449,8 +449,8 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
         let phi_b = phi_b_opt.unwrap();
         let merged = b.emit_val(Op::BinaryOp {
             op: BinOp::Mul,
-            left: phi_a,
-            right: phi_b,
+            lhs: phi_a,
+            rhs: phi_b,
         });
         b.emit_void(Op::Return {
             value: Some(merged),

@@ -454,6 +454,16 @@ fn resolve_iterative(
                             push_unique(out, norm);
                         }
                     }
+                    Some(Op::RequireModule { specifier }) => {
+                        let (spec_sym, _) = resolve_require_module_record(module, *specifier);
+                        if let Some(sym) = spec_sym
+                            && let Some(out) = bufs.last_mut()
+                        {
+                            let raw_spec = module.sym.resolve(sym).unwrap_or("");
+                            let norm = normalize_sdk_specifier(raw_spec);
+                            push_unique(out, norm);
+                        }
+                    }
                     Some(Op::LoadProp { object, name }) => {
                         // Qualified names through the receiver chain:
                         // `TryGetGlobal("console").log` -> `"console.log"`,
@@ -777,6 +787,9 @@ fn may_be_module_namespace_object(
             .func_class(caller)
             .and_then(|cid| links.namespace_target(cid, *index))
             .is_some(),
+        Op::RequireModule { specifier } => resolve_require_module_record(module, *specifier)
+            .1
+            .is_some(),
         Op::LoadModuleVar { index, kind } => {
             if !links.has_multi_record_esm() {
                 return false;
@@ -855,6 +868,7 @@ fn resolve_namespace_classes_inner(
     if !matches!(
         root_op,
         Op::GetModuleNamespace { .. }
+            | Op::RequireModule { .. }
             | Op::LoadModuleVar { .. }
             | Op::LoadProp { .. }
             | Op::Phi { .. }
@@ -914,6 +928,7 @@ fn resolve_namespace_classes_inner(
                     Op::Mov { .. }
                         | Op::Phi { .. }
                         | Op::GetModuleNamespace { .. }
+                        | Op::RequireModule { .. }
                         | Op::LoadModuleVar { .. }
                         | Op::LoadProp { .. }
                 ) {
@@ -949,6 +964,14 @@ fn resolve_namespace_classes_inner(
                     Op::GetModuleNamespace { index } => {
                         if let Some(cid) = links.func_class(func)
                             && let Some(target_cid) = links.namespace_target(cid, *index)
+                            && let Some(out) = frames.last_mut()
+                        {
+                            push_cid(out, target_cid);
+                        }
+                    }
+                    Op::RequireModule { specifier } => {
+                        if let (_, Some(target_cid)) =
+                            resolve_require_module_record(module, *specifier)
                             && let Some(out) = frames.last_mut()
                         {
                             push_cid(out, target_cid);
@@ -1086,6 +1109,70 @@ fn resolve_namespace_classes_inner(
     }
 }
 
+fn resolve_require_module_record(
+    module: &Module,
+    specifier: ValueId,
+) -> (Option<Sym>, Option<ClassId>) {
+    let pv = peel_movs_fast(module, specifier);
+    let const_id = match module.value(pv).map(|v| v.def) {
+        Some(ValueDef::Const(c)) => Some(c),
+        Some(ValueDef::Inst(ci)) => match module.inst(ci).map(|i| &i.op) {
+            Some(Op::LoadConst(c)) => Some(*c),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(cid) = const_id else {
+        return (None, None);
+    };
+    let find_metro = |mid: u32| -> (Option<Sym>, Option<ClassId>) {
+        let rec = module.module_records.iter().find(|r| {
+            matches!(
+                &r.kind,
+                erek_ir::ModuleRecordKind::Metro { module_id }
+                | erek_ir::ModuleRecordKind::Cjs {
+                    module_id: Some(module_id),
+                } if *module_id == mid
+            )
+        });
+        (rec.map(|r| r.name), rec.and_then(|r| r.owner_class))
+    };
+    match module.consts.get(cid) {
+        Some(Const::String(sym)) => {
+            let raw = module.sym.resolve(*sym).unwrap_or("");
+            let norm = normalize_sdk_specifier(raw);
+            let owner = module.module_records.iter().find_map(|rec| {
+                let rn = module.sym.resolve(rec.name)?;
+                (rn == raw || normalize_sdk_specifier(rn) == norm)
+                    .then_some(rec.owner_class)
+                    .flatten()
+            });
+            (Some(*sym), owner)
+        }
+        Some(Const::Int8(n)) => find_metro(u32::from(*n)),
+        Some(Const::Int32(n)) => find_metro(*n),
+        Some(Const::Int64(n)) if *n >= 0 && *n <= i64::from(u32::MAX) => find_metro(*n as u32),
+        Some(Const::UInt64(n)) if *n <= u64::from(u32::MAX) => find_metro(*n as u32),
+        Some(Const::Float32(bits)) => {
+            let f = f64::from(f32::from_bits(*bits));
+            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
+                find_metro(f as u32)
+            } else {
+                (None, None)
+            }
+        }
+        Some(Const::Number(bits)) => {
+            let f = f64::from_bits(*bits);
+            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
+                find_metro(f as u32)
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    }
+}
+
 /// Emit external SDK candidate names when an internal barrel namespace `ns_cid`
 /// re-exports an external SDK binding via `export { ... } from '@ohos.*'` or
 /// `export * from '@ohos.*'` (`R8`).
@@ -1102,10 +1189,10 @@ fn emit_namespace_external_reexports(
         if !visited.insert(cur_cid) {
             continue;
         }
-        let Some(cls) = module.classes.get(cur_cid.index()) else {
+        if module.classes.get(cur_cid.index()).is_none() {
             continue;
-        };
-        let Some(esm) = &cls.es_module else {
+        }
+        let Some(esm) = module.class_es_module(cur_cid) else {
             continue;
         };
         for exp in &esm.exports {
@@ -1352,13 +1439,14 @@ fn leaf_through_movs(module: &Module, value: ValueId) -> Option<Sym> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erek_ir::BlockId;
     use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value};
     use erek_ir::module::{
-        ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, Modifiers, ModuleRequest,
+        ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, ImportDecl, Modifiers,
+        ModuleRecord, ModuleRecordKind, ModuleRequest,
     };
     use erek_ir::op::ModuleVarKind;
     use erek_ir::ty::Ty;
+    use erek_ir::{BlockId, EnvBase};
 
     fn emit_val(m: &mut Module, block: BlockId, op: Op) -> ValueId {
         let iid = erek_ir::InstId::new(m.insts.len() as u32);
@@ -1398,15 +1486,21 @@ mod tests {
         let s_real = m.sym.intern("realSecretFn");
         let s_alias = m.sym.intern("aliasedFn");
         let mut c0 = ClassData::new(d0, n0);
-        c0.es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                export_name: s_alias,
-                local_name: s_real,
-            }],
-            module_requests: Vec::new(),
-        });
+        c0.role = ClassRole::ModuleRecord;
         m.classes.push(c0);
+        m.add_module_record(ModuleRecord {
+            name: n0,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    export_name: s_alias,
+                    local_name: s_real,
+                }],
+                module_requests: Vec::new(),
+            }),
+        });
 
         // Class 1 (`./entry`): `import * as libNs from './lib'` AND `import http from '@ohos.net.http'`.
         let d1 = m.sym.intern("L@bundle:app/entry/ets/entry;");
@@ -1416,25 +1510,31 @@ mod tests {
         let s_default = m.sym.intern("default");
         let s_http_local = m.sym.intern("http");
         let mut c1 = ClassData::new(d1, n1);
-        c1.es_module = Some(EsModule {
-            imports: vec![ImportDecl::Regular {
-                local_name: s_http_local,
-                import_name: s_default,
-                module_request: s_req_http,
-            }],
-            exports: Vec::new(),
-            module_requests: vec![
-                ModuleRequest {
-                    specifier: s_req_lib,
-                    lazy: false,
-                },
-                ModuleRequest {
-                    specifier: s_req_http,
-                    lazy: false,
-                },
-            ],
-        });
+        c1.role = ClassRole::ModuleRecord;
         m.classes.push(c1);
+        m.add_module_record(ModuleRecord {
+            name: n1,
+            owner_class: Some(ClassId::new(1)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_http_local,
+                    import_name: s_default,
+                    module_request: s_req_http,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: s_req_lib,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_req_http,
+                        lazy: false,
+                    },
+                ],
+            }),
+        });
 
         // `lib.realSecretFn` + `lib.func_main_0` storing `realSecretFn` into slot 0.
         let b_real = erek_ir::BlockId::new(m.blocks.len() as u32);
@@ -1452,15 +1552,18 @@ mod tests {
         m.blocks.push(Block::default());
         let f_m0 = FuncId::new(m.functions.len() as u32);
         let mut fd_m0 = FunctionData::new(ClassId::new(0), s_main, FunctionKind::Function);
+        fd_m0.role = FuncRole::ModuleInit;
         fd_m0.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
         fd_m0.blocks.push(b_m0);
         m.functions.push(fd_m0);
         m.classes[0].methods.push(f_m0);
+        m.module_records[0].entry_func = Some(f_m0);
         let df_real = emit_val(
             &mut m,
             b_m0,
             Op::DefineFunc {
                 body: f_real,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1480,6 +1583,7 @@ mod tests {
         m.blocks.push(Block::default());
         let f_m1 = FuncId::new(m.functions.len() as u32);
         let mut fd_m1 = FunctionData::new(ClassId::new(1), s_main, FunctionKind::Function);
+        fd_m1.role = FuncRole::ModuleInit;
         fd_m1.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
         fd_m1.blocks.push(b_m1);
         let p_this = ValueId::new(m.values.len() as u32);
@@ -1490,6 +1594,7 @@ mod tests {
         fd_m1.params.push(p_this);
         m.functions.push(fd_m1);
         m.classes[1].methods.push(f_m1);
+        m.module_records[1].entry_func = Some(f_m1);
 
         // 1) `this.helper.doWork`: chained `LoadProp` on non-namespace receiver in multi-record ESM!
         let s_helper = m.sym.intern("helper");

@@ -2,10 +2,12 @@
 //! firing cascade, N66 call/prototype/super wiring, adaptive `1-CFA -> 0-CFA`
 //! context collapsing, and fixed-point `pump` loop (`#98`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{
+    CallKind, ClassId, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
+};
 
 use crate::callgraph::arkui_state::StorageChannel;
 use crate::callgraph::{ArkUiPropertyIndex, CallGraph};
@@ -24,8 +26,9 @@ use super::scan::{
 };
 use super::this_filter::ThisFilterIndex;
 use super::{
-    Handler, MAX_EXACT_STORAGE_ALL_WRITES, MAX_EXACT_STORAGE_DYN_WRITES, MAX_SLICED_DYN_HOP, Obj,
-    ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr, Read, Slot, WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
+    Handler, LexKindKey, MAX_EXACT_STORAGE_ALL_WRITES, MAX_EXACT_STORAGE_DYN_WRITES,
+    MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr, Read, Slot,
+    WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
 };
 
 /// Deferred step on the iterative handler-firing stack.
@@ -216,8 +219,14 @@ pub(super) struct Pta<'m> {
     pub(super) variadic_sinks: DetHashMap<FuncId, Vec<(InstId, usize)>>,
     /// Writer functions per `(NewLexEnv InstId, slot)` pair, plus non-owner writers.
     pub(super) lex_writers: BTreeMap<(InstId, u16), BTreeSet<FuncId>>,
-    /// `(NewLexEnv InstId, slot)` pairs written by at least one child closure (`func != owner_fn`).
+    /// `(NewLexEnv InstId, slot)` pairs written by at least one child closure (`func != owner_fn`)
+    /// or conservatively marked due to an unknown-target `PutLexVar` (`P3-9`).
     pub(super) lex_captured_mutated: DetHashSet<(InstId, u16)>,
+    /// Sorted `NewLexEnv*` sites per [`LexKindKey`] whose environment value may escape as an
+    /// arbitrary SSA value or exceed `max_env_depth` (`P3-9`).
+    pub(super) ssa_escaped_env_sites_by_kind: DetHashMap<LexKindKey, Box<[InstId]>>,
+    /// `(NewLexEnv InstId, slot)` pairs hit by at least one scanned unknown-target `PutLexVar` (`P3-9`).
+    pub(super) unknown_target_mutated_active: DetHashSet<(InstId, u16)>,
     /// Instance methods `(method_sym, mfid)` per constructor `FuncId`.
     pub(super) ctor_inst_methods: DetHashMap<FuncId, Vec<(Sym, FuncId)>>,
     /// Pass-wide `ConstPool` `MethodRef` reachability memo (`#104`).
@@ -302,6 +311,12 @@ impl<'m> Pta<'m> {
         let mut variadic_sinks: DetHashMap<FuncId, Vec<(InstId, usize)>> = DetHashMap::default();
         let mut lex_writers: BTreeMap<(InstId, u16), BTreeSet<FuncId>> = BTreeMap::new();
         let mut lex_captured_mutated: DetHashSet<(InstId, u16)> = DetHashSet::default();
+        let mut env_sites_by_kind: Vec<(InstId, LexKindKey)> = Vec::new();
+        let mut env_site_kind_map: DetHashMap<InstId, LexKindKey> = DetHashMap::default();
+        let mut val_env_sites: DetHashMap<ValueId, BTreeSet<InstId>> = DetHashMap::default();
+        let mut env_copy_outs: DetHashMap<ValueId, Vec<ValueId>> = DetHashMap::default();
+        let mut unknown_mutated_lex_slots: DetHashSet<(LexKindKey, u16)> = DetHashSet::default();
+        let mut depth_overflow_env_sites: BTreeSet<(InstId, LexKindKey)> = BTreeSet::new();
 
         let mut written_globals: BTreeSet<Sym> = BTreeSet::new();
         let mut accessor_props: DetHashSet<Sym> = DetHashSet::default();
@@ -314,6 +329,7 @@ impl<'m> Pta<'m> {
                 continue;
             }
             let fid = FuncId::new(fi as u32);
+            let mut func_env_sites: Vec<(InstId, LexKindKey)> = Vec::new();
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
@@ -391,30 +407,180 @@ impl<'m> Pta<'m> {
                                 .or_default()
                                 .push((iid, *start_index as usize));
                         }
+                        Op::NewLexEnv { kind, .. } if *kind != LexEnvKind::Patch => {
+                            let lkey = LexKindKey::from(*kind);
+                            env_sites_by_kind.push((iid, lkey));
+                            env_site_kind_map.insert(iid, lkey);
+                            func_env_sites.push((iid, lkey));
+                            if let Some(r) = inst.result {
+                                val_env_sites.entry(r).or_default().insert(iid);
+                            }
+                        }
+                        Op::NewLexEnvWithName { .. } => {
+                            let lkey = LexKindKey::Plain;
+                            env_sites_by_kind.push((iid, lkey));
+                            env_site_kind_map.insert(iid, lkey);
+                            func_env_sites.push((iid, lkey));
+                            if let Some(r) = inst.result {
+                                val_env_sites.entry(r).or_default().insert(iid);
+                            }
+                        }
+                        Op::GetEnv { level, .. } => {
+                            if let Some(r) = inst.result
+                                && let Some(entry) = env_stack_at
+                                    .get(iid.index())
+                                    .and_then(|es| es.chain(LexEnvKind::Plain))
+                                    .and_then(|ch| ch.at_level(*level))
+                            {
+                                val_env_sites
+                                    .entry(r)
+                                    .or_default()
+                                    .extend(entry.sites.iter().copied());
+                            }
+                        }
+                        Op::Mov { src } => {
+                            if let Some(r) = inst.result {
+                                env_copy_outs.entry(*src).or_default().push(r);
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if let Some(r) = inst.result {
+                                for &(_, inc) in entries {
+                                    env_copy_outs.entry(inc).or_default().push(r);
+                                }
+                            }
+                        }
                         Op::PutLexVar {
                             level, slot, kind, ..
                         } => {
-                            if let Some(entry) = env_stack_at
+                            let is_unknown_target = match env_stack_at
                                 .get(iid.index())
                                 .and_then(|es| es.chain(*kind))
                                 .and_then(|ch| ch.at_level(*level))
                             {
-                                for &env_site in &entry.sites {
-                                    lex_writers
-                                        .entry((env_site, *slot))
-                                        .or_default()
-                                        .insert(fid);
-                                    if links.inst_func(module, env_site) != Some(fid) {
-                                        lex_captured_mutated.insert((env_site, *slot));
+                                Some(entry) => {
+                                    for &env_site in &entry.sites {
+                                        lex_writers
+                                            .entry((env_site, *slot))
+                                            .or_default()
+                                            .insert(fid);
+                                        if links.inst_func(module, env_site) != Some(fid) {
+                                            lex_captured_mutated.insert((env_site, *slot));
+                                        }
                                     }
+                                    entry.unknown || entry.sites.is_empty()
                                 }
+                                None => true,
+                            };
+                            if is_unknown_target && *kind != LexEnvKind::Patch {
+                                unknown_mutated_lex_slots.insert((LexKindKey::from(*kind), *slot));
                             }
                         }
                         _ => {}
                     }
                 }
             }
+            if func_env_sites.len() > config.max_env_depth {
+                depth_overflow_env_sites.extend(func_env_sites);
+            }
         }
+
+        let mut ssa_escaped_env_sites_by_kind: DetHashMap<LexKindKey, Box<[InstId]>> =
+            DetHashMap::default();
+        if !unknown_mutated_lex_slots.is_empty() && !env_sites_by_kind.is_empty() {
+            for &(env_site, lkey) in &env_sites_by_kind {
+                for &(mut_lkey, mut_slot) in &unknown_mutated_lex_slots {
+                    if mut_lkey == lkey {
+                        lex_captured_mutated.insert((env_site, mut_slot));
+                    }
+                }
+            }
+            let mut escaped_by_kind: DetHashMap<LexKindKey, BTreeSet<InstId>> =
+                DetHashMap::default();
+            for (env_site, lkey) in depth_overflow_env_sites {
+                escaped_by_kind.entry(lkey).or_default().insert(env_site);
+            }
+            if !val_env_sites.is_empty() {
+                let mut wl: VecDeque<ValueId> = val_env_sites.keys().copied().collect();
+                while let Some(v) = wl.pop_front() {
+                    let Some(cur_sites) = val_env_sites.get(&v).cloned() else {
+                        continue;
+                    };
+                    if let Some(outs) = env_copy_outs.get(&v) {
+                        for &dst in outs {
+                            let dst_set = val_env_sites.entry(dst).or_default();
+                            let before = dst_set.len();
+                            dst_set.extend(cur_sites.iter().copied());
+                            if dst_set.len() > before {
+                                wl.push_back(dst);
+                            }
+                        }
+                    }
+                }
+                for fd in &module.functions {
+                    if fd.is_external {
+                        continue;
+                    }
+                    for &b in &fd.blocks {
+                        let Some(bb) = module.block(b) else { continue };
+                        for &iid in &bb.insts {
+                            let Some(inst) = module.inst(iid) else {
+                                continue;
+                            };
+                            inst.op.for_each_operand(|ov| {
+                                let Some(sites) = val_env_sites.get(&ov) else {
+                                    return;
+                                };
+                                let pure_env_base = match &inst.op {
+                                    Op::Mov { .. } | Op::Phi { .. } => true,
+                                    Op::NewLexEnv {
+                                        parent: EnvBase::Value(ev),
+                                        ..
+                                    }
+                                    | Op::NewLexEnvWithName {
+                                        parent: EnvBase::Value(ev),
+                                        ..
+                                    }
+                                    | Op::GetEnv {
+                                        env: EnvBase::Value(ev),
+                                        ..
+                                    }
+                                    | Op::GetLexVar {
+                                        env: EnvBase::Value(ev),
+                                        ..
+                                    } => *ev == ov,
+                                    Op::PutLexVar { env, value, .. } => {
+                                        *env == EnvBase::Value(ov) && *value != ov
+                                    }
+                                    Op::DefineFunc { env, captures, .. } => {
+                                        *env == EnvBase::Value(ov)
+                                            && !captures.iter().any(|&(_, cv)| cv == ov)
+                                    }
+                                    _ => false,
+                                };
+                                if !pure_env_base {
+                                    for &es in sites {
+                                        if let Some(&lkey) = env_site_kind_map.get(&es) {
+                                            escaped_by_kind.entry(lkey).or_default().insert(es);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            for (lkey, set) in escaped_by_kind {
+                ssa_escaped_env_sites_by_kind
+                    .insert(lkey, set.into_iter().collect::<Vec<_>>().into_boxed_slice());
+            }
+        }
+        drop((
+            env_sites_by_kind,
+            env_site_kind_map,
+            val_env_sites,
+            env_copy_outs,
+        ));
 
         let pure_builtins = PureBuiltinGuard::build(module, &written_globals, global_dyn_written);
         let coroutines = CoroutineIndex::build(module);
@@ -490,10 +656,10 @@ impl<'m> Pta<'m> {
         }
 
         let has_named_main_or_harness = config.harness_func.is_some()
-            || module
-                .functions
-                .iter()
-                .any(|fd| matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>")));
+            || module.functions.iter().any(|fd| {
+                fd.role == erek_ir::FuncRole::SyntheticHarness
+                    || crate::module_link::is_singleton_init_func(module, fd)
+            });
         let this_filter = ThisFilterIndex::build(
             module,
             links,
@@ -624,6 +790,8 @@ impl<'m> Pta<'m> {
             variadic_sinks,
             lex_writers,
             lex_captured_mutated,
+            ssa_escaped_env_sites_by_kind,
+            unknown_target_mutated_active: DetHashSet::default(),
             ctor_inst_methods,
             const_method_refs,
             collapsed_0cfa,

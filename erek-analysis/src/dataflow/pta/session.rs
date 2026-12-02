@@ -46,7 +46,12 @@ impl<'m> PtaSession<'m> {
         base: &'m CallGraph,
         config: &PtaConfig,
     ) -> Self {
-        let cfg = *config;
+        let mut cfg = *config;
+        if cfg.harness_func.is_none() {
+            cfg.harness_func = module.functions.iter().enumerate().find_map(|(fi, fd)| {
+                (fd.role == erek_ir::FuncRole::SyntheticHarness).then_some(FuncId::new(fi as u32))
+            });
+        }
         let mut steps = 0usize;
         let EnvAnalysisOut {
             env_stack_at,

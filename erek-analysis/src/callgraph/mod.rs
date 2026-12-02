@@ -153,35 +153,61 @@ impl CallGraph {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    let Op::Call { callee, kind, .. } = &inst.op else {
-                        continue;
-                    };
-                    let mut resolution = resolve_callee(module, links, caller, *callee, *kind);
-                    if !resolution.complete {
-                        for h_target in hierarchy.resolve_call(caller, *callee, *kind) {
-                            resolution.funcs.insert(h_target);
+                    let edge = match &inst.op {
+                        Op::Call { callee, kind, .. } => {
+                            let mut resolution =
+                                resolve_callee(module, links, caller, *callee, *kind);
+                            if !resolution.complete {
+                                for h_target in hierarchy.resolve_call(caller, *callee, *kind) {
+                                    resolution.funcs.insert(h_target);
+                                }
+                            }
+                            if resolution.funcs.is_empty() {
+                                CallEdge {
+                                    caller,
+                                    kind: *kind,
+                                    edge_kind: CallEdgeKind::UnknownCallees,
+                                    targets: CallTargets::UnknownCallees,
+                                    resolution_complete: false,
+                                }
+                            } else {
+                                let edge_kind = match kind {
+                                    CallKind::Direct => CallEdgeKind::Direct,
+                                    _ => CallEdgeKind::ResolvedValueFlow,
+                                };
+                                CallEdge {
+                                    caller,
+                                    kind: *kind,
+                                    edge_kind,
+                                    targets: CallTargets::Resolved(
+                                        resolution.funcs.into_iter().collect(),
+                                    ),
+                                    resolution_complete: resolution.complete,
+                                }
+                            }
                         }
-                    }
-                    let edge = if resolution.funcs.is_empty() {
-                        CallEdge {
-                            caller,
-                            kind: *kind,
-                            edge_kind: CallEdgeKind::UnknownCallees,
-                            targets: CallTargets::UnknownCallees,
-                            resolution_complete: false,
+                        Op::RequireModule { specifier } => {
+                            let targets =
+                                links.resolve_require_module(module, Some(caller), *specifier);
+                            if targets.is_empty() {
+                                CallEdge {
+                                    caller,
+                                    kind: CallKind::Direct,
+                                    edge_kind: CallEdgeKind::UnknownCallees,
+                                    targets: CallTargets::UnknownCallees,
+                                    resolution_complete: false,
+                                }
+                            } else {
+                                CallEdge {
+                                    caller,
+                                    kind: CallKind::Direct,
+                                    edge_kind: CallEdgeKind::Direct,
+                                    targets: CallTargets::Resolved(targets),
+                                    resolution_complete: true,
+                                }
+                            }
                         }
-                    } else {
-                        let edge_kind = match kind {
-                            CallKind::Direct => CallEdgeKind::Direct,
-                            _ => CallEdgeKind::ResolvedValueFlow,
-                        };
-                        CallEdge {
-                            caller,
-                            kind: *kind,
-                            edge_kind,
-                            targets: CallTargets::Resolved(resolution.funcs.into_iter().collect()),
-                            resolution_complete: resolution.complete,
-                        }
+                        _ => continue,
                     };
                     if let CallTargets::Resolved(targets) = &edge.targets {
                         for t in targets {

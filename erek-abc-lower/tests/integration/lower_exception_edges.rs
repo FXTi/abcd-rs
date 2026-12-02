@@ -590,8 +590,8 @@ fn handler_phi_produces_no_edge_copies() {
         let x41 = builder.emit_val(Op::LoadConst(c41));
         let _u1 = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p0,
-            right: x41,
+            lhs: p0,
+            rhs: x41,
         });
         builder.emit_void(Op::Branch { dest: b });
 
@@ -600,8 +600,8 @@ fn handler_phi_produces_no_edge_copies() {
         let x43 = builder.emit_val(Op::LoadConst(c43));
         let _u2 = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p0,
-            right: x43,
+            lhs: p0,
+            rhs: x43,
         });
         builder.emit_void(Op::Branch { dest: c });
 
@@ -692,8 +692,8 @@ fn handler_phi_param_incoming_detaches_from_param_home() {
         let vb = builder.emit_val(Op::LoadConst(c43));
         let _u = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p0,
-            right: vb,
+            lhs: p0,
+            rhs: vb,
         });
         builder.emit_void(Op::Branch { dest: c });
 

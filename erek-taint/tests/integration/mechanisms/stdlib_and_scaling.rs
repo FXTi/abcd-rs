@@ -170,6 +170,7 @@ fn replace_function_form_gap_return() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -217,6 +218,7 @@ fn replace_function_form_gap_enter() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -759,17 +761,24 @@ fn ifds_zero_sources_do_not_cross_multiply_incoming_facts() {
     let mut m = mk_module();
     let s_dev = m.sym.intern("@ohos.deviceInfo");
     let s_odid = m.sym.intern("ODID");
-    m.classes[0].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_odid,
-            import_name: s_odid,
-            module_request: s_dev,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_dev,
-            lazy: false,
-        }],
+    let c0_name = m.classes[0].name;
+    m.classes[0].role = erek_ir::ClassRole::ModuleRecord;
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: c0_name,
+        owner_class: Some(erek_ir::ClassId::new(0)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_odid,
+                import_name: s_odid,
+                module_request: s_dev,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_dev,
+                lazy: false,
+            }],
+        }),
     });
 
     // Callee entered with 6 distinct tainted parameters from `func_main_0`,
@@ -1357,8 +1366,14 @@ fn large_bundle_demand_pta_roots_and_zero_needed_slice_unrelated_subgraphs() {
         let cid = ClassId::new(m.classes.len() as u32);
         let dsym = m.sym.intern(desc);
         let mut cls = ClassData::new(dsym, dsym);
-        cls.es_module = Some(esm);
+        cls.role = erek_ir::ClassRole::ModuleRecord;
         m.classes.push(cls);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
         cid
     };
 
@@ -1367,6 +1382,9 @@ fn large_bundle_demand_pta_roots_and_zero_needed_slice_unrelated_subgraphs() {
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = FunctionData::new(cid, nsym, kind);
         fd.modifiers = Modifiers::STATIC;
+        if name == "func_main_0" {
+            fd.role = erek_ir::FuncRole::ModuleInit;
+        }
         m.functions.push(fd);
         m.classes[cid.index()].methods.push(fid);
         add_block(m, fid);

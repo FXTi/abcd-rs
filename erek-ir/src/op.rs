@@ -1,15 +1,16 @@
-//! The 88-variant semantic op taxonomy (`design/ir.md`): **no `Switch`**,
-//! and a **single** `LoadPropIdx`/`StorePropIdx`.
+//! The 97-variant semantic op taxonomy (`design/ir.md`, `ADR-26` `#107`).
 //!
-//! [`Op`] is a *closed* enum of semantic variants — zero opcode concepts:
-//! width variants, typed/dynamic twins, and the call family all fold into
-//! this set at lift; encoding selection is a lowering concern.
+//! [`Op`] is a *closed* enum of frontend-neutral semantic variants — zero
+//! bytecode width or encoding concepts: width variants, typed/dynamic twins,
+//! stack vs. SSA lexical environments ([`EnvBase`]), module loaders,
+//! [`Op::Switch`], and the call family all fold into this set at lift;
+//! encoding selection is a lowering concern.
 //!
 //! Every consumer (passes, verifier, analyses) compiles against ONLY the
 //! single-point interfaces [`Op::operands`], [`Op::for_each_operand`],
-//! [`Op::has_operand`], [`Op::operands_mut`], [`Op::has_result`], and
-//! [`Op::is_terminator`] — never against a hand-maintained variant list, so
-//! variant lists cannot drift.
+//! [`Op::has_operand`], [`Op::operands_mut`], [`Op::for_each_block_target`],
+//! [`Op::has_result`], and [`Op::is_terminator`] — never against a
+//! hand-maintained variant list, so variant lists cannot drift.
 
 use crate::consts::Const;
 use crate::function::{Edge, ValueDef};
@@ -247,6 +248,57 @@ pub enum LexEnvKind {
     Patch,
 }
 
+/// Base lexical environment for scope creation, environment traversal, lexical
+/// slot access, and closure environment capture (`#107`, `ADR-26`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EnvBase {
+    /// Resolve relative to the current active lexical environment stack slot of
+    /// the executing frame.
+    #[default]
+    Current,
+    /// Resolve relative to an explicit SSA environment value.
+    Value(ValueId),
+}
+
+impl EnvBase {
+    /// Return `Some(v)` for [`Self::Value`], or `None` for [`Self::Current`].
+    #[must_use]
+    #[inline]
+    pub const fn as_value(self) -> Option<ValueId> {
+        match self {
+            Self::Current => None,
+            Self::Value(v) => Some(v),
+        }
+    }
+
+    /// Visit the SSA [`ValueId`] carried by [`Self::Value`], if present.
+    #[inline]
+    pub fn for_each_operand<F: FnMut(ValueId)>(self, mut f: F) {
+        if let Self::Value(v) = self {
+            f(v);
+        }
+    }
+
+    /// Mutably visit the SSA [`ValueId`] carried by [`Self::Value`], if present.
+    #[inline]
+    pub fn for_each_operand_mut<'a, F: FnMut(&'a mut ValueId)>(&'a mut self, mut f: F) {
+        if let Self::Value(v) = self {
+            f(v);
+        }
+    }
+}
+
+/// Payload for [`Op::Switch`], boxed so `size_of::<Op>() <= 40` bytes (`#107`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SwitchData {
+    /// Switched-on SSA value.
+    pub discriminant: ValueId,
+    /// Ordered `(case_constant, target_block)` arms evaluated by strict equality (`===`).
+    pub cases: Vec<(ConstId, BlockId)>,
+    /// Fallback target block taken when no case matches.
+    pub default_dest: BlockId,
+}
+
 /// Own-property / field definition flavor (`#55` `R3-D1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OwnStoreKind {
@@ -442,14 +494,14 @@ pub struct AsyncSettlement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     // ── Compute ────────────────────────────────────────────────────────
-    /// Binary arithmetic/bitwise op.
+    /// Binary arithmetic/bitwise op (`lhs OP rhs`, left-to-right evaluation order).
     BinaryOp {
         /// The operator.
         op: BinOp,
-        /// Left operand.
-        left: ValueId,
-        /// Right operand.
-        right: ValueId,
+        /// Left-hand side operand (evaluated first; dividend for `Div`/`Mod`).
+        lhs: ValueId,
+        /// Right-hand side operand (evaluated second; divisor for `Div`/`Mod`).
+        rhs: ValueId,
     },
     /// Unary op.
     UnaryOp {
@@ -458,14 +510,14 @@ pub enum Op {
         /// The operand.
         operand: ValueId,
     },
-    /// Comparison.
+    /// Comparison (`lhs OP rhs`, left-to-right evaluation order).
     Compare {
         /// The operator.
         op: CmpOp,
-        /// Left operand.
-        left: ValueId,
-        /// Right operand.
-        right: ValueId,
+        /// Left-hand side operand.
+        lhs: ValueId,
+        /// Right-hand side operand.
+        rhs: ValueId,
     },
     /// Pure value copy (sign extension is `Mov` + the result's `Ty`).
     Mov {
@@ -738,31 +790,45 @@ pub enum Op {
     },
 
     // ── Lexical / global / module ──────────────────────────────────────
-    /// Push a new lexical or sendable environment with `num_vars` slots,
-    /// yielding it (`newlexenv` / `callruntime.newsendableenv`).
+    /// Create or push a lexical or sendable environment parented at `parent`
+    /// with `num_vars` slots, yielding the new environment.
     NewLexEnv {
+        /// Enclosing lexical environment (`EnvBase::Current` or explicit SSA value).
+        parent: EnvBase,
         /// Number of variables in the new environment.
         num_vars: u16,
         /// Environment flavor (`Plain` or `Sendable`; never `Patch`).
         kind: LexEnvKind,
     },
-    /// Push a new NAMED lexical environment, yielding it (vendor
-    /// `newlexenvwithname` / `wide.newlexenvwithname`, isa.yaml): the
-    /// scope's variable names come from a literal-array constant.
+    /// Create or push a NAMED lexical environment parented at `parent`,
+    /// yielding it: the scope's variable names come from a literal-array
+    /// constant.
     NewLexEnvWithName {
+        /// Enclosing lexical environment (`EnvBase::Current` or explicit SSA value).
+        parent: EnvBase,
         /// Number of variables in the new environment.
         num_vars: u16,
         /// The scope-names constant (an [`Const::ArrayLiteral`] of
         /// [`Const::String`] names).
         scope_names: ConstId,
     },
-    /// Pop the current lexical environment (vendor `poplexenv`,
-    /// isa.yaml:367-370). Void, but observable: the lexical scope
-    /// discipline is part of the program's semantics (round-tripping
-    /// and the lexical model depend on it).
+    /// Pop the current lexical environment (`poplexenv`). Void, but
+    /// observable: the lexical scope discipline is part of the program's
+    /// semantics.
     PopLexEnv,
-    /// Load a lexical, sendable, or patch variable by environment level and slot.
+    /// Resolve the lexical environment object `level` hops outward from `env`
+    /// as an SSA [`ValueId`] (`#107`, `ADR-26`).
+    GetEnv {
+        /// Base lexical environment (`EnvBase::Current` or explicit SSA value).
+        env: EnvBase,
+        /// Outward scope-chain hop count (`0` = `env` itself).
+        level: u16,
+    },
+    /// Load a lexical, sendable, or patch variable by base environment, level,
+    /// and slot.
     GetLexVar {
+        /// Base lexical environment (`EnvBase::Current` required for `LexEnvKind::Patch`).
+        env: EnvBase,
         /// Scope-chain level (`0` for `LexEnvKind::Patch`).
         level: u16,
         /// Slot within the environment.
@@ -770,8 +836,11 @@ pub enum Op {
         /// Lexical environment flavor.
         kind: LexEnvKind,
     },
-    /// Store a lexical, sendable, or patch variable by environment level and slot.
+    /// Store a lexical, sendable, or patch variable by base environment, level,
+    /// and slot.
     PutLexVar {
+        /// Base lexical environment (`EnvBase::Current` required for `LexEnvKind::Patch`).
+        env: EnvBase,
         /// Scope-chain level (`0` for `LexEnvKind::Patch`).
         level: u16,
         /// Slot within the environment.
@@ -860,6 +929,12 @@ pub enum Op {
         /// The module specifier expression.
         specifier: ValueId,
     },
+    /// Synchronous CommonJS / Metro module evaluation and export lookup
+    /// (`require(specifier)`).
+    RequireModule {
+        /// Module specifier or numeric module ID value.
+        specifier: ValueId,
+    },
 
     // ── Calls / definitions ────────────────────────────────────────────
     /// A call (`T4`; one semantic op for the whole `callthis`/`callshort`/
@@ -875,16 +950,17 @@ pub enum Op {
         /// The call kind.
         kind: CallKind,
     },
-    /// Define a function: body + explicit capture list (T4 — capture flow
-    /// is data for taint). Feeds [`Op::AllocClosure`].
+    /// Define a function: body + enclosing environment + explicit capture list
+    /// (T4 — capture flow is data for taint). Feeds [`Op::AllocClosure`].
     DefineFunc {
         /// The function body in the module's function table.
         body: FuncId,
+        /// Enclosing lexical environment (`EnvBase::Current` or explicit SSA value).
+        env: EnvBase,
         /// `(name, value)` captured bindings, explicit.
         captures: Vec<(Sym, ValueId)>,
-        /// The function's `.length` property value (vendor `definefunc
-        /// imm1, method_id, imm2:u8`, isa.yaml — the declared formal
-        /// parameter count the runtime installs).
+        /// The function's `.length` property value (declared formal parameter
+        /// count installed by the runtime).
         length: u16,
     },
     /// Define a class with a member buffer (boxed via [`DefineClassData`] so
@@ -1168,6 +1244,9 @@ pub enum Op {
         /// Taken otherwise.
         false_dest: BlockId,
     },
+    /// Multi-way constant branch (`switch (discriminant)`), boxed via
+    /// [`SwitchData`] so `size_of::<Op>() <= 40` bytes (`#107`).
+    Switch(Box<SwitchData>),
     /// Return from the function (`None` = `return undefined`).
     Return {
         /// The return value.
@@ -1202,9 +1281,9 @@ impl Op {
         use Op::*;
         use std::ops::ControlFlow::Continue;
         match self {
-            BinaryOp { left, right, .. } | Compare { left, right, .. } => {
-                f(*left)?;
-                f(*right)?;
+            BinaryOp { lhs, rhs, .. } | Compare { lhs, rhs, .. } => {
+                f(*lhs)?;
+                f(*rhs)?;
             }
             UnaryOp { operand, .. } => f(*operand)?,
             Mov { src } => f(*src)?,
@@ -1302,10 +1381,15 @@ impl Op {
             | IteratorReturn { iterator }
             | IteratorThrow { iterator }
             | NextPropName { iterator } => f(*iterator)?,
-            NewLexEnv { .. }
-            | NewLexEnvWithName { .. }
-            | PopLexEnv
-            | GetLexVar { .. }
+            NewLexEnv { parent: env, .. }
+            | NewLexEnvWithName { parent: env, .. }
+            | GetEnv { env, .. }
+            | GetLexVar { env, .. } => {
+                if let Some(v) = env.as_value() {
+                    f(v)?;
+                }
+            }
+            PopLexEnv
             | CreatePrivateNames { .. }
             | LoadSymbol
             | LoadNewTarget
@@ -1318,7 +1402,12 @@ impl Op {
             | ThrowPatternNonCoercible
             | ThrowDeleteSuperProperty
             | Debugger => {}
-            PutLexVar { value, .. } => f(*value)?,
+            PutLexVar { env, value, .. } => {
+                if let Some(v) = env.as_value() {
+                    f(v)?;
+                }
+                f(*value)?;
+            }
             TryGetGlobal { default, .. } => {
                 if let Some(v) = default {
                     f(*v)?;
@@ -1329,7 +1418,7 @@ impl Op {
             | TryStoreGlobal { value, .. }
             | StoreModuleVar { value, .. } => f(*value)?,
             LoadModuleVar { .. } | GetModuleNamespace { .. } => {}
-            DynamicImport { specifier } => f(*specifier)?,
+            DynamicImport { specifier } | RequireModule { specifier } => f(*specifier)?,
             Call {
                 callee, this, args, ..
             } => {
@@ -1341,7 +1430,10 @@ impl Op {
                     f(arg)?;
                 }
             }
-            DefineFunc { captures, .. } => {
+            DefineFunc { env, captures, .. } => {
+                if let Some(v) = env.as_value() {
+                    f(v)?;
+                }
                 for &(_, v) in captures {
                     f(v)?;
                 }
@@ -1414,6 +1506,7 @@ impl Op {
             }
             Branch { .. } | Unreachable => {}
             CondBranch { cond, .. } => f(*cond)?,
+            Switch(d) => f(d.discriminant)?,
             Return { value } => {
                 if let Some(v) = value {
                     f(*v)?;
@@ -1472,9 +1565,9 @@ impl Op {
     pub fn for_each_operand_mut<'a, F: FnMut(&'a mut ValueId)>(&'a mut self, mut f: F) {
         use Op::*;
         match self {
-            BinaryOp { left, right, .. } | Compare { left, right, .. } => {
-                f(left);
-                f(right);
+            BinaryOp { lhs, rhs, .. } | Compare { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
             }
             UnaryOp { operand, .. } => f(operand),
             Mov { src } => f(src),
@@ -1572,10 +1665,11 @@ impl Op {
             | IteratorReturn { iterator }
             | IteratorThrow { iterator }
             | NextPropName { iterator } => f(iterator),
-            NewLexEnv { .. }
-            | NewLexEnvWithName { .. }
-            | PopLexEnv
-            | GetLexVar { .. }
+            NewLexEnv { parent: env, .. }
+            | NewLexEnvWithName { parent: env, .. }
+            | GetEnv { env, .. }
+            | GetLexVar { env, .. } => env.for_each_operand_mut(&mut f),
+            PopLexEnv
             | CreatePrivateNames { .. }
             | LoadSymbol
             | LoadNewTarget
@@ -1588,7 +1682,10 @@ impl Op {
             | ThrowPatternNonCoercible
             | ThrowDeleteSuperProperty
             | Debugger => {}
-            PutLexVar { value, .. } => f(value),
+            PutLexVar { env, value, .. } => {
+                env.for_each_operand_mut(&mut f);
+                f(value);
+            }
             TryGetGlobal { default, .. } => {
                 if let Some(v) = default {
                     f(v);
@@ -1599,7 +1696,7 @@ impl Op {
             | TryStoreGlobal { value, .. }
             | StoreModuleVar { value, .. } => f(value),
             LoadModuleVar { .. } | GetModuleNamespace { .. } => {}
-            DynamicImport { specifier } => f(specifier),
+            DynamicImport { specifier } | RequireModule { specifier } => f(specifier),
             Call {
                 callee, this, args, ..
             } => {
@@ -1611,7 +1708,8 @@ impl Op {
                     f(arg);
                 }
             }
-            DefineFunc { captures, .. } => {
+            DefineFunc { env, captures, .. } => {
+                env.for_each_operand_mut(&mut f);
                 for (_, v) in captures {
                     f(v);
                 }
@@ -1684,6 +1782,7 @@ impl Op {
             }
             Branch { .. } | Unreachable => {}
             CondBranch { cond, .. } => f(cond),
+            Switch(d) => f(&mut d.discriminant),
             Return { value } => {
                 if let Some(v) = value {
                     f(v);
@@ -1745,6 +1844,7 @@ impl Op {
                 | Debugger
                 | Branch { .. }
                 | CondBranch { .. }
+                | Switch(_)
                 | Return { .. }
                 | Unreachable
         )
@@ -1754,7 +1854,11 @@ impl Op {
     pub fn is_terminator(&self) -> bool {
         matches!(
             self,
-            Op::Branch { .. } | Op::CondBranch { .. } | Op::Return { .. } | Op::Unreachable
+            Op::Branch { .. }
+                | Op::CondBranch { .. }
+                | Op::Switch(_)
+                | Op::Return { .. }
+                | Op::Unreachable
         )
     }
 
@@ -1765,9 +1869,9 @@ impl Op {
 
     /// The op's declared operand arity (taxonomy table; verifier-checked
     /// against [`Op::operands`] as a drift guard). Variadic ops (`Call`,
-    /// `Phi`, `DefineFunc`, optional operands, key enums) are constrained
-    /// by their own rules — e.g. a phi's entry count must equal the
-    /// block's predecessor count.
+    /// `Phi`, `DefineFunc`, `EnvBase`-bearing lexical ops, optional operands,
+    /// key enums) are constrained by their own rules — e.g. a phi's entry count
+    /// must equal the block's predecessor count.
     pub fn arity(&self) -> Arity {
         use Op::*;
         match self {
@@ -1782,12 +1886,12 @@ impl Op {
             | IteratorReturn { .. }
             | IteratorThrow { .. }
             | NextPropName { .. }
-            | PutLexVar { .. }
             | StoreGlobal { .. }
             | StoreGlobalRecord { .. }
             | TryStoreGlobal { .. }
             | StoreModuleVar { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | LoadPrivate { .. }
             | TestPrivate { .. }
             | Throw { .. }
@@ -1803,15 +1907,14 @@ impl Op {
             | NotifyConcurrentResult { .. }
             | GetAsyncIterator { .. }
             | GetTemplateObject { .. }
-            | ThrowUndefinedIfHoleWithName { .. } => Arity::Exact(1),
+            | ThrowUndefinedIfHoleWithName { .. }
+            | CondBranch { .. }
+            | Switch(_) => Arity::Exact(1),
             LoadConst(_)
             | AllocObject { .. }
             | AllocArray { .. }
             | AllocRegExp { .. }
-            | NewLexEnv { .. }
-            | NewLexEnvWithName { .. }
             | PopLexEnv
-            | GetLexVar { .. }
             | LoadModuleVar { .. }
             | GetModuleNamespace { .. }
             | CreatePrivateNames { .. }
@@ -1849,8 +1952,12 @@ impl Op {
             StoreOwnPropDyn { .. } | StoreOwnPropIdx { .. } => Arity::Exact(3),
             ArraySpread { .. } | AsyncGeneratorResolve { .. } => Arity::Exact(3),
             DefineGetterSetterByValue { .. } => Arity::Exact(5),
-            CondBranch { .. } => Arity::Exact(1),
-            TestProp { .. }
+            NewLexEnv { .. }
+            | NewLexEnvWithName { .. }
+            | GetEnv { .. }
+            | GetLexVar { .. }
+            | PutLexVar { .. }
+            | TestProp { .. }
             | TryGetGlobal { .. }
             | Call { .. }
             | DefineFunc { .. }
@@ -1878,6 +1985,11 @@ impl Op {
             NewLexEnvWithName { scope_names, .. } => f(*scope_names),
             DefineClass(d) | DefineSendableClass(d) => f(d.members),
             CreatePrivateNames { names, .. } => f(*names),
+            Switch(d) => {
+                for &(cid, _) in &d.cases {
+                    f(cid);
+                }
+            }
             BinaryOp { .. }
             | UnaryOp { .. }
             | Compare { .. }
@@ -1912,6 +2024,7 @@ impl Op {
             | NextPropName { .. }
             | NewLexEnv { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -1922,6 +2035,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | LoadPrivate { .. }
@@ -2012,6 +2126,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2022,6 +2137,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | LoadPrivate { .. }
             | StorePrivate { .. }
@@ -2061,6 +2177,7 @@ impl Op {
             | StoreSuper { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable
@@ -2130,12 +2247,14 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | LoadModuleVar { .. }
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineClass(_)
             | DefineSendableClass(_)
@@ -2174,6 +2293,7 @@ impl Op {
             | CopyRestArgs { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable
@@ -2181,9 +2301,12 @@ impl Op {
         }
     }
 
-    /// Visit every [`BlockId`] referenced directly by this op (terminator
-    /// targets and [`Op::Phi`] incoming edge sources).
-    pub fn for_each_block_id<F: FnMut(BlockId)>(&self, mut f: F) {
+    /// Visit every terminator jump target [`BlockId`] of this op (`Branch`,
+    /// `CondBranch`, and `Switch` case targets followed by `default_dest`).
+    ///
+    /// Incoming [`Op::Phi`] predecessor blocks are **not** jump targets and are
+    /// not visited here (use [`Op::for_each_block_id`] to visit both).
+    pub fn for_each_block_target<F: FnMut(BlockId)>(&self, mut f: F) {
         use Op::*;
         match self {
             Branch { dest } => f(*dest),
@@ -2195,10 +2318,11 @@ impl Op {
                 f(*true_dest);
                 f(*false_dest);
             }
-            Phi { entries } => {
-                for (edge, _) in entries {
-                    f(edge.from);
+            Switch(d) => {
+                for &(_, target) in &d.cases {
+                    f(target);
                 }
+                f(d.default_dest);
             }
             BinaryOp { .. }
             | UnaryOp { .. }
@@ -2238,6 +2362,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2248,6 +2373,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | DefineClass(_)
@@ -2289,14 +2415,16 @@ impl Op {
             | LoadSuper { .. }
             | StoreSuper { .. }
             | Return { .. }
+            | Phi { .. }
             | Unreachable
             | Debugger => {}
         }
     }
 
-    /// Visit each mutable [`BlockId`] referenced directly by this op in exact
-    /// [`Op::for_each_block_id`] order.
-    pub fn for_each_block_id_mut<'a, F: FnMut(&'a mut BlockId)>(&'a mut self, mut f: F) {
+    /// Mutably visit every terminator jump target [`BlockId`] of this op in
+    /// exact [`Op::for_each_block_target`] order (`Branch`, `CondBranch`, and
+    /// `Switch` case targets followed by `default_dest`).
+    pub fn for_each_block_target_mut<'a, F: FnMut(&'a mut BlockId)>(&'a mut self, mut f: F) {
         use Op::*;
         match self {
             Branch { dest } => f(dest),
@@ -2308,10 +2436,11 @@ impl Op {
                 f(true_dest);
                 f(false_dest);
             }
-            Phi { entries } => {
-                for (edge, _) in entries {
-                    f(&mut edge.from);
+            Switch(d) => {
+                for (_, target) in &mut d.cases {
+                    f(target);
                 }
+                f(&mut d.default_dest);
             }
             BinaryOp { .. }
             | UnaryOp { .. }
@@ -2351,6 +2480,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2361,6 +2491,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | DefineClass(_)
@@ -2402,8 +2533,33 @@ impl Op {
             | LoadSuper { .. }
             | StoreSuper { .. }
             | Return { .. }
+            | Phi { .. }
             | Unreachable
             | Debugger => {}
+        }
+    }
+
+    /// Visit every [`BlockId`] referenced directly by this op (terminator
+    /// targets and [`Op::Phi`] incoming edge sources).
+    pub fn for_each_block_id<F: FnMut(BlockId)>(&self, mut f: F) {
+        if let Op::Phi { entries } = self {
+            for (edge, _) in entries {
+                f(edge.from);
+            }
+        } else {
+            self.for_each_block_target(f);
+        }
+    }
+
+    /// Visit each mutable [`BlockId`] referenced directly by this op in exact
+    /// [`Op::for_each_block_id`] order.
+    pub fn for_each_block_id_mut<'a, F: FnMut(&'a mut BlockId)>(&'a mut self, mut f: F) {
+        if let Op::Phi { entries } = self {
+            for (edge, _) in entries {
+                f(&mut edge.from);
+            }
+        } else {
+            self.for_each_block_target_mut(f);
         }
     }
 
@@ -2422,6 +2578,11 @@ impl Op {
             NewLexEnvWithName { scope_names, .. } => f(scope_names),
             DefineClass(d) | DefineSendableClass(d) => f(&mut d.members),
             CreatePrivateNames { names, .. } => f(names),
+            Switch(d) => {
+                for (cid, _) in &mut d.cases {
+                    f(cid);
+                }
+            }
             BinaryOp { .. }
             | UnaryOp { .. }
             | Compare { .. }
@@ -2456,6 +2617,7 @@ impl Op {
             | NextPropName { .. }
             | NewLexEnv { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2466,6 +2628,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | LoadPrivate { .. }
@@ -2557,6 +2720,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2567,6 +2731,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | LoadPrivate { .. }
             | StorePrivate { .. }
@@ -2606,6 +2771,7 @@ impl Op {
             | StoreSuper { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable
@@ -2675,12 +2841,14 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | LoadModuleVar { .. }
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineClass(_)
             | DefineSendableClass(_)
@@ -2719,6 +2887,7 @@ impl Op {
             | CopyRestArgs { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable
@@ -2728,7 +2897,7 @@ impl Op {
 
     /// Visit every [`ClassId`] referenced directly by this op.
     ///
-    /// Exhaustive over all 94 [`Op`] variants so adding any class-referencing
+    /// Exhaustive over all 97 [`Op`] variants so adding any class-referencing
     /// payload in the future is enforced at compile time.
     pub fn for_each_class_id<F: FnMut(ClassId)>(&self, mut _f: F) {
         use Op::*;
@@ -2771,6 +2940,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2781,6 +2951,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | DefineClass(_)
@@ -2823,6 +2994,7 @@ impl Op {
             | StoreSuper { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable
@@ -2873,6 +3045,7 @@ impl Op {
             | NewLexEnv { .. }
             | NewLexEnvWithName { .. }
             | PopLexEnv
+            | GetEnv { .. }
             | GetLexVar { .. }
             | PutLexVar { .. }
             | TryGetGlobal { .. }
@@ -2883,6 +3056,7 @@ impl Op {
             | StoreModuleVar { .. }
             | GetModuleNamespace { .. }
             | DynamicImport { .. }
+            | RequireModule { .. }
             | Call { .. }
             | DefineFunc { .. }
             | DefineClass(_)
@@ -2925,6 +3099,7 @@ impl Op {
             | StoreSuper { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Phi { .. }
             | Unreachable

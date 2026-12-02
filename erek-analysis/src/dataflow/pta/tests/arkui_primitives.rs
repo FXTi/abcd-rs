@@ -34,17 +34,27 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
         let n = m.sym.intern("@bundle:app/entry/ets/pages/AlbumPage");
         m.classes.push(ClassData::new(d, n));
         let cid = ClassId::new(0);
-        m.classes[cid.index()].es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: Vec::new(),
-            module_requests: Vec::new(),
-        });
+        set_class_es_module(
+            &mut m,
+            cid,
+            EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: Vec::new(),
+            },
+        );
 
         let add_fn = |m: &mut Module, name: &str, kind: FunctionKind, formals: usize| {
+            let role = match name {
+                "func_main_0" => erek_ir::FuncRole::ModuleInit,
+                "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+                _ => erek_ir::FuncRole::Normal,
+            };
             let sym = m.sym.intern(name);
             let fid = FuncId::new(m.functions.len() as u32);
             let mut fd = FunctionData::new(cid, sym, kind);
             fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            fd.role = role;
             let bb = BlockId::new(m.blocks.len() as u32);
             m.blocks.push(Block::default());
             fd.blocks.push(bb);
@@ -110,6 +120,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             dsc_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -323,6 +334,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             pc_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -467,6 +479,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             ir_b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: item_gen_fn,
                 captures: Vec::new(),
                 length: 2,
@@ -477,6 +490,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             ir_b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: key_gen_fn,
                 captures: Vec::new(),
                 length: 2,
@@ -505,6 +519,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             mm_b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -526,6 +541,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             mm_b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: album_cls,
@@ -561,6 +577,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             &mut m,
             mm_b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: ds_cls,
@@ -603,6 +620,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
                     &mut m,
                     mm_b,
                     Op::DefineFunc {
+                        env: erek_ir::EnvBase::Current,
                         body: evil_hook_fn,
                         captures: Vec::new(),
                         length: 0,
@@ -631,6 +649,7 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
                     &mut m,
                     mm_b,
                     Op::DefineFunc {
+                        env: erek_ir::EnvBase::Current,
                         body: evil_hook_fn,
                         captures: Vec::new(),
                         length: 0,
@@ -762,17 +781,27 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
     let n = m.sym.intern("@bundle:app/entry/ets/pages/CompV2Page");
     m.classes.push(ClassData::new(d, n));
     let cid = ClassId::new(0);
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
 
     let add_fn = |m: &mut Module, name: &str, kind: FunctionKind, formals: usize| {
+        let role = match name {
+            "func_main_0" => erek_ir::FuncRole::ModuleInit,
+            "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+            _ => erek_ir::FuncRole::Normal,
+        };
         let sym = m.sym.intern(name);
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = FunctionData::new(cid, sym, kind);
         fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.role = role;
         let bb = BlockId::new(m.blocks.len() as u32);
         m.blocks.push(Block::default());
         fd.blocks.push(bb);
@@ -819,6 +848,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cb1_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -859,6 +889,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cb2_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -899,6 +930,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cvc_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -937,6 +969,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cir_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -945,6 +978,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cir_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: cir_p[2],
@@ -956,6 +990,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cir_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1035,6 +1070,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cir_b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: anim_cb2_fn,
             captures: Vec::new(),
             length: 0,
@@ -1054,6 +1090,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         cir_b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: anim_cb1_fn,
             captures: Vec::new(),
             length: 0,
@@ -1078,6 +1115,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         mm_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1101,6 +1139,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         mm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: sb_cls,
@@ -1135,6 +1174,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
         &mut m,
         mm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: cv2_cls,

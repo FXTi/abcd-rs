@@ -151,9 +151,9 @@ impl<'m> Pta<'m> {
                                 Ptr::CtorCustomRet(func, ctx),
                             );
                         }
-                        Op::GetLexVar { level, slot, kind }
-                            if func_block_set.contains(&leaf_inst.block) =>
-                        {
+                        Op::GetLexVar {
+                            level, slot, kind, ..
+                        } if func_block_set.contains(&leaf_inst.block) => {
                             if let Some(put_vals) = self.local_unmutated_lex_puts_in_func(
                                 func, leaf_iid, *level, *slot, *kind,
                             ) {
@@ -207,6 +207,7 @@ impl<'m> Pta<'m> {
                     slot: ps,
                     value: pv,
                     kind: pk,
+                    ..
                 } = &inst.op
                     && *pk == kind
                     && *ps == slot

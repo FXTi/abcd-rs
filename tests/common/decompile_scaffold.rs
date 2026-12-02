@@ -40,10 +40,15 @@ pub fn add_func_named(m: &mut Module, name: &str) -> FuncId {
 
 /// A fresh named function of a given kind with one (entry) block.
 pub fn add_func_kind(m: &mut Module, name: &str, kind: FunctionKind) -> FuncId {
-    let name = m.sym.intern(name);
+    let sym_name = m.sym.intern(name);
     let id = FuncId::new(m.functions.len() as u32);
-    m.functions
-        .push(FunctionData::new(ClassId::new(0), name, kind));
+    let mut fd = FunctionData::new(ClassId::new(0), sym_name, kind);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if name == "<cctor>" {
+        fd.role = erek_ir::FuncRole::ClassStaticInit;
+    }
+    m.functions.push(fd);
     m.classes[0].methods.push(id);
     add_block(m, id); // entry
     id
@@ -170,17 +175,15 @@ pub fn const_id(m: &mut Module, c: Const) -> ConstId {
     m.consts.push(c)
 }
 
-/// `left + right` (semantic order — N36: the IR stores `left` = acc
-/// operand, `right` = vreg operand, and the vendored handlers compute
-/// `vreg OP acc`, so the fields are swapped on construction).
+/// `l + r` in canonical left-to-right operand order (`#107`).
 pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
     emit(
         m,
         b,
         Op::BinaryOp {
             op: erek_ir::op::BinOp::Add,
-            left: r,
-            right: l,
+            lhs: l,
+            rhs: r,
         },
     )
 }

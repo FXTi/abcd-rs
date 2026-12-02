@@ -1535,6 +1535,12 @@ pub(in crate::folds) fn subst_temp_in_leaf(l: &mut Leaf, vid: ValueId, replaceme
             | Stmt::GlobalStore { value, .. }
             | Stmt::ModuleStore { value, .. } => subst_temp_in_expr(value, vid, replacement),
             Stmt::CondBranch { cond, .. } => subst_temp_in_expr(cond, vid, replacement),
+            Stmt::Switch { disc, cases, .. } => {
+                subst_temp_in_expr(disc, vid, replacement);
+                for (c, _) in cases {
+                    subst_temp_in_expr(c, vid, replacement);
+                }
+            }
             _ => {}
         },
         Leaf::Destructure { obj, .. } => subst_temp_in_expr(obj, vid, replacement),

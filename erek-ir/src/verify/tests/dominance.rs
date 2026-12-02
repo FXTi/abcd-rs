@@ -771,3 +771,117 @@ fn handler_with_out_of_arena_inst_skips_n38_scan() {
         r.warnings
     );
 }
+
+#[test]
+fn env_base_value_and_switch_diamond_enforce_ssa_dominance() {
+    use crate::op::SwitchData;
+
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let disc = add_param(&mut m, f, 0);
+    let arm0 = add_block(&mut m, f);
+    let arm1 = add_block(&mut m, f);
+    let arm_def = add_block(&mut m, f);
+    let join = add_block(&mut m, f);
+
+    let c0 = m.consts.push(Const::Int32(0));
+    let c1 = m.consts.push(Const::Int32(1));
+    let dom_env = emit(
+        &mut m,
+        entry,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    emit_void(
+        &mut m,
+        entry,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases: vec![(c0, arm0), (c1, arm1)],
+            default_dest: arm_def,
+        })),
+    );
+    for arm in [arm0, arm1, arm_def] {
+        link(&mut m, entry, arm);
+        link(&mut m, arm, join);
+    }
+
+    // `arm0` creates `non_dom_env`, which does NOT dominate `join`!
+    let non_dom_env = emit(
+        &mut m,
+        arm0,
+        Op::GetEnv {
+            env: EnvBase::Value(dom_env),
+            level: 0,
+        },
+    );
+    emit_void(&mut m, arm0, Op::Branch { dest: join });
+    emit_void(&mut m, arm1, Op::Branch { dest: join });
+    emit_void(&mut m, arm_def, Op::Branch { dest: join });
+
+    // Using `dom_env` in `join` is valid; using `non_dom_env` via `EnvBase::Value`
+    // in `GetLexVar` and `DefineFunc` in `join` MUST fail with `UseNotDominated`!
+    let _ok_lex = emit(
+        &mut m,
+        join,
+        Op::GetLexVar {
+            env: EnvBase::Value(dom_env),
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let _bad_lex = emit(
+        &mut m,
+        join,
+        Op::GetLexVar {
+            env: EnvBase::Value(non_dom_env),
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+    );
+    let bad_fn = emit(
+        &mut m,
+        join,
+        Op::DefineFunc {
+            body: f,
+            env: EnvBase::Value(non_dom_env),
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    emit_void(
+        &mut m,
+        join,
+        Op::Return {
+            value: Some(bad_fn),
+        },
+    );
+
+    let r = verify_func(&m, f);
+    let non_dom_hits: Vec<_> = r
+        .errors
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                VerifyErrorKind::UseNotDominated { value, def_block }
+                    if value == non_dom_env && def_block == arm0
+            )
+        })
+        .collect();
+    assert_eq!(
+        non_dom_hits.len(),
+        2,
+        "both GetLexVar and DefineFunc must check EnvBase::Value dominance: {:?}",
+        r.errors
+    );
+    assert!(!has_error(&r, |k| {
+        matches!(k, VerifyErrorKind::UseNotDominated { value, .. } if *value == dom_env)
+    }));
+}

@@ -40,6 +40,9 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -280,8 +283,14 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
     let d_rec = m.sym.intern("Lentry/src/main/ets/StaticInitStorage;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_empty = m.sym.intern("");
     let s_key = m.sym.intern("KEY");
@@ -360,6 +369,7 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
         &mut m,
         b_pctor,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -396,6 +406,7 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
                 m,
                 b,
                 Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: erek_ir::LexEnvKind::Plain,
@@ -416,6 +427,7 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
                 m,
                 b,
                 Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: erek_ir::LexEnvKind::Plain,
@@ -434,6 +446,7 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -479,6 +492,7 @@ fn static_initializer_constants_key_app_storage_isolates_storage_link() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_const_cls,
@@ -637,8 +651,8 @@ fn build_storage_util_methods(m: &mut Module, cid: ClassId) -> (FuncId, FuncId, 
         b_get_entry,
         Op::Compare {
             op: erek_ir::op::CmpOp::StrictNotEq,
-            left: v_got,
-            right: v_undef,
+            lhs: v_got,
+            rhs: v_undef,
         },
         true,
     );
@@ -727,8 +741,14 @@ fn thin_storage_util_wrappers_specialize_constant_keys_without_ctx_cascade() {
     let d_rec = m.sym.intern("Lentry/src/main/ets/StorageUtilTest;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
@@ -905,8 +925,14 @@ fn thin_storage_util_dynamic_key_writer_soundly_taints_constant_reader() {
     let d_rec = m.sym.intern("Lentry/src/main/ets/StorageUtilDynSoundness;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
@@ -978,8 +1004,14 @@ fn impure_storage_wrapper_with_side_effect_is_not_specialized() {
     let d_rec = m.sym.intern("Lentry/src/main/ets/ImpureStorageWrapper;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_app_storage = m.sym.intern("AppStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -1011,6 +1043,7 @@ fn impure_storage_wrapper_with_side_effect_is_not_specialized() {
         b_main,
         Op::DefineFunc {
             body: f_impure,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1075,14 +1108,20 @@ fn multi_call_has_set_set_or_create_with_const_hilog_warn_specializes_and_prunes
     let s_hilog_mod = m.sym.intern("@ohos.hilog");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_hilog_mod,
-            lazy: false,
-        }],
-        ..EsModule::default()
-    });
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_hilog_mod,
+                lazy: false,
+            }],
+            ..EsModule::default()
+        }),
+    });
 
     let s_app_storage = m.sym.intern("AppStorage");
     let s_has = m.sym.intern("has");
@@ -1336,14 +1375,20 @@ fn storage_wrapper_logging_tainted_val_to_hilog_sink_is_not_bypassed() {
     let s_hilog_mod = m.sym.intern("@ohos.hilog");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_hilog_mod,
-            lazy: false,
-        }],
-        ..EsModule::default()
-    });
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_hilog_mod,
+                lazy: false,
+            }],
+            ..EsModule::default()
+        }),
+    });
 
     let s_app_storage = m.sym.intern("AppStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -1379,6 +1424,7 @@ fn storage_wrapper_logging_tainted_val_to_hilog_sink_is_not_bypassed() {
         b_main,
         Op::DefineFunc {
             body: f_wrap,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1447,8 +1493,14 @@ fn externally_invocable_thin_wrapper_prunes_any_sym_when_all_callers_specialized
     let d_rec = m.sym.intern("Lentry/src/main/ets/ExportedStorageUtil;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_register_ext = m.sym.intern("registerGlobalUtil");
     let s_secret_k = m.sym.intern("secretKey");
@@ -1482,6 +1534,7 @@ fn externally_invocable_thin_wrapper_prunes_any_sym_when_all_callers_specialized
         b_main,
         Op::DefineFunc {
             body: f_soc,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1492,6 +1545,7 @@ fn externally_invocable_thin_wrapper_prunes_any_sym_when_all_callers_specialized
         b_main,
         Op::DefineFunc {
             body: f_get,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },

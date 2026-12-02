@@ -26,10 +26,9 @@ fn func_by_name(module: &Module, name: &str) -> FuncId {
         .unwrap_or_else(|| panic!("function {name}"))
 }
 
-/// Build a file with two static methods on the global class, in the
-/// es2abc frame convention (vendored MethodLiteral: no
-/// L_ESCallTypeAnnotation → 0xF → three implicit leading arg slots
-/// [func, new.target, this]; the formal is a3):
+/// Build a file with two static methods on the global class, using the
+/// default dynamic frame convention (`FrameAbi::DYNAMIC_DEFAULT`: three
+/// implicit leading arg slots `[func, new.target, this]`; the formal is `a3`):
 ///
 /// ```text
 /// g(x):  ldai 1; add2 imm, v3; return        // return x + 1

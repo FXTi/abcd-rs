@@ -217,6 +217,7 @@ fn attach_reactive_bridge(
         b_main,
         Op::DefineFunc {
             body: getter_fid,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -226,6 +227,7 @@ fn attach_reactive_bridge(
         b_main,
         Op::DefineFunc {
             body: setter_fid,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -309,8 +311,14 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
         let cid = ClassId::new(m.classes.len() as u32);
         let dsym = m.sym.intern(desc);
         let mut cls = ClassData::new(dsym, dsym);
-        cls.es_module = Some(esm);
+        cls.role = erek_ir::ClassRole::ModuleRecord;
         m.classes.push(cls);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
         cid
     };
 
@@ -459,6 +467,7 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             b_main_s,
             Op::DefineFunc {
                 body: get_s2_fn,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1657,8 +1666,8 @@ fn async_caught_promise_reject_rethrow_and_incomplete_coro_pairing_preserve_tain
             b_h_try,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: mode,
-                right: one,
+                lhs: mode,
+                rhs: one,
             },
         );
         emit_void(
@@ -1842,8 +1851,8 @@ fn async_caught_promise_reject_rethrow_and_incomplete_coro_pairing_preserve_tain
             b_c_try,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: mode,
-                right: one,
+                lhs: mode,
+                rhs: one,
             },
         );
         emit_void(

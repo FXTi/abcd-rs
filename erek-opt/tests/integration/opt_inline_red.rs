@@ -26,7 +26,9 @@
 
 use crate::common;
 use erek_ir::verify_module;
-use erek_ir::{BinOp, CallKind, FuncId, FunctionKind, Module, Op, ValueId, VerifyErrorKind};
+use erek_ir::{
+    BinOp, CallKind, EnvBase, FuncId, FunctionKind, Module, Op, ValueId, VerifyErrorKind,
+};
 use erek_ir::{BlockId, EdgeKind};
 
 use common::V2Builder;
@@ -59,8 +61,8 @@ fn build_n44_probe() -> (Module, FuncId, FuncId, BlockId, BlockId, BlockId) {
         let one = b.emit_number(1.0);
         let v = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p,
-            right: one,
+            lhs: p,
+            rhs: one,
         });
         b.emit_void(Op::Return { value: Some(v) });
     }
@@ -89,14 +91,15 @@ fn build_n44_probe() -> (Module, FuncId, FuncId, BlockId, BlockId, BlockId) {
         b.set_insert_block(b_call);
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 1,
         });
         let cl = b.emit_val(Op::AllocClosure { func: df });
         let t = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: a,
-            right: c0,
+            lhs: a,
+            rhs: c0,
         });
         let r = b.emit_val(Op::Call {
             callee: cl,
@@ -106,8 +109,8 @@ fn build_n44_probe() -> (Module, FuncId, FuncId, BlockId, BlockId, BlockId) {
         });
         let s = b.emit_val(Op::BinaryOp {
             op: BinOp::Mul,
-            left: r,
-            right: c0,
+            lhs: r,
+            rhs: c0,
         });
         b.emit_void(Op::Branch { dest: b_next });
 

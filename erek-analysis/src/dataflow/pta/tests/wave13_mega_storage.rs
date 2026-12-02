@@ -36,13 +36,16 @@ fn make_single_esm_module() -> (Module, ClassId) {
     let cid = ClassId::new(0);
     let d_sym = m.sym.intern("Lbundle/entry/Index;");
     let n_sym = m.sym.intern("&entry/src/main/ets/pages/Index&");
-    let mut cls = ClassData::new(d_sym, n_sym);
-    cls.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
-    m.classes.push(cls);
+    m.classes.push(ClassData::new(d_sym, n_sym));
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
     (m, cid)
 }
 
@@ -53,10 +56,16 @@ fn add_cls_fn(
     kind: FunctionKind,
     formals: usize,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bid);
@@ -824,44 +833,50 @@ fn define_method_static_initializer_in_cyclic_esm_resolves_const_strings_and_pro
     let n0 = m
         .sym
         .intern("@bundle:com.demo.app/entry/ets/common/Constants");
-    let mut cls0 = ClassData::new(d0, n0);
-    cls0.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_mgr,
-            import_name: s_mgr,
-            module_request: s_req_mgr,
-        }],
-        exports: vec![ExportDecl::Local {
-            export_name: s_constants,
-            local_name: s_constants,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_mgr,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls0);
+    m.classes.push(ClassData::new(d0, n0));
+    set_class_es_module(
+        &mut m,
+        cid_const,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_mgr,
+                import_name: s_mgr,
+                module_request: s_req_mgr,
+            }],
+            exports: vec![ExportDecl::Local {
+                export_name: s_constants,
+                local_name: s_constants,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_mgr,
+                lazy: false,
+            }],
+        },
+    );
 
     let cid_mgr = ClassId::new(1);
     let d1 = m.sym.intern("L@bundle:com.demo.app/entry/ets/common/Mgr;");
     let n1 = m.sym.intern("@bundle:com.demo.app/entry/ets/common/Mgr");
-    let mut cls1 = ClassData::new(d1, n1);
-    cls1.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_constants,
-            import_name: s_constants,
-            module_request: s_req_constants,
-        }],
-        exports: vec![ExportDecl::Local {
-            export_name: s_mgr,
-            local_name: s_mgr,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_constants,
-            lazy: false,
-        }],
-    });
-    m.classes.push(cls1);
+    m.classes.push(ClassData::new(d1, n1));
+    set_class_es_module(
+        &mut m,
+        cid_mgr,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_constants,
+                import_name: s_constants,
+                module_request: s_req_constants,
+            }],
+            exports: vec![ExportDecl::Local {
+                export_name: s_mgr,
+                local_name: s_mgr,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_constants,
+                lazy: false,
+            }],
+        },
+    );
 
     // Record 0: `class Constants` + `#static_initializer` attached via `DefineMethod("")`
     let (const_ctor, b_cc, _) =
@@ -953,6 +968,7 @@ fn define_method_static_initializer_in_cyclic_esm_resolves_const_strings_and_pro
         &mut m,
         b_m0,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: static_init_fn,
             captures: Vec::new(),
             length: 0,
@@ -1759,6 +1775,7 @@ fn arkui_property_index_resolve_const_string_sym_handles_static_initializer_and_
         &mut m,
         mb,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: static_init_fn,
             captures: Vec::new(),
             length: 0,

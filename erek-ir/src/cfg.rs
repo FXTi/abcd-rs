@@ -13,34 +13,146 @@ use crate::id::{BlockId, FuncId};
 use crate::module::Module;
 use crate::op::Op;
 
-/// Stack-allocated normal-edge terminator targets (`0..=2` successors) without
-/// heap allocation.
+/// Deduplicated normal-edge terminator targets of an [`Op`], stored inline on
+/// the stack for `0..=2` targets and spilling to the heap only for `>= 3`-way
+/// [`Op::Switch`] terminators (`#107`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NormalSuccs {
+    /// Stack-inline storage for `0..=2` deduplicated targets: `(targets, count)`.
+    Inline([BlockId; 2], u8),
+    /// Heap-allocated deduplicated targets when `count >= 3`.
+    Spill(Box<[BlockId]>),
+}
+
+impl Default for NormalSuccs {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline([BlockId::new(0); 2], 0)
+    }
+}
+
+impl NormalSuccs {
+    /// Borrow the deduplicated successor [`BlockId`]s as a slice.
+    #[must_use]
+    #[inline]
+    pub fn as_slice(&self) -> &[BlockId] {
+        match self {
+            Self::Inline(buf, len) => &buf[..(*len as usize).min(buf.len())],
+            Self::Spill(boxed) => boxed,
+        }
+    }
+}
+
+impl std::ops::Deref for NormalSuccs {
+    type Target = [BlockId];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[BlockId]> for NormalSuccs {
+    #[inline]
+    fn as_ref(&self) -> &[BlockId] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a NormalSuccs {
+    type Item = &'a BlockId;
+    type IntoIter = std::slice::Iter<'a, BlockId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+/// Extract deduplicated normal-edge terminator targets in deterministic
+/// first-encounter order (`N20`), avoiding heap allocation whenever the
+/// deduplicated count is `<= 2`.
 #[must_use]
-#[inline]
-pub fn normal_succs_inline(op: &Op) -> ([BlockId; 2], usize) {
+pub fn normal_succs(op: &Op) -> NormalSuccs {
     let dummy = BlockId::new(0);
     match op {
-        Op::Branch { dest } => ([*dest, dummy], 1),
+        Op::Branch { dest } => NormalSuccs::Inline([*dest, dummy], 1),
         Op::CondBranch {
             true_dest,
             false_dest,
             ..
         } => {
             if *true_dest == *false_dest {
-                ([*true_dest, dummy], 1)
+                NormalSuccs::Inline([*true_dest, dummy], 1)
             } else {
-                ([*true_dest, *false_dest], 2)
+                NormalSuccs::Inline([*true_dest, *false_dest], 2)
             }
         }
-        _ => ([dummy, dummy], 0),
+        Op::Switch(data) => {
+            let mut inline = [dummy; 2];
+            let mut inline_len = 0usize;
+            let mut spilled: Option<Vec<BlockId>> = None;
+            let mut seen_large: Option<HashSet<BlockId>> = None;
+
+            for target in data
+                .cases
+                .iter()
+                .map(|&(_, b)| b)
+                .chain(std::iter::once(data.default_dest))
+            {
+                if let Some(vec) = &mut spilled {
+                    let is_new = if let Some(set) = &mut seen_large {
+                        set.insert(target)
+                    } else if vec.len() < 32 {
+                        !vec.contains(&target)
+                    } else {
+                        let mut set: HashSet<BlockId> = vec.iter().copied().collect();
+                        let inserted = set.insert(target);
+                        seen_large = Some(set);
+                        inserted
+                    };
+                    if is_new {
+                        vec.push(target);
+                    }
+                } else {
+                    match inline_len {
+                        0 => {
+                            inline[0] = target;
+                            inline_len = 1;
+                        }
+                        1 => {
+                            if inline[0] != target {
+                                inline[1] = target;
+                                inline_len = 2;
+                            }
+                        }
+                        _ => {
+                            if inline[0] != target && inline[1] != target {
+                                let mut vec = Vec::with_capacity(data.cases.len() + 1);
+                                vec.push(inline[0]);
+                                vec.push(inline[1]);
+                                vec.push(target);
+                                spilled = Some(vec);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(vec) = spilled {
+                NormalSuccs::Spill(vec.into_boxed_slice())
+            } else {
+                NormalSuccs::Inline(inline, inline_len as u8)
+            }
+        }
+        _ => NormalSuccs::Inline([dummy, dummy], 0),
     }
 }
 
 /// Extract deduplicated normal-edge successor blocks from an op (terminators only).
 #[must_use]
 pub fn inst_succs(op: &Op) -> Vec<BlockId> {
-    let (targets, count) = normal_succs_inline(op);
-    targets[..count].to_vec()
+    normal_succs(op).as_slice().to_vec()
 }
 
 /// Extract deduplicated normal-edge successor blocks from `block`'s terminator.
@@ -763,24 +875,22 @@ impl DomTree {
         let mut targets = Vec::with_capacity(n * 2);
         offsets.push(0);
         for (i, &bb) in func.blocks.iter().enumerate() {
-            let mut norm_targets = [BlockId::new(0); 2];
-            let mut norm_count = 0usize;
-            if let Some(block) = module.block(bb)
+            let norm = if let Some(block) = module.block(bb)
                 && let Some(&last_id) = block.insts.last()
                 && let Some(inst) = module.inst(last_id)
             {
-                let (t, c) = normal_succs_inline(&inst.op);
-                norm_targets = t;
-                norm_count = c;
-                for &target_bb in &norm_targets[..norm_count] {
-                    if let Some(&ti) = block_to_idx.get(&target_bb) {
-                        targets.push(ti as u32);
-                    }
+                normal_succs(&inst.op)
+            } else {
+                NormalSuccs::default()
+            };
+            for &target_bb in &norm {
+                if let Some(&ti) = block_to_idx.get(&target_bb) {
+                    targets.push(ti as u32);
                 }
             }
             if let Some(map) = &exc_map {
                 for &h in map.handlers_of_index(i) {
-                    if !norm_targets[..norm_count].contains(&h)
+                    if !norm.contains(&h)
                         && let Some(&hi) = block_to_idx.get(&h)
                     {
                         targets.push(hi as u32);
@@ -953,8 +1063,7 @@ impl SplitValueDom {
                 && let Some(&last_id) = block.insts.last()
                 && let Some(inst) = module.inst(last_id)
             {
-                let (succs, count) = normal_succs_inline(&inst.op);
-                for &t in &succs[..count] {
+                for &t in &normal_succs(&inst.op) {
                     if let Some(&ti) = block_to_idx.get(&t) {
                         out.push(ti as u32);
                     }
@@ -1367,8 +1476,8 @@ mod tests {
         m.insts.push(Inst {
             op: Op::BinaryOp {
                 op: BinOp::Add,
-                left: p_num,
-                right: p_str,
+                lhs: p_num,
+                rhs: p_str,
             },
             result: Some(add_val),
             block: b_pure,
@@ -1454,5 +1563,139 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn normal_succs_and_domtree_handle_switch_inline_spill_and_large_dedup() {
+        use crate::consts::Const;
+        use crate::id::ConstId;
+        use crate::op::SwitchData;
+
+        let b0 = BlockId::new(0);
+        let b1 = BlockId::new(1);
+        let b2 = BlockId::new(2);
+        let b3 = BlockId::new(3);
+        let b4 = BlockId::new(4);
+        let v0 = ValueId::new(0);
+
+        // Non-terminator -> Inline empty.
+        let empty = normal_succs(&Op::Unreachable);
+        assert!(matches!(empty, NormalSuccs::Inline(_, 0)));
+        assert!(empty.is_empty());
+
+        // Switch deduplicating down to 2 distinct targets MUST stay stack-Inline!
+        let sw_two = Op::Switch(Box::new(SwitchData {
+            discriminant: v0,
+            cases: vec![
+                (ConstId::new(0), b1),
+                (ConstId::new(1), b2),
+                (ConstId::new(2), b1),
+            ],
+            default_dest: b2,
+        }));
+        let ns_two = normal_succs(&sw_two);
+        assert!(
+            matches!(ns_two, NormalSuccs::Inline(_, 2)),
+            "expected Inline(_, 2), got {ns_two:?}"
+        );
+        assert_eq!(&*ns_two, &[b1, b2]);
+        assert_eq!(ns_two.as_ref(), &[b1, b2]);
+        assert_eq!(
+            (&ns_two).into_iter().copied().collect::<Vec<_>>(),
+            vec![b1, b2]
+        );
+
+        // Switch with 4 distinct targets spills in first-encounter order (`cases` then `default_dest`).
+        let sw_four = Op::Switch(Box::new(SwitchData {
+            discriminant: v0,
+            cases: vec![
+                (ConstId::new(0), b3),
+                (ConstId::new(1), b1),
+                (ConstId::new(2), b3),
+                (ConstId::new(3), b2),
+            ],
+            default_dest: b4,
+        }));
+        let ns_four = normal_succs(&sw_four);
+        assert!(matches!(ns_four, NormalSuccs::Spill(_)));
+        assert_eq!(ns_four.as_slice(), &[b3, b1, b2, b4]);
+        assert_eq!(inst_succs(&sw_four), vec![b3, b1, b2, b4]);
+
+        // Large >32-target Switch exercises the HashSet dedup path while preserving N20 encounter order.
+        let large_cases: Vec<(ConstId, BlockId)> = (1..=40u32)
+            .chain(1..=40u32)
+            .enumerate()
+            .map(|(ci, bi)| (ConstId::new(ci as u32), BlockId::new(bi)))
+            .collect();
+        let sw_large = Op::Switch(Box::new(SwitchData {
+            discriminant: v0,
+            cases: large_cases,
+            default_dest: BlockId::new(41),
+        }));
+        let ns_large = normal_succs(&sw_large);
+        assert_eq!(ns_large.len(), 41);
+        assert_eq!(
+            ns_large.as_slice(),
+            &(1..=41u32).map(BlockId::new).collect::<Vec<_>>()[..]
+        );
+
+        // DomTree & compute_rpo over a 4-way Switch diamond (`b0 -> {b1, b2, b3} -> b4`).
+        let mut m = Module::new();
+        let sym = m.sym.intern("LSwitchTest;");
+        m.classes.push(ClassData::new(sym, sym));
+        let f = FuncId::new(0);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+        for _ in 0..5 {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+        }
+        let disc = ValueId::new(0);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::Any,
+        });
+        fd.params.push(disc);
+        m.functions.push(fd);
+        m.classes[0].methods.push(f);
+
+        let c1 = m.consts.push(Const::Int32(1));
+        let c2 = m.consts.push(Const::Int32(2));
+        let push_term = |m: &mut Module, bb: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: bb,
+                loc: None,
+            });
+            m.blocks[bb.index()].insts.push(iid);
+        };
+        push_term(
+            &mut m,
+            b0,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: disc,
+                cases: vec![(c1, b1), (c2, b2)],
+                default_dest: b3,
+            })),
+        );
+        for arm in [b1, b2, b3] {
+            push_term(&mut m, arm, Op::Branch { dest: b4 });
+        }
+        push_term(&mut m, b4, Op::Return { value: None });
+
+        assert_eq!(block_succs(&m, b0), vec![b1, b2, b3]);
+        let rpo = compute_rpo(&m, f);
+        assert_eq!(rpo[0], b0);
+        assert_eq!(rpo[4], b4);
+
+        let dt = DomTree::compute_normal(&m, f).unwrap();
+        assert_eq!(dt.idom(b1), Some(b0));
+        assert_eq!(dt.idom(b2), Some(b0));
+        assert_eq!(dt.idom(b3), Some(b0));
+        assert_eq!(dt.idom(b4), Some(b0));
+        assert!(dt.dominates(b0, b4));
+        assert!(!dt.dominates(b1, b4));
     }
 }

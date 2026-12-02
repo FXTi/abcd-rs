@@ -20,8 +20,8 @@
 use crate::common::V2Builder;
 use erek_ir::{
     BinOp, CallKind, CmpOp, ColumnEntry, Const, DebugData, DefineClassData, Edge, EdgeKind,
-    FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module, Op,
-    UnOp, ValueDef, ValueId, verify_module,
+    EnvBase, FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module,
+    Op, UnOp, ValueDef, ValueId, verify_module,
 };
 use erek_opt::const_eval::CANONICAL_NAN_BITS;
 use erek_opt::copyprop::CopyProp;
@@ -143,12 +143,12 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
                 );
             }
 
-            // Exp (`**`) with `-0.0 ** 3 == -0.0` (N36: right ** left).
+            // Exp (`**`) with `(-0.0) ** 3 == -0.0` (`lhs ** rhs`).
             tracked.push(
                 b.emit(Op::BinaryOp {
                     op: BinOp::Exp,
-                    left: v_three,
-                    right: v_nzero,
+                    lhs: v_nzero,
+                    rhs: v_three,
                 })
                 .0,
             );
@@ -156,24 +156,24 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
             tracked.push(
                 b.emit(Op::BinaryOp {
                     op: BinOp::Add,
-                    left: v_three,
-                    right: v_undef,
+                    lhs: v_undef,
+                    rhs: v_three,
                 })
                 .0,
             );
             tracked.push(
                 b.emit(Op::BinaryOp {
                     op: BinOp::Add,
-                    left: v_three,
-                    right: v_null,
+                    lhs: v_null,
+                    rhs: v_three,
                 })
                 .0,
             );
             tracked.push(
                 b.emit(Op::BinaryOp {
                     op: BinOp::Add,
-                    left: v_three,
-                    right: v_abc,
+                    lhs: v_abc,
+                    rhs: v_three,
                 })
                 .0,
             );
@@ -189,14 +189,7 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
                 (CmpOp::StrictEq, v_nzero, v_f32_n0),
                 (CmpOp::Eq, v_null, v_undef),
             ] {
-                tracked.push(
-                    b.emit(Op::Compare {
-                        op,
-                        left: l,
-                        right: r,
-                    })
-                    .0,
-                );
+                tracked.push(b.emit(Op::Compare { op, lhs: l, rhs: r }).0);
             }
 
             b.emit_void(Op::Return { value: None });
@@ -423,8 +416,8 @@ fn sccp_entry_condbranch_seeding_folds_downstream_phi_and_keeps_handler() {
         let two = b.emit_number(2.0);
         let (_, prod) = b.emit(Op::BinaryOp {
             op: BinOp::Mul,
-            left: two,
-            right: phi,
+            lhs: two,
+            rhs: phi,
         });
         ret_iid = b.emit(Op::Return { value: prod }).0;
 
@@ -612,6 +605,7 @@ fn inline_rejects_nested_lexenv_capture_across_methodref_and_definemethod() {
     {
         let mut b = V2Builder::new(&mut module, nested_reader);
         let v = b.emit_val(Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -679,6 +673,7 @@ fn inline_rejects_nested_lexenv_capture_across_methodref_and_definemethod() {
         let home = b.emit_val(Op::AllocObject { shape: empty_shape });
         let df = b.emit_val(Op::DefineFunc {
             body: nested_reader,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         });
@@ -698,6 +693,7 @@ fn inline_rejects_nested_lexenv_capture_across_methodref_and_definemethod() {
         for g in [g_obj, g_arr, g_cls, g_dm] {
             let df = b.emit_val(Op::DefineFunc {
                 body: g,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             });
@@ -741,8 +737,8 @@ fn inline_materializes_fresh_consts_and_enforces_ic8_slot_budget() {
         let c10 = b.create_const_value(Const::number(10.0));
         let (_, sum) = b.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: c10,
-            right: x,
+            lhs: c10,
+            rhs: x,
         });
         b.emit_void(Op::Return { value: sum });
     }
@@ -753,6 +749,7 @@ fn inline_materializes_fresh_consts_and_enforces_ic8_slot_budget() {
         let mut b = V2Builder::new(&mut module, caller);
         let df = b.emit_val(Op::DefineFunc {
             body: callee,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         });
@@ -797,8 +794,8 @@ fn inline_materializes_fresh_consts_and_enforces_ic8_slot_budget() {
         for _ in 0..3 {
             acc = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: x,
+                lhs: acc,
+                rhs: x,
             });
         }
         b.emit_void(Op::Return { value: Some(acc) });
@@ -813,12 +810,13 @@ fn inline_materializes_fresh_consts_and_enforces_ic8_slot_budget() {
         for _ in 0..251 {
             cur = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: cur,
-                right: x,
+                lhs: cur,
+                rhs: x,
             });
         }
         let df = b.emit_val(Op::DefineFunc {
             body: ic_callee,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         });

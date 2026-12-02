@@ -308,7 +308,7 @@ pub(super) fn build_const_string_carriers(
     let has_named_main = module
         .functions
         .iter()
-        .any(|fd| matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>")));
+        .any(|fd| crate::module_link::is_singleton_init_func(module, fd));
     let single_fn_module = !has_named_main && module.functions.len() == 1;
     let non_cyclic_esm_classes = compute_non_cyclic_esm_classes(module, links);
 
@@ -368,8 +368,7 @@ pub(super) fn build_const_string_carriers(
             continue;
         }
         let fid = FuncId::new(fi as u32);
-        let is_init_fn = single_fn_module
-            || matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>"));
+        let is_init_fn = single_fn_module || crate::module_link::is_singleton_init_func(module, fd);
         if is_init_fn && let Some(cfg) = InitCfgInfo::build(module, &fd.blocks, &pure_non_ext_calls)
         {
             init_cfgs.insert(fid, cfg);
@@ -538,6 +537,10 @@ pub(super) fn build_const_string_carriers(
                         }
                     }
                     Op::Call { .. } if !pure_non_ext_calls.contains(&iid) => {
+                        seen_closure_or_call = true;
+                        call_counter += 1;
+                    }
+                    Op::RequireModule { .. } => {
                         seen_closure_or_call = true;
                         call_counter += 1;
                     }
@@ -1075,7 +1078,8 @@ pub(super) fn build_const_string_carriers(
                                 | Op::BinaryOp { .. }
                                 | Op::TestProp { .. }
                                 | Op::CondBranch { .. }
-                                | Op::Branch { .. } => true,
+                                | Op::Branch { .. }
+                                | Op::Switch(_) => true,
                                 Op::LoadProp { object, name } => {
                                     *object == ov && module.sym.resolve(*name) != Some("__proto__")
                                 }
@@ -1437,7 +1441,8 @@ pub(super) fn build_const_string_carriers(
                             | Op::BinaryOp { .. }
                             | Op::TestProp { .. }
                             | Op::CondBranch { .. }
-                            | Op::Branch { .. } => true,
+                            | Op::Branch { .. }
+                            | Op::Switch(_) => true,
                             Op::Return { value: Some(rv) } if *rv == ov => {
                                 closed_iife_calls.contains_key(&fid)
                             }

@@ -15,22 +15,24 @@
 //! ONE place — the `T3` effects model ([`erek_ir::Op::effects_in`] and
 //! [`erek_ir::Effects::is_removable_if_unused`], `design/ir.md`).
 //!
-//! CFG simplify: merge single-pred/single-succ block pairs, eliminate empty
-//! jump-only blocks, remove unreachable blocks — all exception-neutral (`N11`:
-//! reachability and predecessor rebuilds use [`erek_ir::ExceptionHandlerMap`] +
-//! [`erek_ir::normal_succs_inline`]; merges/eliminations refuse to disturb
-//! try-region semantics or handler-phi edge values).
+//! CFG simplify: collapse single-target `Switch` terminators, merge
+//! single-pred/single-succ block pairs, eliminate empty jump-only blocks,
+//! remove unreachable blocks — all exception-neutral (`N11`: reachability and
+//! predecessor rebuilds use [`erek_ir::ExceptionHandlerMap`] +
+//! [`erek_ir::normal_succs`]; merges/eliminations refuse to disturb try-region
+//! semantics or handler-phi edge values).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::{
     BlockId, Edge, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef, ValueId,
-    normal_succs_inline,
+    normal_succs,
 };
 
 use crate::FuncPass;
 use crate::const_eval::{
-    block_phis, compatible_subst_ty, prune_func_debug_data, replace_uses_map_in_func, resolve_subst,
+    block_phis, compatible_subst_ty, fold_terminator_to_jump, prune_func_debug_data,
+    replace_uses_map_in_func, resolve_subst,
 };
 
 // ─── ADCE ────────────────────────────────────────────────────────────────────
@@ -158,14 +160,49 @@ impl FuncPass for CfgSimplify {
     fn run(&self, module: &mut Module, func: FuncId) -> bool {
         let mut changed = false;
         changed |= prune_non_throwing_exceptional_edges(module, func);
+        changed |= collapse_single_target_switches(module, func);
         changed |= merge_single_succ_pred(module, func);
-        changed |= eliminate_empty_jumps(module, func);
+        if eliminate_empty_jumps(module, func) {
+            changed = true;
+            if collapse_single_target_switches(module, func) {
+                let _ = merge_single_succ_pred(module, func);
+            }
+        }
         changed |= remove_unreachable_blocks(module, func);
         if changed {
             let _ = prune_func_debug_data(module, func);
         }
         changed
     }
+}
+
+/// Collapse [`Op::Switch`] terminators whose deduplicated normal successor set
+/// has length `1` (all `cases` target `default_dest`) into `Op::Branch { dest: default_dest }`
+/// (`#107`).
+fn collapse_single_target_switches(module: &mut Module, func: FuncId) -> bool {
+    let Some(func_data) = module.func(func) else {
+        return false;
+    };
+    let Some(entry) = func_data.entry() else {
+        return false;
+    };
+    let blocks: Vec<BlockId> = func_data.blocks.clone();
+    let mut changed = false;
+    for bb in blocks {
+        let Some(&last_iid) = module.block(bb).and_then(|b| b.insts.last()) else {
+            continue;
+        };
+        let target = match module.inst(last_iid).map(|i| &i.op) {
+            Some(op @ Op::Switch(data)) if normal_succs(op).len() == 1 => Some(data.default_dest),
+            _ => None,
+        };
+        if let Some(dest) = target
+            && fold_terminator_to_jump(module, entry, bb, last_iid, dest)
+        {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Normalize stale non-throwing [`EdgeKind::Exceptional`] predecessor edges and
@@ -755,10 +792,7 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
             .block(head_bb)
             .and_then(|b| b.insts.last().copied())
             .and_then(|iid| module.inst(iid))
-            .map(|inst| {
-                let (targets, count) = normal_succs_inline(&inst.op);
-                targets[..count].to_vec()
-            })
+            .map(|inst| normal_succs(&inst.op).as_slice().to_vec())
             .unwrap_or_default();
         for s in succs {
             for phi_id in block_phis(module, s) {
@@ -958,7 +992,7 @@ fn redirect_terminator(
     if let Some(inst) = module.inst_mut(last)
         && inst.op.is_terminator()
     {
-        inst.op.for_each_block_id_mut(|dest| {
+        inst.op.for_each_block_target_mut(|dest| {
             if *dest == old_target {
                 *dest = new_target;
             }
@@ -991,7 +1025,7 @@ fn redirect_terminator_map(
     if let Some(inst) = module.inst_mut(last)
         && inst.op.is_terminator()
     {
-        inst.op.for_each_block_id_mut(|dest| {
+        inst.op.for_each_block_target_mut(|dest| {
             *dest = resolve_block_redirect(redirects, *dest);
         });
     }
@@ -1012,23 +1046,23 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
     }
     let mut seen_preds: HashMap<BlockId, HashSet<Edge>> = HashMap::new();
     for (bi, &block) in blocks.iter().enumerate() {
-        let (targets, count) = module
+        let succs = module
             .block(block)
             .and_then(|b| b.insts.last().copied())
             .and_then(|iid| module.inst(iid))
-            .map_or(([BlockId::new(0); 2], 0), |inst| {
-                normal_succs_inline(&inst.op)
-            });
-        for &succ in &targets[..count] {
-            push_pred_unique(
-                module,
-                &mut seen_preds,
-                succ,
-                Edge {
-                    from: block,
-                    kind: EdgeKind::Normal,
-                },
-            );
+            .map(|inst| normal_succs(&inst.op));
+        if let Some(succs) = &succs {
+            for &succ in succs.as_slice() {
+                push_pred_unique(
+                    module,
+                    &mut seen_preds,
+                    succ,
+                    Edge {
+                        from: block,
+                        kind: EdgeKind::Normal,
+                    },
+                );
+            }
         }
         for &handler in exc_map.throwing_handlers_of_index(bi) {
             push_pred_unique(
@@ -1143,7 +1177,7 @@ fn elimination_loses_converging_phi_value(
 }
 
 /// Remove blocks not reachable from entry (`R3-A1`: `ExceptionHandlerMap` +
-/// `normal_succs_inline` BFS, `N11`).
+/// `normal_succs` BFS, `N11`).
 fn remove_unreachable_blocks(module: &mut Module, func: FuncId) -> bool {
     let Some(entry) = module.func(func).and_then(|f| f.entry()) else {
         return false;
@@ -1161,16 +1195,16 @@ fn remove_unreachable_blocks(module: &mut Module, func: FuncId) -> bool {
     reachable.insert(entry);
     queue.push_back(entry);
     while let Some(bb) = queue.pop_front() {
-        let (targets, count) = module
+        let succs = module
             .block(bb)
             .and_then(|b| b.insts.last().copied())
             .and_then(|iid| module.inst(iid))
-            .map_or(([BlockId::new(0); 2], 0), |inst| {
-                normal_succs_inline(&inst.op)
-            });
-        for &succ in &targets[..count] {
-            if reachable.insert(succ) {
-                queue.push_back(succ);
+            .map(|inst| normal_succs(&inst.op));
+        if let Some(succs) = &succs {
+            for &succ in succs.as_slice() {
+                if reachable.insert(succ) {
+                    queue.push_back(succ);
+                }
             }
         }
         for &handler in exc_map.throwing_handlers_of(bb) {

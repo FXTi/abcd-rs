@@ -34,8 +34,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -50,6 +56,11 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if name == "<cctor>" {
+        fd.role = erek_ir::FuncRole::ClassStaticInit;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -176,8 +187,8 @@ fn emit_irrelevant_padding(m: &mut Module, bid: BlockId, c_one: ConstId, count: 
                 bid,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: acc,
-                    right: one,
+                    lhs: acc,
+                    rhs: one,
                 },
                 true,
             )
@@ -304,7 +315,9 @@ fn assert_dense_vs_sparse_equiv(
 fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
     let (mut m, cid) = mk_esm_module("Lentry/src/main/ets/SparseAllBases300;");
     let s_mod_slot = m.sym.intern("exportedSecret");
-    if let Some(esm) = m.classes[cid.index()].es_module.as_mut() {
+    if let Some(erek_ir::ModuleRecordKind::Esm(esm)) =
+        m.module_records.get_mut(0).map(|r| &mut r.kind)
+    {
         esm.exports.push(ExportDecl::Local {
             export_name: s_mod_slot,
             local_name: s_mod_slot,
@@ -346,6 +359,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         &mut m,
         b_lex,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -378,6 +392,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         b_mid,
         Op::DefineFunc {
             body: f_noop,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -415,6 +430,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         b_mid,
         Op::DefineFunc {
             body: f_lex_reader,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -453,6 +469,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -481,6 +498,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_taint,
@@ -512,6 +530,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
         b_main,
         Op::DefineFunc {
             body: f_mid,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -819,6 +838,7 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         b_mid,
         Op::DefineFunc {
             body: f_leaf,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -879,8 +899,8 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         b_loop_hdr,
         Op::Compare {
             op: CmpOp::Less,
-            left: v_phi_i,
-            right: v_lim,
+            lhs: v_phi_i,
+            rhs: v_lim,
         },
         true,
     );
@@ -903,8 +923,8 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         b_loop_body,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_phi_i,
-            right: v_step,
+            lhs: v_phi_i,
+            rhs: v_step,
         },
         true,
     );
@@ -913,8 +933,8 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         b_loop_body,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_phi_acc,
-            right: v_step,
+            lhs: v_phi_acc,
+            rhs: v_step,
         },
         true,
     );
@@ -981,6 +1001,7 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         b_unc_try,
         Op::DefineFunc {
             body: f_mid,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1272,6 +1293,7 @@ fn sparse_vs_dense_summary_callback_gap_and_ohos_arkui_harness() {
         b_pa,
         Op::DefineFunc {
             body: f_mapper,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1621,6 +1643,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
         b_d6_mid,
         Op::DefineFunc {
             body: f_d6_inner,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1656,6 +1679,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
         b_arm1,
         Op::DefineFunc {
             body: f_norm,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1691,6 +1715,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
         b_arm2,
         Op::DefineFunc {
             body: f_sparse,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1792,6 +1817,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
         b_try_d6,
         Op::DefineFunc {
             body: f_d6_mid,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1838,6 +1864,7 @@ fn factored_edge_key_witness_paths_normal_sparse_ctor_catch_and_d6_unwind() {
             b_main,
             Op::DefineFunc {
                 body: arm_fn,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1999,6 +2026,7 @@ fn reconcile_sparse_skipped_calls_matches_dense_and_callee_return_origin_without
         b_work,
         Op::DefineFunc {
             body: f_leaf_src,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -2051,6 +2079,7 @@ fn reconcile_sparse_skipped_calls_matches_dense_and_callee_return_origin_without
         b_main,
         Op::DefineFunc {
             body: f_worker,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },

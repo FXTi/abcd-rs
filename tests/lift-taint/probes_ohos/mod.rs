@@ -13,9 +13,10 @@ use erek_ir::consts::Const;
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{
-    ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, Modifiers, Module, ModuleRequest,
+    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, ImportDecl, Modifiers,
+    Module, ModuleRecord, ModuleRecordKind, ModuleRequest,
 };
-use erek_ir::op::{CallKind, DefineClassData, ModuleVarKind, Op};
+use erek_ir::op::{CallKind, DefineClassData, EnvBase, ModuleVarKind, Op};
 use erek_ir::ty::Ty;
 use erek_ir::verify::verify_module;
 use erek_ir::{Loc, ValueDef};
@@ -29,8 +30,29 @@ pub(super) fn add_record(m: &mut Module, desc: &str) -> ClassId {
         .and_then(|s| s.strip_suffix(';'))
         .unwrap_or(desc);
     let n = m.sym.intern(stripped);
-    m.classes.push(ClassData::new(d, n));
+    let mut cls = ClassData::new(d, n);
+    cls.role = if desc == "L_GLOBAL;" {
+        ClassRole::Global
+    } else {
+        ClassRole::ModuleRecord
+    };
+    m.classes.push(cls);
     cid
+}
+
+pub(super) fn set_record_esm(m: &mut Module, cid: ClassId, esm: EsModule) {
+    let name = m.classes[cid.index()].descriptor;
+    let entry_func = m.classes[cid.index()]
+        .methods
+        .iter()
+        .copied()
+        .find(|&fid| m.functions[fid.index()].role == FuncRole::ModuleInit);
+    m.add_module_record(ModuleRecord {
+        name,
+        owner_class: Some(cid),
+        entry_func,
+        kind: ModuleRecordKind::Esm(esm),
+    });
 }
 
 pub(super) fn add_fn(
@@ -44,6 +66,16 @@ pub(super) fn add_fn(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    }
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bid);
@@ -169,6 +201,7 @@ pub(super) fn mk_closure(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
         b,
         Op::DefineFunc {
             body,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },

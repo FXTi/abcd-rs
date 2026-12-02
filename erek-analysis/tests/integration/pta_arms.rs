@@ -36,6 +36,7 @@ fn closure_body_mov_leaf_and_cycle() {
         &mut m,
         entry,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: vec![],
             length: 0,
@@ -148,6 +149,7 @@ fn wire_call_external_and_dangling_callees() {
         &mut m,
         entry,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: ext,
             captures: vec![],
             length: 0,
@@ -256,6 +258,7 @@ fn loadfunction_and_creategenerator_are_callable() {
         &mut m,
         entry,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: gen_body,
             captures: vec![],
             length: 0,
@@ -534,6 +537,7 @@ fn env_joins_pops_and_dead_capture_points() {
         &mut m,
         a,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -548,6 +552,7 @@ fn env_joins_pops_and_dead_capture_points() {
         &mut m,
         j,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -565,6 +570,7 @@ fn env_joins_pops_and_dead_capture_points() {
             &mut m,
             e,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -581,6 +587,7 @@ fn env_joins_pops_and_dead_capture_points() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -595,6 +602,7 @@ fn env_joins_pops_and_dead_capture_points() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -603,6 +611,7 @@ fn env_joins_pops_and_dead_capture_points() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: cap,
                 captures: vec![],
                 length: 0,
@@ -621,6 +630,7 @@ fn env_joins_pops_and_dead_capture_points() {
         &mut m,
         ba,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: cap,
             captures: vec![],
             length: 0,
@@ -631,6 +641,7 @@ fn env_joins_pops_and_dead_capture_points() {
         &mut m,
         ba,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,

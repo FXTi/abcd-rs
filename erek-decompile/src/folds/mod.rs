@@ -604,6 +604,9 @@ pub(in crate::folds) fn stmt_uses_name(s: &Stmt, name: &str) -> bool {
             expr_uses_name(value, name)
         }
         Stmt::CondBranch { cond, .. } => expr_uses_name(cond, name),
+        Stmt::Switch { disc, cases, .. } => {
+            expr_uses_name(disc, name) || cases.iter().any(|(e, _)| expr_uses_name(e, name))
+        }
         _ => false,
     }
 }
@@ -1130,6 +1133,9 @@ pub(crate) fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
             Stmt::Throw(e) => vec![e],
             Stmt::Return(Some(e)) => vec![e],
             Stmt::CondBranch { cond, .. } => vec![cond],
+            Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
+                .chain(cases.iter().map(|(e, _)| e))
+                .collect(),
             _ => Vec::new(),
         },
         Leaf::Destructure { obj, .. } => vec![obj],

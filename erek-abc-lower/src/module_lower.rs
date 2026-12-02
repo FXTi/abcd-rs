@@ -30,7 +30,10 @@ use erek_abc_file::{
     StringId, StringPool, Type, Version,
 };
 use erek_abc_isa::EntityKind;
-use erek_ir::{ConstId, FuncId, Module, Sym};
+use erek_ir::{
+    ClassId, ConstId, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module, ModuleRecordId,
+    ModuleRecordKind, ModuleRequest, Sym,
+};
 use rayon::prelude::*;
 
 use self::materialize::Materializer;
@@ -44,6 +47,8 @@ use crate::{LowerError, LowerOptions, lower_function_with_options};
 
 const SLOT_NUMBER_ANN_DESC: &str = "L_ESSlotNumberAnnotation;";
 const SLOT_NUMBER_ELEM: &str = "SlotNumber";
+const CALL_TYPE_ANN_DESC: &str = "L_ESCallTypeAnnotation;";
+const CALL_TYPE_ELEM: &str = "callType";
 const MAX_LOWER_BATCH_INSTS: usize = 65_536;
 const MAX_LOWER_BATCH_FUNCS: usize = 512;
 
@@ -77,6 +82,7 @@ pub fn rewrite_file_owned(
     base_file: File,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut out = base_file;
     // Index `out`'s original strings (`HashTable<u32>`), `source_offset`
     // provenance, method count, and literal arrays BEFORE mutating `out` or
@@ -128,6 +134,7 @@ pub fn rewrite_file_owned(
     let mut class_field_indices: HashMap<StringId, HashMap<StringId, usize>> = HashMap::new();
 
     for (ci, cls_data) in module.classes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
         let desc_sid = class_desc_sids[ci];
         let is_new_cls = !out.classes.contains_key(&desc_sid);
         is_synth_class.push(is_new_cls);
@@ -135,7 +142,7 @@ pub fn rewrite_file_owned(
         if is_new_cls {
             let name_sid =
                 intern_sym(&module.sym, &mut out.strings, cls_data.name).unwrap_or(desc_sid);
-            let is_external = is_external_class(cls_data, module);
+            let is_external = is_external_class(cid, cls_data, module);
             let flags = modifiers_to_access_flags(cls_data.modifiers);
             let super_class = cls_data
                 .super_class
@@ -225,7 +232,7 @@ pub fn rewrite_file_owned(
                 }
                 synth_scope_name_slots.push((desc_sid, slot_idx, sn_cid));
             }
-            if let Some(es_mod) = &cls_data.es_module {
+            if let Some(es_mod) = module.class_es_module(cid) {
                 let (md, phase_opt) = build_module_data(
                     &module.sym,
                     &mut out.strings,
@@ -274,67 +281,73 @@ pub fn rewrite_file_owned(
     }
 
     // Synthesize standalone `_ESModuleRecord` if `module` carries top-level ES
-    // module declarations and `out` has no existing `FieldValue::ModuleData`.
+    // module declarations (or a single unowned `ModuleRecordKind::Esm` record)
+    // and `out` has no existing `FieldValue::ModuleData`.
     let has_existing_mod_record = out.classes.values().any(|c| {
         c.fields
             .iter()
             .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleData(_))))
     });
-    if !has_existing_mod_record
-        && (!module.imports.is_empty()
-            || !module.exports.is_empty()
-            || !module.module_requests.is_empty())
-    {
-        let (md, phase_opt) = build_module_data(
-            &module.sym,
-            &mut out.strings,
-            &module.imports,
-            &module.exports,
-            &module.module_requests,
-        )?;
-        let rec_desc = out
-            .strings
-            .get_or_intern(erek_abc_file::ES_MODULE_RECORD_DESCRIPTOR);
-        let field_name = out.strings.get_or_intern("moduleRecordIdx");
-        let mut fields = vec![Field {
-            name: field_name,
-            offset: 0,
-            field_type: Type::U32,
-            access_flags: AccessFlags::STATIC,
-            is_external: false,
-            initial_value: Some(FieldValue::ModuleData(md)),
-            annotations: Annotations::default(),
-        }];
-        if let Some(ph) = phase_opt {
-            let ph_name = out
+    if let Some(esm) = standalone_esm {
+        if has_existing_mod_record {
+            if let Some(mrid) = esm.unowned_record {
+                return Err(LowerError::ConflictingStandaloneEsm {
+                    record: mrid,
+                    reason: "base .abc file already carries a standalone ModuleData record",
+                });
+            }
+        } else {
+            let (md, phase_opt) = build_module_data(
+                &module.sym,
+                &mut out.strings,
+                esm.imports,
+                esm.exports,
+                esm.requests,
+            )?;
+            let rec_desc = out
                 .strings
-                .get_or_intern(erek_abc_file::MODULE_REQUEST_PHASE_FIELD);
-            fields.push(Field {
-                name: ph_name,
+                .get_or_intern(erek_abc_file::ES_MODULE_RECORD_DESCRIPTOR);
+            let field_name = out.strings.get_or_intern("moduleRecordIdx");
+            let mut fields = vec![Field {
+                name: field_name,
                 offset: 0,
                 field_type: Type::U32,
                 access_flags: AccessFlags::STATIC,
                 is_external: false,
-                initial_value: Some(FieldValue::ModuleRequestPhase(ph)),
+                initial_value: Some(FieldValue::ModuleData(md)),
                 annotations: Annotations::default(),
-            });
+            }];
+            if let Some(ph) = phase_opt {
+                let ph_name = out
+                    .strings
+                    .get_or_intern(erek_abc_file::MODULE_REQUEST_PHASE_FIELD);
+                fields.push(Field {
+                    name: ph_name,
+                    offset: 0,
+                    field_type: Type::U32,
+                    access_flags: AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::ModuleRequestPhase(ph)),
+                    annotations: Annotations::default(),
+                });
+            }
+            out.classes
+                .entry(rec_desc)
+                .and_modify(|cls| cls.fields.extend(fields.clone()))
+                .or_insert_with(|| Class {
+                    descriptor: rec_desc,
+                    name: rec_desc,
+                    access_flags: AccessFlags::PUBLIC,
+                    source_lang: FileSourceLang::EcmaScript,
+                    source_file: None,
+                    is_external: false,
+                    super_class: None,
+                    interfaces: Vec::new(),
+                    methods: Vec::new(),
+                    fields,
+                    annotations: Annotations::default(),
+                });
         }
-        out.classes
-            .entry(rec_desc)
-            .and_modify(|cls| cls.fields.extend(fields.clone()))
-            .or_insert_with(|| Class {
-                descriptor: rec_desc,
-                name: rec_desc,
-                access_flags: AccessFlags::PUBLIC,
-                source_lang: FileSourceLang::EcmaScript,
-                source_file: None,
-                is_external: false,
-                super_class: None,
-                interfaces: Vec::new(),
-                methods: Vec::new(),
-                fields,
-                annotations: Annotations::default(),
-            });
     }
 
     // Place every `FuncId` into `out.classes`, recording `(class_desc_sid, mi)`.
@@ -345,11 +358,13 @@ pub fn rewrite_file_owned(
         } else {
             let desc_sid = match class_desc_sids.get(func_data.class_id.index()).copied() {
                 Some(sid) => sid,
-                None => out
+                None => module
                     .classes
-                    .keys()
-                    .next()
-                    .copied()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.role.is_global())
+                    .and_then(|(ci, _)| class_desc_sids.get(ci).copied())
+                    .or_else(|| out.classes.keys().next().copied())
                     .unwrap_or_else(|| ensure_global_class(&mut out)),
             };
             let cls_sid = if out.classes.contains_key(&desc_sid) {
@@ -383,15 +398,37 @@ pub fn rewrite_file_owned(
         }
     }
 
-    // Ensure `_ESSlotNumberAnnotation` class record BEFORE computing final
-    // `func_to_method_idx` / `field_to_field_idx` and running `Materializer` so
-    // `out.strings` `StringId` order and `out.classes` match verbatim!
+    // Ensure `_ESSlotNumberAnnotation` / `_ESCallTypeAnnotation` class records
+    // BEFORE computing final `func_to_method_idx` / `field_to_field_idx` and
+    // running `Materializer` so `out.strings` `StringId` order and `out.classes`
+    // match verbatim!
     let need_slot_ann_record = crate::isel::module_emits_any_ic(module);
     let slot_ann_sids = if need_slot_ann_record {
         Some(ensure_slot_number_ann_record(&mut out))
     } else if let Some(desc_sid) = out.strings.get(SLOT_NUMBER_ANN_DESC) {
         let elem_sid = out.strings.get_or_intern(SLOT_NUMBER_ELEM);
         Some((desc_sid, elem_sid))
+    } else {
+        None
+    };
+
+    let need_call_type_ann_record = module.functions.iter().enumerate().any(|(fi, fd)| {
+        if !func_needs_synth_call_type_ann(module, fd) {
+            return false;
+        }
+        if fi < base_method_locs.len() {
+            let (desc_sid, mi) = func_slots[fi];
+            if let Some(cls) = out.classes.get(&desc_sid)
+                && let Some(m) = cls.methods.get(mi)
+                && file_anns_has_call_type(&m.annotations, &out.strings, None)
+            {
+                return false;
+            }
+        }
+        true
+    });
+    let call_type_ann_sids = if need_call_type_ann_record {
+        Some(ensure_call_type_ann_record(&mut out))
     } else {
         None
     };
@@ -548,6 +585,14 @@ pub fn rewrite_file_owned(
             if let Some(ic) = body_ic_sizes[fi] {
                 sync_method_slot_annotation(&mut m.annotations, &out.strings, slot_ann_sids, ic);
             }
+            if func_needs_synth_call_type_ann(module, func_data) {
+                attach_synth_call_type_annotation(
+                    &mut m.annotations,
+                    &out.strings,
+                    call_type_ann_sids,
+                    func_data.frame_abi,
+                );
+            }
         }
     }
 
@@ -568,6 +613,7 @@ pub fn lower_module_with_options(
     version: Version,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut file = File {
         version,
         checksum: 0,
@@ -601,15 +647,14 @@ pub fn lower_module_with_options(
     let mut scope_name_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
 
     for (ci, cls_data) in module.classes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
         let desc_sid = class_desc_sids[ci];
         let name_sid =
             intern_sym(&module.sym, &mut file.strings, cls_data.name).unwrap_or(desc_sid);
-        let is_external = is_external_class(cls_data, module);
+        let is_external = is_external_class(cid, cls_data, module);
         let mut flags = modifiers_to_access_flags(cls_data.modifiers);
-        if file.strings.as_str(desc_sid) == Some("L_GLOBAL;")
-            && (!module.imports.is_empty()
-                || !module.exports.is_empty()
-                || !module.module_requests.is_empty())
+        if (cls_data.role.is_global() || file.strings.as_str(desc_sid) == Some("L_GLOBAL;"))
+            && standalone_esm.is_some()
         {
             flags |= AccessFlags::PUBLIC;
         }
@@ -661,7 +706,7 @@ pub fn lower_module_with_options(
             });
             scope_name_slots.push((desc_sid, slot_idx, sn_cid));
         }
-        if let Some(es_mod) = &cls_data.es_module {
+        if let Some(es_mod) = module.class_es_module(cid) {
             let (md, phase_opt) = build_module_data(
                 &module.sym,
                 &mut file.strings,
@@ -719,17 +764,15 @@ pub fn lower_module_with_options(
         }
     }
 
-    // 3. Top-level standalone ES module record (`Module.imports` / `exports` / `module_requests`).
-    if !module.imports.is_empty()
-        || !module.exports.is_empty()
-        || !module.module_requests.is_empty()
-    {
+    // 3. Top-level standalone ES module record (`Module.imports` / `exports` /
+    //    `module_requests`, or a single unowned `ModuleRecordKind::Esm` record).
+    if let Some(esm) = standalone_esm {
         let (md, phase_opt) = build_module_data(
             &module.sym,
             &mut file.strings,
-            &module.imports,
-            &module.exports,
-            &module.module_requests,
+            esm.imports,
+            esm.exports,
+            esm.requests,
         )?;
         let rec_desc = file
             .strings
@@ -917,6 +960,16 @@ pub fn lower_module_with_options(
         None
     };
 
+    let need_call_type_ann = module
+        .functions
+        .iter()
+        .any(|fd| func_needs_synth_call_type_ann(module, fd));
+    let call_type_ann_sids = if need_call_type_ann {
+        Some(ensure_call_type_ann_record(&mut file))
+    } else {
+        None
+    };
+
     for (fi, func_data) in module.functions.iter().enumerate() {
         let m_anns = build_annotations(
             module,
@@ -937,6 +990,14 @@ pub fn lower_module_with_options(
                     &file.strings,
                     slot_ann_sids,
                     ic,
+                );
+            }
+            if func_needs_synth_call_type_ann(module, func_data) {
+                attach_synth_call_type_annotation(
+                    &mut method.annotations,
+                    &file.strings,
+                    call_type_ann_sids,
+                    func_data.frame_abi,
                 );
             }
         }
@@ -1463,6 +1524,182 @@ fn sync_method_slot_annotation(
             elements: vec![AnnotationElem {
                 name: elem_name,
                 value: AnnotationValue::U32(ic_size),
+            }],
+        });
+    }
+}
+
+struct StandaloneEsmDecls<'a> {
+    unowned_record: Option<ModuleRecordId>,
+    imports: &'a [ImportDecl],
+    exports: &'a [ExportDecl],
+    requests: &'a [ModuleRequest],
+}
+
+fn validate_and_resolve_standalone_es_module(
+    module: &Module,
+) -> Result<Option<StandaloneEsmDecls<'_>>, LowerError> {
+    let mut first_unowned_esm: Option<(ModuleRecordId, &erek_ir::EsModule)> = None;
+    for (idx, rec) in module.module_records.iter().enumerate() {
+        let mrid = ModuleRecordId::new(idx as u32);
+        match &rec.kind {
+            ModuleRecordKind::Cjs { .. } => {
+                return Err(LowerError::NonEsmModuleRecord {
+                    record: mrid,
+                    kind: "Cjs",
+                });
+            }
+            ModuleRecordKind::Metro { .. } => {
+                return Err(LowerError::NonEsmModuleRecord {
+                    record: mrid,
+                    kind: "Metro",
+                });
+            }
+            ModuleRecordKind::Esm(es) if rec.owner_class.is_none() => {
+                if first_unowned_esm.is_some() {
+                    return Err(LowerError::ConflictingStandaloneEsm {
+                        record: mrid,
+                        reason: "multiple unowned ModuleRecordKind::Esm records cannot be merged \
+                                 into one .abc standalone _ESModuleRecord without shifting \
+                                 module-var slot indices",
+                    });
+                }
+                first_unowned_esm = Some((mrid, es));
+            }
+            ModuleRecordKind::Esm(_) => {}
+        }
+    }
+
+    let has_top_decls = !module.imports.is_empty()
+        || !module.exports.is_empty()
+        || !module.module_requests.is_empty();
+
+    if let Some((mrid, es)) = first_unowned_esm {
+        let es_non_empty =
+            !es.imports.is_empty() || !es.exports.is_empty() || !es.module_requests.is_empty();
+        if has_top_decls && es_non_empty {
+            return Err(LowerError::ConflictingStandaloneEsm {
+                record: mrid,
+                reason: "non-empty unowned ModuleRecordKind::Esm conflicts with non-empty \
+                         top-level Module.{imports, exports, module_requests}",
+            });
+        }
+        if has_top_decls {
+            return Ok(Some(StandaloneEsmDecls {
+                unowned_record: None,
+                imports: &module.imports,
+                exports: &module.exports,
+                requests: &module.module_requests,
+            }));
+        }
+        if es_non_empty {
+            return Ok(Some(StandaloneEsmDecls {
+                unowned_record: Some(mrid),
+                imports: &es.imports,
+                exports: &es.exports,
+                requests: &es.module_requests,
+            }));
+        }
+        return Ok(None);
+    }
+
+    if has_top_decls {
+        Ok(Some(StandaloneEsmDecls {
+            unowned_record: None,
+            imports: &module.imports,
+            exports: &module.exports,
+            requests: &module.module_requests,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn frame_abi_to_call_type_bits(abi: FrameAbi) -> u32 {
+    let mut bits = 0u32;
+    if abi.slots.this {
+        bits |= 0b0001;
+    }
+    if abi.slots.new_target {
+        bits |= 0b0010;
+    }
+    if abi.has_extra_argc {
+        bits |= 0b0100;
+    }
+    if abi.slots.func {
+        bits |= 0b1000;
+    }
+    bits
+}
+
+fn func_needs_synth_call_type_ann(module: &Module, func_data: &erek_ir::FunctionData) -> bool {
+    if func_data.dialect != Dialect::DynamicEcma || !func_data.frame_abi.explicit {
+        return false;
+    }
+    !func_data.annotations.iter().any(|ann| {
+        module
+            .class(ann.class)
+            .and_then(|c| module.sym.as_str(c.descriptor))
+            == Some(CALL_TYPE_ANN_DESC)
+    })
+}
+
+fn ensure_call_type_ann_record(file: &mut File) -> (StringId, StringId) {
+    let desc = file.strings.get_or_intern(CALL_TYPE_ANN_DESC);
+    let elem = file.strings.get_or_intern(CALL_TYPE_ELEM);
+    file.classes.entry(desc).or_insert_with(|| Class {
+        descriptor: desc,
+        name: desc,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::ANNOTATION,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: true,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: Vec::new(),
+        annotations: Annotations::default(),
+    });
+    (desc, elem)
+}
+
+fn file_anns_has_call_type(
+    anns: &Annotations,
+    strings: &StringPool,
+    call_type_sids: Option<(StringId, StringId)>,
+) -> bool {
+    for bucket in [
+        &anns.compile_time,
+        &anns.runtime,
+        &anns.compile_time_type,
+        &anns.runtime_type,
+    ] {
+        for ann in bucket {
+            if call_type_sids.is_some_and(|(desc, _)| ann.class_descriptor == desc)
+                || strings.as_str(ann.class_descriptor) == Some(CALL_TYPE_ANN_DESC)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn attach_synth_call_type_annotation(
+    anns: &mut Annotations,
+    strings: &StringPool,
+    call_type_sids: Option<(StringId, StringId)>,
+    abi: FrameAbi,
+) {
+    if file_anns_has_call_type(anns, strings, call_type_sids) {
+        return;
+    }
+    if let Some((ann_desc, elem_name)) = call_type_sids {
+        anns.compile_time.push(Annotation {
+            class_descriptor: ann_desc,
+            elements: vec![AnnotationElem {
+                name: elem_name,
+                value: AnnotationValue::U32(frame_abi_to_call_type_bits(abi)),
             }],
         });
     }

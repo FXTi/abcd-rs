@@ -77,6 +77,12 @@ pub(in crate::folds) fn collect_value_uses_in_leaf(
                 collect_value_uses_in_expr(value, counts);
             }
             Stmt::CondBranch { cond, .. } => collect_value_uses_in_expr(cond, counts),
+            Stmt::Switch { disc, cases, .. } => {
+                collect_value_uses_in_expr(disc, counts);
+                for (ce, _) in cases {
+                    collect_value_uses_in_expr(ce, counts);
+                }
+            }
             _ => {}
         },
         Leaf::Destructure { obj, .. } => collect_value_uses_in_expr(obj, counts),
@@ -388,14 +394,16 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_leaf(
                     use_counts,
                 )
             }),
-            Stmt::CondBranch { cond, .. } => try_rewrite_tagged_call_in_expr(
-                cond,
-                tpl_vid,
-                quasis,
-                prior_leaves,
-                intervening_leaves,
-                use_counts,
-            ),
+            Stmt::CondBranch { cond, .. } | Stmt::Switch { disc: cond, .. } => {
+                try_rewrite_tagged_call_in_expr(
+                    cond,
+                    tpl_vid,
+                    quasis,
+                    prior_leaves,
+                    intervening_leaves,
+                    use_counts,
+                )
+            }
             _ => None,
         },
         Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {

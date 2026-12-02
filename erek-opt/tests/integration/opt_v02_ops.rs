@@ -54,20 +54,19 @@ fn fold_minus<P: FuncPass>(pass: P, lit: f64) -> f64 {
     loaded_number(&module, inst, "minus fold")
 }
 
-/// Build `f() { return <acc_lit> * <reg_lit> }` (vendored: reg OP acc)
-/// and fold with the given pass.
-fn fold_mul<P: FuncPass>(pass: P, acc_lit: f64, reg_lit: f64) -> f64 {
+/// Build `f() { return <lhs_lit> * <rhs_lit> }` and fold with `pass`.
+fn fold_mul<P: FuncPass>(pass: P, lhs_lit: f64, rhs_lit: f64) -> f64 {
     let mut module = Module::new();
     let func = V2Builder::create_function(&mut module, "f", FunctionKind::Function);
     let inst;
     {
         let mut b = V2Builder::new(&mut module, func);
-        let left = b.emit_number(acc_lit);
-        let right = b.emit_number(reg_lit);
+        let lhs = b.emit_number(lhs_lit);
+        let rhs = b.emit_number(rhs_lit);
         let (id, result) = b.emit(Op::BinaryOp {
             op: BinOp::Mul,
-            left,
-            right,
+            lhs,
+            rhs,
         });
         inst = id;
         b.emit_void(Op::Return { value: result });
@@ -81,7 +80,7 @@ fn fold_mul<P: FuncPass>(pass: P, acc_lit: f64, reg_lit: f64) -> f64 {
 #[test]
 fn folds_preserve_negative_zero_bits() {
     let neg_zero_bits = (-0.0f64).to_bits();
-    // Unary minus on +0.0: JS -（+0) = -0.
+    // Unary minus on +0.0: JS -(+0) = -0.
     assert_eq!(
         fold_minus(Peephole, 0.0).to_bits(),
         neg_zero_bits,
@@ -92,15 +91,14 @@ fn folds_preserve_negative_zero_bits() {
         neg_zero_bits,
         "sccp -(0.0) must be -0.0"
     );
-    // Multiplication: -1 * 0 = -0 (IEEE; vendored mul2 computes the
-    // double product directly).
+    // Multiplication: -1 * 0 = -0 (IEEE double product).
     assert_eq!(
-        fold_mul(Peephole, 0.0, -1.0).to_bits(),
+        fold_mul(Peephole, -1.0, 0.0).to_bits(),
         neg_zero_bits,
         "peephole -1*0 must be -0.0"
     );
     assert_eq!(
-        fold_mul(Sccp, 0.0, -1.0).to_bits(),
+        fold_mul(Sccp, -1.0, 0.0).to_bits(),
         neg_zero_bits,
         "sccp -1*0 must be -0.0"
     );

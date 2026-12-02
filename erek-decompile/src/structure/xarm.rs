@@ -108,6 +108,7 @@ impl<'m> Ctx<'m> {
                     stop = Some(DupStop::Terminal);
                     None
                 }
+                Term::Switch { .. } => return None,
                 Term::Branch(dest) => {
                     self.push_main_phi(&mut blk, &parts.main, &parts.phi);
                     let in_boundary = boundary.as_ref().is_some_and(|b| b.contains(&dest));
@@ -276,13 +277,14 @@ impl<'m> Ctx<'m> {
         let mut best: Option<BTreeSet<BlockId>> = None;
         for id in 0..self.f().tree.nodes().len() {
             let id = RegionId(id as u32);
-            let children: [Option<RegionId>; 2] = match self.f().node(id) {
+            let children: Vec<RegionId> = match self.f().node(id) {
                 RegionNode::If {
                     then, otherwise, ..
-                } => [*then, *otherwise],
-                _ => [None, None],
+                } => [*then, *otherwise].into_iter().flatten().collect(),
+                RegionNode::Switch { arms, .. } => arms.iter().map(|&(_, r)| r).collect(),
+                _ => Vec::new(),
             };
-            for child in children.into_iter().flatten() {
+            for child in children {
                 if self.entry_of(child) != Follow::Entry(entry) {
                     continue;
                 }
@@ -419,6 +421,7 @@ impl<'m> Ctx<'m> {
                         return None;
                     }
                     match parts.term {
+                        Term::Switch { .. } => return None,
                         Term::None => {
                             let last = parts
                                 .main
@@ -571,11 +574,11 @@ impl<'m> Ctx<'m> {
     /// ancestor tail, where fall-through is definitionally correct).
     pub(in crate::structure) fn dup_ok_for_follow(stop: DupStop, follow: Follow) -> bool {
         match stop {
-            DupStop::Terminal => follow != Follow::Unknown,
+            DupStop::Terminal => !matches!(follow, Follow::Unknown | Follow::Irreducible(_)),
             DupStop::Rejoin(dest) => match follow {
                 Follow::Entry(e) => e == dest,
                 Follow::Tail => true,
-                Follow::Unknown => false,
+                Follow::Irreducible(_) | Follow::Unknown => false,
             },
         }
     }
@@ -701,9 +704,9 @@ impl<'m> Ctx<'m> {
                     self.push_main_phi(&mut out, &parts.main, &parts.phi);
                     cur = *d;
                 }
-                // A conditional mid-tail is beyond this fold (the same
+                // A conditional or switch mid-tail is beyond this fold (the same
                 // bound as the cross-arm fold).
-                Term::Cond(..) => bail!("conditional mid-tail"),
+                Term::Cond(..) | Term::Switch { .. } => bail!("conditional mid-tail"),
             }
         }
     }
@@ -715,10 +718,12 @@ impl<'m> Ctx<'m> {
         from: BlockId,
         to: BlockId,
     ) -> bool {
-        self.f()
-            .arm_scopes
-            .iter()
-            .any(|s| s.entry == to && !s.ramsey)
+        self.edge_enters_irreducible(from, to).is_some()
+            || self
+                .f()
+                .arm_scopes
+                .iter()
+                .any(|s| s.entry == to && !s.ramsey)
             || self
                 .f()
                 .arm_bodies
@@ -731,10 +736,12 @@ impl<'m> Ctx<'m> {
     }
 
     /// Whether the edge `from → to` forces a terminator action (a
-    /// labeled/unlabeled break/continue or an alternates-arm jump) —
-    /// the pure counterpart of [`Ctx::edge_action`] (no stats).
+    /// labeled/unlabeled break/continue, an alternates-arm jump, or an
+    /// irreducible state-variable entry) — the pure counterpart of
+    /// [`Ctx::edge_action`] (no stats).
     pub(in crate::structure) fn edge_has_action(&self, from: BlockId, to: BlockId) -> bool {
-        self.f().arm_scopes.iter().any(|s| s.entry == to)
+        self.edge_enters_irreducible(from, to).is_some()
+            || self.f().arm_scopes.iter().any(|s| s.entry == to)
             || self
                 .f()
                 .arm_bodies
@@ -746,16 +753,186 @@ impl<'m> Ctx<'m> {
             )
     }
 
-    /// Find the furthest forward merge `M` (`off >= 2`, skipping at least
-    /// `slice[1]`) targeted by an unhandled Normal edge `(u, M)` from `u`
-    /// inside `slice[0]`, where `M` is either `entry_of(slice[off])`
-    /// (`off < slice.len()`) or the sequence's own `follow` (`off == slice.len()`).
+    /// Push a speculative Ramsey scope for `tgt` onto the active [`Frame`] and
+    /// return `(label, inner_follow, is_irr)`.
+    pub(in crate::structure) fn open_ramsey_scope(
+        &mut self,
+        tgt: RamseyTarget,
+    ) -> (String, Follow, bool) {
+        match tgt {
+            RamseyTarget::Block(m) => {
+                let label = format!("L${}", m.index());
+                self.f_mut().arm_scopes.push(ArmScope {
+                    entry: m,
+                    label: label.clone(),
+                    fallthrough_ok: true,
+                    ramsey: true,
+                });
+                (label, Follow::Entry(m), false)
+            }
+            RamseyTarget::Irreducible(irr_id) => {
+                let label = self
+                    .f()
+                    .irr_plans
+                    .get(&irr_id)
+                    .map(|p| p.entry_label.clone())
+                    .unwrap_or_else(|| format!("L$irr{}", irr_id.0));
+                self.f_mut().irr_scopes.push(IrrScope {
+                    irr_id,
+                    label: label.clone(),
+                });
+                (label, Follow::Irreducible(irr_id), true)
+            }
+        }
+    }
+
+    fn ramsey_target_at(
+        &mut self,
+        slice: &[RegionId],
+        off: usize,
+        active: Option<usize>,
+        follow: Follow,
+    ) -> Option<RamseyTarget> {
+        let fl = if off < slice.len() {
+            if self
+                .f()
+                .cut_defer
+                .as_ref()
+                .is_some_and(|cd| cd.ids.contains(&slice[off]))
+            {
+                return None;
+            }
+            if let Cov::Uniform(Some(p)) = self.f_mut().cov(slice[off - 1])
+                && Some(p) != active
+                && self.f_mut().cov(slice[off]) == Cov::Uniform(Some(p))
+            {
+                return None;
+            }
+            self.entry_of(slice[off])
+        } else {
+            follow
+        };
+        match fl {
+            Follow::Entry(m) => {
+                if self.f().arm_scopes.iter().any(|s| s.entry == m) {
+                    return None;
+                }
+                if self.f().shim_of.is_some()
+                    && self.frame_shim_set().is_some_and(|s| !s.contains(&m))
+                    && !self.verified_fallout.contains(&m)
+                    && !self.hoist_rejoins.contains(&m)
+                {
+                    return None;
+                }
+                if self
+                    .f()
+                    .arm_bodies
+                    .last()
+                    .is_some_and(|ab| !ab.slice.contains(&m))
+                {
+                    return None;
+                }
+                Some(RamseyTarget::Block(m))
+            }
+            Follow::Irreducible(irr_id) => {
+                if self.f().irr_scopes.iter().any(|s| s.irr_id == irr_id) {
+                    return None;
+                }
+                let irr_blocks = self.f_mut().node_blocks(irr_id);
+                if self
+                    .f()
+                    .arm_bodies
+                    .last()
+                    .is_some_and(|ab| !irr_blocks.is_subset(&ab.slice))
+                {
+                    return None;
+                }
+                Some(RamseyTarget::Irreducible(irr_id))
+            }
+            Follow::Tail | Follow::Unknown => None,
+        }
+    }
+
+    fn blocks_jump_to_ramsey_target(
+        &mut self,
+        src_blocks: &BTreeSet<BlockId>,
+        tgt: RamseyTarget,
+    ) -> bool {
+        match tgt {
+            RamseyTarget::Block(m) => {
+                for &u in src_blocks {
+                    if self.edge_has_action(u, m) {
+                        continue;
+                    }
+                    let parts = self.block_parts(u);
+                    let hits_m = match parts.term {
+                        Term::Branch(d) => d == m,
+                        Term::Cond(_, t, f) => t == m || f == m,
+                        Term::Switch {
+                            cases,
+                            default_dest,
+                            ..
+                        } => default_dest == m || cases.iter().any(|(_, t)| *t == m),
+                        Term::None => false,
+                    };
+                    if !hits_m {
+                        continue;
+                    }
+                    if self.f().cross_arm.contains(&(u, m))
+                        && self
+                            .cross_arm_dup_inner(u, m, true)
+                            .is_some_and(|(_, stop, _)| {
+                                Self::dup_ok_for_follow(stop, Follow::Entry(m))
+                            })
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+                false
+            }
+            RamseyTarget::Irreducible(irr_id) => {
+                for &u in src_blocks {
+                    if self.f().irr_of_block.get(&u) == Some(&irr_id) {
+                        continue;
+                    }
+                    let parts = self.block_parts(u);
+                    let hits_irr = match parts.term {
+                        Term::Branch(d) => self.f().irr_of_block.get(&d) == Some(&irr_id),
+                        Term::Cond(_, t, f) => {
+                            self.f().irr_of_block.get(&t) == Some(&irr_id)
+                                || self.f().irr_of_block.get(&f) == Some(&irr_id)
+                        }
+                        Term::Switch {
+                            cases,
+                            default_dest,
+                            ..
+                        } => {
+                            self.f().irr_of_block.get(&default_dest) == Some(&irr_id)
+                                || cases
+                                    .iter()
+                                    .any(|(_, t)| self.f().irr_of_block.get(t) == Some(&irr_id))
+                        }
+                        Term::None => false,
+                    };
+                    if hits_irr {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Find the furthest forward merge `tgt` (`off >= 2`, skipping at least
+    /// `slice[1]`) needed by `slice[0]` (closed upward over any further jumps
+    /// out of `slice[1..off]` so nested Ramsey scopes stay strictly laminar).
     pub(in crate::structure) fn find_ramsey_forward_merge(
         &mut self,
         slice: &[RegionId],
         active: Option<usize>,
         follow: Follow,
-    ) -> Option<(usize, BlockId)> {
+    ) -> Option<(usize, RamseyTarget)> {
         if slice.len() < 2 {
             return None;
         }
@@ -763,81 +940,39 @@ impl<'m> Ctx<'m> {
             return None;
         }
         let src_blocks = self.f_mut().node_blocks(slice[0]);
+        let mut best: Option<(usize, RamseyTarget)> = None;
         for off in (2..=slice.len()).rev() {
-            let m = if off < slice.len() {
-                let Follow::Entry(m) = self.entry_of(slice[off]) else {
-                    continue;
-                };
-                m
-            } else {
-                let Follow::Entry(m) = follow else {
-                    continue;
-                };
-                m
+            let Some(tgt) = self.ramsey_target_at(slice, off, active, follow) else {
+                continue;
             };
-            if self.f().arm_scopes.iter().any(|s| s.entry == m) {
-                continue;
-            }
-            if self.f().shim_of.is_some()
-                && self.frame_shim_set().is_some_and(|s| !s.contains(&m))
-                && !self.verified_fallout.contains(&m)
-                && !self.hoist_rejoins.contains(&m)
-            {
-                continue;
-            }
-            if off < slice.len() {
-                if self
-                    .f()
-                    .cut_defer
-                    .as_ref()
-                    .is_some_and(|cd| cd.ids.contains(&slice[off]))
-                {
-                    continue;
-                }
-                if let Cov::Uniform(Some(p)) = self.f_mut().cov(slice[off - 1])
-                    && Some(p) != active
-                    && self.f_mut().cov(slice[off]) == Cov::Uniform(Some(p))
-                {
-                    continue;
-                }
-            }
-            if self
-                .f()
-                .arm_bodies
-                .last()
-                .is_some_and(|ab| !ab.slice.contains(&m))
-            {
-                continue;
-            }
-            let mut has_jump = false;
-            for &u in &src_blocks {
-                if self.edge_has_action(u, m) {
-                    continue;
-                }
-                let parts = self.block_parts(u);
-                let hits_m = match parts.term {
-                    Term::Branch(d) => d == m,
-                    Term::Cond(_, t, f) => t == m || f == m,
-                    Term::None => false,
-                };
-                if !hits_m {
-                    continue;
-                }
-                if self.f().cross_arm.contains(&(u, m))
-                    && self
-                        .cross_arm_dup_inner(u, m, true)
-                        .is_some_and(|(_, stop, _)| Self::dup_ok_for_follow(stop, Follow::Entry(m)))
-                {
-                    continue;
-                }
-                has_jump = true;
+            if self.blocks_jump_to_ramsey_target(&src_blocks, tgt) {
+                best = Some((off, tgt));
                 break;
             }
-            if has_jump {
-                return Some((off, m));
-            }
         }
-        None
+        let (mut reach_off, mut reach_tgt) = best?;
+
+        // Laminar prefix closure: if `slice[0]` opens a scope over `slice[0..reach_off]`
+        // and some `slice[k]` (`1 <= k < reach_off`) jumps even further forward to
+        // `off2 > reach_off`, open the outer `off2` scope first so `slice[k]`'s
+        // forward target is never stranded outside `slice[0..reach_off]`.
+        let mut scan = 1usize;
+        while scan < reach_off {
+            let mid_blocks = self.f_mut().node_blocks(slice[scan]);
+            for off2 in (reach_off + 1..=slice.len()).rev() {
+                let Some(tgt2) = self.ramsey_target_at(slice, off2, active, follow) else {
+                    continue;
+                };
+                if self.blocks_jump_to_ramsey_target(&mid_blocks, tgt2) {
+                    reach_off = off2;
+                    reach_tgt = tgt2;
+                    break;
+                }
+            }
+            scan += 1;
+        }
+
+        Some((reach_off, reach_tgt))
     }
 
     /// Whether the arm `arm_r` (or bare `head -> branch_dest` when `arm_r` is
@@ -881,7 +1016,9 @@ impl<'m> Ctx<'m> {
                     let fails = match self.cross_arm_dup_inner(u, target_entry, true) {
                         None => true,
                         Some((_, stop, _)) => match stop {
-                            DupStop::Terminal => follow == Follow::Unknown,
+                            DupStop::Terminal => {
+                                matches!(follow, Follow::Unknown | Follow::Irreducible(_))
+                            }
                             DupStop::Rejoin(dest) => {
                                 !ar_blocks.contains(&dest) && !Self::dup_ok_for_follow(stop, follow)
                             }

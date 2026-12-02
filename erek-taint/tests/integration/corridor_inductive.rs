@@ -113,64 +113,82 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
     let s1_name = m.sym.intern("S1");
     let s2_name = m.sym.intern("S2");
     let mut cls_shared = ClassData::new(shared_sym, shared_sym);
-    cls_shared.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s1_name,
-                export_name: s1_name,
-            },
-            ExportDecl::Local {
-                local_name: s2_name,
-                export_name: s2_name,
-            },
-        ],
-    });
+    cls_shared.role = erek_ir::ClassRole::ModuleRecord;
     let cid_shared = ClassId::new(0);
     m.classes.push(cls_shared);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: shared_sym,
+        owner_class: Some(cid_shared),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s1_name,
+                    export_name: s1_name,
+                },
+                ExportDecl::Local {
+                    local_name: s2_name,
+                    export_name: s2_name,
+                },
+            ],
+        }),
+    });
 
     // Record 1 (`Lunimported;`): exports `DEAD_EXP` (slot 0) that nobody imports.
     let unimp_sym = m.sym.intern("Lunimported;");
     let dead_exp_name = m.sym.intern("DEAD_EXP");
     let mut cls_unimp = ClassData::new(unimp_sym, unimp_sym);
-    cls_unimp.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: dead_exp_name,
-            export_name: dead_exp_name,
-        }],
-    });
+    cls_unimp.role = erek_ir::ClassRole::ModuleRecord;
     let cid_unimp = ClassId::new(1);
     m.classes.push(cls_unimp);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: unimp_sym,
+        owner_class: Some(cid_unimp),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: dead_exp_name,
+                export_name: dead_exp_name,
+            }],
+        }),
+    });
 
     // Record 2 (`Lpages;`): imports `S1` (slot 0) and `S2` (slot 1) from `Lshared;`,
     // and hosts `CompA`, `CompB`, `CompC`, `WriterPage`, AND `DecoyPage` in the SAME record!
     let pages_sym = m.sym.intern("Lpages;");
     let shared_req = m.sym.intern("./shared");
     let mut cls_pages = ClassData::new(pages_sym, pages_sym);
-    cls_pages.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: shared_req,
-            lazy: false,
-        }],
-        imports: vec![
-            ImportDecl::Regular {
-                module_request: shared_req,
-                import_name: s1_name,
-                local_name: s1_name,
-            },
-            ImportDecl::Regular {
-                module_request: shared_req,
-                import_name: s2_name,
-                local_name: s2_name,
-            },
-        ],
-        exports: Vec::new(),
-    });
+    cls_pages.role = erek_ir::ClassRole::ModuleRecord;
     let cid_pages = ClassId::new(2);
     m.classes.push(cls_pages);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: pages_sym,
+        owner_class: Some(cid_pages),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: shared_req,
+                lazy: false,
+            }],
+            imports: vec![
+                ImportDecl::Regular {
+                    module_request: shared_req,
+                    import_name: s1_name,
+                    local_name: s1_name,
+                },
+                ImportDecl::Regular {
+                    module_request: shared_req,
+                    import_name: s2_name,
+                    local_name: s2_name,
+                },
+            ],
+            exports: Vec::new(),
+        }),
+    });
 
     let hop1_sym = intern(&mut m, "hop1");
     let hop2_sym = intern(&mut m, "hop2");
@@ -375,6 +393,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             &mut m,
             b_cc_clos,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -392,6 +411,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             &mut m,
             b_cc_ren,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -401,6 +421,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             b_cc_ren,
             Op::DefineFunc {
                 body: cc_clos,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -483,6 +504,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             &mut m,
             b_dp_clos,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: t,
@@ -544,6 +566,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             &mut m,
             b_dp_ren,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -600,6 +623,7 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             b_dp_ren,
             Op::DefineFunc {
                 body: dp_clos,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -716,36 +740,48 @@ fn shared_base_view_helper_in_t_cone_excludes_decoy_page_while_inducting_relay_p
     let shared_sym = m.sym.intern("Lshared;");
     let chan_name = m.sym.intern("CHAN");
     let mut cls_shared = ClassData::new(shared_sym, shared_sym);
-    cls_shared.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: chan_name,
-            export_name: chan_name,
-        }],
-    });
+    cls_shared.role = erek_ir::ClassRole::ModuleRecord;
     let cid_shared = ClassId::new(0);
     m.classes.push(cls_shared);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: shared_sym,
+        owner_class: Some(cid_shared),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: chan_name,
+                export_name: chan_name,
+            }],
+        }),
+    });
 
     // Record 1 (`Lpages;`): imports `CHAN` (slot 0) and hosts `BaseView::sharedHelper`,
     // `SinkPage`, `RelayPage`, and `DecoyPage`.
     let pages_sym = m.sym.intern("Lpages;");
     let shared_req = m.sym.intern("./shared");
     let mut cls_pages = ClassData::new(pages_sym, pages_sym);
-    cls_pages.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: shared_req,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            module_request: shared_req,
-            import_name: chan_name,
-            local_name: chan_name,
-        }],
-        exports: Vec::new(),
-    });
+    cls_pages.role = erek_ir::ClassRole::ModuleRecord;
     let cid_pages = ClassId::new(1);
     m.classes.push(cls_pages);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: pages_sym,
+        owner_class: Some(cid_pages),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: shared_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                module_request: shared_req,
+                import_name: chan_name,
+                local_name: chan_name,
+            }],
+            exports: Vec::new(),
+        }),
+    });
 
     let staged_sym = intern(&mut m, "staged");
     let payload_sym = intern(&mut m, "payload");
@@ -809,6 +845,7 @@ fn shared_base_view_helper_in_t_cone_excludes_decoy_page_while_inducting_relay_p
             b_sp_ren,
             Op::DefineFunc {
                 body: shared_helper,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

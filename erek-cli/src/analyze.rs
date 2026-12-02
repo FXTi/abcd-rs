@@ -6,8 +6,9 @@
 //! erek-ir API — nothing is invented:
 //!
 //! - the module summary counts IR arenas and the [`CallGraph`] resolution
-//!   histogram; `entry` is the `func_main_0` naming convention every
-//!   es2abc module carries (the IR itself has no entry concept);
+//!   histogram; `entry` prefers the first [`erek_ir::FuncRole::ModuleInit`]
+//!   function (`fd.role.is_module_init()`), falling back to the `func_main_0`
+//!   naming convention when no `ModuleInit` role is tagged;
 //! - `--callgraph` lists, per function, every call site with its
 //!   [`erek_analysis::callgraph::CallEdge`] classification and resolved targets (unresolved sites
 //!   are explicit `unknown_callees`, never dropped);
@@ -113,8 +114,8 @@ pub struct SummaryReport {
     pub call_sites: usize,
     /// Call-site resolution histogram.
     pub resolution: ResolutionReport,
-    /// The module entry function, when the es2abc `func_main_0`
-    /// convention is present.
+    /// The module entry function, preferring [`erek_ir::FuncRole::ModuleInit`]
+    /// and falling back to the `func_main_0` naming convention.
     pub entry: Option<String>,
 }
 
@@ -207,7 +208,8 @@ pub struct DomNode {
     pub depth: usize,
 }
 
-/// The es2abc module entry-point naming convention.
+/// Fallback es2abc module entry-point naming convention when no function
+/// carries [`erek_ir::FuncRole::ModuleInit`].
 const ENTRY_NAME: &str = "func_main_0";
 
 /// Decode, lift, and analyze one module.
@@ -319,11 +321,7 @@ fn report_arc(
     };
     let histogram = graph.histogram(&ir);
 
-    let entry = ir
-        .functions
-        .iter()
-        .find(|f| ir.sym.resolve(f.name) == Some(ENTRY_NAME))
-        .map(|f| ir.sym.resolve(f.name).unwrap_or(ENTRY_NAME).to_string());
+    let entry = discover_entry_name(&ir);
 
     let callgraph = opts.callgraph.then(|| callgraph_section(&ir, &graph));
     let dominators = opts.dominators.then(|| dominator_sections(&ir));
@@ -353,6 +351,25 @@ fn report_arc(
         callgraph,
         dominators,
     })
+}
+
+/// Discover the module's default entry-point function (`FuncId`), preferring
+/// [`erek_ir::FuncRole::ModuleInit`] (`fd.role.is_module_init()`) and falling
+/// back to the `"func_main_0"` naming convention.
+fn discover_entry_func(ir: &Module) -> Option<FuncId> {
+    ir.functions
+        .iter()
+        .position(|fd| fd.role.is_module_init())
+        .or_else(|| {
+            ir.functions
+                .iter()
+                .position(|fd| ir.sym.resolve(fd.name) == Some(ENTRY_NAME))
+        })
+        .map(|idx| FuncId::new(idx as u32))
+}
+
+fn discover_entry_name(ir: &Module) -> Option<String> {
+    discover_entry_func(ir).map(|fid| func_name(ir, fid))
 }
 
 /// Resolve a function's display name (names are display-only in the IR;
@@ -563,5 +580,53 @@ pub fn render(reports: &[AnalyzeReport], json: bool) -> Result<String, CliError>
             .map(render_text)
             .collect::<Vec<_>>()
             .join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::{ClassData, ClassId, FuncRole, FunctionData, FunctionKind, Module};
+
+    use super::discover_entry_name;
+
+    fn push_func(m: &mut Module, name: &str, role: FuncRole) {
+        if m.classes.is_empty() {
+            let desc = m.sym.intern("LGlobal;");
+            m.classes.push(ClassData::new(desc, desc));
+        }
+        let sym = m.sym.intern(name);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+        fd.role = role;
+        m.functions.push(fd);
+    }
+
+    #[test]
+    fn entry_discovery_prefers_module_init_role_with_func_main_0_fallback() {
+        // 1. `FuncRole::ModuleInit` wins even when its name is not `func_main_0`
+        //    and another normal function happens to be named `func_main_0`.
+        let mut m = Module::new();
+        push_func(&mut m, "helper", FuncRole::Normal);
+        push_func(&mut m, "cctor", FuncRole::ClassStaticInit);
+        push_func(&mut m, "func_main_0", FuncRole::Normal);
+        push_func(&mut m, "global_init", FuncRole::ModuleInit);
+        assert_eq!(discover_entry_name(&m).as_deref(), Some("global_init"));
+
+        // 2. Without `FuncRole::ModuleInit`, `ClassStaticInit` and
+        //    `SyntheticHarness` are ignored and lookup falls back to `func_main_0`.
+        let mut fallback = Module::new();
+        push_func(&mut fallback, "cctor", FuncRole::ClassStaticInit);
+        push_func(&mut fallback, "__harness__", FuncRole::SyntheticHarness);
+        push_func(&mut fallback, "func_main_0", FuncRole::Normal);
+        assert_eq!(
+            discover_entry_name(&fallback).as_deref(),
+            Some("func_main_0")
+        );
+
+        // 3. Neither `FuncRole::ModuleInit` nor `func_main_0` -> `None`.
+        let mut none_mod = Module::new();
+        push_func(&mut none_mod, "cctor", FuncRole::ClassStaticInit);
+        push_func(&mut none_mod, "__harness__", FuncRole::SyntheticHarness);
+        push_func(&mut none_mod, "ordinary", FuncRole::Normal);
+        assert_eq!(discover_entry_name(&none_mod), None);
     }
 }

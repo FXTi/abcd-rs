@@ -130,6 +130,7 @@ fn stack_256k_end_to_end_1000_nested_if_else_chain() {
                 &mut m,
                 b_else,
                 Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     value: else_n,
@@ -223,6 +224,7 @@ fn stack_256k_end_to_end_300_nested_define_func_closures() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: child,
                 length: 0,
                 captures: vec![],
@@ -398,8 +400,8 @@ fn part1_async_eq_throw_await_folds_under_if_cond_use_counting() {
         b_entry,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     // Effectful barrier between `eq_throw` (`==`) and `IsFalse(eq_throw)` forces
@@ -551,6 +553,7 @@ fn es2abc_dynamic_arkts_getter_hides_three_abi_slots() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: f_get,
             captures: vec![],
             length: 0,

@@ -598,6 +598,7 @@ fn object_family_ops() {
         entry,
         Op::DefineFunc {
             body: meth,
+            env: erek_ir::EnvBase::Current,
             captures: vec![(cap, p)],
             length: 0,
         },
@@ -1090,6 +1091,7 @@ fn gap_site_with_real_callee_runs_both_edges() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -1166,6 +1168,7 @@ fn gap_enter_overapprox_binds_all_formals() {
         entry,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -1277,6 +1280,7 @@ fn mini_gap_tag_overapprox_direct_call() {
         join,
         Op::DefineFunc {
             body: cb,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },

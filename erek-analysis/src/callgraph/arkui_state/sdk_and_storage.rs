@@ -227,8 +227,7 @@ fn resolve_direct_ohos_sdk_ident(
                         return None;
                     }
                     let req_spec = module
-                        .class(f_cid)
-                        .and_then(|cd| cd.es_module.as_ref())
+                        .class_es_module(f_cid)
                         .and_then(|em| em.module_requests.get(*index as usize))
                         .and_then(|mr| module.sym.resolve(mr.specifier))?;
                     if !OhmUrl::is_sdk_specifier(req_spec) {
@@ -967,6 +966,7 @@ pub(super) fn index_sdk_super_and_storage(
                         | Op::UnaryOp { .. }
                         | Op::CondBranch { .. }
                         | Op::Branch { .. }
+                        | Op::Switch(_)
                         | Op::PutLexVar { .. }
                         | Op::StoreModuleVar { .. } => true,
                         Op::LoadProp { object, name }
@@ -1133,6 +1133,7 @@ pub(super) fn index_sdk_super_and_storage(
                             | Op::TestProp { .. }
                             | Op::CondBranch { .. }
                             | Op::Branch { .. }
+                            | Op::Switch(_)
                             | Op::PutLexVar { .. } => true,
                             Op::Return { value: Some(rv) } if *rv == ov => {
                                 fd.kind == FunctionKind::Constructor

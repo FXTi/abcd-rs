@@ -317,17 +317,11 @@ impl<'m> Ctx<'m> {
                     *idx += consumed;
                     continue;
                 }
-                if let Some((off, m)) =
+                if let Some((off, tgt)) =
                     self.find_ramsey_forward_merge(&children[i..], active, follow)
                 {
                     let d_max = i + off;
-                    let label = format!("L${}", m.index());
-                    self.f_mut().arm_scopes.push(ArmScope {
-                        entry: m,
-                        label: label.clone(),
-                        fallthrough_ok: true,
-                        ramsey: true,
-                    });
+                    let (label, inner_fl, is_irr) = self.open_ramsey_scope(tgt);
                     ts.sinks.push(Vec::new());
                     if d_max < children.len() {
                         ts.tasks.push(StructTask::SeqStep {
@@ -337,12 +331,13 @@ impl<'m> Ctx<'m> {
                             follow,
                         });
                     }
-                    ts.tasks.push(StructTask::FinishRamseyScope { label });
+                    ts.tasks
+                        .push(StructTask::FinishRamseyScope { label, is_irr });
                     ts.tasks.push(StructTask::SeqStep {
                         children: children[i..d_max].to_vec(),
                         idx: 0,
                         active,
-                        follow: Follow::Entry(m),
+                        follow: inner_fl,
                     });
                     return;
                 }
@@ -404,14 +399,17 @@ impl<'m> Ctx<'m> {
         loop {
             match self.f().node(id) {
                 RegionNode::Block(b) => return Follow::Entry(*b),
-                RegionNode::If { head, .. } => return Follow::Entry(*head),
+                RegionNode::If { head, .. } | RegionNode::Switch { head, .. } => {
+                    return Follow::Entry(*head);
+                }
                 RegionNode::Loop { header, .. } => return Follow::Entry(*header),
                 RegionNode::Labeled { label, .. } => return Follow::Entry(*label),
                 RegionNode::Seq(children) => match children.first() {
                     Some(&c) => id = c,
                     None => return Follow::Tail,
                 },
-                RegionNode::Alternates(_) | RegionNode::Irreducible { .. } => {
+                RegionNode::Irreducible { .. } => return Follow::Irreducible(id),
+                RegionNode::Alternates(_) => {
                     return Follow::Unknown;
                 }
             }
@@ -440,8 +438,9 @@ impl<'m> Ctx<'m> {
             Term::None => unreachable!("handled above"),
             Term::Branch(dest) => {
                 self.push_main_phi(out, &parts.main, &parts.phi);
-                if let Some(act) = self.edge_action_with_follow(b, dest, follow) {
-                    out.push(act);
+                let act = self.edge_action_with_follow(b, dest, follow);
+                if !act.is_empty() {
+                    out.extend(act);
                 } else if Follow::Entry(dest) != follow
                     && self.f().cross_arm.contains(&(b, dest))
                     && let Some(dup) = self.try_cross_arm_fold(b, dest, follow)
@@ -466,12 +465,12 @@ impl<'m> Ctx<'m> {
                 // Cross-arm edges (the `goto shared` idiom): duplicate
                 // the sibling arm's shared tail into this arm (after
                 // the edge's phi assigns).
-                let dup_t = if act_t.is_none() && self.f().cross_arm.contains(&(b, t)) {
+                let dup_t = if act_t.is_empty() && self.f().cross_arm.contains(&(b, t)) {
                     self.try_cross_arm_fold(b, t, follow)
                 } else {
                     None
                 };
-                let dup_f = if act_f.is_none() && self.f().cross_arm.contains(&(b, f)) {
+                let dup_f = if act_f.is_empty() && self.f().cross_arm.contains(&(b, f)) {
                     self.try_cross_arm_fold(b, f, follow)
                 } else {
                     None
@@ -479,12 +478,12 @@ impl<'m> Ctx<'m> {
                 // Handler-shim cut edges (out-of-set targets whose
                 // continuation fall-out is not guaranteed): duplicate
                 // the small terminal tail into the matching arm.
-                let tail_t = if act_t.is_none() && dup_t.is_none() {
+                let tail_t = if act_t.is_empty() && dup_t.is_none() {
                     self.shim_tail_dup(t).map(|(nodes, _)| nodes)
                 } else {
                     None
                 };
-                let tail_f = if act_f.is_none() && dup_f.is_none() {
+                let tail_f = if act_f.is_empty() && dup_f.is_none() {
                     self.shim_tail_dup(f).map(|(nodes, _)| nodes)
                 } else {
                     None
@@ -536,6 +535,190 @@ impl<'m> Ctx<'m> {
                     }
                 }
             }
+            Term::Switch {
+                disc,
+                cases,
+                default_dest,
+            } => {
+                let groups = Self::group_switch_arms(cases, default_dest);
+                let all_targets: Vec<BlockId> = groups
+                    .iter()
+                    .map(|(_, t)| *t)
+                    .chain(std::iter::once(default_dest))
+                    .collect();
+                let (mut per_phi, rest_phi) = Self::partition_phi_multi(&parts.phi, &all_targets);
+                let default_phi = per_phi.pop().unwrap_or_default();
+                self.push_main_phi(out, &parts.main, &rest_phi);
+
+                let mut built_cases: Vec<SwitchCase> = Vec::new();
+                for ((tests, target), phi_vec) in groups.into_iter().zip(per_phi) {
+                    let mut arm_body = Vec::new();
+                    Self::push_stmts(&mut arm_body, Self::stmts_leaves(&phi_vec));
+                    let act = self.edge_action_with_follow(b, target, follow);
+                    let no_act = act.is_empty();
+                    arm_body.extend(act);
+                    if no_act
+                        && Follow::Entry(target) != follow
+                        && let Some((tail, _)) = self.shim_tail_dup(target)
+                    {
+                        arm_body.extend(tail);
+                    }
+                    if !arm_body.last().is_some_and(is_terminal_node) {
+                        arm_body.push(SNode::Break { label: None });
+                    }
+                    built_cases.push(SwitchCase {
+                        tests,
+                        body: arm_body,
+                    });
+                }
+
+                let mut def_body = Vec::new();
+                Self::push_stmts(&mut def_body, Self::stmts_leaves(&default_phi));
+                let def_act = self.edge_action_with_follow(b, default_dest, follow);
+                let def_no_act = def_act.is_empty();
+                def_body.extend(def_act);
+                if def_no_act
+                    && Follow::Entry(default_dest) != follow
+                    && let Some((tail, _)) = self.shim_tail_dup(default_dest)
+                {
+                    def_body.extend(tail);
+                }
+                if !def_body.is_empty() {
+                    built_cases.push(SwitchCase {
+                        tests: Vec::new(),
+                        body: def_body,
+                    });
+                }
+
+                if built_cases.is_empty() {
+                    if !expr_is_pure(&disc, &self.safe_idents) {
+                        Self::push_stmts(out, vec![Leaf::Raw(Stmt::Expr(disc))]);
+                    }
+                } else {
+                    self.stats.switches += 1;
+                    out.push(SNode::Switch {
+                        disc,
+                        cases: built_cases,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Emit a `RegionNode::Switch` node iteratively (`#107`).
+    pub(in crate::structure) fn step_emit_switch(
+        &mut self,
+        id: RegionId,
+        active: Option<usize>,
+        follow: Follow,
+        ts: &mut TaskState,
+    ) {
+        let (head, arms) = match self.f().node(id) {
+            RegionNode::Switch { head, arms, .. } => (*head, arms.clone()),
+            _ => unreachable!("step_emit_switch on non-Switch"),
+        };
+        let parts = self.block_parts(head);
+        let Term::Switch {
+            disc,
+            cases,
+            default_dest,
+        } = parts.term
+        else {
+            if let Some(mut sink) = ts.sinks.pop() {
+                self.push_main_phi(&mut sink, &parts.main, &parts.phi);
+                sink.push(SNode::Honest(format!(
+                    "region Switch head B{} has no switch terminator (data shape) — arms emitted sequentially",
+                    head.index()
+                )));
+                ts.sinks.push(sink);
+            }
+            for &(_, arm_r) in arms.iter().rev() {
+                ts.tasks.push(StructTask::EmitNode {
+                    id: arm_r,
+                    active,
+                    follow,
+                });
+            }
+            return;
+        };
+
+        let groups = Self::group_switch_arms(cases, default_dest);
+        let all_targets: Vec<BlockId> = groups
+            .iter()
+            .map(|(_, t)| *t)
+            .chain(std::iter::once(default_dest))
+            .collect();
+        let (mut per_phi, rest_phi) = Self::partition_phi_multi(&parts.phi, &all_targets);
+        let default_phi = per_phi.pop().unwrap_or_default();
+        if let Some(mut sink) = ts.sinks.pop() {
+            self.push_main_phi(&mut sink, &parts.main, &rest_phi);
+            ts.sinks.push(sink);
+        }
+
+        let mut plans: Vec<SwitchArmPlan> = Vec::with_capacity(groups.len() + 1);
+        for ((tests, target), phi) in groups.into_iter().zip(per_phi) {
+            let arm_r = arms.iter().find_map(|&(b, r)| (b == target).then_some(r));
+            plans.push(SwitchArmPlan {
+                tests,
+                target,
+                is_default: false,
+                phi,
+                arm_r,
+            });
+        }
+        let def_arm_r = arms
+            .iter()
+            .find_map(|&(b, r)| (b == default_dest).then_some(r));
+        plans.push(SwitchArmPlan {
+            tests: Vec::new(),
+            target: default_dest,
+            is_default: true,
+            phi: default_phi,
+            arm_r: def_arm_r,
+        });
+
+        let first = &plans[0];
+        let first_arm_r = first.arm_r;
+        let first_target = first.target;
+        let act = if first_arm_r.is_none() {
+            self.edge_action_with_follow(head, first_target, follow)
+        } else {
+            self.edge_structural_action(head, first_target, Follow::Unknown)
+                .into_iter()
+                .collect()
+        };
+        let no_act = act.is_empty() && self.edge_enters_irreducible(head, first_target).is_none();
+        let mut init = Vec::new();
+        Self::push_stmts(&mut init, Self::stmts_leaves(&first.phi));
+        if first_arm_r.is_some()
+            && let Some((_, sv)) = self.edge_enters_irreducible(head, first_target)
+        {
+            init.push(irr_entry_assign(sv, first_target));
+        }
+        let first_tests = first.tests.clone();
+        let first_is_default = first.is_default;
+        ts.sinks.push(init);
+        ts.tasks.push(StructTask::SwitchStep {
+            head,
+            disc,
+            follow,
+            active,
+            plans,
+            idx: 1,
+            built_cases: Vec::new(),
+            cur_tests: first_tests,
+            cur_target: first_target,
+            cur_is_default: first_is_default,
+            cur_act: act,
+            cur_no_act: no_act,
+            cur_arm_is_none: first_arm_r.is_none(),
+        });
+        if let Some(r) = first_arm_r {
+            ts.tasks.push(StructTask::EmitNode {
+                id: r,
+                active,
+                follow,
+            });
         }
     }
 
@@ -627,12 +810,18 @@ impl<'m> Ctx<'m> {
             });
             let mut src_init = Vec::new();
             Self::push_stmts(&mut src_init, Self::stmts_leaves(&src_phi));
+            if src_r.is_some()
+                && let Some((_, sv)) = self.edge_enters_irreducible(head, src_dest)
+            {
+                src_init.push(irr_entry_assign(sv, src_dest));
+            }
             ts.sinks.push(src_init);
             ts.tasks.push(StructTask::RamseyIfAfterSrc {
                 head,
                 if_cond,
                 src_dest,
                 src_r_is_none: src_r.is_none(),
+                tgt_entry,
                 tgt_label,
                 tgt_phi,
                 tgt_r,
@@ -652,13 +841,20 @@ impl<'m> Ctx<'m> {
         let act_t = if then_r.is_none() {
             self.edge_action_with_follow(head, t, follow)
         } else {
-            self.edge_action(head, t)
+            self.edge_structural_action(head, t, Follow::Unknown)
+                .into_iter()
+                .collect()
         };
-        let no_act_t = act_t.is_none();
+        let no_act_t = act_t.is_empty() && self.edge_enters_irreducible(head, t).is_none();
         let mut then: Vec<SNode> = Vec::new();
         Self::push_stmts(&mut then, Self::stmts_leaves(&phi_t));
+        if then_r.is_some()
+            && let Some((_, sv)) = self.edge_enters_irreducible(head, t)
+        {
+            then.push(irr_entry_assign(sv, t));
+        }
         let mut duped_t = false;
-        if act_t.is_none()
+        if no_act_t
             && self.f().cross_arm.contains(&(head, t))
             && let Some(dup) = self.try_cross_arm_fold(head, t, follow)
         {
@@ -716,7 +912,9 @@ impl<'m> Ctx<'m> {
             let f_in = body_blocks.contains(&f);
             if t_in != f_in {
                 let (stay, exit) = if t_in { (t, f) } else { (f, t) };
-                if self.clean_while_main_ok(header, &body_blocks, &parts, stay, exit, &cond) {
+                if !self.f().irr_of_block.contains_key(&stay)
+                    && self.clean_while_main_ok(header, &body_blocks, &parts, stay, exit, &cond)
+                {
                     let exit_is_break = matches!(
                         self.f().eclass.get(&(header, exit)),
                         Some(EdgeClass::Break { labeled: false, .. })
@@ -737,7 +935,7 @@ impl<'m> Ctx<'m> {
                     if exit_is_break
                         && !exit_phis_bypassed
                         && self.plain_break_ok(exit, follow)
-                        && self.body_breaks_ok(body_r, &body_blocks, exit, follow)
+                        && self.body_breaks_ok(header, body_r, &body_blocks, exit, follow)
                     {
                         self.stats.loops_while += 1;
                         let (phi_stay, phi_exit, rest) =
@@ -766,7 +964,9 @@ impl<'m> Ctx<'m> {
         }
 
         if kind == LoopKind::DoWhile
+            && !self.f().irr_of_block.contains_key(&header)
             && let Some(latch) = self.find_do_while_latch(header, &body_blocks)
+            && !self.f().irr_of_block.contains_key(&latch)
         {
             let lp = self.block_parts(latch);
             if self.last_block(body_r) == Some(latch)
@@ -801,10 +1001,7 @@ impl<'m> Ctx<'m> {
                             && body_blocks.contains(&from)
                             && matches!(
                                 class,
-                                EdgeClass::Break {
-                                    labeled: false,
-                                    header: h
-                                } if *h == header
+                                EdgeClass::Break { header: h, .. } if *h == header
                             )
                     });
                 if exit_is_break
@@ -902,6 +1099,7 @@ impl<'m> Ctx<'m> {
     /// header exit). Violations disable the clean form.
     pub(in crate::structure) fn body_breaks_ok(
         &self,
+        header: BlockId,
         body_r: RegionId,
         body_blocks: &BTreeSet<BlockId>,
         exit: BlockId,
@@ -912,7 +1110,8 @@ impl<'m> Ctx<'m> {
             if !body_blocks.contains(from) || body_blocks.contains(to) {
                 continue;
             }
-            if let EdgeClass::Break { labeled: false, .. } = class
+            if let EdgeClass::Break { header: h, labeled } = class
+                && (!*labeled || *h == header)
                 && *to != exit
                 && !self.plain_break_ok(*to, follow)
             {
@@ -934,16 +1133,19 @@ impl<'m> Ctx<'m> {
             RegionNode::Irreducible { blocks, .. } => blocks.clone(),
             _ => unreachable!("emit_irreducible on non-Irreducible"),
         };
+        let prehoisted = self.f().irr_plans.get(&id).cloned();
         self.stats.irreducible_fallbacks += 1;
         let set: BTreeSet<BlockId> = blocks.iter().copied().collect();
-        let entry = blocks
-            .iter()
-            .copied()
-            .find(|&b| {
-                self.f()
-                    .eclass
-                    .keys()
-                    .any(|&(from, t)| t == b && !set.contains(&from))
+        let entry = prehoisted
+            .as_ref()
+            .and_then(|p| p.initial_entry)
+            .or_else(|| {
+                blocks.iter().copied().find(|&b| {
+                    self.f()
+                        .eclass
+                        .keys()
+                        .any(|&(from, t)| t == b && !set.contains(&from))
+                })
             })
             .unwrap_or(blocks[0]);
         out.push(SNode::Honest(format!(
@@ -954,7 +1156,7 @@ impl<'m> Ctx<'m> {
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
-        self.emit_dispatch_loop(&blocks, entry, active, out);
+        self.emit_dispatch_loop(&blocks, entry, active, prehoisted.as_ref(), out);
     }
 
     /// The whole-function state-machine fallback (see `build`): d-P1
@@ -1024,27 +1226,47 @@ impl<'m> Ctx<'m> {
             cores.join(", "),
             crosses.join(", ")
         )));
-        self.emit_dispatch_loop(&blocks, entry, None, out);
+        self.emit_dispatch_loop(&blocks, entry, None, None, out);
     }
 
     /// Unified state-variable dispatch loop over `blocks` (`R5-5`):
-    /// preserves `TryRegion` exception routing, partitions `CondBranch`
-    /// `PhiAssign`s per outgoing edge, and qualifies `continue D$k;` /
-    /// `break D$k;` with an explicit dispatch-loop label.
+    /// preserves `TryRegion` exception routing, partitions `CondBranch` /
+    /// `Switch` `PhiAssign`s per outgoing edge, qualifies `continue D$k;` /
+    /// `break D$k;` with an explicit dispatch-loop label, and when
+    /// `prehoisted` is `Some` with `initial_entry.is_none()`, guards `D$k`
+    /// behind `if (s$k !== undefined)` so paths bypassing a multi-entry
+    /// local `RegionNode::Irreducible` never enter it.
     pub(in crate::structure) fn emit_dispatch_loop(
         &mut self,
         blocks: &[BlockId],
         entry: BlockId,
         active: Option<usize>,
+        prehoisted: Option<&IrrNodePlan>,
         out: &mut Vec<SNode>,
     ) {
         self.stats.state_machine_blocks += blocks.len();
         let set: BTreeSet<BlockId> = blocks.iter().copied().collect();
-        let idx = self.state_counter;
-        self.state_counter += 1;
-        let state = format!("s${idx}");
-        let dispatch_label = format!("D${idx}");
-        let catch_tmp = format!("e${idx}");
+        let (state, dispatch_label, catch_tmp, guard_entry, reset_on_exit) = match prehoisted {
+            Some(plan) => (
+                plan.state_var.clone(),
+                plan.dispatch_label.clone(),
+                plan.catch_tmp.clone(),
+                plan.initial_entry.is_none(),
+                true,
+            ),
+            None => {
+                let idx = self.state_counter;
+                self.state_counter += 1;
+                (
+                    format!("s${idx}"),
+                    format!("D${idx}"),
+                    format!("e${idx}"),
+                    false,
+                    false,
+                )
+            }
+        };
+        let reset_ref = reset_on_exit.then_some(state.as_str());
 
         let mut order: Vec<BlockId> = vec![entry];
         order.extend(blocks.iter().copied().filter(|&b| b != entry));
@@ -1082,19 +1304,22 @@ impl<'m> Ctx<'m> {
                 }
             }
         }
+        let mut loop_nodes: Vec<SNode> = Vec::new();
         for cname in predeclared_catch_vars {
-            out.push(SNode::Stmts(vec![Leaf::Decl {
+            loop_nodes.push(SNode::Stmts(vec![Leaf::Decl {
                 name: cname,
                 mutable: true,
                 value: None,
             }]));
         }
 
-        out.push(SNode::Stmts(vec![Leaf::Decl {
-            name: state.clone(),
-            mutable: true,
-            value: Some(num_lit(entry.index() as f64)),
-        }]));
+        if prehoisted.is_none() {
+            loop_nodes.push(SNode::Stmts(vec![Leaf::Decl {
+                name: state.clone(),
+                mutable: true,
+                value: Some(num_lit(entry.index() as f64)),
+            }]));
+        }
 
         let mut arms: Vec<(BlockId, Vec<SNode>)> = Vec::new();
         for b in order {
@@ -1115,7 +1340,7 @@ impl<'m> Ctx<'m> {
                             label: Some(dispatch_label.clone()),
                         });
                     } else {
-                        out_exits(self, &mut body, b, dest, &dispatch_label);
+                        out_exits(self, &mut body, b, dest, &dispatch_label, reset_ref);
                     }
                 }
                 Term::Cond(cond, t, f) => {
@@ -1132,7 +1357,7 @@ impl<'m> Ctx<'m> {
                             label: Some(dispatch_label.clone()),
                         });
                     } else {
-                        out_exits(self, &mut then, b, t, &dispatch_label);
+                        out_exits(self, &mut then, b, t, &dispatch_label, reset_ref);
                     }
                     let mut otherwise = Vec::new();
                     Self::push_stmts(&mut otherwise, Self::stmts_leaves(&phi_f));
@@ -1145,12 +1370,82 @@ impl<'m> Ctx<'m> {
                             label: Some(dispatch_label.clone()),
                         });
                     } else {
-                        out_exits(self, &mut otherwise, b, f, &dispatch_label);
+                        out_exits(self, &mut otherwise, b, f, &dispatch_label, reset_ref);
                     }
                     body.push(SNode::If {
                         cond,
                         then,
                         otherwise,
+                    });
+                }
+                Term::Switch {
+                    disc,
+                    cases,
+                    default_dest,
+                } => {
+                    let groups = Self::group_switch_arms(cases, default_dest);
+                    let all_targets: Vec<BlockId> = groups
+                        .iter()
+                        .map(|(_, t)| *t)
+                        .chain(std::iter::once(default_dest))
+                        .collect();
+                    let (mut per_phi, rest_phi) =
+                        Self::partition_phi_multi(&parts.phi, &all_targets);
+                    let default_phi = per_phi.pop().unwrap_or_default();
+                    self.push_main_phi(&mut body, &parts.main, &rest_phi);
+                    let mut sw_cases = Vec::new();
+                    for ((tests, target), phi_vec) in groups.into_iter().zip(per_phi) {
+                        let mut arm_body = Vec::new();
+                        Self::push_stmts(&mut arm_body, Self::stmts_leaves(&phi_vec));
+                        if set.contains(&target) {
+                            arm_body.push(SNode::Stmts(vec![Leaf::Assign {
+                                target: state.clone(),
+                                value: num_lit(target.index() as f64),
+                            }]));
+                            arm_body.push(SNode::Continue {
+                                label: Some(dispatch_label.clone()),
+                            });
+                        } else {
+                            out_exits(self, &mut arm_body, b, target, &dispatch_label, reset_ref);
+                        }
+                        if !arm_body.last().is_some_and(is_terminal_node) {
+                            arm_body.push(SNode::Break { label: None });
+                        }
+                        sw_cases.push(SwitchCase {
+                            tests,
+                            body: arm_body,
+                        });
+                    }
+                    let mut def_body = Vec::new();
+                    Self::push_stmts(&mut def_body, Self::stmts_leaves(&default_phi));
+                    if set.contains(&default_dest) {
+                        def_body.push(SNode::Stmts(vec![Leaf::Assign {
+                            target: state.clone(),
+                            value: num_lit(default_dest.index() as f64),
+                        }]));
+                        def_body.push(SNode::Continue {
+                            label: Some(dispatch_label.clone()),
+                        });
+                    } else {
+                        out_exits(
+                            self,
+                            &mut def_body,
+                            b,
+                            default_dest,
+                            &dispatch_label,
+                            reset_ref,
+                        );
+                    }
+                    if !def_body.is_empty() {
+                        sw_cases.push(SwitchCase {
+                            tests: Vec::new(),
+                            body: def_body,
+                        });
+                    }
+                    self.stats.switches += 1;
+                    body.push(SNode::Switch {
+                        disc,
+                        cases: sw_cases,
                     });
                 }
             }
@@ -1227,11 +1522,24 @@ impl<'m> Ctx<'m> {
                 otherwise: chain,
             }];
         }
-        out.push(SNode::While {
+        loop_nodes.push(SNode::While {
             label: Some(dispatch_label),
             cond: None,
             body: chain,
         });
+        if guard_entry {
+            out.push(SNode::If {
+                cond: Expr::Compare {
+                    op: CmpOp::StrictNotEq,
+                    left: Box::new(Expr::Ident(state)),
+                    right: Box::new(Expr::Lit(crate::expr::Lit::Undefined)),
+                },
+                then: loop_nodes,
+                otherwise: Vec::new(),
+            });
+        } else {
+            out.extend(loop_nodes);
+        }
     }
 
     /// Clean-`while` precondition (`D2`): `emit_clean_while` moves `parts.main`

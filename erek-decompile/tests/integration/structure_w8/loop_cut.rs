@@ -983,8 +983,8 @@ fn loop_cut_kept_main_stmt() {
             lc.test,
             Op::BinaryOp {
                 op: erek_ir::op::BinOp::Add,
-                left: p1,
-                right: p2,
+                lhs: p1,
+                rhs: p2,
             },
         );
         // fin reads v9 twice (the multi-use that defeats inlining).
@@ -993,8 +993,8 @@ fn loop_cut_kept_main_stmt() {
             lc.fin,
             Op::BinaryOp {
                 op: erek_ir::op::BinOp::Add,
-                left: v9,
-                right: v9,
+                lhs: v9,
+                rhs: v9,
             },
         );
         set_term(m, lc.fin, Op::Return { value: Some(s9) });

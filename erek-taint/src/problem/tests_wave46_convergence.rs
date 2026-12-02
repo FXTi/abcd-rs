@@ -22,8 +22,8 @@ use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsConfig, IfdsProblem, IfdsSolver};
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::{DefineClassData, SuperCheck};
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{DefineClassData, EnvBase, SuperCheck};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, Edge, EdgeKind, FuncId, FunctionData, FunctionKind,
@@ -49,8 +49,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -65,6 +71,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -253,6 +271,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
         b_e1,
         Op::DefineFunc {
             body: f_shared,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -354,6 +373,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
         b_po,
         Op::DefineFunc {
             body: f_shared,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -392,6 +412,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
             h_entry,
             Op::DefineFunc {
                 body: efn,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -421,6 +442,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
             h_loop,
             Op::DefineFunc {
                 body: pfn,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -733,6 +755,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
         &mut m,
         b_ec,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -748,6 +771,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -758,6 +782,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_src,
@@ -781,6 +806,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
         b_main,
         Op::DefineFunc {
             body: f_env_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -814,6 +840,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
         b_main,
         Op::DefineFunc {
             body: f_tok_reader,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -998,6 +1025,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ctor,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -1032,6 +1060,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ctor,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_carrier,
@@ -1046,6 +1075,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
             &mut m,
             b_ctor,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1122,6 +1152,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ctor,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1155,6 +1186,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ir,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -1165,6 +1197,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ir,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: p_ir_this,
@@ -1176,6 +1209,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_ir,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1205,6 +1239,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         b_ir,
         Op::DefineFunc {
             body: f_render_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1230,6 +1265,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_pf,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -1240,6 +1276,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_pf,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_base_obj,
@@ -1251,6 +1288,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_pf,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1271,6 +1309,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_pf,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1311,6 +1350,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_mc,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -1321,6 +1361,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_mc,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_unk_o,
@@ -1332,6 +1373,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_mc,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1343,6 +1385,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         b_mc,
         Op::DefineFunc {
             body: f_mut_helper,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1363,6 +1406,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
         &mut m,
         b_mc,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1442,6 +1486,7 @@ fn viewpu_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly()
             b_main,
             Op::DefineFunc {
                 body: ctrl_fn,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1657,6 +1702,7 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
         b_root,
         Op::DefineFunc {
             body: f_pub,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1689,6 +1735,7 @@ fn pid_pub_scope_memo_and_arkui_ctr_call_bits_preserve_epoch_and_ctr_exactness()
         b_root,
         Op::DefineFunc {
             body: f_read,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },

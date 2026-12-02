@@ -423,12 +423,15 @@ fn synthetic_merge_abc_all_four_pipelines_across_versions() {
         // 3) Lift + IR metadata verification + v2lift & v2opt rewrite
         let ir = lift_file(&file1).expect("lift merge-abc");
         assert!(verify_module(&ir).is_ok());
-        let main_ir = ir
+        let (main_cid_idx, main_ir) = ir
             .classes
             .iter()
-            .find(|c| ir.sym.resolve(c.descriptor) == Some("Lmain;"))
+            .enumerate()
+            .find(|(_, c)| ir.sym.resolve(c.descriptor) == Some("Lmain;"))
             .expect("IR Lmain;");
-        let es_main = main_ir.es_module.as_ref().expect("Lmain.es_module");
+        let es_main = ir
+            .class_es_module(erek_ir::ClassId::new(main_cid_idx as u32))
+            .expect("Lmain module_record Esm");
         assert_eq!(es_main.module_requests.len(), 2);
         assert!(!es_main.module_requests[0].lazy);
         assert!(es_main.module_requests[1].lazy);

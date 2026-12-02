@@ -95,6 +95,7 @@ fn standalone_lower_module_encodes_and_roundtrips() {
     });
     m.insts.push(Inst {
         op: Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(1),
             captures: Vec::new(),
             length: 0,
@@ -245,6 +246,7 @@ fn rewrite_file_materializes_synthesized_entities() {
     });
     module.insts.push(Inst {
         op: Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: synth_fid,
             captures: Vec::new(),
             length: 0,
@@ -740,8 +742,8 @@ fn rewrite_file_syncs_in_memory_slot_number_and_remaps_param_annotations() {
     m.insts.push(Inst {
         op: Op::BinaryOp {
             op: erek_ir::BinOp::Add,
-            left: p0,
-            right: p0,
+            lhs: p0,
+            rhs: p0,
         },
         result: Some(sum),
         block: b0,
@@ -899,8 +901,8 @@ fn rewrite_file_owned_and_lazy_span_base_file_are_byte_identical_across_batches(
     module.insts.push(Inst {
         op: Op::BinaryOp {
             op: erek_ir::BinOp::Add,
-            left: p0,
-            right: v_arr,
+            lhs: p0,
+            rhs: v_arr,
         },
         result: Some(v_sum),
         block: f0_bb,
@@ -1503,4 +1505,393 @@ fn rewrite_file_multi_field_class_merging_preserves_order_annotations_and_remaps
         decoded.classes[&dec_t_sid].fields.len(),
         EXISTING_COUNT + SYNTH_COUNT
     );
+}
+
+#[test]
+fn module_record_class_role_global_and_explicit_frame_abi_roundtrip() {
+    use erek_ir::{
+        ClassRole, EsModule, ExportDecl, FrameAbi, FrameSlots, FuncRole, ModuleRecord,
+        ModuleRecordKind, this_param_index,
+    };
+
+    let mut m = Module::new();
+
+    // 0. Non-`L_GLOBAL;` custom carrier marked `ClassRole::Global`.
+    let custom_global_desc = m.sym.intern("LEntryGlobal;");
+    let mut custom_global = ClassData::new(custom_global_desc, custom_global_desc);
+    custom_global.role = ClassRole::Global;
+    custom_global.methods = vec![FuncId::new(0)];
+    m.classes.push(custom_global);
+
+    // 1. Per-unit `--merge-abc` class owning an `Esm` `ModuleRecord`.
+    let unit_desc = m.sym.intern("LSubUnit;");
+    let mut unit_cls = ClassData::new(unit_desc, unit_desc);
+    unit_cls.modifiers = Modifiers::PUBLIC;
+    unit_cls.methods = vec![FuncId::new(1), FuncId::new(2)];
+    m.classes.push(unit_cls);
+
+    let sub_dep = m.sym.intern("./sub_dep");
+    let sub_sym = m.sym.intern("subVal");
+    let _esm_rec = m.add_module_record(ModuleRecord {
+        name: unit_desc,
+        owner_class: Some(ClassId::new(1)),
+        entry_func: Some(FuncId::new(1)),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: sub_sym,
+                import_name: sub_sym,
+                module_request: sub_dep,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: sub_sym,
+                export_name: sub_sym,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: sub_dep,
+                lazy: true,
+            }],
+        }),
+    });
+
+    // Also include top-level standalone ESM request so `ClassRole::Global` gets `PUBLIC`.
+    let top_dep = m.sym.intern("./top_dep");
+    m.module_requests.push(ModuleRequest {
+        specifier: top_dep,
+        lazy: false,
+    });
+
+    // Func 0: `entry` (`FuncRole::ModuleInit`, `FrameAbi::HERMES_DEFAULT` -> `this` at `params[0]`).
+    let entry_name = m.sym.intern("entry");
+    let mut f0 = FunctionData::new(ClassId::new(0), entry_name, IrFunctionKind::Function);
+    f0.role = FuncRole::ModuleInit;
+    f0.modifiers = Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::CONCURRENT;
+    f0.frame_abi = FrameAbi::HERMES_DEFAULT;
+    let b0 = erek_ir::BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    f0.blocks.push(b0);
+    let p_this0 = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Param(0),
+        ty: Ty::Any,
+    });
+    f0.params.push(p_this0);
+    let i_ret0 = InstId::new(m.insts.len() as u32);
+    m.insts.push(Inst {
+        op: Op::Return {
+            value: Some(p_this0),
+        },
+        result: None,
+        block: b0,
+        loc: None,
+    });
+    m.blocks[b0.index()].insts.push(i_ret0);
+
+    // Func 1: `unit_fn` (`FrameAbi::from_call_type_bits(0b1001)` -> `[func][this]`, `this` at `params[1]`).
+    let unit_fn_name = m.sym.intern("unit_fn");
+    let mut f1 = FunctionData::new(ClassId::new(1), unit_fn_name, IrFunctionKind::Function);
+    f1.modifiers = Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SENDABLE;
+    f1.frame_abi = FrameAbi::from_call_type_bits(0b1001);
+    let b1 = erek_ir::BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    f1.blocks.push(b1);
+    for idx in 0..2u16 {
+        let pv = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        f1.params.push(pv);
+    }
+    let p_this1 = f1.params[1];
+    let i_ret1 = InstId::new(m.insts.len() as u32);
+    m.insts.push(Inst {
+        op: Op::Return {
+            value: Some(p_this1),
+        },
+        result: None,
+        block: b1,
+        loc: None,
+    });
+    m.blocks[b1.index()].insts.push(i_ret1);
+
+    // Func 2: external `native` method (`Modifiers::NATIVE`, empty body).
+    let native_name = m.sym.intern("native_hook");
+    let mut f2 = FunctionData::new(ClassId::new(1), native_name, IrFunctionKind::Function);
+    f2.is_external = true;
+    f2.modifiers = Modifiers::PUBLIC | Modifiers::NATIVE;
+
+    m.functions.extend([f0, f1, f2]);
+    assert!(verify_module(&m).is_ok());
+
+    let lowered = lower_module(&m, Version::new(12, 0, 6, 0)).expect("lower_module");
+    let cg_sid = lowered.strings.get("LEntryGlobal;").unwrap();
+    assert!(!lowered.classes[&cg_sid].is_external);
+    assert!(
+        lowered.classes[&cg_sid]
+            .access_flags
+            .contains(AccessFlags::PUBLIC)
+    );
+    assert_eq!(
+        lowered.classes[&cg_sid].methods[0].function_kind,
+        FileFunctionKind::ConcurrentFunction
+    );
+
+    let unit_sid = lowered.strings.get("LSubUnit;").unwrap();
+    let unit_out = &lowered.classes[&unit_sid];
+    assert_eq!(
+        unit_out.methods[0].function_kind,
+        FileFunctionKind::SendableFunction
+    );
+    assert!(
+        unit_out.methods[1]
+            .access_flags
+            .contains(AccessFlags::NATIVE)
+    );
+    assert!(
+        unit_out
+            .fields
+            .iter()
+            .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleData(_)))),
+        "per-class ModuleRecordKind::Esm must emit FieldValue::ModuleData"
+    );
+    assert!(
+        unit_out
+            .fields
+            .iter()
+            .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleRequestPhase(_)))),
+        "lazy per-class request must emit FieldValue::ModuleRequestPhase"
+    );
+
+    // Encode -> decode -> lift_file round-trips ConcurrentFunction / SendableFunction,
+    // both explicit `FrameAbi`s, and per-class ESM!
+    let bytes = erek_abc_file::encode(&lowered).expect("encode");
+    let decoded = erek_abc_file::decode(&bytes).expect("decode");
+    let dec_cg_sid = decoded.strings.get("LEntryGlobal;").unwrap();
+    let dec_unit_sid = decoded.strings.get("LSubUnit;").unwrap();
+    assert_eq!(
+        decoded.classes[&dec_cg_sid].methods[0].function_kind,
+        FileFunctionKind::ConcurrentFunction
+    );
+    assert_eq!(
+        decoded.classes[&dec_unit_sid].methods[0].function_kind,
+        FileFunctionKind::SendableFunction
+    );
+    let relifted = erek_abc_lift::lift_file(&decoded).expect("lift_file");
+    assert!(verify_module(&relifted).is_ok());
+
+    let rf_entry = relifted
+        .functions
+        .iter()
+        .find(|f| relifted.sym.as_str(f.name) == Some("entry"))
+        .expect("entry lifted");
+    assert_eq!(FrameSlots::of(&relifted, rf_entry), FrameSlots::THIS_ONLY);
+    assert_eq!(this_param_index(&relifted, rf_entry), Some(0));
+
+    let rf_unit = relifted
+        .functions
+        .iter()
+        .find(|f| relifted.sym.as_str(f.name) == Some("unit_fn"))
+        .expect("unit_fn lifted");
+    assert_eq!(this_param_index(&relifted, rf_unit), Some(1));
+
+    let r_unit_cid = ClassId::new(
+        relifted
+            .classes
+            .iter()
+            .position(|c| relifted.sym.as_str(c.descriptor) == Some("LSubUnit;"))
+            .expect("LSubUnit; lifted") as u32,
+    );
+    let r_esm = relifted
+        .class_es_module(r_unit_cid)
+        .expect("per-class EsModule preserved across round-trip");
+    assert_eq!(r_esm.imports.len(), 1);
+    assert_eq!(r_esm.exports.len(), 1);
+    assert_eq!(r_esm.module_requests.len(), 1);
+    assert!(r_esm.module_requests[0].lazy);
+}
+
+#[test]
+fn incompatible_and_conflicting_module_records_return_deterministic_errors() {
+    use erek_ir::{EsModule, ModuleRecord, ModuleRecordId, ModuleRecordKind};
+
+    let mk_base = || {
+        let mut m = Module::new();
+        let g_desc = m.sym.intern("L_GLOBAL;");
+        let mut cls = ClassData::new(g_desc, g_desc);
+        cls.methods = vec![FuncId::new(0)];
+        m.classes.push(cls);
+
+        let fn_name = m.sym.intern("func_main_0");
+        let mut f0 = FunctionData::new(ClassId::new(0), fn_name, IrFunctionKind::Function);
+        let b0 = erek_ir::BlockId::new(0);
+        m.blocks.push(Block::default());
+        f0.blocks.push(b0);
+        m.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: b0,
+            loc: None,
+        });
+        m.blocks[0].insts.push(InstId::new(0));
+        m.functions.push(f0);
+        m
+    };
+
+    let base_mod = mk_base();
+    let base_file = lower_module(&base_mod, Version::new(12, 0, 6, 0)).expect("seed base file");
+
+    // 0. Valid baseline: a single unowned `Esm` record with empty top-level tables lowers cleanly.
+    {
+        let mut m = mk_base();
+        let rec_name = m.sym.intern("standalone_esm");
+        let dep = m.sym.intern("./only_dep");
+        let _ = m.add_module_record(ModuleRecord {
+            name: rec_name,
+            owner_class: None,
+            entry_func: Some(FuncId::new(0)),
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: dep,
+                    lazy: false,
+                }],
+            }),
+        });
+        assert!(verify_module(&m).is_ok());
+        let lowered =
+            lower_module(&m, Version::new(12, 0, 6, 0)).expect("single unowned ESM must lower");
+        let rec_sid = lowered
+            .strings
+            .get(erek_abc_file::ES_MODULE_RECORD_DESCRIPTOR)
+            .expect("_ESModuleRecord emitted");
+        assert!(
+            lowered.classes[&rec_sid]
+                .fields
+                .iter()
+                .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleData(_))))
+        );
+    }
+
+    // 1. `ModuleRecordKind::Cjs` -> `LowerError::NonEsmModuleRecord { kind: "Cjs", .. }`
+    {
+        let mut m = mk_base();
+        let cjs_name = m.sym.intern("cjs_unit");
+        let cjs_id = m.add_module_record(ModuleRecord {
+            name: cjs_name,
+            owner_class: None,
+            entry_func: Some(FuncId::new(0)),
+            kind: ModuleRecordKind::Cjs { module_id: Some(7) },
+        });
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::NonEsmModuleRecord { record, kind: "Cjs" }) if record == cjs_id
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::NonEsmModuleRecord { record, kind: "Cjs" }) if record == cjs_id
+        ));
+    }
+
+    // 2. `ModuleRecordKind::Metro` -> `LowerError::NonEsmModuleRecord { kind: "Metro", .. }`
+    {
+        let mut m = mk_base();
+        let metro_name = m.sym.intern("metro_unit");
+        let metro_id = m.add_module_record(ModuleRecord {
+            name: metro_name,
+            owner_class: None,
+            entry_func: Some(FuncId::new(0)),
+            kind: ModuleRecordKind::Metro { module_id: 42 },
+        });
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::NonEsmModuleRecord { record, kind: "Metro" }) if record == metro_id
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::NonEsmModuleRecord { record, kind: "Metro" }) if record == metro_id
+        ));
+    }
+
+    // 3. Multiple `owner_class: None` `ModuleRecordKind::Esm` records -> `ConflictingStandaloneEsm`
+    {
+        let mut m = mk_base();
+        let n1 = m.sym.intern("esm_1");
+        let n2 = m.sym.intern("esm_2");
+        let dep1 = m.sym.intern("./d1");
+        let dep2 = m.sym.intern("./d2");
+        let _r0 = m.add_module_record(ModuleRecord {
+            name: n1,
+            owner_class: None,
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: dep1,
+                    lazy: false,
+                }],
+            }),
+        });
+        let r1 = m.add_module_record(ModuleRecord {
+            name: n2,
+            owner_class: None,
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: dep2,
+                    lazy: false,
+                }],
+            }),
+        });
+        assert_eq!(r1, ModuleRecordId::new(1));
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::ConflictingStandaloneEsm { record, .. }) if record == r1
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::ConflictingStandaloneEsm { record, .. }) if record == r1
+        ));
+    }
+
+    // 4. Non-empty top-level `Module.{imports, exports, module_requests}` coexisting
+    //    with a non-empty unowned `ModuleRecordKind::Esm` -> `ConflictingStandaloneEsm`
+    {
+        let mut m = mk_base();
+        let top_dep = m.sym.intern("./top");
+        m.module_requests.push(ModuleRequest {
+            specifier: top_dep,
+            lazy: false,
+        });
+        let rec_name = m.sym.intern("extra_unowned_esm");
+        let sub_dep = m.sym.intern("./extra");
+        let r0 = m.add_module_record(ModuleRecord {
+            name: rec_name,
+            owner_class: None,
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: sub_dep,
+                    lazy: false,
+                }],
+            }),
+        });
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::ConflictingStandaloneEsm { record, .. }) if record == r0
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::ConflictingStandaloneEsm { record, .. }) if record == r0
+        ));
+    }
 }

@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::heap::AllocSiteSet;
-use erek_ir::{BlockId, CallKind, Const, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{
+    BlockId, CallKind, Const, EnvBase, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
+};
 
 use crate::gap;
 use crate::names::{call_base_value, peel_movs_fast};
@@ -30,11 +32,22 @@ pub(super) fn for_each_local_taint_operand(
     match &inst.op {
         Op::Branch { .. }
         | Op::CondBranch { .. }
+        | Op::Switch(_)
+        | Op::NewLexEnv { .. }
+        | Op::NewLexEnvWithName { .. }
+        | Op::GetEnv { .. }
+        | Op::GetLexVar { .. }
         | Op::ThrowIfSuperNotCalled { .. }
         | Op::ThrowUndefinedIfHole { .. }
         | Op::ThrowUndefinedIfHoleWithName { .. }
         | Op::ThrowIfNotObject { .. }
         | Op::ThrowConstAssignment { .. } => {}
+        Op::PutLexVar { value, .. } => f(*value),
+        Op::DefineFunc { captures, .. } => {
+            for &(_, cv) in captures {
+                f(cv);
+            }
+        }
         Op::StoreProp { value, .. }
         | Op::StoreOwnPropName { value, .. }
         | Op::StorePropIdx { value, .. }
@@ -705,7 +718,7 @@ pub(super) struct FuncAliasLoads {
     reach_out_words: Vec<u64>,
     site_to_loads: HashMap<InstId, Vec<u32>>,
     mov_groups: HashMap<ValueId, Box<[ValueId]>>,
-    unmutated_lex_loads: HashMap<ValueId, (u16, u16, u8)>,
+    unmutated_lex_loads: HashMap<ValueId, (EnvBase, u16, u16, u8)>,
     allowed_props: DetHashMap<ValueId, Box<[Sym]>>,
 }
 
@@ -816,7 +829,14 @@ impl FuncAliasLoads {
                     Op::PopLexEnv => {
                         has_pop_lex_env = true;
                     }
-                    Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => {
+                    Op::NewLexEnv {
+                        parent: EnvBase::Current,
+                        ..
+                    }
+                    | Op::NewLexEnvWithName {
+                        parent: EnvBase::Current,
+                        ..
+                    } => {
                         lex_env_locs.push((b_local, pos));
                     }
                     Op::SetObjectWithProto { obj: v, .. }
@@ -866,7 +886,7 @@ impl FuncAliasLoads {
         let mut loads = Vec::new();
         let mut site_to_loads: HashMap<InstId, Vec<u32>> = HashMap::new();
         let mut raw_mov_groups: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-        let mut unmutated_lex_loads: HashMap<ValueId, (u16, u16, u8)> = HashMap::new();
+        let mut unmutated_lex_loads: HashMap<ValueId, (EnvBase, u16, u16, u8)> = HashMap::new();
         let mut inst_defs: HashSet<ValueId> = HashSet::new();
         let mut disqualified: HashSet<ValueId> = HashSet::new();
         let mut load_prop_syms: HashMap<ValueId, Vec<Sym>> = HashMap::new();
@@ -914,13 +934,22 @@ impl FuncAliasLoads {
                 {
                     inst_defs.insert(res);
                 }
-                if let Some(min_loc) = stable_min_lex_loc
-                    && (b_local, pos) >= min_loc
-                    && let Op::GetLexVar { level, slot, kind } = &inst.op
+                if let Op::GetLexVar {
+                    env,
+                    level,
+                    slot,
+                    kind,
+                } = &inst.op
                     && let Some(res) = inst.result
                     && !local_mutated_roots.contains(&res)
+                    && (env.as_value().is_some()
+                        || stable_min_lex_loc.is_some_and(|min_loc| (b_local, pos) >= min_loc))
                 {
-                    unmutated_lex_loads.insert(res, (*level, *slot, *kind as u8));
+                    let norm_env = match *env {
+                        EnvBase::Current => EnvBase::Current,
+                        EnvBase::Value(ev) => EnvBase::Value(peel_movs_fast(module, ev)),
+                    };
+                    unmutated_lex_loads.insert(res, (norm_env, *level, *slot, *kind as u8));
                 }
                 if matches!(inst.op, Op::ResumeGenerator { .. })
                     && let Some(aws) = await_resume.get(&iid)

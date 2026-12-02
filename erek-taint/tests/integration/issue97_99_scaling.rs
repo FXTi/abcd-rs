@@ -1328,6 +1328,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_ui,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -1342,6 +1343,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_uo,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1351,6 +1353,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             b_uo,
             Op::DefineFunc {
                 body: uncalled_inner,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1367,6 +1370,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_icb,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -1387,6 +1391,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_io,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1396,6 +1401,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_io,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: taint,
@@ -1407,6 +1413,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             b_io,
             Op::DefineFunc {
                 body: internal_cb,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1433,6 +1440,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_ecb,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -1452,6 +1460,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_mc,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1461,6 +1470,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             &mut m,
             b_mc,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: taint,
@@ -1472,6 +1482,7 @@ fn new_lex_env_internal_closure_pruned_on_return_while_returned_closure_propagat
             b_mc,
             Op::DefineFunc {
                 body: escaped_cb,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1588,8 +1599,14 @@ fn multi_record_ohos_exported_singleton_scopes_harness_and_upward_observability(
         let cid = ClassId::new(m.classes.len() as u32);
         let dsym = m.sym.intern(desc);
         let mut cls = ClassData::new(dsym, dsym);
-        cls.es_module = Some(esm);
+        cls.role = erek_ir::ClassRole::ModuleRecord;
         m.classes.push(cls);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
         cid
     };
 
@@ -2122,14 +2139,21 @@ fn closed_caller_numeric_dyn_key_and_define_class_static_singleton_precision_and
     let run_case = |caller_mode: u8| {
         let mut m = Module::new();
         for desc in ["LrecA;", "LrecB;"] {
+            let cid = ClassId::new(m.classes.len() as u32);
             let dsym = m.sym.intern(desc);
             let mut cls = ClassData::new(dsym, dsym);
-            cls.es_module = Some(EsModule {
-                imports: vec![],
-                exports: vec![],
-                module_requests: vec![],
-            });
+            cls.role = erek_ir::ClassRole::ModuleRecord;
             m.classes.push(cls);
+            m.add_module_record(erek_ir::ModuleRecord {
+                name: dsym,
+                owner_class: Some(cid),
+                entry_func: None,
+                kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                    imports: vec![],
+                    exports: vec![],
+                    module_requests: vec![],
+                }),
+            });
         }
         let (cid_a, cid_b) = (ClassId::new(0), ClassId::new(1));
         let entry_sym = intern(&mut m, "entryFromHap");
@@ -2213,8 +2237,8 @@ fn closed_caller_numeric_dyn_key_and_define_class_static_singleton_precision_and
             b_loop,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: phi_i,
-                right: one_v,
+                lhs: phi_i,
+                rhs: one_v,
             },
         );
         emit_void(

@@ -21,7 +21,7 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, BlockId, CallKind, CmpOp, Const, DynPrim, Edge, EdgeKind, FuncId, FunctionKind,
+    BinOp, BlockId, CallKind, CmpOp, Const, DynPrim, Edge, EdgeKind, EnvBase, FuncId, FunctionKind,
     Modifiers, Module, Op, Ty, UnOp, ValueDef, verify_module,
 };
 use erek_opt::dce::{Adce, CfgSimplify};
@@ -87,13 +87,13 @@ fn sccp_and_cfg_simplify_fold_throws_prune_exc_edges_and_sweep_dead_handler() {
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: v_twenty,
-            right: x,
+            lhs: v_twenty,
+            rhs: x,
         });
         let is_bad = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: v_ten,
-            right: v_twenty,
+            lhs: v_ten,
+            rhs: v_twenty,
         });
         b.emit_void(Op::CondBranch {
             cond: is_bad,
@@ -263,8 +263,8 @@ fn sccp_and_cfg_simplify_partial_throw_fold_collapses_catch_phi_and_keeps_protec
         });
         let folded_sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: v_b,
-            right: x,
+            lhs: v_b,
+            rhs: x,
         });
         b.emit_void(Op::Branch { dest: exit });
 
@@ -396,8 +396,8 @@ fn normal_reachable_handler_using_exception_param_retains_try_region_and_verifie
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: v5,
-            right: x,
+            lhs: v5,
+            rhs: x,
         });
         b.emit_void(Op::Return { value: Some(sum) });
 
@@ -423,8 +423,8 @@ fn normal_reachable_handler_using_exception_param_retains_try_region_and_verifie
         });
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: exc_val,
-            right: hphi,
+            lhs: exc_val,
+            rhs: hphi,
         });
         b.emit_void(Op::Return { value: Some(cmp) });
     }
@@ -521,16 +521,16 @@ fn cfg_simplify_merges_same_throw_status_only_and_preserves_protected_region() {
         b.set_insert_block(a1);
         let x1 = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: c1,
-            right: c2,
+            lhs: c1,
+            rhs: c2,
         });
         b.emit_void(Op::Branch { dest: a2 });
 
         b.set_insert_block(a2);
         let x2 = b.emit_val(Op::Compare {
             op: CmpOp::StrictNotEq,
-            left: x1,
-            right: c1,
+            lhs: x1,
+            rhs: c1,
         });
         b.emit_void(Op::Branch { dest: b_throw });
 
@@ -542,8 +542,8 @@ fn cfg_simplify_merges_same_throw_status_only_and_preserves_protected_region() {
         });
         let ok = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: gv,
-            right: x2,
+            lhs: gv,
+            rhs: x2,
         });
         b.emit_void(Op::Return { value: Some(ok) });
 
@@ -714,8 +714,8 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         let zero = b.emit_number(0.0);
         let is_zero = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: zero,
-            right: x,
+            lhs: zero,
+            rhs: x,
         });
         b.emit_void(Op::CondBranch {
             cond: is_zero,
@@ -741,6 +741,7 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         let fallback = b.emit_number(404.0);
         let df = b.emit_val(Op::DefineFunc {
             body: pure_callee,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         });
@@ -754,8 +755,8 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         // Post-call `StrictEq(call_res, fallback)` in `cont` is also pure!
         let eq = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: fallback,
-            right: call_res,
+            lhs: fallback,
+            rhs: call_res,
         });
         b.emit_void(Op::Return { value: Some(eq) });
 
@@ -837,6 +838,7 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         let c0 = b.emit_number(0.0);
         let df = b.emit_val(Op::DefineFunc {
             body: mix_callee,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         });
@@ -917,6 +919,7 @@ fn inline_constant_return_refines_cont_may_throw_immediately() {
         let two = b.emit_number(2.0);
         let df = b.emit_val(Op::DefineFunc {
             body: const_callee,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         });
@@ -929,8 +932,8 @@ fn inline_constant_return_refines_cont_may_throw_immediately() {
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: two,
-            right: r,
+            lhs: two,
+            rhs: r,
         });
         b.emit_void(Op::Return { value: Some(sum) });
 
@@ -1017,6 +1020,7 @@ fn inline_preserves_narrow_call_result_ty_for_downstream_protected_tonumber() {
             });
             let df = b.emit_val(Op::DefineFunc {
                 body: callee,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             });
@@ -1117,8 +1121,8 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
         b.set_insert_block(p_head);
         let side = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: untyped_in,
-            right: c0,
+            lhs: untyped_in,
+            rhs: c0,
         });
         b.emit_void(Op::Branch { dest: p_abs });
 
@@ -1148,8 +1152,8 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
         });
         let _ = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: coerced,
-            right: untyped_phi,
+            lhs: coerced,
+            rhs: untyped_phi,
         });
         b.emit_void(Op::Return {
             value: Some(coerced),
@@ -1294,8 +1298,8 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
         });
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::StrictEq,
-            left: coerced,
-            right: surviving_phi,
+            lhs: coerced,
+            rhs: surviving_phi,
         });
         b.emit_void(Op::Return { value: Some(cmp) });
 

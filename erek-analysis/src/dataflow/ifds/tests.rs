@@ -94,9 +94,9 @@ impl MicroTaint {
         let result = || inst.result.map(Fact::V);
         match &inst.op {
             Op::Mov { src } if *src == v => out.extend(result()),
-            Op::BinaryOp { left, right, .. } if *left == v || *right == v => out.extend(result()),
+            Op::BinaryOp { lhs, rhs, .. } if *lhs == v || *rhs == v => out.extend(result()),
             Op::UnaryOp { operand, .. } if *operand == v => out.extend(result()),
-            Op::Compare { left, right, .. } if *left == v || *right == v => out.extend(result()),
+            Op::Compare { lhs, rhs, .. } if *lhs == v || *rhs == v => out.extend(result()),
             Op::Phi { entries } if entries.iter().any(|(_, e)| *e == v) => out.extend(result()),
             Op::LoadProp { object, .. } if *object == v => out.extend(result()),
             _ => {}
@@ -260,7 +260,11 @@ impl IfdsProblem for MicroTaint {
 }
 
 /// Solve the micro problem over `module` with `seeds` and `cg`.
-fn solve_micro(module: &Module, cg: &MapCallGraph, seeds: Vec<(FuncId, Fact)>) -> IfdsResult<Fact> {
+fn solve_micro<C: CallGraphOracle>(
+    module: &Module,
+    cg: &C,
+    seeds: Vec<(FuncId, Fact)>,
+) -> IfdsResult<Fact> {
     struct Seeded<'a> {
         inner: &'a MicroTaint,
         seeds: Vec<(FuncId, Fact)>,
@@ -2304,4 +2308,103 @@ fn can_unbalanced_exit_return_filters_dead_exits_before_caller_fanout() {
         res_filtered.steps_taken() + 40,
         res_unfiltered.steps_taken()
     );
+}
+
+#[test]
+fn switch_multiway_and_require_module_interprocedural_ifds_propagation() {
+    let mut m = mk_module();
+    let sink = add_external_sink(&mut m, "sink");
+
+    // CJS/Metro factory `mod10`: returns `"secret"` so `Op::RequireModule` flows return taint!
+    let mod10 = add_func_named(&mut m, "mod10_factory");
+    {
+        let b_m10 = entry_of(&m, mod10);
+        let sec = load_string(&mut m, b_m10, "secret");
+        emit_void(&mut m, b_m10, Op::Return { value: Some(sec) });
+    }
+    let m10_name = m.sym.intern("mod10.js");
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: m10_name,
+        owner_class: None,
+        entry_func: Some(mod10),
+        kind: erek_ir::ModuleRecordKind::Metro { module_id: 10 },
+    });
+
+    // Entry `main`: `Op::Switch` routes case 1 (`RequireModule(10)`), case 2 (`clean`),
+    // and default (`"secret"`) into a join `Phi` -> `sink(merged)`.
+    let main_fn = add_func_named(&mut m, "func_main_0");
+    let b0 = entry_of(&m, main_fn);
+    let b_case1 = add_block(&mut m, main_fn);
+    let b_case2 = add_block(&mut m, main_fn);
+    let b_def = add_block(&mut m, main_fn);
+    let b_join = add_block(&mut m, main_fn);
+
+    let disc = load_number(&mut m, b0, 1.0);
+    let c1 = m.consts.push(erek_ir::Const::Int32(1));
+    let c2 = m.consts.push(erek_ir::Const::Int32(2));
+    emit_void(
+        &mut m,
+        b0,
+        Op::Switch(Box::new(erek_ir::SwitchData {
+            discriminant: disc,
+            cases: vec![(c1, b_case1), (c2, b_case2)],
+            default_dest: b_def,
+        })),
+    );
+    link(&mut m, b0, b_case1);
+    link(&mut m, b0, b_case2);
+    link(&mut m, b0, b_def);
+
+    let id10 = load_number(&mut m, b_case1, 10.0);
+    let req_val = emit(&mut m, b_case1, Op::RequireModule { specifier: id10 });
+    emit_void(&mut m, b_case1, Op::Branch { dest: b_join });
+    link(&mut m, b_case1, b_join);
+
+    let clean_val = load_string(&mut m, b_case2, "benign");
+    let case2_br = emit_void(&mut m, b_case2, Op::Branch { dest: b_join });
+    link(&mut m, b_case2, b_join);
+
+    let def_val = load_string(&mut m, b_def, "benign_def");
+    emit_void(&mut m, b_def, Op::Branch { dest: b_join });
+    link(&mut m, b_def, b_join);
+
+    let merged = emit(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                (
+                    erek_ir::Edge {
+                        from: b_case1,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    req_val,
+                ),
+                (
+                    erek_ir::Edge {
+                        from: b_case2,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    clean_val,
+                ),
+                (
+                    erek_ir::Edge {
+                        from: b_def,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    def_val,
+                ),
+            ],
+        },
+    );
+    let sink_ref = load_method_ref(&mut m, b_join, sink);
+    let sink_call = emit_void_call(&mut m, b_join, sink_ref, vec![merged]);
+    emit_void(&mut m, b_join, Op::Return { value: None });
+
+    let real_cg = crate::callgraph::CallGraph::build(&m);
+    let res = solve_micro(&m, &real_cg, vec![(main_fn, Fact::Zero)]);
+
+    assert!(res.is_reached(sink_call, &Fact::V(req_val)));
+    assert!(res.is_reached(sink_call, &Fact::V(merged)));
+    assert!(!res.is_reached(case2_br, &Fact::V(clean_val)));
 }

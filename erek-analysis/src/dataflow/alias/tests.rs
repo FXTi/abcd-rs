@@ -30,6 +30,7 @@ fn mk_call_result_module() -> (Module, FuncId, ValueId, InstId, InstId) {
         entry,
         Op::DefineFunc {
             body: mkobj,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },
@@ -126,6 +127,7 @@ fn balanced_discipline_separates_call_sites() {
         entry,
         Op::DefineFunc {
             body: id,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -299,6 +301,7 @@ fn param_callee_fanout_is_unbalanced_but_resolved() {
             b,
             Op::DefineFunc {
                 body: register,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 1,
             },
@@ -309,6 +312,7 @@ fn param_callee_fanout_is_unbalanced_but_resolved() {
             b,
             Op::DefineFunc {
                 body: cb,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 0,
             },
@@ -534,6 +538,7 @@ fn new_constructor_includes_implicit_this_and_explicit_object_returns() {
         entry,
         Op::DefineFunc {
             body: ctor_void,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },
@@ -556,6 +561,7 @@ fn new_constructor_includes_implicit_this_and_explicit_object_returns() {
         entry,
         Op::DefineFunc {
             body: ctor_mixed,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },
@@ -607,7 +613,10 @@ fn try_get_global(m: &mut Module, b: erek_ir::BlockId, name: &str) -> ValueId {
 #[test]
 fn out_of_bounds_ids_and_balanced_module_hop_context_preservation() {
     use erek_ir::ClassId;
-    use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
+    use erek_ir::module::{
+        ClassData, ClassRole, EsModule, ExportDecl, FuncRole, ImportDecl, ModuleRecord,
+        ModuleRecordKind, ModuleRequest,
+    };
     use erek_ir::op::ModuleVarKind;
 
     // 1. Out-of-bounds ValueId / InstId / BlockId / FuncId never panic.
@@ -642,38 +651,58 @@ fn out_of_bounds_ids_and_balanced_module_hop_context_preservation() {
     let req_a = m.sym.intern("./mod_a");
 
     let cid_a = ClassId::new(0);
-    let mut cls_a = ClassData::new(m.sym.intern("Lmod_a;"), m.sym.intern("mod_a"));
-    cls_a.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: s_x,
-            export_name: s_x,
-        }],
-        module_requests: Vec::new(),
-    });
+    let n_mod_a = m.sym.intern("mod_a");
+    let mut cls_a = ClassData::new(m.sym.intern("Lmod_a;"), n_mod_a);
+    cls_a.role = ClassRole::ModuleRecord;
     m.classes.push(cls_a);
+    m.add_module_record(ModuleRecord {
+        name: n_mod_a,
+        owner_class: Some(cid_a),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_x,
+                export_name: s_x,
+            }],
+            module_requests: Vec::new(),
+        }),
+    });
 
     let cid_b = ClassId::new(1);
-    let mut cls_b = ClassData::new(m.sym.intern("Lmod_b;"), m.sym.intern("mod_b"));
-    cls_b.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_x,
-            import_name: s_x,
-            module_request: req_a,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: req_a,
-            lazy: false,
-        }],
-    });
+    let n_mod_b = m.sym.intern("mod_b");
+    let mut cls_b = ClassData::new(m.sym.intern("Lmod_b;"), n_mod_b);
+    cls_b.role = ClassRole::ModuleRecord;
     m.classes.push(cls_b);
+    m.add_module_record(ModuleRecord {
+        name: n_mod_b,
+        owner_class: Some(cid_b),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_x,
+                import_name: s_x,
+                module_request: req_a,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: req_a,
+                lazy: false,
+            }],
+        }),
+    });
 
     let add_rec_fn = |m: &mut Module, cid: ClassId, name: &str, formals: u16| {
+        let role = if name == "func_main_0" {
+            FuncRole::ModuleInit
+        } else {
+            FuncRole::Normal
+        };
         let sym = m.sym.intern(name);
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = erek_ir::FunctionData::new(cid, sym, erek_ir::FunctionKind::Function);
         fd.modifiers = erek_ir::Modifiers::STATIC;
+        fd.role = role;
         m.functions.push(fd);
         m.classes[cid.index()].methods.push(fid);
         let b = add_block(m, fid);
@@ -832,4 +861,93 @@ fn out_of_bounds_ids_and_balanced_module_hop_context_preservation() {
     let mut expected = vec![exp_site, caller1_site];
     expected.sort();
     assert_eq!(ans.sites.iter().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn hermes_default_frame_abi_binds_this_at_param0_and_formals_at_param1() {
+    let mut m = mk_module();
+    let hermes_id = add_func_named(&mut m, "hermes_id");
+    {
+        let b = entry_of(&m, hermes_id);
+        // Non-static `DynamicEcma` callee with `FrameAbi::HERMES_DEFAULT` (`explicit = true`, `H = 1`).
+        m.func_mut(hermes_id).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+        let _p_this = add_param(&mut m, hermes_id, 0);
+        let p_arg0 = add_param(&mut m, hermes_id, 1);
+        emit_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(p_arg0),
+            },
+        );
+    }
+    let hermes_recv = add_func_named(&mut m, "hermes_recv");
+    {
+        let b = entry_of(&m, hermes_recv);
+        m.func_mut(hermes_recv).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+        let p_this = add_param(&mut m, hermes_recv, 0);
+        emit_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(p_this),
+            },
+        );
+    }
+
+    let caller = add_func_named(&mut m, "func_main_0");
+    let entry = entry_of(&m, caller);
+    let o_arg = alloc_object(&mut m, entry);
+    let o_this = alloc_object(&mut m, entry);
+
+    let df_id = emit(
+        &mut m,
+        entry,
+        Op::DefineFunc {
+            body: hermes_id,
+            env: erek_ir::EnvBase::Current,
+            captures: vec![],
+            length: 1,
+        },
+    );
+    let r_arg = emit(
+        &mut m,
+        entry,
+        Op::Call {
+            callee: df_id,
+            this: Some(o_this),
+            args: vec![o_arg],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let df_recv = emit(
+        &mut m,
+        entry,
+        Op::DefineFunc {
+            body: hermes_recv,
+            env: erek_ir::EnvBase::Current,
+            captures: vec![],
+            length: 0,
+        },
+    );
+    let r_this = emit(
+        &mut m,
+        entry,
+        Op::Call {
+            callee: df_recv,
+            this: Some(o_this),
+            args: vec![o_arg],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, entry, Op::Return { value: None });
+
+    let cg = CallGraph::build(&m);
+    let oracle = Rung1AliasOracle::new(&m, &cg);
+    let ans_arg = oracle.query(r_arg, r_arg.inst_of(&m));
+    let ans_this = oracle.query(r_this, r_this.inst_of(&m));
+    assert!(ans_arg.is_single_precise());
+    assert!(ans_this.is_single_precise());
+    assert_eq!(ans_arg.as_singleton(), Some(o_arg.inst_of(&m)));
+    assert_eq!(ans_this.as_singleton(), Some(o_this.inst_of(&m)));
 }

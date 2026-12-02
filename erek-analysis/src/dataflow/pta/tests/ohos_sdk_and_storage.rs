@@ -37,11 +37,15 @@ fn make_esm_module_with_sdk_imports(sdk_specs: &[(&str, &str, &str)]) -> (Module
             local_name: loc_sym,
         });
     }
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports,
-        exports: Vec::new(),
-        module_requests,
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports,
+            exports: Vec::new(),
+            module_requests,
+        },
+    );
     (m, cid)
 }
 
@@ -52,10 +56,16 @@ fn add_cls_fn(
     kind: FunctionKind,
     formals: usize,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bb = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bb);
@@ -1295,49 +1305,57 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
     let s_direct_key = m.sym.intern("DIRECT_EXPORT_KEY");
     let s_req_const = m.sym.intern("@bundle:app/entry/ets/common/Constants");
 
-    m.classes[cid_const.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                export_name: s_constants,
-                local_name: s_constants,
-            },
-            ExportDecl::Local {
-                export_name: s_obj_consts,
-                local_name: s_obj_consts,
-            },
-            ExportDecl::Local {
-                export_name: s_direct_key,
-                local_name: s_direct_key,
-            },
-        ],
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid_const,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    export_name: s_constants,
+                    local_name: s_constants,
+                },
+                ExportDecl::Local {
+                    export_name: s_obj_consts,
+                    local_name: s_obj_consts,
+                },
+                ExportDecl::Local {
+                    export_name: s_direct_key,
+                    local_name: s_direct_key,
+                },
+            ],
+            module_requests: Vec::new(),
+        },
+    );
 
-    m.classes[cid_page.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                module_request: s_req_const,
-                import_name: s_constants,
-                local_name: s_constants,
-            },
-            ImportDecl::Regular {
-                module_request: s_req_const,
-                import_name: s_obj_consts,
-                local_name: s_obj_consts,
-            },
-            ImportDecl::Regular {
-                module_request: s_req_const,
-                import_name: s_direct_key,
-                local_name: s_direct_key,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_req_const,
-            lazy: false,
-        }],
-    });
+    set_class_es_module(
+        &mut m,
+        cid_page,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    module_request: s_req_const,
+                    import_name: s_constants,
+                    local_name: s_constants,
+                },
+                ImportDecl::Regular {
+                    module_request: s_req_const,
+                    import_name: s_obj_consts,
+                    local_name: s_obj_consts,
+                },
+                ImportDecl::Regular {
+                    module_request: s_req_const,
+                    import_name: s_direct_key,
+                    local_name: s_direct_key,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_const,
+                lazy: false,
+            }],
+        },
+    );
 
     let s_view_pu = m.sym.intern("ViewPU");
     let s_app = m.sym.intern("AppStorage");
@@ -1389,6 +1407,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         cm_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1408,6 +1427,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         cm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: cls_constants,
@@ -1418,6 +1438,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         cm_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1517,6 +1538,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         gi_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1527,6 +1549,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         gi_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: gi_key_lit,
@@ -1537,6 +1560,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         gi_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -2006,8 +2030,8 @@ fn app_storage_dynamic_primitive_write_does_not_pollute_constant_key_reads() {
         mb,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: prefix,
-            right: dyn_id,
+            lhs: prefix,
+            rhs: dyn_id,
         },
     );
     let bool_true = emit(&mut m, mb, Op::LoadConst(c_true));

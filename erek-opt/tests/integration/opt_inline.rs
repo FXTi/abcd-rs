@@ -8,8 +8,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, BlockId, CallKind, Const, Edge, EdgeKind, FuncId, FunctionKind, Loc, Module, Op, Sym,
-    UnOp, ValueDef, ValueId,
+    BinOp, BlockId, CallKind, Const, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FunctionKind, Loc,
+    Module, Op, Sym, UnOp, ValueDef, ValueId,
 };
 use erek_opt::inline::{InlinePolicy, InlineReport, SkipReason, inline_module};
 
@@ -37,33 +37,10 @@ fn create_static(module: &mut Module, name: &str) -> FuncId {
     f
 }
 
-/// Attach an `L_ESCallTypeAnnotation;` with `callType = bits` to `f`
-/// (the vendored slot-role descriptor; absent in es2abc files, where
-/// the runtime defaults to 0xF — hand-built probes declare their slot
-/// roles explicitly). bits: HaveThis = 1, HaveNewTarget = 2, HaveFunc = 8.
+/// Configure an explicit [`FrameAbi`] from a 4-bit call-type mask on `f`
+/// (`bit 0 = this`, `bit 1 = new_target`, `bit 2 = has_extra_argc`, `bit 3 = func`).
 fn set_call_type(module: &mut Module, f: FuncId, bits: u32) {
-    let descriptor = module.sym.intern("L_ESCallTypeAnnotation;");
-    let class_id = match module
-        .classes
-        .iter()
-        .position(|c| c.descriptor == descriptor)
-    {
-        Some(i) => erek_ir::ClassId::new(i as u32),
-        None => {
-            module
-                .classes
-                .push(erek_ir::ClassData::new(descriptor, descriptor));
-            erek_ir::ClassId::new((module.classes.len() - 1) as u32)
-        }
-    };
-    let name = module.sym.intern("callType");
-    let value = module.consts.push(Const::number(bits as f64));
-    module.functions[f.index()]
-        .annotations
-        .push(erek_ir::Annotation {
-            class: class_id,
-            elements: vec![(name, erek_ir::AnnValue::Const(value))],
-        });
+    module.functions[f.index()].frame_abi = FrameAbi::from_call_type_bits(bits);
 }
 
 /// `g` callee: static, one formal `p`, body `return p + 1`.
@@ -75,8 +52,8 @@ fn build_add1_callee(module: &mut Module) -> FuncId {
     let one = b.emit_number(1.0);
     let v = b.emit_val(Op::BinaryOp {
         op: BinOp::Add,
-        left: p,
-        right: one,
+        lhs: p,
+        rhs: one,
     });
     b.emit_void(Op::Return { value: Some(v) });
     g
@@ -93,6 +70,7 @@ fn emit_closure_call(
 ) -> (erek_ir::InstId, ValueId) {
     let df = b.emit_val(Op::DefineFunc {
         body: g,
+        env: EnvBase::Current,
         captures: vec![],
         length: args.len() as u16,
     });
@@ -148,14 +126,14 @@ fn build_n44_probe() -> N44Probe {
         b.set_insert_block(call_block);
         let t = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: a,
-            right: c0,
+            lhs: a,
+            rhs: c0,
         });
         let (_call, r) = emit_closure_call(&mut b, g, None, vec![t], CallKind::Dynamic);
         let (mul, _) = b.emit(Op::BinaryOp {
             op: BinOp::Mul,
-            left: r,
-            right: c0,
+            lhs: r,
+            rhs: c0,
         });
         mul_inst = mul;
         b.emit_void(Op::Branch { dest: successor });
@@ -508,8 +486,8 @@ fn es2abc_default_call_type_slot_roles() {
         let e = b.create_param(); // params[3] = the first formal
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: func_slot,
-            right: e,
+            lhs: func_slot,
+            rhs: e,
         });
         b.emit_void(Op::Return { value: Some(sum) });
         let _ = func_slot;
@@ -519,6 +497,7 @@ fn es2abc_default_call_type_slot_roles() {
         let mut b = V2Builder::new(&mut module, f);
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 1,
         });
@@ -546,11 +525,11 @@ fn es2abc_default_call_type_slot_roles() {
     let ValueDef::Inst(add) = module.values[v.index()].def else {
         panic!("add result")
     };
-    let Op::BinaryOp { left, right, .. } = &module.insts[add.index()].op else {
+    let Op::BinaryOp { lhs, rhs, .. } = &module.insts[add.index()].op else {
         panic!("the cloned add")
     };
-    assert_eq!(*left, closure_val, "the func slot binds the closure");
-    let ValueDef::Inst(rc) = module.values[right.index()].def else {
+    assert_eq!(*lhs, closure_val, "the func slot binds the closure");
+    let ValueDef::Inst(rc) = module.values[rhs.index()].def else {
         panic!("arg value")
     };
     assert!(
@@ -614,6 +593,7 @@ fn load_function_binds_the_called_closure() {
         let mut b = V2Builder::new(&mut module, f);
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -751,8 +731,8 @@ fn self_loop_successor_rekeyed_to_continuation() {
         });
         let arg = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: loop_phi,
-            right: back,
+            lhs: loop_phi,
+            rhs: back,
         });
         let (_c, _r) = emit_closure_call(&mut b, g, None, vec![arg], CallKind::Dynamic);
         b.emit_void(Op::CondBranch {
@@ -1044,8 +1024,8 @@ fn mutual_recursion_is_bounded() {
         let one = b.emit_number(1.0);
         let v = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: a,
-            right: one,
+            lhs: a,
+            rhs: one,
         });
         let (_c, r) = emit_closure_call(&mut b, g, None, vec![v], CallKind::Dynamic);
         b.emit_void(Op::Return { value: Some(r) });
@@ -1156,6 +1136,7 @@ fn forbidden_callee_ops_are_skipped() {
         (
             "lexenv",
             Op::NewLexEnv {
+                parent: EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1164,9 +1145,18 @@ fn forbidden_callee_ops_are_skipped() {
         (
             "getlexvar",
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
+            },
+            SkipReason::CalleeUsesLexEnv,
+        ),
+        (
+            "getenv",
+            Op::GetEnv {
+                env: EnvBase::Current,
+                level: 0,
             },
             SkipReason::CalleeUsesLexEnv,
         ),
@@ -1272,6 +1262,7 @@ fn forbidden_callee_ops_are_skipped() {
         // to inline its parent.
         let mut b = V2Builder::new(&mut module, h);
         b.emit(Op::GetLexVar {
+            env: EnvBase::Current,
             level: 1,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1282,6 +1273,7 @@ fn forbidden_callee_ops_are_skipped() {
         let mut b = V2Builder::new(&mut module, g);
         b.emit(Op::DefineFunc {
             body: h,
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -1316,6 +1308,7 @@ fn forbidden_callee_ops_are_skipped() {
         let mut b = V2Builder::new(&mut module, g);
         let df = b.emit_val(Op::DefineFunc {
             body: h,
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -1635,8 +1628,8 @@ fn loc_fidelity() {
         let one = b.emit_number(1.0);
         let (add, v) = b.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: p,
-            right: one,
+            lhs: p,
+            rhs: one,
         });
         b.emit_void(Op::Return { value: v });
         g_add = add;

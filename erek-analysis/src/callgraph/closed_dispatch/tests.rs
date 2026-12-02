@@ -27,10 +27,16 @@ fn add_fn(
     formals: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
     let cid = ClassId::new(0);
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     m.functions.push(fd);
     m.classes[cid.index()].methods.push(fid);
     let b = add_block(m, fid);
@@ -105,6 +111,7 @@ fn make_closure(m: &mut Module, b: BlockId, body: FuncId, length: u16) -> ValueI
         m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: vec![],
             length,
@@ -290,6 +297,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         &mut m,
         main_bb,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -298,6 +306,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         &mut m,
         main_bb,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: ds_cls_val,
@@ -326,6 +335,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         &mut m,
         main_bb,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: page_cls_val,
@@ -355,6 +365,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         &mut m,
         ctor_bb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -399,8 +410,8 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
         set_init_bb,
         Op::Compare {
             op: CmpOp::StrictNotEq,
-            left: p_more,
-            right: si_undef,
+            lhs: p_more,
+            rhs: si_undef,
         },
     );
     let then_bb = add_block(&mut m, set_init_fn);
@@ -488,6 +499,7 @@ fn build_album_set_page_fixture(reg: PageRegistration) -> AlbumPageFixture {
                 &mut m,
                 route_bb,
                 Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 1,
                     kind: LexEnvKind::Plain,
@@ -688,6 +700,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         &mut m,
         main_bb,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -696,6 +709,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         &mut m,
         main_bb,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: ds_cls,
@@ -737,6 +751,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         &mut m,
         p_cbb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -813,6 +828,7 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         &mut m,
         c_cbb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -997,6 +1013,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         &mut m,
         main_bb,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 4,
             kind: LexEnvKind::Plain,
         },
@@ -1006,6 +1023,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
             &mut m,
             main_bb,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot,
                 value: val,
@@ -1049,6 +1067,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
             &mut m,
             main_bb,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot,
                 value: val,
@@ -1144,6 +1163,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         &mut m,
         lc_bbb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1166,6 +1186,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         &mut m,
         p_cbb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1198,6 +1219,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         &mut m,
         pir_bb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             kind: LexEnvKind::Plain,
@@ -1219,6 +1241,7 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         &mut m,
         pir_bb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             kind: LexEnvKind::Plain,
@@ -1339,6 +1362,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             &mut m,
             main_bb,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -1348,6 +1372,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
                 &mut m,
                 main_bb,
                 Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot,
                     value: val,
@@ -1404,6 +1429,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             &mut m,
             p_cb,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -1433,6 +1459,7 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
             &mut m,
             sw_bb,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1636,6 +1663,7 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
             &mut m,
             main_bb,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -1671,6 +1699,7 @@ fn instance_escape_via_unresolved_call_field_store_or_lex_put_unseals_class_inst
                     &mut m,
                     main_bb,
                     Op::PutLexVar {
+                        env: erek_ir::EnvBase::Current,
                         level: 0,
                         slot: 0,
                         value: v_inst,

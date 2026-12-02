@@ -275,12 +275,14 @@ impl<'m> TaintProblem<'m> {
                         | Op::LoadConst(_)
                         | Op::Branch { .. }
                         | Op::CondBranch { .. }
+                        | Op::Switch(_)
                         | Op::ThrowUndefinedIfHole { .. }
                         | Op::ThrowUndefinedIfHoleWithName { .. }
                         | Op::ThrowIfNotObject { .. }
                         | Op::NewLexEnv { .. }
                         | Op::NewLexEnvWithName { .. }
                         | Op::PopLexEnv
+                        | Op::GetEnv { .. }
                         | Op::GetLexVar { .. }
                         | Op::LoadModuleVar { .. }
                         | Op::GetModuleNamespace { .. }

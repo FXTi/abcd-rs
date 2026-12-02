@@ -912,6 +912,8 @@ impl std::fmt::Debug for SNode {
 pub struct StructStats {
     /// `if`/`if…else` nodes emitted.
     pub ifs: usize,
+    /// `switch` nodes emitted directly from [`erek_ir::Op::Switch`] (`#107`).
+    pub switches: usize,
     /// Clean `while (cond)` loops.
     pub loops_while: usize,
     /// `do…while` loops.

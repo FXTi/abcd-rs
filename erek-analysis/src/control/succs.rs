@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 pub use erek_ir::cfg::{
-    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, block_may_throw,
-    block_succs, inst_succs,
+    NormalSuccs, augmented_succs, augmented_succs_throwing, augmented_succs_with_map,
+    block_may_throw, block_succs, inst_succs, normal_succs,
 };
 use erek_ir::{BlockId, EdgeKind, FuncId, InstId, Module, Op, ValueId};
 
@@ -205,5 +205,45 @@ mod tests {
 
         let map = build_await_resume_map(&m);
         assert_eq!(map.get(&resume_iid), Some(&vec![aw, promised]));
+    }
+
+    #[test]
+    fn switch_normal_and_inst_succs_deduplicate_in_case_then_default_order() {
+        let mut m = mk_module();
+        let f = add_func(&mut m);
+        let b0 = entry_of(&m, f);
+        let b1 = add_block(&mut m, f);
+        let b2 = add_block(&mut m, f);
+        let b_def = add_block(&mut m, f);
+
+        let disc = load_number(&mut m, b0, 1.0);
+        let c1 = m.consts.push(erek_ir::Const::Int32(1));
+        let c2 = m.consts.push(erek_ir::Const::Int32(2));
+        let c3 = m.consts.push(erek_ir::Const::Int32(3));
+        let sw_op = Op::Switch(Box::new(erek_ir::SwitchData {
+            discriminant: disc,
+            cases: vec![(c1, b1), (c2, b2), (c3, b1)],
+            default_dest: b_def,
+        }));
+        emit_void(&mut m, b0, sw_op.clone());
+        emit_void(&mut m, b1, Op::Return { value: None });
+        emit_void(&mut m, b2, Op::Return { value: None });
+        emit_void(&mut m, b_def, Op::Return { value: None });
+        link(&mut m, b0, b1);
+        link(&mut m, b0, b2);
+        link(&mut m, b0, b_def);
+
+        let ns: Vec<BlockId> = normal_succs(&sw_op).iter().copied().collect();
+        assert_eq!(ns, vec![b1, b2, b_def]);
+        assert_eq!(inst_succs(&sw_op), vec![b1, b2, b_def]);
+        assert_eq!(block_succs(&m, b0), vec![b1, b2, b_def]);
+
+        let rpo = crate::control::compute_rpo(&m, f);
+        assert_eq!(rpo[0], b0);
+        assert_eq!(rpo.len(), 4);
+        let dom = crate::control::Dominators::normal(&m, f);
+        assert!(dom.dominates(b0, b1));
+        assert!(dom.dominates(b0, b2));
+        assert!(dom.dominates(b0, b_def));
     }
 }

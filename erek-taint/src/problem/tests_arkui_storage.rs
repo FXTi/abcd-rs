@@ -39,6 +39,9 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -180,26 +183,38 @@ fn ohos_uiability_super_ctor_and_super_hook_stay_sealed_without_albums_explosion
     let s_common_ab = m.sym.intern("CommonAbility");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_ohos_uiab,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            local_name: s_uiab,
-            import_name: s_default,
-            module_request: s_ohos_uiab,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: s_common_ab,
-            export_name: s_default,
-        }],
-    });
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_ohos_uiab,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_uiab,
+                import_name: s_default,
+                module_request: s_ohos_uiab,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: s_common_ab,
+                export_name: s_default,
+            }],
+        }),
+    });
     let d_peer = m.sym.intern("Lentry/src/main/ets/PeerModule;");
     let mut c_peer = ClassData::new(d_peer, d_peer);
-    c_peer.es_module = Some(EsModule::default());
+    c_peer.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c_peer);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_peer,
+        owner_class: Some(ClassId::new(1)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_on_create = m.sym.intern("onCreate");
     let s_on_fg = m.sym.intern("onForeground");
@@ -668,12 +683,24 @@ fn imperative_app_storage_set_or_create_and_get_preserve_field_chains_without_ho
     let d_rec = m.sym.intern("Lselect_params_storage;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     let d_peer = m.sym.intern("Lselect_params_peer;");
     let mut c1 = ClassData::new(d_peer, d_peer);
-    c1.es_module = Some(EsModule::default());
+    c1.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_peer,
+        owner_class: Some(ClassId::new(1)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_app_storage = m.sym.intern("AppStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -786,6 +813,7 @@ fn imperative_app_storage_set_or_create_and_get_preserve_field_chains_without_ho
             b_main,
             Op::DefineFunc {
                 body: f,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -947,6 +975,7 @@ fn imperative_app_storage_dynamic_keys_and_post_read_field_mutation_are_sound() 
             b_main,
             Op::DefineFunc {
                 body: f,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1004,12 +1033,24 @@ fn reactive_storage_handles_prop_one_way_vs_link_two_way_and_local_storage() {
     let d_rec = m.sym.intern("Lhandles_and_local_storage;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     let d_peer = m.sym.intern("Lhandles_peer;");
     let mut c1 = ClassData::new(d_peer, d_peer);
-    c1.es_module = Some(EsModule::default());
+    c1.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_peer,
+        owner_class: Some(ClassId::new(1)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_as = m.sym.intern("AppStorage");
     let s_ls = m.sym.intern("LocalStorage");
@@ -1301,6 +1342,7 @@ fn closed_caller_walk_cap_256_preserves_numeric_dyn_key_and_closed_param_sites()
         b_main,
         Op::DefineFunc {
             body: f_helper,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1375,47 +1417,59 @@ fn constants_class_and_enum_object_carriers_isolate_app_storage_across_esm() {
     let s_obj_clean_val = m.sym.intern("objKeyClean");
 
     let s_const_req = m.sym.intern("./Constants");
-    m.classes[cid_const.index()].es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                export_name: s_constants,
-                local_name: s_constants,
-            },
-            ExportDecl::Local {
-                export_name: s_enum_keys,
-                local_name: s_enum_keys,
-            },
-            ExportDecl::Local {
-                export_name: s_obj_keys,
-                local_name: s_obj_keys,
-            },
-        ],
+    m.classes[cid_const.index()].role = erek_ir::ClassRole::ModuleRecord;
+    m.classes[cid_feat.index()].role = erek_ir::ClassRole::ModuleRecord;
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_const,
+        owner_class: Some(cid_const),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    export_name: s_constants,
+                    local_name: s_constants,
+                },
+                ExportDecl::Local {
+                    export_name: s_enum_keys,
+                    local_name: s_enum_keys,
+                },
+                ExportDecl::Local {
+                    export_name: s_obj_keys,
+                    local_name: s_obj_keys,
+                },
+            ],
+        }),
     });
-    m.classes[cid_feat.index()].es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: s_const_req,
-            lazy: false,
-        }],
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_constants,
-                import_name: s_constants,
-                module_request: s_const_req,
-            },
-            ImportDecl::Regular {
-                local_name: s_enum_keys,
-                import_name: s_enum_keys,
-                module_request: s_const_req,
-            },
-            ImportDecl::Regular {
-                local_name: s_obj_keys,
-                import_name: s_obj_keys,
-                module_request: s_const_req,
-            },
-        ],
-        exports: Vec::new(),
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_feat,
+        owner_class: Some(cid_feat),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_const_req,
+                lazy: false,
+            }],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_constants,
+                    import_name: s_constants,
+                    module_request: s_const_req,
+                },
+                ImportDecl::Regular {
+                    local_name: s_enum_keys,
+                    import_name: s_enum_keys,
+                    module_request: s_const_req,
+                },
+                ImportDecl::Regular {
+                    local_name: s_obj_keys,
+                    import_name: s_obj_keys,
+                    module_request: s_const_req,
+                },
+            ],
+            exports: Vec::new(),
+        }),
     });
 
     let c_taint_val = m.consts.push(Const::String(s_taint_val));
@@ -1636,6 +1690,7 @@ fn constants_class_and_enum_object_carriers_isolate_app_storage_across_esm() {
             b_fmain,
             Op::DefineFunc {
                 body: f,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1751,6 +1806,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_lrw,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1771,6 +1827,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_lrw,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1794,6 +1851,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_mrw,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1914,6 +1972,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1924,6 +1983,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_lk,
@@ -1938,6 +1998,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_mc,
@@ -1957,6 +2018,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
             b_main,
             Op::DefineFunc {
                 body: f,
+                env: erek_ir::EnvBase::Current,
                 captures: Vec::new(),
                 length: args.len() as u16,
             },

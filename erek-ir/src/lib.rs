@@ -1,13 +1,14 @@
 //! # erek-ir — the SSA IR
 //!
-//! Format-independent Static Single Assignment intermediate representation for
-//! ArkCompiler bytecode programs (`design/ir.md`; design rulings in
-//! `design/decisions.md`): identity tables, module/function arenas, the 94-op
-//! taxonomy, the effects table, the type lattice, the dual-dialect calling
-//! convention (`D6`, [`Module::dialect`]), iterative Semi-NCA dominance, and
-//! the structural verifier. Lifting (`erek-abc-lift`,
-//! container → IR), optimization (`erek-opt`, IR → IR), and lowering
-//! (`erek-abc-lower`, IR → container) live in separate crates.
+//! Format-independent Static Single Assignment intermediate representation
+//! (`design/ir.md`; design rulings in `design/decisions.md`): identity tables,
+//! module/function arenas, the 97-op taxonomy, the effects table, the type
+//! lattice, per-function calling conventions ([`FrameAbi`],
+//! [`FunctionData::dialect`]), first-class lexical environments ([`EnvBase`]),
+//! standalone [`ModuleRecord`]s, iterative Semi-NCA dominance, and the
+//! structural verifier. Lifting (`erek-abc-lift`, container → IR), optimization
+//! (`erek-opt`, IR → IR), and lowering (`erek-abc-lower`, IR → container) live
+//! in separate crates.
 //!
 //! ## Format independence (structurally enforced)
 //!
@@ -41,8 +42,9 @@
 //! - **T3** — [`Op::effects`] is the single, mechanically derived source
 //!   of effect truth ([`Effects`]).
 //! - **T4** — one [`Op::Call`] with [`CallKind`] + the call-binding
-//!   table (`design/ir.md`); [`Op::DefineFunc`] carries explicit captures;
-//!   `params` follow the callee's [`FrameSlots`] per [`Dialect`] (see [`frame`]).
+//!   table (`design/ir.md`); [`Op::DefineFunc`] carries explicit [`EnvBase`]
+//!   and captures; `params` follow the callee's [`FrameAbi`] / [`FrameSlots`]
+//!   (see [`frame`]).
 //! - **T5** — [`EdgeKind::Exceptional`] edges are first-class CFG edges;
 //!   [`ValueDef::ExceptionParam`] is a real SSA value defined by the
 //!   dispatch.
@@ -55,7 +57,7 @@
 //! - **T9** — every name is a [`Sym`]; entities are referenced by id,
 //!   never by file offset.
 //! - **T10** — params/return/exception wiring follows the call-binding
-//!   table (`design/ir.md`) per [`CallKind`] and [`FrameSlots`].
+//!   table (`design/ir.md`) per [`CallKind`] and [`FrameAbi`].
 //!
 //! ## Library rule
 //!
@@ -81,26 +83,27 @@ pub mod ty;
 pub mod verify;
 
 pub use cfg::{
-    DomTree, ExceptionHandlerMap, IndexedDom, augmented_succs, augmented_succs_throwing,
-    augmented_succs_with_map, block_may_throw, block_succs, compute_rpo, compute_rpo_with,
-    inst_succs, normal_succs_inline,
+    DomTree, ExceptionHandlerMap, IndexedDom, NormalSuccs, augmented_succs,
+    augmented_succs_throwing, augmented_succs_with_map, block_may_throw, block_succs, compute_rpo,
+    compute_rpo_with, inst_succs, normal_succs,
 };
 pub use consts::{Const, ConstPool, ConstPoolOverflow, LitMethodKind, TypedArrayTag};
 pub use effects::{AllocKind, CallEffect, Effects, MemClasses};
-pub use frame::{FrameSlots, this_param_index};
+pub use frame::{FrameAbi, FrameSlots, this_param_index};
 pub use function::{
     Block, Catch, ColumnEntry, DebugData, Edge, EdgeKind, FunctionData, Inst, LineEntry, Loc,
     LocalName, LocalScope, TryRegion, Value, ValueDef,
 };
-pub use id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, Sym, ValueId};
+pub use id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 pub use module::{
-    AnnValue, Annotation, ClassData, Dialect, EsModule, ExportDecl, FieldData, FunctionKind,
-    ImportDecl, Modifiers, Module, ModuleRequest, Signature, SourceLang,
+    AnnValue, Annotation, ClassData, ClassRole, Dialect, EsModule, ExportDecl, FieldData, FuncRole,
+    FunctionKind, ImportDecl, Modifiers, Module, ModuleRecord, ModuleRecordKind, ModuleRequest,
+    Signature, SourceLang,
 };
 pub use op::{
-    Arity, AsyncSettlement, BinOp, CallKind, CmpOp, CoroutinePayloadKind, DefineClassData,
+    Arity, AsyncSettlement, BinOp, CallKind, CmpOp, CoroutinePayloadKind, DefineClassData, EnvBase,
     LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, SuperCheck,
-    SuperKey, UnOp,
+    SuperKey, SwitchData, UnOp,
 };
 pub use remap::{FragmentRemapper, IdRemapper, modules_structurally_eq, remap_module_body};
 pub use symbol::{SymbolTable, SymbolTableOverflow};

@@ -910,6 +910,7 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
             &mut m,
             lb,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -962,6 +963,7 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
         &mut m,
         mb,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             scope_names: scope_arr,
         },
@@ -1118,6 +1120,7 @@ fn p3_dec1_esm_preindexed_multi_import_multi_export_deterministic_parity() {
         &mut m,
         mb,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: def_impl,
             captures: Vec::new(),
             length: 0,
@@ -1216,10 +1219,15 @@ fn p3_dec1_esm_preindexed_multi_import_multi_export_deterministic_parity() {
     });
     push_inst(&mut m, mb, Op::Return { value: None });
 
-    m.classes[0].es_module = Some(EsModule {
-        imports: m.imports.clone(),
-        exports: m.exports.clone(),
-        module_requests: m.module_requests.clone(),
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: cls_sym,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: Some(main),
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: m.imports.clone(),
+            exports: m.exports.clone(),
+            module_requests: m.module_requests.clone(),
+        }),
     });
 
     let mod_a = decompile_module(&m, &EmitOptions::default());
@@ -1280,6 +1288,1257 @@ fn p3_dec1_esm_preindexed_multi_import_multi_export_deterministic_parity() {
     );
     assert!(sf.text.contains("export { MyDefaultFn as default };\n"));
     assert!(sf.text.contains("export { expVal64 };\n"));
+}
+
+// ── ADR-26 (#107) Unit Tests: LTR Binary/Compare, FrameAbi/Roles, RequireModule, GetEnv, Switch ──
+
+#[test]
+fn adr26_binary_sub_and_compare_less_emit_left_to_right() {
+    use erek_ir::function::{DebugData, Edge, EdgeKind};
+
+    let mut m = mk_module();
+    let f = add_fn(&mut m, "sub_and_less");
+    m.classes[0].methods.push(f);
+    m.func_mut(f).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+
+    let _this = add_param(&mut m, f);
+    let a = add_param(&mut m, f);
+    let b = add_param(&mut m, f);
+    let s_this = m.sym.intern("this");
+    let s_a = m.sym.intern("a");
+    let s_b = m.sym.intern("b");
+    m.func_mut(f).unwrap().debug = Some(DebugData {
+        param_names: vec![s_this, s_a, s_b],
+        ..DebugData::default()
+    });
+
+    let b0 = entry_of(&m, f);
+    let b_then = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(f).unwrap().blocks.push(b_then);
+    let b_else = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(f).unwrap().blocks.push(b_else);
+
+    let lt = emit_val(
+        &mut m,
+        b0,
+        Op::Compare {
+            op: CmpOp::Less,
+            lhs: a,
+            rhs: b,
+        },
+    );
+    push_inst(
+        &mut m,
+        b0,
+        Op::CondBranch {
+            cond: lt,
+            true_dest: b_then,
+            false_dest: b_else,
+        },
+    );
+    let diff = emit_val(
+        &mut m,
+        b_then,
+        Op::BinaryOp {
+            op: BinOp::Sub,
+            lhs: a,
+            rhs: b,
+        },
+    );
+    push_inst(&mut m, b_then, Op::Return { value: Some(diff) });
+    let c0 = m.consts.push(Const::number(0.0));
+    let zero = emit_val(&mut m, b_else, Op::LoadConst(c0));
+    push_inst(&mut m, b_else, Op::Return { value: Some(zero) });
+
+    for to in [b_then, b_else] {
+        m.block_mut(to).unwrap().preds.push(Edge {
+            from: b0,
+            kind: EdgeKind::Normal,
+        });
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
+    assert!(
+        out.text.contains("function sub_and_less(a, b) {")
+            && out.text.contains("if (a < b) {")
+            && out.text.contains("return a - b;"),
+        "expected left-to-right `a < b` and `a - b`:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("b < a") && !out.text.contains("b - a"),
+        "reversed N36 operand order leaked:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn adr26_hermes_frame_abi_and_class_func_roles() {
+    use erek_ir::function::DebugData;
+
+    let mut m = Module::new();
+    let g_sym = m.sym.intern("LBundleGlobal;");
+    let mut g_cls = ClassData::new(g_sym, g_sym);
+    g_cls.role = erek_ir::ClassRole::Global;
+    m.classes.push(g_cls);
+
+    // Custom metadata-only class whose descriptor does NOT match legacy `"L_ES*"` names:
+    // `ClassRole::Metadata` alone must cause `--split-modules` to skip it.
+    let meta_sym = m.sym.intern("LCustomMetaCarrier;");
+    let mut meta_cls = ClassData::new(meta_sym, meta_sym);
+    meta_cls.role = erek_ir::ClassRole::Metadata;
+    m.classes.push(meta_cls);
+
+    // Top-level initializer marked via `FuncRole::ModuleInit` (not named `func_main_0`).
+    let f_init = add_fn(&mut m, "bundle_entry");
+    m.classes[0].methods.push(f_init);
+    m.func_mut(f_init).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    m.func_mut(f_init).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let _this = add_param(&mut m, f_init);
+        let b = entry_of(&m, f_init);
+        let c1 = m.consts.push(Const::number(1.0));
+        let v1 = emit_val(&mut m, b, Op::LoadConst(c1));
+        let booted = m.sym.intern("booted");
+        push_inst(
+            &mut m,
+            b,
+            Op::StoreGlobal {
+                name: booted,
+                value: v1,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: None });
+    }
+
+    // Hermes ABI (`params = [this, x, y]`) with debug parameter names.
+    let f_named = add_fn(&mut m, "hermesNamed");
+    m.classes[0].methods.push(f_named);
+    m.func_mut(f_named).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let this_v = add_param(&mut m, f_named);
+        let x = add_param(&mut m, f_named);
+        let y = add_param(&mut m, f_named);
+        let s_this = m.sym.intern("this");
+        let s_x = m.sym.intern("x");
+        let s_y = m.sym.intern("y");
+        m.func_mut(f_named).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_x, s_y],
+            ..DebugData::default()
+        });
+        let b = entry_of(&m, f_named);
+        let base_sym = m.sym.intern("base");
+        let base = emit_val(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: this_v,
+                name: base_sym,
+            },
+        );
+        let diff = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Sub,
+                lhs: x,
+                rhs: y,
+            },
+        );
+        let total = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: base,
+                rhs: diff,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(total) });
+    }
+
+    // Hermes ABI (`params = [this, p1, p2]`) without debug parameter names.
+    let f_anon = add_fn(&mut m, "hermesFallback");
+    m.classes[0].methods.push(f_anon);
+    m.func_mut(f_anon).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let this_v = add_param(&mut m, f_anon);
+        let p1 = add_param(&mut m, f_anon);
+        let p2 = add_param(&mut m, f_anon);
+        let b = entry_of(&m, f_anon);
+        let s1 = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: this_v,
+                rhs: p1,
+            },
+        );
+        let s2 = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: s1,
+                rhs: p2,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(s2) });
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(
+        &m,
+        &EmitOptions {
+            call_entry: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
+    assert!(
+        out.text.contains("function hermesNamed(x, y) {")
+            && out.text.contains("const base = this.base;")
+            && out.text.contains("return base + (x - y);"),
+        "Hermes named formals + `this` mismatch:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("function hermesFallback(p1, p2) {")
+            && out.text.contains("return this + p1 + p2;"),
+        "Hermes fallback formals + `this` mismatch:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("bundle_entry.call(this);"),
+        "FuncRole::ModuleInit with HERMES_DEFAULT `this` slot must drive `bundle_entry.call(this);` tail:\n{}",
+        out.text
+    );
+
+    let split = crate::decompile_module_split(&m, &EmitOptions::default());
+    assert!(
+        split
+            .files
+            .iter()
+            .all(|sf| !sf.rel_path.contains("CustomMetaCarrier")),
+        "ClassRole::Metadata carrier must not produce a split file: {:?}",
+        split.files
+    );
+}
+
+#[test]
+fn adr26_require_module_emits_require_call_and_avoids_param_shadowing() {
+    let mut m = mk_module();
+    let f = add_fn(&mut m, "cjs_loader");
+    m.classes[0].methods.push(f);
+    m.func_mut(f).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+
+    let _this = add_param(&mut m, f);
+    let dyn_spec = add_param(&mut m, f);
+    let b = entry_of(&m, f);
+
+    let dep_sym = m.sym.intern("./dep");
+    let dep_cid = m.consts.push(Const::String(dep_sym));
+    let dep_val = emit_val(&mut m, b, Op::LoadConst(dep_cid));
+    let mod_a = emit_val(&mut m, b, Op::RequireModule { specifier: dep_val });
+    let mod_b = emit_val(
+        &mut m,
+        b,
+        Op::RequireModule {
+            specifier: dyn_spec,
+        },
+    );
+    let combined = emit_val(
+        &mut m,
+        b,
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: mod_a,
+            rhs: mod_b,
+        },
+    );
+    push_inst(
+        &mut m,
+        b,
+        Op::Return {
+            value: Some(combined),
+        },
+    );
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
+    assert!(
+        out.text.contains(r#"require("./dep")"#) && out.text.contains("require(p1)"),
+        "RequireModule must emit clean require(...) calls:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn adr26_getenv_and_env_base_value_cross_level_and_closure() {
+    let mut m = mk_module();
+    let f_outer = add_fn(&mut m, "outer_lex");
+    let f_inner = add_fn(&mut m, "inner_closure");
+    m.classes[0].methods.push(f_outer);
+    m.classes[0].methods.push(f_inner);
+    m.func_mut(f_outer).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    m.func_mut(f_inner).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+
+    let _this_out = add_param(&mut m, f_outer);
+    let _this_in = add_param(&mut m, f_inner);
+
+    // Outer function:
+    // 1) Push outer scope `["counter"]` -> `env0`, initialize `counter = 10` via `EnvBase::Value(env0)`.
+    // 2) Push inner scope `["innerTmp"]` with `parent: EnvBase::Value(env0)`.
+    // 3) Traverse `ge0 = GetEnv(Current, 0)` -> `ge1 = GetEnv(Value(ge0), 1)` to reach `env0`
+    //    across the active inner scope, then mutate & read `counter` via `EnvBase::Value(ge1)`
+    //    and capture `EnvBase::Value(ge1)` into `DefineFunc(f_inner)`.
+    {
+        let b = entry_of(&m, f_outer);
+        let s_counter = m.sym.intern("counter");
+        let c_counter = m.consts.intern(Const::String(s_counter));
+        let outer_names = m.consts.push_array(vec![c_counter]);
+        let env0 = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnvWithName {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 1,
+                scope_names: outer_names,
+            },
+        );
+        let c10 = m.consts.push(Const::number(10.0));
+        let v10 = emit_val(&mut m, b, Op::LoadConst(c10));
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Value(env0),
+                level: 0,
+                slot: 0,
+                value: v10,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+
+        let s_inner = m.sym.intern("innerTmp");
+        let c_inner = m.consts.intern(Const::String(s_inner));
+        let inner_names = m.consts.push_array(vec![c_inner]);
+        let env1 = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnvWithName {
+                parent: erek_ir::EnvBase::Value(env0),
+                num_vars: 1,
+                scope_names: inner_names,
+            },
+        );
+        let c5 = m.consts.push(Const::number(5.0));
+        let v5 = emit_val(&mut m, b, Op::LoadConst(c5));
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Value(env1),
+                level: 0,
+                slot: 0,
+                value: v5,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+
+        let ge0 = emit_val(
+            &mut m,
+            b,
+            Op::GetEnv {
+                env: erek_ir::EnvBase::Value(env1),
+                level: 0,
+            },
+        );
+        let ge1 = emit_val(
+            &mut m,
+            b,
+            Op::GetEnv {
+                env: erek_ir::EnvBase::Value(ge0),
+                level: 1,
+            },
+        );
+        let c20 = m.consts.push(Const::number(20.0));
+        let v20 = emit_val(&mut m, b, Op::LoadConst(c20));
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Value(ge1),
+                level: 0,
+                slot: 0,
+                value: v20,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let rd_counter = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Value(ge1),
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let df = emit_val(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Value(ge1),
+                body: f_inner,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl = emit_val(&mut m, b, Op::AllocClosure { func: df });
+        let out_v = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: rd_counter,
+                rhs: cl,
+            },
+        );
+        push_inst(&mut m, b, Op::PopLexEnv);
+        push_inst(&mut m, b, Op::Return { value: Some(out_v) });
+    }
+
+    // Inner closure: accesses `GetEnv(Current, 0)` + `GetLexVar`/`PutLexVar(Value(ie), 0, 0)`
+    // -> resolves to outer `counter` (without redeclaring `let counter;`).
+    {
+        let b = entry_of(&m, f_inner);
+        let ie = emit_val(
+            &mut m,
+            b,
+            Op::GetEnv {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+            },
+        );
+        let cur = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Value(ie),
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let c1 = m.consts.push(Const::number(1.0));
+        let v1 = emit_val(&mut m, b, Op::LoadConst(c1));
+        let nxt = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: cur,
+                rhs: v1,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Value(ie),
+                level: 0,
+                slot: 0,
+                value: nxt,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(nxt) });
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
+    let body_text: String = out
+        .text
+        .lines()
+        .filter(|l| !l.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !body_text.contains("GetEnv")
+            && !body_text.contains("fallback")
+            && !out.text.contains("orphan lexenv"),
+        "GetEnv / EnvBase::Value must not emit fallback comments, orphan slots, or spurious temps:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("counter = 20.0;") && out.text.contains("counter + 1.0"),
+        "cross-level GetEnv + EnvBase::Value read/write must resolve `counter`:\n{}",
+        out.text
+    );
+    assert_eq!(
+        out.text.matches("let counter").count(),
+        1,
+        "captured `counter` must be declared once in outer_lex and mutated in inner_closure:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn adr26_op_switch_multi_case_default_merge_and_labeled_loop_break() {
+    use erek_ir::function::{DebugData, Edge, EdgeKind};
+
+    let mut m = mk_module();
+
+    // 1. `classify(x)`: shared multi-case target (`case 1.0:\n  case 2.0:`),
+    //    terminal `case "fast": return 100.0;`, `default:` branch, and post-switch
+    //    merge continuation (`Phi` -> `return res + x;`).
+    let f_sw = add_fn(&mut m, "classify");
+    m.classes[0].methods.push(f_sw);
+    m.func_mut(f_sw).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let _this = add_param(&mut m, f_sw);
+        let x = add_param(&mut m, f_sw);
+        let s_this = m.sym.intern("this");
+        let s_x = m.sym.intern("x");
+        m.func_mut(f_sw).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_x],
+            ..DebugData::default()
+        });
+
+        let mk_blk = |m: &mut Module| {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(f_sw).unwrap().blocks.push(bid);
+            bid
+        };
+        let b_entry = entry_of(&m, f_sw);
+        let b_shared = mk_blk(&mut m);
+        let b_fast = mk_blk(&mut m);
+        let b_def = mk_blk(&mut m);
+        let b_merge = mk_blk(&mut m);
+
+        let c_one = m.consts.push(Const::Int32(1));
+        let c_two = m.consts.push(Const::Int32(2));
+        let s_fast = m.sym.intern("fast");
+        let c_fast = m.consts.push(Const::String(s_fast));
+        push_inst(
+            &mut m,
+            b_entry,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: x,
+                cases: vec![(c_one, b_shared), (c_two, b_shared), (c_fast, b_fast)],
+                default_dest: b_def,
+            })),
+        );
+
+        let c10 = m.consts.push(Const::number(10.0));
+        let v10 = emit_val(&mut m, b_shared, Op::LoadConst(c10));
+        push_inst(&mut m, b_shared, Op::Branch { dest: b_merge });
+
+        let c100 = m.consts.push(Const::number(100.0));
+        let v100 = emit_val(&mut m, b_fast, Op::LoadConst(c100));
+        push_inst(&mut m, b_fast, Op::Return { value: Some(v100) });
+
+        let c99 = m.consts.push(Const::number(99.0));
+        let v99 = emit_val(&mut m, b_def, Op::LoadConst(c99));
+        push_inst(&mut m, b_def, Op::Branch { dest: b_merge });
+
+        let phi = emit_val(
+            &mut m,
+            b_merge,
+            Op::Phi {
+                entries: vec![
+                    (
+                        Edge {
+                            from: b_shared,
+                            kind: EdgeKind::Normal,
+                        },
+                        v10,
+                    ),
+                    (
+                        Edge {
+                            from: b_def,
+                            kind: EdgeKind::Normal,
+                        },
+                        v99,
+                    ),
+                ],
+            },
+        );
+        let out_sum = emit_val(
+            &mut m,
+            b_merge,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: phi,
+                rhs: x,
+            },
+        );
+        push_inst(
+            &mut m,
+            b_merge,
+            Op::Return {
+                value: Some(out_sum),
+            },
+        );
+
+        for (from, to) in [
+            (b_entry, b_shared),
+            (b_entry, b_fast),
+            (b_entry, b_def),
+            (b_shared, b_merge),
+            (b_def, b_merge),
+        ] {
+            m.block_mut(to).unwrap().preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    // 2. `loop_switch(step, cb)`: `Op::Switch` nested inside a `while` loop where
+    //    `case 0` exits the enclosing loop (`break L$...;`), `case 1` calls `cb()`
+    //    and breaks out of the `switch` to `b_latch`, and `default_dest` targets
+    //    `b_latch` directly (omitting an empty `default:` clause).
+    let f_loop = add_fn(&mut m, "loop_switch");
+    m.classes[0].methods.push(f_loop);
+    m.func_mut(f_loop).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    let loop_hdr_label: String;
+    {
+        let _this = add_param(&mut m, f_loop);
+        let step = add_param(&mut m, f_loop);
+        let cb = add_param(&mut m, f_loop);
+        let s_this = m.sym.intern("this");
+        let s_step = m.sym.intern("step");
+        let s_cb = m.sym.intern("cb");
+        m.func_mut(f_loop).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_step, s_cb],
+            ..DebugData::default()
+        });
+
+        let mk_blk = |m: &mut Module| {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(f_loop).unwrap().blocks.push(bid);
+            bid
+        };
+        let b_entry = entry_of(&m, f_loop);
+        let b_hdr = mk_blk(&mut m);
+        loop_hdr_label = format!("L${}", b_hdr.index());
+        let b_sw = mk_blk(&mut m);
+        let b_quit = mk_blk(&mut m);
+        let b_work = mk_blk(&mut m);
+        let b_latch = mk_blk(&mut m);
+        let b_exit = mk_blk(&mut m);
+
+        push_inst(&mut m, b_entry, Op::Branch { dest: b_hdr });
+
+        let c_zero_h = m.consts.push(Const::number(0.0));
+        let zero_h = emit_val(&mut m, b_hdr, Op::LoadConst(c_zero_h));
+        let gt = emit_val(
+            &mut m,
+            b_hdr,
+            Op::Compare {
+                op: CmpOp::Greater,
+                lhs: step,
+                rhs: zero_h,
+            },
+        );
+        push_inst(
+            &mut m,
+            b_hdr,
+            Op::CondBranch {
+                cond: gt,
+                true_dest: b_sw,
+                false_dest: b_exit,
+            },
+        );
+
+        let c_case0 = m.consts.push(Const::Int32(0));
+        let c_case1 = m.consts.push(Const::Int32(1));
+        push_inst(
+            &mut m,
+            b_sw,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: step,
+                cases: vec![(c_case0, b_quit), (c_case1, b_work)],
+                default_dest: b_latch,
+            })),
+        );
+
+        let _ = emit_val(
+            &mut m,
+            b_quit,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, b_quit, Op::Branch { dest: b_exit });
+
+        let _ = emit_val(
+            &mut m,
+            b_work,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![step],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, b_work, Op::Branch { dest: b_latch });
+
+        push_inst(&mut m, b_latch, Op::Branch { dest: b_hdr });
+        push_inst(&mut m, b_exit, Op::Return { value: Some(step) });
+
+        for (from, to) in [
+            (b_entry, b_hdr),
+            (b_hdr, b_sw),
+            (b_hdr, b_exit),
+            (b_sw, b_quit),
+            (b_sw, b_work),
+            (b_sw, b_latch),
+            (b_quit, b_exit),
+            (b_work, b_latch),
+            (b_latch, b_hdr),
+        ] {
+            m.block_mut(to).unwrap().preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
+    assert_eq!(out.stats.structure.switches, 2, "{}", out.text);
+    assert!(
+        out.text.contains("case 1.0:\n  case 2.0: {")
+            && out
+                .text
+                .contains("case \"fast\": {\n      return 100.0;\n    }")
+            && out.text.contains("default: {"),
+        "classify switch cases/default mismatch:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(" + x;"),
+        "post-switch merge continuation missing:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(&format!("{loop_hdr_label}: while ("))
+            && out.text.contains(&format!("break {loop_hdr_label};")),
+        "loop break inside switch must emit labeled `{loop_hdr_label}`:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn adr26_op_switch_cascading_fallthrough_and_multi_entry_irreducible_soundness() {
+    use erek_ir::function::{DebugData, Edge, EdgeKind};
+
+    // 1. 4-level cascading switch fallthrough (`1 -> B1 -> B2 -> B3 -> B4 -> B5`,
+    //    `2 -> B2`, `3 -> B3`, `4 -> B4`, `default -> B5`): must recover cleanly
+    //    via nested labeled stages with ZERO `IRREDUCIBLE` escape hatches.
+    let mut m_cascade = mk_module();
+    let f_cas = add_fn(&mut m_cascade, "cascade4");
+    m_cascade.classes[0].methods.push(f_cas);
+    m_cascade.func_mut(f_cas).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    let (l_b2, l_b3, l_b4, l_b5);
+    {
+        let _this = add_param(&mut m_cascade, f_cas);
+        let x = add_param(&mut m_cascade, f_cas);
+        let cb = add_param(&mut m_cascade, f_cas);
+        let s_this = m_cascade.sym.intern("this");
+        let s_x = m_cascade.sym.intern("x");
+        let s_cb = m_cascade.sym.intern("cb");
+        m_cascade.func_mut(f_cas).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_x, s_cb],
+            ..DebugData::default()
+        });
+
+        let mk_blk = |m: &mut Module| {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(f_cas).unwrap().blocks.push(bid);
+            bid
+        };
+        let b0 = entry_of(&m_cascade, f_cas);
+        let b1 = mk_blk(&mut m_cascade);
+        let b2 = mk_blk(&mut m_cascade);
+        let b3 = mk_blk(&mut m_cascade);
+        let b4 = mk_blk(&mut m_cascade);
+        let b5 = mk_blk(&mut m_cascade);
+        l_b2 = format!("L${}", b2.index());
+        l_b3 = format!("L${}", b3.index());
+        l_b4 = format!("L${}", b4.index());
+        l_b5 = format!("L${}", b5.index());
+
+        let c1 = m_cascade.consts.push(Const::Int32(1));
+        let c2 = m_cascade.consts.push(Const::Int32(2));
+        let c3 = m_cascade.consts.push(Const::Int32(3));
+        let c4 = m_cascade.consts.push(Const::Int32(4));
+        push_inst(
+            &mut m_cascade,
+            b0,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: x,
+                cases: vec![(c1, b1), (c2, b2), (c3, b3), (c4, b4)],
+                default_dest: b5,
+            })),
+        );
+
+        for (blk, tag, next) in [(b1, 1.0, b2), (b2, 2.0, b3), (b3, 3.0, b4), (b4, 4.0, b5)] {
+            let c = m_cascade.consts.push(Const::number(tag));
+            let v = emit_val(&mut m_cascade, blk, Op::LoadConst(c));
+            let _ = emit_val(
+                &mut m_cascade,
+                blk,
+                Op::Call {
+                    callee: cb,
+                    this: None,
+                    args: vec![v],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m_cascade, blk, Op::Branch { dest: next });
+        }
+        push_inst(&mut m_cascade, b5, Op::Return { value: Some(x) });
+
+        for (from, to) in [
+            (b0, b1),
+            (b0, b2),
+            (b0, b3),
+            (b0, b4),
+            (b0, b5),
+            (b1, b2),
+            (b2, b3),
+            (b3, b4),
+            (b4, b5),
+        ] {
+            m_cascade.block_mut(to).unwrap().preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    let rep_cas = erek_ir::verify_module(&m_cascade);
+    assert!(rep_cas.errors.is_empty(), "{:?}", rep_cas.errors);
+    let out_cas = decompile_module(&m_cascade, &EmitOptions::default());
+    assert_eq!(
+        out_cas.stats.structure.irreducible_fallbacks, 0,
+        "4-level switch fallthrough must not escape to IRREDUCIBLE:\n{}",
+        out_cas.text
+    );
+    let cas_norm: Vec<&str> = out_cas
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    let cas_joined = cas_norm.join("\n");
+    assert!(
+        cas_joined.contains(&format!("case 1.0: {{\ncb(1.0);\nbreak {l_b2};\n}}"))
+            && cas_joined.contains(&format!("case 2.0: {{\nbreak {l_b2};\n}}"))
+            && cas_joined.contains(&format!("case 3.0: {{\nbreak {l_b3};\n}}"))
+            && cas_joined.contains(&format!("case 4.0: {{\nbreak {l_b4};\n}}"))
+            && cas_joined.contains(&format!("default: {{\nbreak {l_b5};\n}}"))
+            && cas_joined.contains(&format!("}}\ncb(2.0);\nbreak {l_b3};\n}}\ncb(3.0);\nbreak {l_b4};\n}}\ncb(4.0);\nbreak {l_b5};\n}}\nreturn x;")),
+        "4-level switch fallthrough stages mismatch:\n{}",
+        out_cas.text
+    );
+
+    // 2. Multi-entry `RegionNode::Irreducible` web entered from `Op::Switch`
+    //    (`case 1 -> B_u`, `case 2 -> B_v`) while `default -> B_epilogue`
+    //    bypasses the irreducible state machine completely:
+    //    - `case 1` sets `s$0 = <B_u>` (`cb(10.0)`),
+    //    - `case 2` sets `s$0 = <B_v>` (`cb(20.0)`),
+    //    - `default` leaves `s$0 === undefined` and `if (s$0 !== undefined)`
+    //      skips `D$0: while (true)` so `B_epilogue` (`return x;`) runs directly.
+    let mut m_irr = mk_module();
+    let f_irr = add_fn(&mut m_irr, "switch_irr_web");
+    m_irr.classes[0].methods.push(f_irr);
+    m_irr.func_mut(f_irr).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    let (u_idx, v_idx);
+    {
+        let _this = add_param(&mut m_irr, f_irr);
+        let bypass = add_param(&mut m_irr, f_irr);
+        let x = add_param(&mut m_irr, f_irr);
+        let flag = add_param(&mut m_irr, f_irr);
+        let cb = add_param(&mut m_irr, f_irr);
+        let s_this = m_irr.sym.intern("this");
+        let s_bypass = m_irr.sym.intern("bypass");
+        let s_x = m_irr.sym.intern("x");
+        let s_flag = m_irr.sym.intern("flag");
+        let s_cb = m_irr.sym.intern("cb");
+        m_irr.func_mut(f_irr).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_bypass, s_x, s_flag, s_cb],
+            ..DebugData::default()
+        });
+
+        let mk_blk = |m: &mut Module| {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(f_irr).unwrap().blocks.push(bid);
+            bid
+        };
+        let b_top = entry_of(&m_irr, f_irr);
+        let b_sw = mk_blk(&mut m_irr);
+        let b_pre = mk_blk(&mut m_irr);
+        let b_u = mk_blk(&mut m_irr);
+        let b_v = mk_blk(&mut m_irr);
+        let b_x = mk_blk(&mut m_irr);
+        let b_y = mk_blk(&mut m_irr);
+        let b_epilogue = mk_blk(&mut m_irr);
+        u_idx = b_u.index();
+        v_idx = b_v.index();
+
+        push_inst(
+            &mut m_irr,
+            b_top,
+            Op::CondBranch {
+                cond: bypass,
+                true_dest: b_epilogue,
+                false_dest: b_sw,
+            },
+        );
+
+        let c0 = m_irr.consts.push(Const::Int32(0));
+        let c1 = m_irr.consts.push(Const::Int32(1));
+        let c2 = m_irr.consts.push(Const::Int32(2));
+        push_inst(
+            &mut m_irr,
+            b_sw,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: x,
+                cases: vec![(c0, b_pre), (c1, b_u), (c2, b_v)],
+                default_dest: b_epilogue,
+            })),
+        );
+
+        push_inst(
+            &mut m_irr,
+            b_pre,
+            Op::CondBranch {
+                cond: flag,
+                true_dest: b_u,
+                false_dest: b_v,
+            },
+        );
+
+        let c10 = m_irr.consts.push(Const::number(10.0));
+        let v10 = emit_val(&mut m_irr, b_u, Op::LoadConst(c10));
+        let _ = emit_val(
+            &mut m_irr,
+            b_u,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![v10],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_irr,
+            b_u,
+            Op::CondBranch {
+                cond: flag,
+                true_dest: b_x,
+                false_dest: b_y,
+            },
+        );
+
+        let c20 = m_irr.consts.push(Const::number(20.0));
+        let v20 = emit_val(&mut m_irr, b_v, Op::LoadConst(c20));
+        let _ = emit_val(
+            &mut m_irr,
+            b_v,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![v20],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_irr,
+            b_v,
+            Op::CondBranch {
+                cond: flag,
+                true_dest: b_y,
+                false_dest: b_x,
+            },
+        );
+
+        let c30 = m_irr.consts.push(Const::number(30.0));
+        let v30 = emit_val(&mut m_irr, b_x, Op::LoadConst(c30));
+        let _ = emit_val(
+            &mut m_irr,
+            b_x,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![v30],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_irr, b_x, Op::Branch { dest: b_epilogue });
+
+        let c40 = m_irr.consts.push(Const::number(40.0));
+        let v40 = emit_val(&mut m_irr, b_y, Op::LoadConst(c40));
+        let _ = emit_val(
+            &mut m_irr,
+            b_y,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: vec![v40],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_irr, b_y, Op::Branch { dest: b_epilogue });
+
+        push_inst(&mut m_irr, b_epilogue, Op::Return { value: Some(x) });
+
+        for (from, to) in [
+            (b_top, b_epilogue),
+            (b_top, b_sw),
+            (b_sw, b_pre),
+            (b_sw, b_u),
+            (b_sw, b_v),
+            (b_sw, b_epilogue),
+            (b_pre, b_u),
+            (b_pre, b_v),
+            (b_u, b_x),
+            (b_u, b_y),
+            (b_v, b_y),
+            (b_v, b_x),
+            (b_x, b_epilogue),
+            (b_y, b_epilogue),
+        ] {
+            m_irr.block_mut(to).unwrap().preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    let rep_irr = erek_ir::verify_module(&m_irr);
+    assert!(rep_irr.errors.is_empty(), "{:?}", rep_irr.errors);
+    let out_irr = decompile_module(&m_irr, &EmitOptions::default());
+    assert_eq!(
+        out_irr.stats.structure.irreducible_fallbacks, 1,
+        "{}",
+        out_irr.text
+    );
+    let irr_norm: Vec<&str> = out_irr
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    let irr_joined = irr_norm.join("\n");
+    assert!(
+        (irr_joined.contains("let s$0;") || irr_joined.contains("var s$0;"))
+            && !irr_joined.contains(&format!("s$0 = {u_idx}.0;\nD$0:")),
+        "s$0 must be hoisted initialized to undefined (not hardcoded to a single entry):\n{}",
+        out_irr.text
+    );
+    assert!(
+        irr_joined.contains(&format!("case 1.0: {{\ns$0 = {u_idx}.0;\nbreak;\n}}"))
+            && irr_joined.contains(&format!("case 2.0: {{\ns$0 = {v_idx}.0;\nbreak;\n}}"))
+            && irr_joined.contains("if (s$0 !== undefined) {")
+            && irr_joined.contains("s$0 = undefined;"),
+        "multi-entry irreducible switch must route each case to its exact entry, guard D$0 with `s$0 !== undefined`, and reset `s$0 = undefined` on exit:\n{}",
+        out_irr.text
+    );
+}
+
+#[test]
+fn adr26_op_switch_strict_eq_signed_zero_and_nan_dedup() {
+    use erek_ir::function::{DebugData, Edge, EdgeKind};
+
+    let mut m = mk_module();
+    let f = add_fn(&mut m, "zero_switch");
+    m.classes[0].methods.push(f);
+    m.func_mut(f).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let _this = add_param(&mut m, f);
+        let x = add_param(&mut m, f);
+        let s_this = m.sym.intern("this");
+        let s_x = m.sym.intern("x");
+        m.func_mut(f).unwrap().debug = Some(DebugData {
+            param_names: vec![s_this, s_x],
+            ..DebugData::default()
+        });
+
+        let mk_blk = |m: &mut Module| {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(f).unwrap().blocks.push(bid);
+            bid
+        };
+        let b_entry = entry_of(&m, f);
+        let b_wrong = mk_blk(&mut m);
+        let b_nan = mk_blk(&mut m);
+        let b_one = mk_blk(&mut m);
+        let b_def = mk_blk(&mut m);
+
+        // `cases = [(+0.0 -> b_def), (-0.0 -> b_wrong), (NaN -> b_nan), (1.0 -> b_one)]`,
+        // `default_dest = b_def`.
+        // Under JS `===`, `+0.0 === -0.0`, so `-0.0 -> b_wrong` is shadowed by
+        // `+0.0 -> b_def` and MUST NOT survive after `+0.0 -> b_def` folds into
+        // `default_dest`, while `NaN !== NaN` never shadows `1.0 -> b_one`.
+        let c_pos_zero = m.consts.push(Const::number(0.0));
+        let c_neg_zero = m.consts.push(Const::Number((-0.0_f64).to_bits()));
+        let c_nan = m.consts.push(Const::number(f64::NAN));
+        let c_one = m.consts.push(Const::number(1.0));
+        push_inst(
+            &mut m,
+            b_entry,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: x,
+                cases: vec![
+                    (c_pos_zero, b_def),
+                    (c_neg_zero, b_wrong),
+                    (c_nan, b_nan),
+                    (c_one, b_one),
+                ],
+                default_dest: b_def,
+            })),
+        );
+
+        let c_bad = m.consts.push(Const::number(999.0));
+        let v_bad = emit_val(&mut m, b_wrong, Op::LoadConst(c_bad));
+        push_inst(&mut m, b_wrong, Op::Return { value: Some(v_bad) });
+
+        let c_nan_ret = m.consts.push(Const::number(777.0));
+        let v_nan_ret = emit_val(&mut m, b_nan, Op::LoadConst(c_nan_ret));
+        push_inst(
+            &mut m,
+            b_nan,
+            Op::Return {
+                value: Some(v_nan_ret),
+            },
+        );
+
+        let c_one_ret = m.consts.push(Const::number(111.0));
+        let v_one_ret = emit_val(&mut m, b_one, Op::LoadConst(c_one_ret));
+        push_inst(
+            &mut m,
+            b_one,
+            Op::Return {
+                value: Some(v_one_ret),
+            },
+        );
+
+        let c_ok = m.consts.push(Const::number(42.0));
+        let v_ok = emit_val(&mut m, b_def, Op::LoadConst(c_ok));
+        push_inst(&mut m, b_def, Op::Return { value: Some(v_ok) });
+
+        for to in [b_def, b_wrong, b_nan, b_one] {
+            m.block_mut(to).unwrap().preds.push(Edge {
+                from: b_entry,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        !out.text.contains("case -0.0:")
+            && !out.text.contains("case 0.0:")
+            && !out.text.contains("999.0"),
+        "shadowed `case -0.0:` must be eliminated so both +0.0 and -0.0 hit default (42.0):\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("case NaN:")
+            && out.text.contains("case 1.0:")
+            && out.text.contains("return 42.0;"),
+        "NaN case must not shadow subsequent `case 1.0:`, and default must return 42.0:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn adr26_escaped_getenv_emits_honest_fallback() {
+    let mut m = mk_module();
+    let f = add_fn(&mut m, "escaped_env");
+    m.classes[0].methods.push(f);
+    m.func_mut(f).unwrap().frame_abi = erek_ir::FrameAbi::HERMES_DEFAULT;
+    {
+        let _this = add_param(&mut m, f);
+        let b = entry_of(&m, f);
+        let ge = emit_val(
+            &mut m,
+            b,
+            Op::GetEnv {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(ge) });
+    }
+
+    let report = erek_ir::verify_module(&m);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let rf = crate::recover::recover_func(&m, f);
+    let ge_stat = rf
+        .histogram
+        .get("GetEnv")
+        .expect("GetEnv recorded in Stage-A histogram");
+    assert_eq!(
+        ge_stat.get(crate::recover::Outcome::Fallback),
+        1,
+        "{ge_stat:?}"
+    );
+    assert_eq!(
+        ge_stat.get(crate::recover::Outcome::Plumbing),
+        0,
+        "{ge_stat:?}"
+    );
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        out.stats.fallback_comments.get("GetEnv"),
+        Some(&1),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("undefined /*fallback GetEnv: escaped lexical environment handle has no JS source value*/"),
+        "escaped GetEnv must emit explicit fallback comment:\n{}",
+        out.text
+    );
 }
 
 // ── Streaming, batching, orphan equivalence & 256 KiB stack tests (#33) ──

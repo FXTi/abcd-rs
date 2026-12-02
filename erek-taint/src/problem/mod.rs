@@ -111,7 +111,7 @@ use erek_analysis::dataflow::heap::{
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 pub(crate) use erek_analysis::dataflow::{FuncBitSet, ParamBinding, param_binding};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
+use erek_ir::{BlockId, ClassId, FuncId, FuncRole, InstId, Module, Op, Sym, ValueId};
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::fact::Fact;
@@ -133,9 +133,10 @@ use self::indexes::{
     build_func_has_super_forward_args, build_func_is_main_0, build_global_stores_map,
     build_harness_guard, build_variadic_ops_index, const_string_sym, is_global_object,
     resolve_global_sources, resolve_module_import_sources, resolve_namespace_import_sources,
+    resolve_require_module_info, resolve_require_module_sources,
 };
 pub(crate) use self::lex_env::is_synthetic_slot_sym;
-use self::lex_env::{LexEnvReaderIndex, PrivateFieldIndex};
+use self::lex_env::{ExplicitLexEnvIndex, LexEnvReaderIndex, PrivateFieldIndex};
 use self::liveness::{
     FuncAliasLoads, LocalLiveness, ValueAliasLoads, build_jsbridge_prop_index,
     collect_jsbridge_seeds,
@@ -239,6 +240,8 @@ pub struct TaintProblem<'m> {
     singletons: Option<SingletonSiteClassifier>,
     /// Static lexical-environment scope table for Rung 0/1 `LexVar` `level` shift (`R10`).
     static_lex_env: StaticLexEnvIndex,
+    /// Whole-module explicit SSA lexical-environment index (`EnvBase::Value` + `Op::GetEnv`; `#107`).
+    explicit_lex_env: ExplicitLexEnvIndex,
     /// Pre-indexed synthetic symbols for `#private` class fields (`LoadPrivate`/`StorePrivate`/`DefinePrivate`).
     private_fields: PrivateFieldIndex,
     /// Pre-indexed ArkUI reactive property bridges and `@Provide` / `@Consume` taint tables (`#97`).
@@ -284,6 +287,10 @@ pub struct TaintProblem<'m> {
     module_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
     /// `(ClassId, req_idx)` `GetModuleNamespace` external imports tainted via `SourceSpec::ModuleImport`.
     namespace_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
+    /// `Op::RequireModule` instructions tainted via `SourceSpec::ModuleImport` (`#107`).
+    require_module_sources: HashMap<InstId, Option<Vec<Sym>>>,
+    /// Resolved non-empty target module entry functions per `Op::RequireModule` instruction (`#107`).
+    require_module_edges: BTreeMap<InstId, Vec<FuncId>>,
     /// Pre-indexed coroutine `ResumeGenerator` await pairings and synthetic rethrow sites (`#100`).
     coroutine_idx: CoroutineIndex,
     /// Per-site fallback-ladder classification (memo).
@@ -503,6 +510,13 @@ impl<'m> TaintProblem<'m> {
         config: &'m TaintConfig,
         harness_func: Option<FuncId>,
     ) -> Self {
+        let harness_func = harness_func.or_else(|| {
+            module
+                .functions
+                .iter()
+                .position(|fd| fd.role == FuncRole::SyntheticHarness)
+                .map(|i| FuncId::new(i as u32))
+        });
         let mut param_seeds = Vec::new();
         let global_sources = resolve_global_sources(module, config);
         for spec in &config.sources {
@@ -540,7 +554,9 @@ impl<'m> TaintProblem<'m> {
             ),
         };
         let static_lex_env = StaticLexEnvIndex::build(module, &links);
-        let private_fields = PrivateFieldIndex::build(module, &links, &static_lex_env);
+        let explicit_lex_env = ExplicitLexEnvIndex::build(module, &links);
+        let private_fields =
+            PrivateFieldIndex::build(module, &links, &static_lex_env, &explicit_lex_env);
         let arkui =
             ArkUiTaintIndex::build(module, &links, &static_lex_env, &oracle, &global_stores);
         let func_has_return = build_func_has_return(module);
@@ -548,6 +564,7 @@ impl<'m> TaintProblem<'m> {
         let func_has_super_forward_args = build_func_has_super_forward_args(module);
         let module_import_sources = resolve_module_import_sources(module, &links, config);
         let namespace_import_sources = resolve_namespace_import_sources(module, &links, config);
+        let require_module_sources = resolve_require_module_sources(module, config);
         let sink_leaves: HashSet<String> = config
             .sinks
             .iter()
@@ -651,6 +668,60 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
+        let mut require_module_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
+        for fd in &module.functions {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let Op::RequireModule { specifier } = &inst.op else {
+                        continue;
+                    };
+                    let info = resolve_require_module_info(
+                        module,
+                        &links,
+                        Some(callgraph),
+                        iid,
+                        *specifier,
+                    );
+                    let mut cals: Vec<FuncId> = info
+                        .entry_funcs
+                        .iter()
+                        .copied()
+                        .filter(|&f| {
+                            module
+                                .func(f)
+                                .is_some_and(|efd| !efd.is_external && !efd.blocks.is_empty())
+                        })
+                        .collect();
+                    cals.sort_unstable();
+                    cals.dedup();
+                    if !cals.is_empty() {
+                        require_module_edges.insert(iid, cals);
+                    }
+                    if !call_source_names.is_empty() {
+                        let matched_src = call_source_names.contains("require")
+                            || info.spec_str.as_deref().is_some_and(|s| {
+                                call_source_names.contains(s)
+                                    || call_source_names
+                                        .contains(crate::names::normalize_sdk_specifier(s).as_str())
+                            })
+                            || info.entry_funcs.iter().any(|&ef| {
+                                module
+                                    .func(ef)
+                                    .and_then(|efd| module.sym.resolve(efd.name))
+                                    .is_some_and(|n| call_source_names.contains(n))
+                            });
+                        if matched_src {
+                            call_return_sources.insert(iid);
+                        }
+                    }
+                }
+            }
+        }
+
         let coroutine_idx = CoroutineIndex::build(module);
         let liveness = LocalLiveness::new(module.functions.len());
         let value_keep_flag = RefCell::new(vec![0u8; module.values.len()]);
@@ -676,6 +747,7 @@ impl<'m> TaintProblem<'m> {
             catch_all_blocks,
             singletons,
             static_lex_env,
+            explicit_lex_env,
             private_fields,
             arkui,
             func_has_return,
@@ -698,6 +770,8 @@ impl<'m> TaintProblem<'m> {
             source_cb_edges: source_cb_edges.clone(),
             module_import_sources,
             namespace_import_sources,
+            require_module_sources,
+            require_module_edges,
             coroutine_idx,
             site_class: RefCell::new(DetHashMap::default()),
             peek_site_class: std::cell::RefCell::new(DetHashMap::default()),
@@ -838,6 +912,11 @@ impl<'m> TaintProblem<'m> {
         self.arkui.is_modeled_arkui_call(call)
     }
 
+    #[inline]
+    pub(crate) fn require_module_edges(&self) -> &BTreeMap<InstId, Vec<FuncId>> {
+        &self.require_module_edges
+    }
+
     /// Release heavy points-to tables, liveness arrays, and cone caches prior to
     /// witness-path index construction (`#78`), retaining only compact replay state
     /// needed by [`Self::return_flow`] and [`Self::call_uncaught_exit_flow`].
@@ -877,7 +956,7 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     match &inst.op {
-                        Op::Call { .. } => {
+                        Op::Call { .. } | Op::RequireModule { .. } => {
                             if !self.site_class.borrow().contains_key(&iid) {
                                 let cls = self
                                     .peek_site_class
@@ -1057,6 +1136,14 @@ impl<'m> TaintProblem<'m> {
                         mark_back(cf, &mut active, &mut back_q);
                     }
                 }
+                for (&req_iid, req_cals) in &self.require_module_edges {
+                    if req_cals.contains(&curr)
+                        && let Some(inst) = self.module.inst(req_iid)
+                        && let Some(cf) = self.links.func_of_block(inst.block)
+                    {
+                        mark_back(cf, &mut active, &mut back_q);
+                    }
+                }
             }
         }
 
@@ -1083,11 +1170,19 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(self.module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if !matches!(
+                        self.module.inst(iid).map(|i| &i.op),
+                        Some(Op::Call { .. } | Op::RequireModule { .. })
+                    ) {
                         continue;
                     }
                     for &v in self.callgraph.callees_of_call_at(iid) {
                         mark_fwd(v, &mut active, &mut fwd_q);
+                    }
+                    if let Some(r_cals) = self.require_module_edges.get(&iid) {
+                        for &v in r_cals {
+                            mark_fwd(v, &mut active, &mut fwd_q);
+                        }
                     }
                     if let Some(g_cals) = self.gap_edges.get(&iid) {
                         for &v in g_cals {
@@ -1127,6 +1222,14 @@ impl<'m> TaintProblem<'m> {
         }
         for &call_iid in self.source_cb_edges.keys() {
             if let Some(inst) = self.module.inst(call_iid)
+                && let Some(fid) = self.links.func_of_block(inst.block)
+            {
+                mark_func(fid);
+            }
+        }
+        for (&req_iid, opt) in &self.require_module_sources {
+            if opt.as_ref().is_none_or(|syms| !syms.is_empty())
+                && let Some(inst) = self.module.inst(req_iid)
                 && let Some(fid) = self.links.func_of_block(inst.block)
             {
                 mark_func(fid);
@@ -1241,6 +1344,14 @@ impl<'m> TaintProblem<'m> {
             }
             if let Some(gap_callers) = self.rev_gap_callers.get(&curr) {
                 for &caller_fid in gap_callers {
+                    mark(caller_fid, &mut zero_needed, &mut queue);
+                }
+            }
+            for (&req_iid, req_cals) in &self.require_module_edges {
+                if req_cals.contains(&curr)
+                    && let Some(inst) = self.module.inst(req_iid)
+                    && let Some(caller_fid) = self.links.func_of_block(inst.block)
+                {
                     mark(caller_fid, &mut zero_needed, &mut queue);
                 }
             }

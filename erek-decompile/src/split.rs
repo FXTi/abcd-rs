@@ -323,14 +323,15 @@ where
     for (ci, cls) in module.classes.iter().enumerate() {
         let cid = ClassId::new(ci as u32);
         let desc = sym_str(module, cls.descriptor);
-        if SYNTHETIC_DESCRIPTORS.contains(&desc.as_str()) {
+        if cls.role.is_metadata() || SYNTHETIC_DESCRIPTORS.contains(&desc.as_str()) {
             continue;
         }
+        let is_global_cls = cls.role.is_global() || desc == "L_GLOBAL;";
         let is_json = has_json_content(module, cls);
         let has_funcs = class_funcs.get(&cid).is_some_and(|v| !v.is_empty());
-        let has_esm = cls.es_module.is_some()
+        let has_esm = module.class_es_module(cid).is_some()
             || (is_standalone
-                && desc == "L_GLOBAL;"
+                && is_global_cls
                 && (!module.imports.is_empty()
                     || !module.exports.is_empty()
                     || !module.module_requests.is_empty()));
@@ -338,7 +339,7 @@ where
             continue;
         }
 
-        let base_path = if is_standalone && desc == "L_GLOBAL;" {
+        let base_path = if is_standalone && is_global_cls {
             cls.source_file
                 .map(|sf| sym_str(module, sf))
                 .and_then(|sf| normalize_record_path(&sf, false, ext))
@@ -538,7 +539,7 @@ where
 
             let cls = &module.classes[plan.cid.index()];
             let fallback_esm;
-            let esm: Option<&EsModule> = if let Some(e) = &cls.es_module {
+            let esm: Option<&EsModule> = if let Some(e) = module.class_es_module(plan.cid) {
                 Some(e)
             } else if is_standalone
                 && (!module.imports.is_empty()
@@ -612,16 +613,20 @@ where
 fn is_standalone_single_module(module: &Module) -> bool {
     let mut non_synth = 0usize;
     let mut has_global = false;
-    for cls in &module.classes {
+    for (ci, cls) in module.classes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
         let desc = sym_str(module, cls.descriptor);
-        if SYNTHETIC_DESCRIPTORS.contains(&desc.as_str()) {
+        if cls.role.is_metadata() || SYNTHETIC_DESCRIPTORS.contains(&desc.as_str()) {
             continue;
         }
-        if cls.methods.is_empty() && cls.es_module.is_none() && !has_json_content(module, cls) {
+        if cls.methods.is_empty()
+            && module.class_es_module(cid).is_none()
+            && !has_json_content(module, cls)
+        {
             continue;
         }
         non_synth += 1;
-        if desc == "L_GLOBAL;" {
+        if cls.role.is_global() || desc == "L_GLOBAL;" {
             has_global = true;
         }
     }
@@ -800,10 +805,9 @@ fn emit_single_record(
     let mut arkui_structs = BTreeSet::new();
     if opts.arkui && !opts.call_entry {
         for &f in top_funcs {
-            if module
-                .func(f)
-                .is_some_and(|fd| sym_str(module, fd.name) == "func_main_0")
-            {
+            if module.func(f).is_some_and(|fd| {
+                fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+            }) {
                 let pre = em.peek_prepared(f, true);
                 arkui_structs.extend(crate::arkui::arkui_main_struct_names(&pre));
             }
@@ -894,18 +898,19 @@ fn emit_single_record(
                 if opts.arkui {
                     crate::arkui::precompute_arkui_components(em, f);
                 }
+                let is_module_init = module.func(f).is_some_and(|fd| {
+                    fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+                });
                 if opts.arkui
                     && !opts.call_entry
-                    && module
-                        .func(f)
-                        .is_some_and(|fd| sym_str(module, fd.name) == "func_main_0")
+                    && is_module_init
                     && crate::arkui::try_emit_arkui_main(em, f, &mut out)
                 {
                     em.arkui_components.clear();
                     continue;
                 }
                 let emitted = em.emit_top_level_function(f, &mut out);
-                if opts.call_entry && emitted.1 == "func_main_0" {
+                if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                     entry_call = Some(emitted.0);
                 }
                 if opts.arkui {
@@ -920,18 +925,19 @@ fn emit_single_record(
             if opts.arkui {
                 crate::arkui::precompute_arkui_components(em, f);
             }
+            let is_module_init = module.func(f).is_some_and(|fd| {
+                fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+            });
             if opts.arkui
                 && !opts.call_entry
-                && module
-                    .func(f)
-                    .is_some_and(|fd| sym_str(module, fd.name) == "func_main_0")
+                && is_module_init
                 && crate::arkui::try_emit_arkui_main(em, f, &mut out)
             {
                 em.arkui_components.clear();
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut out);
-            if opts.call_entry && emitted.1 == "func_main_0" {
+            if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
             if opts.arkui {
@@ -1158,6 +1164,16 @@ mod tests {
         m.block_mut(b).unwrap().insts.push(iid);
     }
 
+    fn set_es_module(m: &mut Module, cid: ClassId, esm: EsModule) {
+        let name = m.classes[cid.index()].descriptor;
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
+    }
+
     #[test]
     fn split_with_limits_matches_byte_for_byte_across_budgets_and_oversized_records() {
         let mut m = Module::with_dialect(Dialect::DynamicEcma);
@@ -1166,14 +1182,18 @@ mod tests {
         // Shared inline closure referenced across multiple records and functions.
         let cid_shared_owner = add_cls(&mut m, "Lcom.demo/app/ets/util/Shared;");
         let s_shared = m.sym.intern("sharedAdd");
-        m.classes[cid_shared_owner.index()].es_module = Some(EsModule {
-            module_requests: vec![],
-            imports: vec![],
-            exports: vec![ExportDecl::Local {
-                local_name: s_shared,
-                export_name: s_shared,
-            }],
-        });
+        set_es_module(
+            &mut m,
+            cid_shared_owner,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_shared,
+                    export_name: s_shared,
+                }],
+            },
+        );
         let f_shared_cb = add_fn_to_cls(
             &mut m,
             cid_shared_owner,
@@ -1187,6 +1207,7 @@ mod tests {
                 &mut m,
                 b,
                 Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 2,
                     slot: 1,
                     kind: LexEnvKind::Plain,
@@ -1197,8 +1218,8 @@ mod tests {
                 b,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: x,
-                    right: lex,
+                    lhs: lex,
+                    rhs: x,
                 },
             );
             emit_void(&mut m, b, Op::Return { value: Some(sum) });
@@ -1216,6 +1237,7 @@ mod tests {
                 b,
                 Op::DefineFunc {
                     body: f_shared_cb,
+                    env: erek_ir::EnvBase::Current,
                     captures: vec![],
                     length: 1,
                 },
@@ -1268,8 +1290,8 @@ mod tests {
                     b,
                     Op::BinaryOp {
                         op: BinOp::Add,
-                        left: acc,
-                        right: v,
+                        lhs: acc,
+                        rhs: v,
                     },
                 );
             }
@@ -1279,6 +1301,7 @@ mod tests {
                     b,
                     Op::DefineFunc {
                         body: f_shared_cb,
+                        env: erek_ir::EnvBase::Current,
                         captures: vec![],
                         length: 1,
                     },
@@ -1289,8 +1312,8 @@ mod tests {
                     b,
                     Op::BinaryOp {
                         op: BinOp::Add,
-                        left: acc,
-                        right: cl,
+                        lhs: acc,
+                        rhs: cl,
                     },
                 );
             }
@@ -1305,34 +1328,38 @@ mod tests {
         let s_cfg = m.sym.intern("cfg");
         let s_def = m.sym.intern("default");
         let s_out = m.sym.intern("boot");
-        m.classes[cid_giant_fn.index()].es_module = Some(EsModule {
-            module_requests: vec![
-                ModuleRequest {
-                    specifier: req_shared,
-                    lazy: false,
-                },
-                ModuleRequest {
-                    specifier: req_cfg,
-                    lazy: false,
-                },
-            ],
-            imports: vec![
-                ImportDecl::Regular {
-                    local_name: s_shared,
-                    import_name: s_shared,
-                    module_request: req_shared,
-                },
-                ImportDecl::Regular {
-                    local_name: s_cfg,
-                    import_name: s_def,
-                    module_request: req_cfg,
-                },
-            ],
-            exports: vec![ExportDecl::Local {
-                local_name: s_out,
-                export_name: s_out,
-            }],
-        });
+        set_es_module(
+            &mut m,
+            cid_giant_fn,
+            EsModule {
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: req_shared,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_cfg,
+                        lazy: false,
+                    },
+                ],
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: s_shared,
+                        import_name: s_shared,
+                        module_request: req_shared,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_cfg,
+                        import_name: s_def,
+                        module_request: req_cfg,
+                    },
+                ],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_out,
+                    export_name: s_out,
+                }],
+            },
+        );
         let f_entry = add_fn_to_cls(&mut m, cid_giant_fn, "func_main_0", FunctionKind::Function);
         {
             let b = entry_of(&m, f_entry);
@@ -1357,8 +1384,8 @@ mod tests {
                 b,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: acc,
-                    right: cfg_v,
+                    lhs: acc,
+                    rhs: cfg_v,
                 },
             );
             for k in 0..40 {
@@ -1369,8 +1396,8 @@ mod tests {
                     b,
                     Op::BinaryOp {
                         op: BinOp::Add,
-                        left: acc,
-                        right: v,
+                        lhs: acc,
+                        rhs: v,
                     },
                 );
             }

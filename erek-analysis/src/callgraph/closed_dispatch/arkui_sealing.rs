@@ -234,10 +234,9 @@ pub(super) fn func_escaped_as_val_for_ret(
     callgraph: &CallGraph,
 ) -> bool {
     callgraph.callers_of(fid).is_empty()
-        && !matches!(
-            module.func(fid).and_then(|fd| module.sym.resolve(fd.name)),
-            Some("func_main_0" | "<cctor>")
-        )
+        && !module
+            .func(fid)
+            .is_some_and(|fd| crate::module_link::is_singleton_init_func(module, fd))
 }
 
 #[expect(

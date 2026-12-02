@@ -461,6 +461,7 @@ fn alloc_closure_mov_chain() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: inner,
             captures: Vec::new(),
             length: 0,
@@ -836,8 +837,8 @@ fn parallel_phi_swap_cycle_and_bridge() {
         b_latch,
         Op::BinaryOp {
             op: erek_ir::op::BinOp::Add,
-            left: v_b,
-            right: v_m,
+            lhs: v_m,
+            rhs: v_b,
         },
     );
     push_inst(&mut m, b_latch, Op::Branch { dest: b_hdr });

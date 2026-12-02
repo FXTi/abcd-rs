@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_abc_isa::{Bytecode, EntityKind, Label};
-use erek_ir::cfg::block_succs;
+use erek_ir::cfg::{block_succs, normal_succs};
 use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op};
 
 use crate::LowerError;
@@ -205,79 +205,130 @@ pub fn layout_owned(
             next_bb == Some(dest) && isel.handler_prologue_len.get(&dest).copied().unwrap_or(0) == 0
         };
 
-        if let Some(Op::CondBranch {
-            true_dest,
-            false_dest,
-            ..
-        }) = term
-        {
-            let (true_dest, false_dest) = (*true_dest, *false_dest);
-            let true_copies = edge_codes.get(&(bb, true_dest));
-            let false_copies = edge_codes.get(&(bb, false_dest));
+        match term {
+            Some(Op::CondBranch {
+                true_dest,
+                false_dest,
+                ..
+            }) => {
+                let (true_dest, false_dest) = (*true_dest, *false_dest);
+                let true_copies = edge_codes.get(&(bb, true_dest));
+                let false_copies = edge_codes.get(&(bb, false_dest));
 
-            let Some(codes) = block_codes.get_mut(&bb) else {
-                continue;
-            };
-
-            // R3-X1 Case 3/4: When `acc` is guaranteed boolean (`bool_cond_blocks`)
-            // and `true_dest` immediately follows in RPO with no edge copies or
-            // handler prologue, invert `Jnez` -> `Jeqz` targeting `false_target`
-            // and fall straight through into `true_dest` with zero trailing `Jmp`.
-            if isel.bool_cond_blocks.contains(&bb)
-                && true_copies.is_none()
-                && true_dest != false_dest
-                && can_fallthrough_to(true_dest)
-            {
-                let false_target = match false_copies {
-                    Some(copies) => add_trampoline(&mut trampolines, copies, false_dest),
-                    None => false_dest,
+                let Some(codes) = block_codes.get_mut(&bb) else {
+                    continue;
                 };
-                if let Some(last) = codes.last_mut() {
-                    invert_bool_branch(last, false_target);
+
+                // R3-X1 Case 3/4: When `acc` is guaranteed boolean (`bool_cond_blocks`)
+                // and `true_dest` immediately follows in RPO with no edge copies or
+                // handler prologue, invert `Jnez` -> `Jeqz` targeting `false_target`
+                // and fall straight through into `true_dest` with zero trailing `Jmp`.
+                if isel.bool_cond_blocks.contains(&bb)
+                    && true_copies.is_none()
+                    && true_dest != false_dest
+                    && can_fallthrough_to(true_dest)
+                {
+                    let false_target = match false_copies {
+                        Some(copies) => add_trampoline(&mut trampolines, copies, false_dest),
+                        None => false_dest,
+                    };
+                    if let Some(last) = codes.last_mut() {
+                        invert_bool_branch(last, false_target);
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            let true_target = match true_copies {
-                Some(copies) => add_trampoline(&mut trampolines, copies, true_dest),
-                None => true_dest,
-            };
-            let false_target =
-                false_copies.map(|copies| add_trampoline(&mut trampolines, copies, false_dest));
+                let true_target = match true_copies {
+                    Some(copies) => add_trampoline(&mut trampolines, copies, true_dest),
+                    None => true_dest,
+                };
+                let false_target =
+                    false_copies.map(|copies| add_trampoline(&mut trampolines, copies, false_dest));
 
-            if let Some(last) = codes.last_mut() {
-                rewrite_branch_target(last, true_target);
+                if let Some(last) = codes.last_mut() {
+                    rewrite_branch_target(last, true_target);
+                }
+                if let Some(tramp) = false_target {
+                    codes.push(Bytecode::Jmp(Label(tramp.0)));
+                } else if !can_fallthrough_to(false_dest) {
+                    codes.push(Bytecode::Jmp(Label(false_dest.0)));
+                }
             }
-            if let Some(tramp) = false_target {
-                codes.push(Bytecode::Jmp(Label(tramp.0)));
-            } else if !can_fallthrough_to(false_dest) {
-                codes.push(Bytecode::Jmp(Label(false_dest.0)));
+            Some(term_op @ Op::Switch(data)) if !data.cases.is_empty() => {
+                let switch_start_pc = isel
+                    .block_inst_pcs
+                    .get(&bb)
+                    .and_then(|pcs| pcs.last())
+                    .map_or(0, |&(_, pc)| pc);
+                let Some(codes) = block_codes.get_mut(&bb) else {
+                    continue;
+                };
+
+                // Allocate at most ONE shared trampoline per unique `(bb, succ)`
+                // edge in deterministic `normal_succs` order (`N20`).
+                let mut succ_tramp: HashMap<BlockId, BlockId> = HashMap::new();
+                for &succ in normal_succs(term_op).as_slice() {
+                    if let Some(copies) = edge_codes.get(&(bb, succ)) {
+                        let tramp = add_trampoline(&mut trampolines, copies, succ);
+                        succ_tramp.insert(succ, tramp);
+                    }
+                }
+
+                if !succ_tramp.is_empty() {
+                    let start_pc = switch_start_pc.min(codes.len());
+                    let end_jnez = codes.len().saturating_sub(1);
+                    for bc in &mut codes[start_pc..end_jnez] {
+                        if let Bytecode::Jnez(label) = bc
+                            && let Some(&tramp) = succ_tramp.get(&BlockId::new(label.0))
+                        {
+                            *label = Label(tramp.0);
+                        }
+                    }
+                }
+
+                if let Some(&tramp) = succ_tramp.get(&data.default_dest) {
+                    if let Some(last) = codes.last_mut() {
+                        rewrite_branch_target(last, tramp);
+                    }
+                } else if can_fallthrough_to(data.default_dest)
+                    && codes.len() >= 2
+                    && matches!(codes.last(), Some(Bytecode::Jmp(l)) if l.0 == data.default_dest.0)
+                {
+                    codes.pop();
+                }
             }
-        } else {
-            // R3-A3: Query outgoing copies of `bb` in O(log E + out_degree) via
-            // BTreeMap::range instead of rescanning all edges per block.
-            let mut copy_codes: Vec<Bytecode> = Vec::new();
-            for (_, codes) in edge_codes.range((bb, BlockId::new(0))..=(bb, BlockId::new(u32::MAX)))
-            {
-                copy_codes.extend(codes.iter().cloned());
-            }
-            let Some(codes) = block_codes.get_mut(&bb) else {
-                continue;
-            };
-            if !copy_codes.is_empty() {
-                let insert_pos = codes.len().saturating_sub(1);
-                let copy_len = copy_codes.len();
-                codes.splice(insert_pos..insert_pos, copy_codes);
-                copy_shift.insert(bb, (insert_pos, copy_len));
-            }
-            // R3-A7: Elide trailing unconditional `Jmp(dest)` when `dest` is next
-            // in RPO (with no handler prologue) and `bb` retains >= 1 bytecode (N49).
-            if let Some(Op::Branch { dest }) = term
-                && can_fallthrough_to(*dest)
-                && codes.len() >= 2
-                && matches!(codes.last(), Some(Bytecode::Jmp(l)) if l.0 == dest.0)
-            {
-                codes.pop();
+            _ => {
+                // R3-A3: Query outgoing copies of `bb` in O(log E + out_degree) via
+                // BTreeMap::range instead of rescanning all edges per block.
+                let mut copy_codes: Vec<Bytecode> = Vec::new();
+                for (_, codes) in
+                    edge_codes.range((bb, BlockId::new(0))..=(bb, BlockId::new(u32::MAX)))
+                {
+                    copy_codes.extend(codes.iter().cloned());
+                }
+                let Some(codes) = block_codes.get_mut(&bb) else {
+                    continue;
+                };
+                if !copy_codes.is_empty() {
+                    let insert_pos = codes.len().saturating_sub(1);
+                    let copy_len = copy_codes.len();
+                    codes.splice(insert_pos..insert_pos, copy_codes);
+                    copy_shift.insert(bb, (insert_pos, copy_len));
+                }
+                // R3-A7: Elide trailing unconditional `Jmp(dest)` when `dest` is next
+                // in RPO (with no handler prologue) and `bb` retains >= 1 bytecode (N49).
+                let fallthrough_dest = match term {
+                    Some(Op::Branch { dest }) => Some(*dest),
+                    Some(Op::Switch(data)) if data.cases.is_empty() => Some(data.default_dest),
+                    _ => None,
+                };
+                if let Some(dest) = fallthrough_dest
+                    && can_fallthrough_to(dest)
+                    && codes.len() >= 2
+                    && matches!(codes.last(), Some(Bytecode::Jmp(l)) if l.0 == dest.0)
+                {
+                    codes.pop();
+                }
             }
         }
     }

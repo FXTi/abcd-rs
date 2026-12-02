@@ -231,8 +231,18 @@ fn r8_export_star_as_ns_and_get_module_namespace_taint_and_callee_names() {
         let cid = ClassId::new(m.classes.len() as u32);
         let dsym = m.sym.intern(desc);
         let mut cls = ClassData::new(dsym, dsym);
-        cls.es_module = Some(esm);
+        cls.role = if desc == "L_GLOBAL;" {
+            erek_ir::ClassRole::Global
+        } else {
+            erek_ir::ClassRole::ModuleRecord
+        };
         m.classes.push(cls);
+        m.add_module_record(erek_ir::ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(esm),
+        });
         cid
     };
     let add_fn_in = |m: &mut Module, cid: ClassId, name: &str| -> FuncId {
@@ -240,6 +250,9 @@ fn r8_export_star_as_ns_and_get_module_namespace_taint_and_callee_names() {
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = FunctionData::new(cid, nsym, FunctionKind::Function);
         fd.modifiers = Modifiers::STATIC;
+        if name == "func_main_0" {
+            fd.role = erek_ir::FuncRole::ModuleInit;
+        }
         m.functions.push(fd);
         m.classes[cid.index()].methods.push(fid);
         add_block(m, fid);
@@ -473,6 +486,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
             &mut m,
             ib,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
@@ -481,6 +495,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
             &mut m,
             ib,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 2,
                 kind: LexEnvKind::Plain,
@@ -490,6 +505,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
             &mut m,
             ib,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 9,
                 kind: LexEnvKind::Plain,
@@ -501,6 +517,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
             &mut m,
             ib,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 3,
                 value: arg_sec,
@@ -520,6 +537,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
         &mut m,
         entry,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 10,
             kind: LexEnvKind::Plain,
         },
@@ -528,6 +546,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
         &mut m,
         entry,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             value: secret,
@@ -538,6 +557,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
         &mut m,
         entry,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 9,
             value: clean,
@@ -560,6 +580,7 @@ fn r10_rung0_and_rung1_captured_lexvar_level_shift_and_slot_isolation() {
         &mut m,
         entry,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             kind: LexEnvKind::Plain,
@@ -815,6 +836,7 @@ fn names_and_prototype_diamond_dag_sharing_and_call_base_mov_peeling() {
         b_join,
         Op::DefineFunc {
             body: cb_fn,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },
@@ -903,35 +925,41 @@ fn ohos_entry_model_steady_state_order_independent_lifecycle_flow() {
     let on_nw_sym = m.sym.intern("onNewWant");
 
     let mut cls = ClassData::new(desc, desc);
-    cls.es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: ui_ability_sym,
-                import_name: default_sym,
-                module_request: ability_spec,
-            },
-            ImportDecl::Regular {
-                local_name: hilog_sym,
-                import_name: default_sym,
-                module_request: hilog_spec,
-            },
-        ],
-        exports: vec![ExportDecl::Local {
-            export_name: default_sym,
-            local_name: entry_sym,
-        }],
-        module_requests: vec![
-            ModuleRequest {
-                specifier: ability_spec,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: hilog_spec,
-                lazy: false,
-            },
-        ],
-    });
+    cls.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(cls);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: desc,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: ui_ability_sym,
+                    import_name: default_sym,
+                    module_request: ability_spec,
+                },
+                ImportDecl::Regular {
+                    local_name: hilog_sym,
+                    import_name: default_sym,
+                    module_request: hilog_spec,
+                },
+            ],
+            exports: vec![ExportDecl::Local {
+                export_name: default_sym,
+                local_name: entry_sym,
+            }],
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: ability_spec,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: hilog_spec,
+                    lazy: false,
+                },
+            ],
+        }),
+    });
 
     let mk_fn = |m: &mut Module, name: &str, kind: FunctionKind| -> FuncId {
         let nsym = m.sym.intern(name);

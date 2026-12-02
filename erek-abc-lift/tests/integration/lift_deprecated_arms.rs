@@ -744,6 +744,7 @@ fn deprecated_stlexvar_value_is_the_register() {
     let m = lift_file(&file).expect("lift");
     verify_clean(&m);
     let Op::PutLexVar {
+        env,
         level,
         slot,
         value,
@@ -752,6 +753,7 @@ fn deprecated_stlexvar_value_is_the_register() {
     else {
         unreachable!()
     };
+    assert_eq!(*env, erek_ir::EnvBase::Current);
     assert_eq!(*level, 1);
     assert_eq!(*slot, 2);
     assert_eq!(*kind, erek_ir::LexEnvKind::Plain);

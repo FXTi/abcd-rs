@@ -202,6 +202,8 @@ impl<'m> TaintProblem<'m> {
                         | Op::NextPropName { .. }
                         | Op::CondBranch { .. }
                         | Op::Branch { .. }
+                        | Op::Switch(_)
+                        | Op::GetEnv { .. }
                         | Op::ThrowUndefinedIfHole { .. }
                         | Op::ThrowUndefinedIfHoleWithName { .. }
                         | Op::ThrowIfNotObject { .. }
@@ -1032,6 +1034,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::PutLexVar {
+                                env,
                                 level,
                                 slot,
                                 value,
@@ -1041,7 +1044,10 @@ impl<'m> TaintProblem<'m> {
                                     .get(&cur_fid)
                                     .is_some_and(|s| s.contains(value));
                                 if val_hit {
-                                    if *level != 0 || *kind == LexEnvKind::Patch {
+                                    if env.as_value().is_some()
+                                        || *level != 0
+                                        || *kind == LexEnvKind::Patch
+                                    {
                                         return true;
                                     }
                                     let env_sites = self.static_lex_env.explicit_sites_at(iid);
@@ -1059,6 +1065,8 @@ impl<'m> TaintProblem<'m> {
                                             if self.links.inst_func(self.module, es)
                                                 != Some(cur_fid)
                                                 || cd_idx.unsealed_lex_env_sites().contains(&es)
+                                                || self.explicit_lex_env.is_site_non_lex_escaped(es)
+                                                || self.explicit_lex_env.uses_value_env_site(es)
                                             {
                                                 return true;
                                             }
@@ -1138,6 +1146,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             Op::GetLexVar { .. }
+                            | Op::GetEnv { .. }
                             | Op::NewLexEnv { .. }
                             | Op::NewLexEnvWithName { .. }
                             | Op::PopLexEnv => {}
@@ -1319,6 +1328,7 @@ impl<'m> TaintProblem<'m> {
                             | Op::NextPropName { .. }
                             | Op::CondBranch { .. }
                             | Op::Branch { .. }
+                            | Op::Switch(_)
                             | Op::ThrowUndefinedIfHole { .. }
                             | Op::ThrowUndefinedIfHoleWithName { .. }
                             | Op::ThrowIfNotObject { .. }

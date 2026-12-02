@@ -1,21 +1,23 @@
 //! Sparse Conditional Constant Propagation (Wegman–Zadeck 1991; `design/ir.md`,
-//! `design/decisions.md` `N23`, `N36`–`N42`, `N47`).
+//! `design/decisions.md` `N23`, `N37`–`N42`, `N47`, `#107`).
 //!
 //! Lattice: `Top → Constant(Const) → Bottom`.
 //! Dual worklist: kinded CFG edges `(from, to, EdgeKind)` + SSA value users.
-//! All operator, comparison, unary, and `ToBoolean` evaluations delegate to the
-//! shared ECMA-262 kernel in [`crate::const_eval`].
+//! All operator (`lhs OP rhs`), comparison, unary, `ToBoolean`, and `Switch`
+//! (`===`) evaluations delegate to the shared ECMA-262 kernel in
+//! [`crate::const_eval`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::{
     BlockId, Const, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef, ValueId,
+    normal_succs,
 };
 
 use crate::FuncPass;
 use crate::const_eval::{
-    block_phis, eval_binary_op, eval_compare_op, eval_truthiness, eval_unary_op,
-    fold_cond_branch_to_jump, has_static_ty, is_sccp_lattice_const,
+    SwitchEval, block_phis, eval_binary_op, eval_compare_op, eval_switch, eval_truthiness,
+    eval_unary_op, fold_terminator_to_jump, has_static_ty, is_sccp_lattice_const,
 };
 
 /// Lattice value for SCCP. [`Const::Number`] stores raw IEEE-754 `u64` bits so
@@ -247,42 +249,51 @@ impl FuncPass for Sccp {
                 }
             }
 
-            // Fold CondBranch when `true_dest == false_dest` or `cond` has known
-            // `ToBoolean` truthiness (`R3-M6`, `N23`).
+            // Fold CondBranch / Switch when all normal arms share one target or
+            // when the condition / discriminant resolves statically (`R3-M6`,
+            // `N23`, `#107`).
             let Some(&last) = module.block(bb).and_then(|b| b.insts.last()) else {
                 continue;
             };
-            let Some(&Op::CondBranch {
-                cond,
-                true_dest,
-                false_dest,
-            }) = module.inst(last).map(|i| &i.op)
-            else {
-                continue;
-            };
-            if true_dest == false_dest {
-                if fold_cond_branch_to_jump(module, bb, last, true_dest, false_dest) {
-                    changed = true;
+            let folded_target = match module.inst(last).map(|i| &i.op) {
+                Some(&Op::CondBranch {
+                    cond,
+                    true_dest,
+                    false_dest,
+                }) => {
+                    if true_dest == false_dest {
+                        Some(true_dest)
+                    } else {
+                        let cond_lat = get_lattice(module, &lattice, cond);
+                        let known_const = match &cond_lat {
+                            LatticeVal::Constant(c) => Some(c),
+                            _ => None,
+                        };
+                        eval_truthiness(module, cond, known_const)
+                            .map(|is_true| if is_true { true_dest } else { false_dest })
+                    }
                 }
-                continue;
-            }
-            let cond_lat = get_lattice(module, &lattice, cond);
-            let known_const = match &cond_lat {
-                LatticeVal::Constant(c) => Some(c),
+                Some(op @ Op::Switch(data)) => {
+                    if normal_succs(op).len() == 1 {
+                        Some(data.default_dest)
+                    } else {
+                        let disc_lat = get_lattice(module, &lattice, data.discriminant);
+                        match &disc_lat {
+                            LatticeVal::Constant(disc_c) => match eval_switch(module, disc_c, data)
+                            {
+                                SwitchEval::Resolved(target_bb) => Some(target_bb),
+                                SwitchEval::UnknownFrom(_) => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                }
                 _ => None,
             };
-            if let Some(is_true) = eval_truthiness(module, cond, known_const) {
-                let target = if is_true { true_dest } else { false_dest };
-                let dead = if is_true { false_dest } else { true_dest };
-                if dead == entry
-                    && !block_phis(module, entry).is_empty()
-                    && module.block(entry).is_some_and(|b| b.preds.len() <= 1)
-                {
-                    continue;
-                }
-                if fold_cond_branch_to_jump(module, bb, last, target, dead) {
-                    changed = true;
-                }
+            if let Some(target) = folded_target
+                && fold_terminator_to_jump(module, entry, bb, last, target)
+            {
+                changed = true;
             }
         }
 
@@ -381,12 +392,12 @@ fn evaluate_inst(
             _ => Some(LatticeVal::Bottom),
         },
 
-        Op::BinaryOp { op, left, right } => {
+        Op::BinaryOp { op, lhs, rhs } => {
             if has_static_ty(module, inst_id) {
                 return Some(LatticeVal::Bottom);
             }
-            let lv = get_lattice(module, lattice, *left);
-            let rv = get_lattice(module, lattice, *right);
+            let lv = get_lattice(module, lattice, *lhs);
+            let rv = get_lattice(module, lattice, *rhs);
             match (&lv, &rv) {
                 (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                 (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
@@ -396,12 +407,12 @@ fn evaluate_inst(
             }
         }
 
-        Op::Compare { op, left, right } => {
+        Op::Compare { op, lhs, rhs } => {
             if has_static_ty(module, inst_id) {
                 return Some(LatticeVal::Bottom);
             }
-            let lv = get_lattice(module, lattice, *left);
-            let rv = get_lattice(module, lattice, *right);
+            let lv = get_lattice(module, lattice, *lhs);
+            let rv = get_lattice(module, lattice, *rhs);
             match (&lv, &rv) {
                 (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                 (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
@@ -525,6 +536,36 @@ fn add_cfg_edges(
                         None => {
                             cfg_worklist.push_back((block, *true_dest, EdgeKind::Normal));
                             cfg_worklist.push_back((block, *false_dest, EdgeKind::Normal));
+                        }
+                    }
+                }
+            }
+        }
+        op @ Op::Switch(data) => {
+            let succs = normal_succs(op);
+            if succs.len() == 1 {
+                cfg_worklist.push_back((block, data.default_dest, EdgeKind::Normal));
+            } else {
+                let disc_lat = get_lattice(module, lattice, data.discriminant);
+                match &disc_lat {
+                    LatticeVal::Top if module.value(data.discriminant).is_some() => {
+                        // Optimistic Wegman-Zadeck: wait until `discriminant` lowers
+                        // from `Top` on `ssa_worklist` before seeding normal arms.
+                    }
+                    LatticeVal::Constant(disc_c) => match eval_switch(module, disc_c, data) {
+                        SwitchEval::Resolved(target_bb) => {
+                            cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
+                        }
+                        SwitchEval::UnknownFrom(start_idx) => {
+                            for &(_, target_bb) in &data.cases[start_idx..] {
+                                cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
+                            }
+                            cfg_worklist.push_back((block, data.default_dest, EdgeKind::Normal));
+                        }
+                    },
+                    LatticeVal::Bottom | LatticeVal::Top => {
+                        for &succ in succs.as_slice() {
+                            cfg_worklist.push_back((block, succ, EdgeKind::Normal));
                         }
                     }
                 }

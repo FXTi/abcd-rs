@@ -23,9 +23,9 @@ use std::collections::{HashMap, HashSet};
 
 use erek_abc_isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
 use erek_ir::{
-    BinOp, BlockId, CallKind, CmpOp, Const, ConstId, DefineClassData, DynPrim, FuncId, InstId,
-    LexEnvKind, Module, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, Sym, Ty, UnOp, ValueDef,
-    ValueId,
+    BinOp, BlockId, CallKind, CmpOp, Const, ConstId, DefineClassData, DynPrim, EnvBase, FuncId,
+    InstId, LexEnvKind, Module, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, SwitchData, Sym,
+    Ty, UnOp, ValueDef, ValueId,
 };
 
 use crate::LowerError;
@@ -1154,6 +1154,7 @@ fn inst_emits_ic(module: &Module, op: &Op, suppression: &Suppression) -> bool {
             }
             CallKind::SuperForwardAllArgs => false,
         },
+        Op::Switch(data) => !data.cases.is_empty(),
         _ => false,
     }
 }
@@ -1191,17 +1192,51 @@ fn fused_definefunc_body(module: &Module, v: ValueId, suppression: &Suppression)
         return None;
     };
     match &module.inst(iid)?.op {
-        Op::DefineFunc { body, .. } => Some(*body),
+        Op::DefineFunc {
+            body,
+            env: EnvBase::Current,
+            ..
+        } => Some(*body),
         Op::AllocClosure { func } => {
             let ValueDef::Inst(fiid) = module.value(*func)?.def else {
                 return None;
             };
-            let Op::DefineFunc { body, .. } = &module.inst(fiid)?.op else {
+            let Op::DefineFunc {
+                body,
+                env: EnvBase::Current,
+                ..
+            } = &module.inst(fiid)?.op
+            else {
                 return None;
             };
             Some(*body)
         }
         _ => None,
+    }
+}
+
+fn has_explicit_env_definefunc(module: &Module, v: ValueId) -> bool {
+    let Some(ValueDef::Inst(iid)) = module.value(v).map(|val| val.def) else {
+        return false;
+    };
+    match module.inst(iid).map(|i| &i.op) {
+        Some(Op::DefineFunc {
+            env: EnvBase::Value(_),
+            ..
+        }) => true,
+        Some(Op::AllocClosure { func }) => {
+            let Some(ValueDef::Inst(fiid)) = module.value(*func).map(|val| val.def) else {
+                return false;
+            };
+            matches!(
+                module.inst(fiid).map(|i| &i.op),
+                Some(Op::DefineFunc {
+                    env: EnvBase::Value(_),
+                    ..
+                })
+            )
+        }
+        _ => false,
     }
 }
 
@@ -1247,10 +1282,10 @@ impl<'a> IselCtx<'a> {
                 home_result(tracker, result, used, func_id, alloc, codes)?;
             }
 
-            // ── Binary / Compare / Unary ─────────────────────────────────
-            Op::BinaryOp { op, left, right } => {
+            // ── Binary / Compare / Unary (`lhs OP rhs` -> Panda `vreg OP acc`) ──
+            Op::BinaryOp { op, lhs, rhs } => {
                 let regs =
-                    materialize_operands(tracker, func_id, &[*right], Some(*left), alloc, codes)?;
+                    materialize_operands(tracker, func_id, &[*lhs], Some(*rhs), alloc, codes)?;
                 let r = regs[0];
                 let bc = match op {
                     BinOp::Add => Bytecode::Add2(self.ic.one(), r),
@@ -1269,9 +1304,9 @@ impl<'a> IselCtx<'a> {
                 codes.push(bc);
                 home_result(tracker, result, used, func_id, alloc, codes)?;
             }
-            Op::Compare { op, left, right } => {
+            Op::Compare { op, lhs, rhs } => {
                 let regs =
-                    materialize_operands(tracker, func_id, &[*right], Some(*left), alloc, codes)?;
+                    materialize_operands(tracker, func_id, &[*lhs], Some(*rhs), alloc, codes)?;
                 let r = regs[0];
                 let bc = match op {
                     CmpOp::Eq => Bytecode::Eq(self.ic.one(), r),
@@ -1420,12 +1455,18 @@ impl<'a> IselCtx<'a> {
                             message: "AllocClosure of a dangling DefineFunc".into(),
                         });
                     };
-                    let Op::DefineFunc { body, length, .. } = &finst.op else {
+                    let Op::DefineFunc {
+                        body, env, length, ..
+                    } = &finst.op
+                    else {
                         return Err(LowerError::UnsupportedInstruction {
                             func: func_id,
                             message: "AllocClosure of a non-DefineFunc value".into(),
                         });
                     };
+                    if matches!(env, EnvBase::Value(_)) {
+                        return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                    }
                     if *length > u16::from(u8::MAX) {
                         return Err(LowerError::ImmediateOutOfRange {
                             func: func_id,
@@ -1928,8 +1969,19 @@ impl<'a> IselCtx<'a> {
                 ));
             }
 
-            // ── Lexical variables (`#55` `LexEnvKind` + `R3-H7` `wide.*`) ──
-            Op::GetLexVar { level, slot, kind } => {
+            // ── Lexical variables (`#55` `LexEnvKind` + `#107` `EnvBase`) ──
+            Op::GetEnv { .. } => {
+                return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+            }
+            Op::GetLexVar {
+                env,
+                level,
+                slot,
+                kind,
+            } => {
+                if matches!(env, EnvBase::Value(_)) {
+                    return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                }
                 let bc = match kind {
                     LexEnvKind::Plain => {
                         if *level <= 255 && *slot <= 255 {
@@ -1965,11 +2017,15 @@ impl<'a> IselCtx<'a> {
                 home_result(tracker, result, used, func_id, alloc, codes)?;
             }
             Op::PutLexVar {
+                env,
                 level,
                 slot,
                 value,
                 kind,
             } => {
+                if matches!(env, EnvBase::Value(_)) {
+                    return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                }
                 ensure_acc(tracker, func_id, *value, alloc, codes)?;
                 let bc = match kind {
                     LexEnvKind::Plain => {
@@ -2004,38 +2060,51 @@ impl<'a> IselCtx<'a> {
                 };
                 codes.push(bc);
             }
-            Op::NewLexEnv { num_vars, kind } => match kind {
-                LexEnvKind::Plain => {
-                    if *num_vars <= 255 {
-                        codes.push(Bytecode::Newlexenv(Imm(i64::from(*num_vars))));
-                    } else {
-                        codes.push(Bytecode::WideNewlexenv(Imm(i64::from(*num_vars))));
+            Op::NewLexEnv {
+                parent,
+                num_vars,
+                kind,
+            } => {
+                if matches!(parent, EnvBase::Value(_)) {
+                    return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                }
+                match kind {
+                    LexEnvKind::Plain => {
+                        if *num_vars <= 255 {
+                            codes.push(Bytecode::Newlexenv(Imm(i64::from(*num_vars))));
+                        } else {
+                            codes.push(Bytecode::WideNewlexenv(Imm(i64::from(*num_vars))));
+                        }
+                        home_result(tracker, result, used, func_id, alloc, codes)?;
                     }
-                    home_result(tracker, result, used, func_id, alloc, codes)?;
-                }
-                LexEnvKind::Sendable => {
-                    if *num_vars <= 255 {
-                        codes.push(Bytecode::CallruntimeNewsendableenv(Imm(i64::from(
-                            *num_vars,
-                        ))));
-                    } else {
-                        codes.push(Bytecode::CallruntimeWidenewsendableenv(Imm(i64::from(
-                            *num_vars,
-                        ))));
+                    LexEnvKind::Sendable => {
+                        if *num_vars <= 255 {
+                            codes.push(Bytecode::CallruntimeNewsendableenv(Imm(i64::from(
+                                *num_vars,
+                            ))));
+                        } else {
+                            codes.push(Bytecode::CallruntimeWidenewsendableenv(Imm(i64::from(
+                                *num_vars,
+                            ))));
+                        }
+                        home_result(tracker, result, used, func_id, alloc, codes)?;
                     }
-                    home_result(tracker, result, used, func_id, alloc, codes)?;
+                    LexEnvKind::Patch => {
+                        return Err(LowerError::UnsupportedInstruction {
+                            func: func_id,
+                            message: "NewLexEnv cannot use LexEnvKind::Patch".into(),
+                        });
+                    }
                 }
-                LexEnvKind::Patch => {
-                    return Err(LowerError::UnsupportedInstruction {
-                        func: func_id,
-                        message: "NewLexEnv cannot use LexEnvKind::Patch".into(),
-                    });
-                }
-            },
+            }
             Op::NewLexEnvWithName {
+                parent,
                 num_vars,
                 scope_names,
             } => {
+                if matches!(parent, EnvBase::Value(_)) {
+                    return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                }
                 let eid = self.tracer.literal_eid(*scope_names);
                 if *num_vars <= 255 {
                     codes.push(Bytecode::Newlexenvwithname(Imm(i64::from(*num_vars)), eid));
@@ -2135,13 +2204,20 @@ impl<'a> IselCtx<'a> {
                 codes.push(Bytecode::Dynamicimport);
                 home_result(tracker, result, used, func_id, alloc, codes)?;
             }
+            Op::RequireModule { .. } => {
+                return Err(LowerError::RequireModule { func: func_id });
+            }
 
             // ── Function / Class definition ──────────────────────────────
             Op::DefineFunc {
                 body,
+                env,
                 captures,
                 length,
             } => {
+                if matches!(env, EnvBase::Value(_)) {
+                    return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                }
                 if !captures.is_empty() {
                     return Err(LowerError::UnsupportedInstruction {
                         func: func_id,
@@ -2173,6 +2249,9 @@ impl<'a> IselCtx<'a> {
                 ..
             } => {
                 let Some(body) = fused_definefunc_body(module, *func, suppression) else {
+                    if has_explicit_env_definefunc(module, *func) {
+                        return Err(LowerError::ExplicitLexEnvValue { func: func_id });
+                    }
                     return Err(LowerError::UnsupportedInstruction {
                         func: func_id,
                         message: "DefineMethod of a non-fused closure (expected the lift's \
@@ -2545,6 +2624,35 @@ impl<'a> IselCtx<'a> {
                     }
                     self.bool_cond_blocks.insert(bb);
                     codes.push(Bytecode::Jnez(Label(true_dest.0)));
+                }
+            }
+            Op::Switch(data) => {
+                let SwitchData {
+                    discriminant,
+                    cases,
+                    default_dest,
+                } = data.as_ref();
+                if cases.is_empty() {
+                    codes.push(Bytecode::Jmp(Label(default_dest.0)));
+                } else {
+                    let regs = materialize_operands(
+                        tracker,
+                        func_id,
+                        &[*discriminant],
+                        None,
+                        alloc,
+                        codes,
+                    )?;
+                    let disc_reg = regs[0];
+                    for (case_cid, target_bb) in cases {
+                        let load_bc = const_load_bytecode(module, *case_cid, func_id, self.tracer)?;
+                        codes.push(load_bc);
+                        codes.push(Bytecode::Stricteq(self.ic.one(), disc_reg));
+                        codes.push(Bytecode::Jnez(Label(target_bb.0)));
+                        *tracker = AccContent::Unknown;
+                    }
+                    codes.push(Bytecode::Jmp(Label(default_dest.0)));
+                    *tracker = AccContent::Unknown;
                 }
             }
             Op::Return { value } => {

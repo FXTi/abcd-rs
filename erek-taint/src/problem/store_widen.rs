@@ -149,7 +149,9 @@ impl<'m> TaintProblem<'m> {
                         | Op::StoreOwnPropIdx { object, value, .. } => {
                             push_obj_val_store(&mut stores, *object, *value);
                         }
-                        Op::PutLexVar { level, value, .. } => {
+                        Op::PutLexVar {
+                            env, level, value, ..
+                        } => {
                             if self.fresh_result_site(*value).is_none() {
                                 let pta_val = {
                                     let oracle = self.oracle.borrow();
@@ -159,22 +161,34 @@ impl<'m> TaintProblem<'m> {
                                         .unwrap_or_else(|| oracle.known_sites_at(*value, iid))
                                 };
                                 if !pta_val.is_empty() {
-                                    let target_sites = self
-                                        .oracle
-                                        .borrow()
-                                        .lex_env_at(iid, *level)
-                                        .and_then(|env| {
-                                            (!env.has_unknown && !env.sites.is_empty())
-                                                .then_some(env.sites)
-                                        })
-                                        .unwrap_or_else(|| {
-                                            AllocSiteSet::from_iter(
-                                                self.static_lex_env
-                                                    .explicit_sites_at(iid)
-                                                    .iter()
-                                                    .copied(),
-                                            )
-                                        });
+                                    let target_sites = if self.explicit_lex_env.has_explicit_ssa()
+                                        || env.as_value().is_some()
+                                    {
+                                        let resolved =
+                                            self.resolve_lex_env_sites(iid, *env, *level);
+                                        if !resolved.has_unknown {
+                                            resolved.sites
+                                        } else {
+                                            AllocSiteSet::new()
+                                        }
+                                    } else {
+                                        self.oracle
+                                            .borrow()
+                                            .lex_env_at(iid, *level)
+                                            .and_then(|env_info| {
+                                                (!env_info.has_unknown
+                                                    && !env_info.sites.is_empty())
+                                                .then_some(env_info.sites)
+                                            })
+                                            .unwrap_or_else(|| {
+                                                AllocSiteSet::from_iter(
+                                                    self.static_lex_env
+                                                        .explicit_sites_at(iid)
+                                                        .iter()
+                                                        .copied(),
+                                                )
+                                            })
+                                    };
                                     if !target_sites.is_empty() {
                                         stores.push(CandidateStore {
                                             iid,

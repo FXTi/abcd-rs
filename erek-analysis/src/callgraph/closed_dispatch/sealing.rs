@@ -810,7 +810,8 @@ pub(super) fn seal_carriers_and_instances(
                                     | Op::UnaryOp { .. }
                                     | Op::TestProp { .. }
                                     | Op::CondBranch { .. }
-                                    | Op::Branch { .. } => true,
+                                    | Op::Branch { .. }
+                                    | Op::Switch(_) => true,
                                     Op::PutLexVar { kind, .. } => {
                                         *kind != LexEnvKind::Patch
                                             && !unmapped_lex_put_classes.contains(&fd.class_id)
@@ -953,7 +954,8 @@ pub(super) fn seal_carriers_and_instances(
                                 | Op::UnaryOp { .. }
                                 | Op::TestProp { .. }
                                 | Op::CondBranch { .. }
-                                | Op::Branch { .. } => true,
+                                | Op::Branch { .. }
+                                | Op::Switch(_) => true,
                                 Op::PutLexVar { kind, .. } => {
                                     *kind != LexEnvKind::Patch
                                         && !unmapped_lex_put_classes.contains(&fd.class_id)

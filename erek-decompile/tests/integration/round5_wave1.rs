@@ -13,8 +13,7 @@ use erek_decompile::split::{decompile_module_split, normalize_record_path};
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, DebugData, FunctionData, Loc};
 use erek_ir::module::{
-    AnnValue, Annotation, ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest,
-    SourceLang,
+    ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest, SourceLang,
 };
 use erek_ir::op::{BinOp, CallKind, CmpOp, LexEnvKind, ModuleVarKind, Op, OwnStoreKind, UnOp};
 use erek_ir::ty::{DynPrim, Ty};
@@ -57,8 +56,8 @@ fn d1_exceptional_phi_hoisted_after_feeding_decl_and_before_first_throw() {
         b0,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: zero,
-            right: p1,
+            lhs: p1,
+            rhs: zero,
         },
     );
     // Throwing call (`p2()`) followed by non-throw return (`return flag`).
@@ -196,8 +195,8 @@ fn d2_clean_while_rejects_impure_or_escaped_header_decl() {
             b_hdr,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: zero,
-                right: p1,
+                lhs: p1,
+                rhs: zero,
             },
         );
         let cond = emit(
@@ -370,8 +369,8 @@ fn d3_do_while_escapes_body_temp_and_bails_when_phi_clobbers_cond_var() {
             b_latch,
             Op::Compare {
                 op: CmpOp::Less,
-                left: three,
-                right: phi_x,
+                lhs: phi_x,
+                rhs: three,
             },
         );
         let cond = emit(
@@ -448,8 +447,8 @@ fn d4_negate_preserves_nan_ordered_comparisons() {
         b0,
         Op::Compare {
             op: CmpOp::Less,
-            left: p2,
-            right: p1,
+            lhs: p1,
+            rhs: p2,
         },
     );
     let cond = emit(
@@ -548,6 +547,7 @@ fn d11_stage_a_inlining_respects_coercion_and_eval_order() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -781,8 +781,14 @@ fn issue87_frame_slots_abi_and_bare_name_reservation() {
 
         let f_static = FuncId::new(0);
         let s_name = m.sym.intern("staticFn");
-        let mut fd_s = FunctionData::new(ClassId::new(0), s_name, FunctionKind::Function);
+        let mut fd_s = FunctionData::with_dialect(
+            ClassId::new(0),
+            s_name,
+            FunctionKind::Function,
+            erek_ir::Dialect::StaticArkTS,
+        );
         fd_s.modifiers |= Modifiers::STATIC;
+        fd_s.frame_abi = erek_ir::FrameAbi::for_static_arkts(true);
         m.functions.push(fd_s);
         m.classes[0].methods.push(f_static);
         let bs = add_block(&mut m, f_static);
@@ -791,7 +797,12 @@ fn issue87_frame_slots_abi_and_bare_name_reservation() {
 
         let f_inst = FuncId::new(1);
         let i_name = m.sym.intern("instFn");
-        let fd_i = FunctionData::new(ClassId::new(0), i_name, FunctionKind::Function);
+        let fd_i = FunctionData::with_dialect(
+            ClassId::new(0),
+            i_name,
+            FunctionKind::Function,
+            erek_ir::Dialect::StaticArkTS,
+        );
         m.functions.push(fd_i);
         m.classes[0].methods.push(f_inst);
         let bi = add_block(&mut m, f_inst);
@@ -811,18 +822,12 @@ fn issue87_frame_slots_abi_and_bare_name_reservation() {
         );
     }
 
-    // 2. DynamicEcma with `L_ESCallTypeAnnotation;` (`callType = 0b0011` -> new.target, this; H=2)
+    // 2. DynamicEcma with explicit `FrameAbi::from_call_type_bits(0b0011)` (`new.target`, `this`; H=2)
     //    AND bare-name reservation so synthetic `p2` / `e` never shadow global `p2` / `e`!
     {
         let mut m = mk_module();
-        let ann_cls = add_catch_class(&mut m, "L_ESCallTypeAnnotation;");
         let f = add_func_named(&mut m, "dynAbi");
-        let ct_sym = m.sym.intern("callType");
-        let ct_cid = m.consts.push(Const::Int32(0b0011));
-        m.func_mut(f).unwrap().annotations.push(Annotation {
-            class: ann_cls,
-            elements: vec![(ct_sym, AnnValue::Const(ct_cid))],
-        });
+        m.func_mut(f).unwrap().frame_abi = erek_ir::FrameAbi::from_call_type_bits(0b0011);
 
         let b0 = entry_of(&m, f);
         let h0 = add_block(&mut m, f);
@@ -1003,18 +1008,23 @@ fn issue87_single_file_esm_side_effect_import_default_export_and_define_func_cyc
     {
         let mut m = Module::new();
         let desc = m.sym.intern("L@bundle:app/entry/ets/mod;");
-        let mut cls = ClassData::new(desc, desc);
+        let cls = ClassData::new(desc, desc);
         let s_star_def = m.sym.intern("*default*");
         let s_def = m.sym.intern("default");
-        cls.es_module = Some(EsModule {
-            imports: vec![],
-            exports: vec![ExportDecl::Local {
-                local_name: s_star_def,
-                export_name: s_def,
-            }],
-            module_requests: vec![],
-        });
         m.classes.push(cls);
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name: desc,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_star_def,
+                    export_name: s_def,
+                }],
+                module_requests: vec![],
+            }),
+        });
 
         let fid = FuncId::new(0);
         let fname = m.sym.intern("func_main_0");
@@ -1064,6 +1074,7 @@ fn issue87_single_file_esm_side_effect_import_default_export_and_define_func_cyc
                 &mut m,
                 ba,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: fb,
                     captures: vec![],
                     length: 0,
@@ -1078,6 +1089,7 @@ fn issue87_single_file_esm_side_effect_import_default_export_and_define_func_cyc
                 &mut m,
                 bb,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: fa,
                     captures: vec![],
                     length: 0,
@@ -1132,8 +1144,8 @@ fn issue87_precedence_escaping_bigint_regexp_loc_and_arkui() {
             b,
             Op::BinaryOp {
                 op: BinOp::Exp,
-                left: p1,
-                right: neg2,
+                lhs: neg2,
+                rhs: p1,
             },
         );
         let neg3 = load_number(&mut m, b, -3.0);
@@ -1363,8 +1375,8 @@ fn issue87_precedence_escaping_bigint_regexp_loc_and_arkui() {
                 b0,
                 Op::Compare {
                     op: CmpOp::In,
-                    left: p1,
-                    right: fc,
+                    lhs: fc,
+                    rhs: p1,
                 },
             );
             let cond = emit(
@@ -1554,9 +1566,14 @@ fn issue88_portable_split_paths_windows_devices_and_case_insensitive_dedup() {
     for (idx, desc) in ["LFoo;", "Lfoo;"].into_iter().enumerate() {
         let cid = ClassId::new(idx as u32);
         let sym = m.sym.intern(desc);
-        let mut cls = ClassData::new(sym, sym);
-        cls.es_module = Some(EsModule::default());
+        let cls = ClassData::new(sym, sym);
         m.classes.push(cls);
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name: sym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+        });
 
         let fid = FuncId::new(idx as u32);
         let fname = m.sym.intern("func_main_0");

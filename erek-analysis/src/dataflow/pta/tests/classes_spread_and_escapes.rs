@@ -39,6 +39,7 @@ fn r4_d4_incomplete_ops_arr_push_and_dual_external_internal_callback() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -76,6 +77,7 @@ fn r4_d4_incomplete_ops_arr_push_and_dual_external_internal_callback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: cb_box,
@@ -109,6 +111,7 @@ fn r4_d4_incomplete_ops_arr_push_and_dual_external_internal_callback() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -246,6 +249,7 @@ fn r4_d4_incomplete_ops_arr_push_and_dual_external_internal_callback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: none_holder,
@@ -1039,6 +1043,7 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: set_lex_p[3],
@@ -1055,6 +1060,7 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: dead_lex_p[3],
@@ -1274,6 +1280,7 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: lex_init_obj,
@@ -1296,6 +1303,7 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1627,6 +1635,7 @@ fn define_class_and_sendable_class_are_keyed_while_define_func_stays_unkeyed_in_
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: fn_body,
             captures: Vec::new(),
             length: 0,

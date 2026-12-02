@@ -11,8 +11,8 @@ use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::FactId;
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::DefineClassData;
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, ClassId, Const, Edge, EdgeKind, FuncId, FunctionData,
@@ -39,6 +39,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -83,20 +95,33 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
     let d_rec = m.sym.intern("Lwatch_view;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
-    let d_peer = m.sym.intern("Lwatch_peer;");
-    let mut c1 = ClassData::new(d_peer, d_peer);
-    c1.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
     });
+    let d_peer = m.sym.intern("Lwatch_peer;");
+    let cid1 = ClassId::new(1);
+    let mut c1 = ClassData::new(d_peer, d_peer);
+    c1.role = ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(ModuleRecord {
+        name: d_peer,
+        owner_class: Some(cid1),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
+    });
 
     let s_secret = m.sym.intern("SECRET_SRC");
     let s_prop_src = m.sym.intern("TAINTED_PROP_NAME");
@@ -259,6 +284,7 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
         &mut m,
         b_vc,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -331,6 +357,7 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
         b_vc,
         Op::DefineFunc {
             body: f_watch_cls,
+            env: EnvBase::Current,
             captures: vec![(s_secret_f, v_sec)],
             length: 2,
         },
@@ -387,10 +414,11 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let c0 = m.consts.push(Const::Int32(0));
     let empty_members = m.consts.push_array(vec![c0]);
@@ -410,6 +438,7 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_ds_cls,
@@ -567,20 +596,33 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
     let d_rec = m.sym.intern("Lrender_view;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
-    let d_peer = m.sym.intern("Lrender_peer;");
-    let mut c1 = ClassData::new(d_peer, d_peer);
-    c1.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
     });
+    let d_peer = m.sym.intern("Lrender_peer;");
+    let cid1 = ClassId::new(1);
+    let mut c1 = ClassData::new(d_peer, d_peer);
+    c1.role = ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(ModuleRecord {
+        name: d_peer,
+        owner_class: Some(cid1),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
+    });
 
     let s_item_src = m.sym.intern("SECRET_ITEM");
     let s_param_src = m.sym.intern("SECRET_PARAM");
@@ -619,6 +661,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         &mut m,
         b_ig,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -710,6 +753,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         &mut m,
         b_if,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -749,6 +793,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         b_if,
         Op::DefineFunc {
             body: f_item_gen,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -759,6 +804,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         b_if,
         Op::DefineFunc {
             body: f_key_gen,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -815,6 +861,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         &mut m,
         b_obs,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -835,6 +882,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         b_obs,
         Op::DefineFunc {
             body: f_if_cb,
+            env: EnvBase::Current,
             captures: vec![(s_item_src, v_tainted_branch)],
             length: 0,
         },
@@ -873,15 +921,17 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         &mut m,
         b_rvr,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let _ = push_op(
         &mut m,
         b_rvr,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: p_rv_this,
@@ -901,6 +951,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         &mut m,
         b_rvr,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_aux_arr,
@@ -922,6 +973,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         b_rvr,
         Op::DefineFunc {
             body: f_obs_cb,
+            env: EnvBase::Current,
             captures: vec![(s_item_src, v_tainted_cap)],
             length: 2,
         },
@@ -1527,6 +1579,7 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
             &mut m,
             b_entry,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -1684,8 +1737,8 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
             b_rd,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: v_rd_start,
-                right: v_one,
+                lhs: v_rd_start,
+                rhs: v_one,
             },
             true,
         );
@@ -1698,10 +1751,11 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
             &mut m,
             b_main,
             Op::NewLexEnv {
+                parent: EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
-            false,
+            true,
         );
         let (_, v_adp_cls) = push_op(
             &mut m,
@@ -1719,6 +1773,7 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
             &mut m,
             b_main,
             Op::PutLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: v_adp_cls,
@@ -1847,12 +1902,18 @@ fn viewpu_user_overridden_declare_watch_is_not_hijacked_as_sdk_method() {
     let d_rec = m.sym.intern("Loverride_view;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
+    });
 
     let s_secret = m.sym.intern("SECRET_SECOND_ARG");
     let s_view_pu = m.sym.intern("ViewPU");

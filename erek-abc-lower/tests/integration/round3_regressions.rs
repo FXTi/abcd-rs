@@ -54,8 +54,8 @@ fn instanceof_typeof_and_regexp_allocate_two_ic_slots_matching_isa_flags() {
         });
         let iof = b.emit_val(Op::Compare {
             op: CmpOp::InstanceOf,
-            left: t,
-            right: p,
+            lhs: t,
+            rhs: p,
         });
         let rx = b.emit_val(Op::AllocRegExp {
             pattern: pat,
@@ -63,8 +63,8 @@ fn instanceof_typeof_and_regexp_allocate_two_ic_slots_matching_isa_flags() {
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: iof,
-            right: rx,
+            lhs: iof,
+            rhs: rx,
         });
         b.emit_void(Op::Return { value: Some(sum) });
     }
@@ -347,8 +347,8 @@ fn shared_handler_with_multiple_exception_params_homes_all_used_params() {
         b.set_insert_block(h);
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: e1,
-            right: e2,
+            lhs: e1,
+            rhs: e2,
         });
         b.emit_void(Op::Return { value: Some(sum) });
 
@@ -407,8 +407,8 @@ fn catch_handler_with_normal_loop_backedge_preserves_exception_param_across_iter
         let two = b.emit_val(Op::LoadConst(c2));
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::Less,
-            left: i_phi,
-            right: two,
+            lhs: i_phi,
+            rhs: two,
         });
         b.emit_void(Op::CondBranch {
             cond: cmp,
@@ -421,8 +421,8 @@ fn catch_handler_with_normal_loop_backedge_preserves_exception_param_across_iter
         let one = b.emit_val(Op::LoadConst(c1));
         let i_next = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: i_phi,
-            right: one,
+            lhs: i_phi,
+            rhs: one,
         });
         // Clobber `acc` with 999 right before the back-edge branch to `h`!
         let c999 = b.konst(Const::number(999.0));
@@ -432,8 +432,8 @@ fn catch_handler_with_normal_loop_backedge_preserves_exception_param_across_iter
         b.set_insert_block(done);
         let res = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: exc,
-            right: i_phi,
+            lhs: exc,
+            rhs: i_phi,
         });
         b.emit_void(Op::Return { value: Some(res) });
 
@@ -705,8 +705,8 @@ fn jump_eqz_jump_nez_fused_and_standalone_plus_boolean_fallthrough_inversion() {
         let z = b.emit_val(Op::LoadConst(c0));
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::Greater,
-            left: p,
-            right: z,
+            lhs: p,
+            rhs: z,
         });
         b.emit_void(Op::CondBranch {
             cond: cmp,
@@ -765,35 +765,42 @@ fn round3_new_opcodes_wide_lexenv_and_canonical_nan_encodings() {
 
         // #55 + R3-H7: LexEnvKind::{Plain, Sendable, Patch} + wide.* above u8!
         let _ = b.emit_val(Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 300,
             kind: LexEnvKind::Plain,
         });
         let sn_arr = b.konst(Const::ArrayLiteral(Vec::new()));
         let _ = b.emit_val(Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 301,
             scope_names: sn_arr,
         });
         let _ = b.emit_val(Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 4,
             kind: LexEnvKind::Sendable,
         });
         let lv1 = b.emit_val(Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 300,
             slot: 2,
             kind: LexEnvKind::Plain,
         });
         b.emit_void(Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 300,
             value: lv1,
             kind: LexEnvKind::Sendable,
         });
         let lv_patch = b.emit_val(Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             kind: LexEnvKind::Patch,
         });
         b.emit_void(Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             value: lv_patch,
@@ -1055,8 +1062,8 @@ fn rewrite_file_and_lower_module_rebuild_method_debug_and_clear_stale_locals() {
         let mut vb = V2Builder::new(&mut module, f_with);
         let (i1, sum_opt) = vb.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: p0,
-            right: p0,
+            lhs: p0,
+            rhs: p0,
         });
         let (i2, _) = vb.emit(Op::Return { value: sum_opt });
         (i1, i2)
@@ -1546,7 +1553,7 @@ fn catch_handler_with_normal_backedge_reloads_exception_param_into_acc() {
         let v0 = b.emit_val(Op::LoadConst(c0));
         b.emit_void(Op::Return { value: Some(v0) });
 
-        // Inside `h` itself, `Add2` reads `left` (`exc`) in `acc` (`add2 ic, right_reg`).
+        // Inside `h` itself, `Add2` reads `rhs` (`exc`) in `acc` (`add2 ic, lhs_reg`).
         // Because `loop_body` jumps back to `h` skipping `Sta(exc_home)` with
         // `acc == 999`, `isel` must NOT assume `acc` holds `exc` at `h` body start!
         b.set_insert_block(h);
@@ -1556,15 +1563,15 @@ fn catch_handler_with_normal_backedge_reloads_exception_param_into_acc() {
         let i_phi = phi_opt.unwrap();
         let sum_in_h = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: exc,
-            right: i_phi,
+            lhs: i_phi,
+            rhs: exc,
         });
         let c1 = b.konst(Const::number(1.0));
         let one = b.emit_val(Op::LoadConst(c1));
         let cmp = b.emit_val(Op::Compare {
             op: CmpOp::Less,
-            left: i_phi,
-            right: one,
+            lhs: i_phi,
+            rhs: one,
         });
         b.emit_void(Op::CondBranch {
             cond: cmp,
@@ -1577,8 +1584,8 @@ fn catch_handler_with_normal_backedge_reloads_exception_param_into_acc() {
         let one_b = b.emit_val(Op::LoadConst(c1_b));
         let i_next = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: i_phi,
-            right: one_b,
+            lhs: i_phi,
+            rhs: one_b,
         });
         let c999 = b.konst(Const::number(999.0));
         let _clobber = b.emit_val(Op::LoadConst(c999));
