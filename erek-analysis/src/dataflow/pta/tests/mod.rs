@@ -51,6 +51,7 @@ fn closure_of(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
         m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: vec![],
             length: 0,
@@ -66,6 +67,7 @@ fn new_lex_env(m: &mut Module, b: BlockId) -> InstId {
         m,
         b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -79,10 +81,16 @@ fn add_record_fn(
     name: &str,
     formals: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = erek_ir::FunctionData::new(cid, sym, erek_ir::FunctionKind::Function);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(erek_ir::function::Block::default());
     fd.blocks.push(bid);

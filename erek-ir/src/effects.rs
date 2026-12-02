@@ -259,17 +259,17 @@ fn static_int_const_val(module: &Module, v: ValueId, ty: StaticTy) -> Option<i12
     })
 }
 
-/// Static integer `Div` / `Mod` purity check honoring `N36` (`right OP left`:
-/// `left` = `acc` divisor, `right` = `vreg` dividend):
-/// - Divisor (`left`) must be a proven non-zero constant at both operand widths.
+/// Static integer `Div` / `Mod` purity check (`lhs OP rhs`: `lhs` = dividend,
+/// `rhs` = divisor; `#107`):
+/// - Divisor (`rhs`) must be a proven non-zero constant at both operand widths.
 /// - For signed integer widths, divisor `-1` traps on `MIN / -1` (`MIN % -1`),
-///   so `-1` requires dividend (`right`) proven constant and `!= MIN`.
+///   so `-1` requires dividend (`lhs`) proven constant and `!= MIN`.
 fn is_safe_static_int_div_mod(
     module: &Module,
-    divisor: ValueId,
     dividend: ValueId,
-    div_ty: StaticTy,
+    divisor: ValueId,
     dvd_ty: StaticTy,
+    div_ty: StaticTy,
 ) -> bool {
     let Some(d_div) = static_int_const_val(module, divisor, div_ty) else {
         return false;
@@ -325,6 +325,7 @@ impl Op {
             | Phi { .. }
             | Branch { .. }
             | CondBranch { .. }
+            | Switch(_)
             | Return { .. }
             | Unreachable
             | LoadNewTarget
@@ -488,8 +489,8 @@ impl Op {
                 ..Effects::PURE
             },
 
-            // Lexical / global / module bindings (`R2-H3`, `R2-M4`).
-            GetLexVar { .. } => reads(MemClasses::LEX_ENV),
+            // Lexical / global / module bindings (`R2-H3`, `R2-M4`, `#107`).
+            GetEnv { .. } | GetLexVar { .. } => reads(MemClasses::LEX_ENV),
             NewLexEnv { .. } | NewLexEnvWithName { .. } | PopLexEnv | PutLexVar { .. } => {
                 writes(MemClasses::LEX_ENV)
             }
@@ -549,6 +550,13 @@ impl Op {
                 may_call: CallEffect::UnknownCallee,
                 allocs: AllocKind::Unknown,
                 ..Effects::PURE
+            },
+            RequireModule { .. } => Effects {
+                reads: MemClasses::ALL,
+                writes: MemClasses::ALL,
+                may_throw: true,
+                may_call: CallEffect::UnknownCallee,
+                allocs: AllocKind::Unknown,
             },
 
             // Calls / definitions (T4, `R2-M2`).
@@ -648,12 +656,12 @@ impl Op {
         }
     }
 
-    /// Context-sensitive effect query (`R2-D2`): refines [`Op::effects`] to
-    /// [`Effects::PURE`] on `UnaryOp`, `BinaryOp`, and non-brand `Compare`
+    /// Context-sensitive effect query (`R2-D2`, `#107`): refines [`Op::effects`]
+    /// to [`Effects::PURE`] on `UnaryOp`, `BinaryOp`, and non-brand `Compare`
     /// whenever operand types or constant definitions in `module` rule out
     /// object coercion (`valueOf`/`toString`/`@@toPrimitive`) and runtime
-    /// exceptions (such as `Symbol` numeric coercion, `N36` static integer
-    /// division by zero, or signed `MIN / -1` overflow).
+    /// exceptions (such as `Symbol` numeric coercion, static integer division
+    /// by zero `lhs / 0`, or signed `MIN / -1` overflow).
     #[must_use]
     pub fn effects_in(&self, module: &Module) -> Effects {
         match self {
@@ -689,8 +697,8 @@ impl Op {
                     _ => base,
                 }
             }
-            Op::BinaryOp { op, left, right } => {
-                match (proven_prim(module, *left), proven_prim(module, *right)) {
+            Op::BinaryOp { op, lhs, rhs } => {
+                match (proven_prim(module, *lhs), proven_prim(module, *rhs)) {
                     (Some(PrimKind::Dyn(l)), Some(PrimKind::Dyn(r))) => {
                         let both_num_like = is_js_num_like(l) && is_js_num_like(r);
                         let safe_add = *op == BinOp::Add
@@ -707,7 +715,7 @@ impl Op {
                             Effects::PURE
                         } else if is_static_int(l) && is_static_int(r) {
                             if matches!(op, BinOp::Div | BinOp::Mod)
-                                && !is_safe_static_int_div_mod(module, *left, *right, l, r)
+                                && !is_safe_static_int_div_mod(module, *lhs, *rhs, l, r)
                             {
                                 self.effects()
                             } else {
@@ -720,7 +728,7 @@ impl Op {
                     _ => self.effects(),
                 }
             }
-            Op::Compare { op, left, right } => {
+            Op::Compare { op, lhs, rhs } => {
                 if matches!(op, CmpOp::StrictEq | CmpOp::StrictNotEq) {
                     return Effects::PURE;
                 }
@@ -733,7 +741,7 @@ impl Op {
                     }
                     PrimKind::Static(s) => is_static_float_or_bool(s) || is_static_int(s),
                 };
-                match (proven_prim(module, *left), proven_prim(module, *right)) {
+                match (proven_prim(module, *lhs), proven_prim(module, *rhs)) {
                     (Some(l), Some(r)) if is_cmp_safe(l) && is_cmp_safe(r) => Effects::PURE,
                     _ => self.effects(),
                 }
@@ -764,11 +772,11 @@ mod tests {
             Effects::PURE
         );
 
-        // Untyped BinaryOp is conservative; StrictEq and LogicalNot are pure.
+        // Untyped BinaryOp is conservative; StrictEq, Switch, and LogicalNot are pure.
         let add_untyped = Op::BinaryOp {
             op: BinOp::Add,
-            left: v,
-            right: v,
+            lhs: v,
+            rhs: v,
         }
         .effects();
         assert!(add_untyped.may_throw);
@@ -776,9 +784,18 @@ mod tests {
         assert_eq!(
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: v,
-                right: v,
+                lhs: v,
+                rhs: v,
             }
+            .effects(),
+            Effects::PURE
+        );
+        assert_eq!(
+            Op::Switch(Box::new(crate::op::SwitchData {
+                discriminant: v,
+                cases: vec![(ConstId::new(0), BlockId::new(1))],
+                default_dest: BlockId::new(0),
+            }))
             .effects(),
             Effects::PURE
         );
@@ -829,8 +846,8 @@ mod tests {
         assert_eq!(
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: v_num,
-                right: v_num,
+                lhs: v_num,
+                rhs: v_num,
             }
             .effects_in(&m),
             Effects::PURE
@@ -838,28 +855,34 @@ mod tests {
         assert!(
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: v_num,
-                right: v_sym,
+                lhs: v_num,
+                rhs: v_sym,
             }
             .effects_in(&m)
             .may_throw
         );
 
-        // Call touches everything.
-        let e = Op::Call {
-            callee: v,
-            this: None,
-            args: vec![],
-            kind: CallKind::Dynamic,
+        // Call & RequireModule touch everything.
+        for op in [
+            Op::Call {
+                callee: v,
+                this: None,
+                args: vec![],
+                kind: CallKind::Dynamic,
+            },
+            Op::RequireModule { specifier: v },
+        ] {
+            let e = op.effects();
+            assert_eq!(e.reads, MemClasses::ALL);
+            assert_eq!(e.writes, MemClasses::ALL);
+            assert!(e.may_throw);
+            assert_eq!(e.may_call, CallEffect::UnknownCallee);
+            assert_eq!(e.allocs, AllocKind::Unknown);
         }
-        .effects();
-        assert_eq!(e.reads, MemClasses::ALL);
-        assert_eq!(e.writes, MemClasses::ALL);
-        assert!(e.may_throw);
     }
 
     #[test]
-    fn static_int_div_mod_n36_divisor_and_min_overflow_soundness() {
+    fn static_int_div_mod_lhs_dividend_rhs_divisor_and_min_overflow_soundness() {
         let mut m = Module::new();
         let mk_const_i32 = |m: &mut Module, n: i32| -> ValueId {
             let cid = m.consts.push(Const::Int32(n as u32));
@@ -881,58 +904,87 @@ mod tests {
             ty: Ty::Static(StaticTy::I32),
         });
 
-        // Under N36 (`right OP left`), `left` is the divisor and `right` is the dividend!
-        // `10 / 0`: `left = 0, right = 10` MUST report `may_throw: true`!
+        // Canonical left-to-right `lhs OP rhs`: `lhs` is the dividend and `rhs` is the divisor!
         for op in [BinOp::Div, BinOp::Mod] {
             assert!(
                 Op::BinaryOp {
                     op,
-                    left: v_zero,
-                    right: v_ten,
+                    lhs: v_ten,
+                    rhs: v_zero,
                 }
                 .effects_in(&m)
                 .may_throw,
-                "10 {op:?} 0 must never be marked PURE"
+                "10 {op:?} 0 (lhs=10, rhs=0) must never be marked PURE"
             );
             assert!(
                 Op::BinaryOp {
                     op,
-                    left: v_neg1,
-                    right: v_min,
-                }
-                .effects_in(&m)
-                .may_throw,
-                "i32::MIN {op:?} -1 must report may_throw"
-            );
-            assert!(
-                Op::BinaryOp {
-                    op,
-                    left: v_neg1,
-                    right: v_unk,
-                }
-                .effects_in(&m)
-                .may_throw,
-                "unknown {op:?} -1 must report may_throw"
-            );
-            assert!(
-                Op::BinaryOp {
-                    op,
-                    left: v_five,
-                    right: v_unk,
+                    lhs: v_zero,
+                    rhs: v_ten,
                 }
                 .effects_in(&m)
                 .is_pure(),
-                "unknown {op:?} 5 must refine to PURE"
+                "0 {op:?} 10 (lhs=0, rhs=10) must refine to PURE"
             );
             assert!(
                 Op::BinaryOp {
                     op,
-                    left: v_neg1,
-                    right: v_ten,
+                    lhs: v_min,
+                    rhs: v_neg1,
+                }
+                .effects_in(&m)
+                .may_throw,
+                "i32::MIN {op:?} -1 (lhs=MIN, rhs=-1) must report may_throw"
+            );
+            assert!(
+                Op::BinaryOp {
+                    op,
+                    lhs: v_neg1,
+                    rhs: v_min,
                 }
                 .effects_in(&m)
                 .is_pure(),
-                "10 {op:?} -1 must refine to PURE"
+                "-1 {op:?} i32::MIN (lhs=-1, rhs=MIN) must refine to PURE"
+            );
+            assert!(
+                Op::BinaryOp {
+                    op,
+                    lhs: v_unk,
+                    rhs: v_neg1,
+                }
+                .effects_in(&m)
+                .may_throw,
+                "unknown {op:?} -1 (lhs=unk, rhs=-1) must report may_throw"
+            );
+            assert!(
+                Op::BinaryOp {
+                    op,
+                    lhs: v_five,
+                    rhs: v_unk,
+                }
+                .effects_in(&m)
+                .may_throw,
+                "5 {op:?} unknown (lhs=5, rhs=unk) must report may_throw"
+            );
+            assert!(
+                Op::BinaryOp {
+                    op,
+                    lhs: v_unk,
+                    rhs: v_five,
+                }
+                .effects_in(&m)
+                .is_pure(),
+                "unknown {op:?} 5 (lhs=unk, rhs=5) must refine to PURE"
+            );
+            assert!(
+                Op::BinaryOp {
+                    op,
+                    lhs: v_ten,
+                    rhs: v_neg1,
+                }
+                .effects_in(&m)
+                .is_pure(),
+                "10 {op:?} -1 (lhs=10, rhs=-1) must refine to PURE"
             );
         }
     }
@@ -1095,6 +1147,7 @@ mod tests {
                 kind: ModuleVarKind::External,
             },
             Op::GetModuleNamespace { index: 0 },
+            Op::RequireModule { specifier: v },
         ];
         for op in cases {
             assert!(
@@ -1104,8 +1157,28 @@ mod tests {
         }
 
         // Pure reads and non-throwing allocations stay removable when unused.
+        let get_env_eff = Op::GetEnv {
+            env: crate::op::EnvBase::Value(v),
+            level: 2,
+        }
+        .effects();
+        assert_eq!(
+            get_env_eff,
+            Effects {
+                reads: MemClasses::LEX_ENV,
+                writes: MemClasses::NONE,
+                may_throw: false,
+                may_call: CallEffect::None,
+                allocs: AllocKind::None,
+            }
+        );
         for op in [
+            Op::GetEnv {
+                env: crate::op::EnvBase::Current,
+                level: 1,
+            },
             Op::GetLexVar {
+                env: crate::op::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: crate::op::LexEnvKind::Plain,

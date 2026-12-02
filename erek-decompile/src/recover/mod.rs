@@ -278,6 +278,16 @@ pub enum Stmt {
         /// Falsy target.
         false_dest: BlockId,
     },
+    /// Multi-way switch terminator (`Op::Switch`); structured into
+    /// `SNode::Switch` by Stage B.
+    Switch {
+        /// Discriminant expression.
+        disc: Expr,
+        /// `(case_constant_expr, target_block)` pairs in `SwitchData` order.
+        cases: Vec<(Expr, BlockId)>,
+        /// Fallback target block when no case matches.
+        default_dest: BlockId,
+    },
     /// The `catch (e)` binding of a handler block (its
     /// `ExceptionParam` value), at the handler head.
     CatchBind {
@@ -444,6 +454,7 @@ pub(super) fn inline_barrier(op: &Op) -> bool {
         Op::BinaryOp { .. }
         | Op::UnaryOp { .. }
         | Op::Compare { .. }
+        | Op::GetEnv { .. }
         | Op::GetPropIterator { .. }
         | Op::AsyncGeneratorResolve { .. }
         | Op::SetGeneratorState { .. }
@@ -482,6 +493,7 @@ pub(super) fn base_outcome(op: &Op) -> Outcome {
         return Outcome::Fallback;
     }
     match op {
+        Op::GetEnv { .. } => Outcome::Fallback,
         Op::GetTemplateObject { .. }
         | Op::CreateIterResultObj { .. }
         | Op::GetIterator { .. }
@@ -529,6 +541,7 @@ pub(super) fn is_statement_op(op: &Op) -> bool {
             | Op::ThrowDeleteSuperProperty
             | Op::Branch { .. }
             | Op::CondBranch { .. }
+            | Op::Switch(_)
             | Op::Return { .. }
             | Op::Unreachable
             | Op::Debugger
@@ -555,45 +568,6 @@ pub(super) struct PendingPhiAssign {
 
 pub(super) fn is_self_phi_assign(target: &str, value: &Expr) -> bool {
     matches!(value, Expr::Ident(n) | Expr::Temp { name: n, .. } if n == target)
-}
-
-pub(super) fn decode_call_type_slots(
-    module: &Module,
-    func: &erek_ir::function::FunctionData,
-) -> Option<erek_ir::frame::FrameSlots> {
-    if let Some(slots) = erek_ir::frame::FrameSlots::from_call_type_annotation(module, func) {
-        return Some(slots);
-    }
-    for ann in &func.annotations {
-        let is_call_type = module
-            .class(ann.class)
-            .and_then(|c| module.sym.resolve(c.descriptor))
-            == Some("L_ESCallTypeAnnotation;");
-        if !is_call_type {
-            continue;
-        }
-        for (name, value) in &ann.elements {
-            if module.sym.resolve(*name) != Some("callType") {
-                continue;
-            }
-            let erek_ir::module::AnnValue::Const(cid) = value else {
-                continue;
-            };
-            let bits = match module.consts.get(*cid)? {
-                erek_ir::Const::Int8(v) => u32::from(*v),
-                erek_ir::Const::Int32(v) => *v,
-                erek_ir::Const::Int64(v) => *v as u32,
-                erek_ir::Const::UInt64(v) => *v as u32,
-                _ => continue,
-            };
-            return Some(erek_ir::frame::FrameSlots {
-                func: bits & 0b1000 != 0,
-                new_target: bits & 0b0010 != 0,
-                this: bits & 0b0001 != 0,
-            });
-        }
-    }
-    None
 }
 
 pub(super) fn mem_classes_overlap(a: erek_ir::MemClasses, b: erek_ir::MemClasses) -> bool {
@@ -639,12 +613,16 @@ pub(super) fn effects_conflict(a: erek_ir::Effects, b: erek_ir::Effects) -> bool
 }
 
 /// Operands of `op` in the exact left-to-right JS evaluation order produced
-/// by Stage A + Stage C (`N36`: `BinaryOp`/`Compare` emit `right OP left`).
+/// by Stage A + Stage C (`BinaryOp`/`Compare` emit `lhs OP rhs`).
 pub(super) fn ordered_eval_operands(op: &Op) -> Vec<ValueId> {
     match op {
-        Op::BinaryOp { left, right, .. } | Op::Compare { left, right, .. } => {
-            vec![*right, *left]
+        Op::BinaryOp { lhs, rhs, .. } | Op::Compare { lhs, rhs, .. } => {
+            vec![*lhs, *rhs]
         }
+        Op::GetLexVar { .. } | Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => Vec::new(),
+        Op::PutLexVar { value, .. } => vec![*value],
+        Op::DefineFunc { captures, .. } => captures.iter().map(|&(_, v)| v).collect(),
+        Op::GetEnv { env, .. } => env.as_value().into_iter().collect(),
         Op::TestProp { object, key } => match key {
             PropKey::Name(_) => vec![*object],
             PropKey::Index(k) | PropKey::Dynamic(k) => vec![*k, *object],
@@ -763,6 +741,10 @@ pub(super) struct Recover<'m> {
     pub(super) legal: Legalizer,
     /// Values inlined at their single use (the strict §4.1 rule).
     pub(super) inline: HashSet<ValueId>,
+    /// SSA lexical-environment handles (`NewLexEnv*` / `GetEnv` / `Mov` / `Phi`)
+    /// precomputed in `O(|V| + |E|)` whose entire copy-closure feeds exclusively
+    /// [`erek_ir::EnvBase::Value`] consumers (`#107`).
+    pub(super) env_only_values: HashSet<ValueId>,
     /// Passthrough aliases (`DefineMethod` result → its `func` operand,
     /// `DefineGetterSetterByValue` result → its `obj` operand — vendor
     /// `acc: inout:top` passthroughs, isa.yaml:1220/1229).
@@ -830,6 +812,7 @@ impl<'m> Recover<'m> {
             scopes: NameScopes::build_with_index(module, func, index),
             legal: Legalizer::new(),
             inline: HashSet::new(),
+            env_only_values: HashSet::new(),
             alias: HashMap::new(),
             temp_names: HashMap::new(),
             param_names: Vec::new(),
@@ -845,6 +828,7 @@ impl<'m> Recover<'m> {
             histogram: BTreeMap::new(),
         };
         r.precompute_positions();
+        r.precompute_env_only_values();
         r
     }
 
@@ -992,14 +976,11 @@ impl<'m> Recover<'m> {
             .unwrap_or_default();
         let n = f.params.len();
         let is_static_method = f.modifiers.contains(erek_ir::Modifiers::STATIC);
-        let slots_opt = if let Some(ann_slots) = decode_call_type_slots(self.module, f) {
-            Some(ann_slots)
-        } else if self.module.func_dialect(f) == erek_ir::Dialect::StaticArkTS {
-            Some(erek_ir::frame::FrameSlots::for_static_arkts(
-                is_static_method,
-            ))
-        } else if is_static_method && n >= 3 {
-            Some(erek_ir::frame::FrameSlots::DEFAULT)
+        let slots_opt = if f.frame_abi.explicit
+            || self.module.func_dialect(f) == erek_ir::Dialect::StaticArkTS
+            || (is_static_method && n >= f.frame_abi.slots.implicit_count())
+        {
+            Some(erek_ir::frame::FrameSlots::of(self.module, f))
         } else {
             None
         };
@@ -1222,6 +1203,9 @@ impl<'m> Recover<'m> {
                     Op::LoadSymbol => {
                         self.referenced_bare_names.insert("Symbol".to_string());
                     }
+                    Op::RequireModule { .. } => {
+                        self.referenced_bare_names.insert("require".to_string());
+                    }
                     _ => {}
                 }
             }
@@ -1274,6 +1258,9 @@ impl<'m> Recover<'m> {
                     Op::LoadSymbol => {
                         self.legal.reserve("Symbol");
                     }
+                    Op::RequireModule { .. } => {
+                        self.legal.reserve("require");
+                    }
                     _ => {}
                 }
             }
@@ -1325,8 +1312,15 @@ impl<'m> Recover<'m> {
                     continue;
                 }
                 // Never inline: phis; observable defs; statement-level
-                // ops (scope markers etc. — handled as statements).
+                // ops (scope markers etc. — handled as statements);
+                // pure SSA environment handles (`GetEnv` / `Mov`) that only
+                // feed `EnvBase::Value(...)`.
                 if inst.op.is_phi() || inline_barrier(&inst.op) || is_statement_op(&inst.op) {
+                    continue;
+                }
+                if matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
+                    && self.is_env_only_value(result)
+                {
                     continue;
                 }
                 let plain = self.chains.users_of(result);
@@ -1364,14 +1358,8 @@ impl<'m> Recover<'m> {
                             .block(def_block)
                             .and_then(|bb| bb.insts.last())
                             .and_then(|&last_iid| self.module.inst(last_iid))
-                            .is_some_and(|last_inst| match &last_inst.op {
-                                Op::Branch { .. } => true,
-                                Op::CondBranch {
-                                    true_dest,
-                                    false_dest,
-                                    ..
-                                } => true_dest == false_dest,
-                                _ => false,
+                            .is_some_and(|last_inst| {
+                                erek_ir::cfg::normal_succs(&last_inst.op).len() == 1
                             });
                     let phi_safe = eff.is_pure() || uncond_normal_edge;
                     edge.from == def_block
@@ -1396,7 +1384,7 @@ impl<'m> Recover<'m> {
     ///    un-inlined `+obj;` coercion statement between `saved = GetLexVar(x)`
     ///    and `return saved`).
     /// 2. Within a consumer's expression tree walked in exact JS evaluation
-    ///    order (`N36`: `BinaryOp`/`Compare` evaluate `right` BEFORE `left`),
+    ///    order (`BinaryOp`/`Compare` evaluate `lhs` BEFORE `rhs`),
     ///    any pair `n_i` before `n_j` whose effects do not commute must have
     ///    `pos(n_i) < pos(n_j)` (so `t1 = a + b; t2 = c + d; f(t2, t1)` evicts
     ///    `t1` rather than reordering `a + b` and `c + d`).
@@ -1487,6 +1475,11 @@ impl<'m> Recover<'m> {
                         exec_pos[pos] = Some(pos);
                         continue;
                     };
+                    if matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
+                        && self.is_env_only_value(cur_val)
+                    {
+                        continue;
+                    }
                     if !self.inline.contains(&cur_val) && !self.alias.contains_key(&cur_val) {
                         let dead_pure = self.chains.all_users(cur_val).is_empty()
                             && inst.op.effects().is_removable_if_unused()

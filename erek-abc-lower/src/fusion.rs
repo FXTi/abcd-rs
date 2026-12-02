@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use erek_ir::{BlockId, CallKind, Const, InstId, Module, Op, UnOp, ValueDef, ValueId};
+use erek_ir::{BlockId, CallKind, Const, EnvBase, InstId, Module, Op, UnOp, ValueDef, ValueId};
 
 /// The result of fusion analysis for one function.
 #[derive(Debug, Default)]
@@ -307,7 +307,12 @@ pub fn analyze(module: &Module, blocks: &[BlockId]) -> Suppression {
             let Some(definefunc) = module.inst(definefunc_iid) else {
                 continue;
             };
-            let Op::DefineFunc { captures, .. } = &definefunc.op else {
+            let Op::DefineFunc {
+                env: EnvBase::Current,
+                captures,
+                ..
+            } = &definefunc.op
+            else {
                 continue;
             };
             if !captures.is_empty() {

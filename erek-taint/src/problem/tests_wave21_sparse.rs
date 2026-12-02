@@ -35,8 +35,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -55,6 +61,9 @@ fn add_fn_in(
     } else {
         Modifiers::PUBLIC.union(Modifiers::STATIC)
     };
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -278,6 +287,7 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
                 b_h,
                 Op::DefineFunc {
                     body: f_log_leaf,
+                    env: erek_ir::EnvBase::Current,
                     captures: Vec::new(),
                     length: 1,
                 },
@@ -624,6 +634,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
         b_main,
         Op::DefineFunc {
             body: f_gap_cb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -639,6 +650,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
         b_main,
         Op::DefineFunc {
             body: f_var,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -684,6 +696,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
         b_main,
         Op::DefineFunc {
             body: f_spr,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -990,6 +1003,7 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
         b_w_try,
         Op::DefineFunc {
             body: f_callee,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1083,6 +1097,7 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
         b_m_try,
         Op::DefineFunc {
             body: f_worker,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1125,8 +1140,8 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
         b_m_try,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: v_mode,
-            right: v_one,
+            lhs: v_mode,
+            rhs: v_one,
         },
         true,
     );
@@ -1365,6 +1380,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_ent,
         Op::DefineFunc {
             body: f_excl,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1388,6 +1404,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_ent,
         Op::DefineFunc {
             body: f_add,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1411,6 +1428,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_ent,
         Op::DefineFunc {
             body: f_plain,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1447,6 +1465,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_left,
         Op::DefineFunc {
             body: f_excl,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1460,6 +1479,7 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_right,
         Op::DefineFunc {
             body: f_sib,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },

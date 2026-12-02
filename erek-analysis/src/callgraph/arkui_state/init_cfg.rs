@@ -115,18 +115,8 @@ impl InitCfgInfo {
                             ret_blocks.push(idx);
                         }
                     }
-                    Op::Branch { dest } => {
-                        if let Some(&d_idx) = block_idx.get(dest) {
-                            push_edge(&mut norm_succs, idx, d_idx);
-                            push_edge(&mut all_succs, idx, d_idx);
-                        }
-                    }
-                    Op::CondBranch {
-                        true_dest,
-                        false_dest,
-                        ..
-                    } => {
-                        for d in [true_dest, false_dest] {
+                    Op::Branch { .. } | Op::CondBranch { .. } | Op::Switch(_) => {
+                        for d in &erek_ir::cfg::normal_succs(&inst.op) {
                             if let Some(&d_idx) = block_idx.get(d) {
                                 push_edge(&mut norm_succs, idx, d_idx);
                                 push_edge(&mut all_succs, idx, d_idx);
@@ -134,6 +124,15 @@ impl InitCfgInfo {
                         }
                     }
                     Op::Call { .. } if !pure_non_ext_calls.contains(&iid) => {
+                        let o = ord as u32;
+                        has_any_call = true;
+                        call_ords[idx].push(o);
+                        if first_call_ord[idx].is_none() {
+                            first_call_ord[idx] = Some(o);
+                        }
+                        last_call_ord[idx] = Some(o);
+                    }
+                    Op::RequireModule { .. } => {
                         let o = ord as u32;
                         has_any_call = true;
                         call_ords[idx].push(o);
@@ -391,7 +390,7 @@ pub(super) fn discover_closed_iifes(
         if fd.is_external
             || fd.blocks.is_empty()
             || !matches!(fd.kind, FunctionKind::Function | FunctionKind::Arrow)
-            || matches!(module.sym.resolve(fd.name), Some("func_main_0" | "<cctor>"))
+            || crate::module_link::is_singleton_init_func(module, fd)
         {
             disqualified.insert(fid);
             continue;
@@ -730,9 +729,9 @@ pub(super) fn compute_non_cyclic_esm_classes(
             list.push(to);
         }
     };
-    for (ci, cd) in module.classes.iter().enumerate() {
+    for ci in 0..module.classes.len() {
         let cid = ClassId::new(ci as u32);
-        let Some(esm) = &cd.es_module else {
+        let Some(esm) = module.class_es_module(cid) else {
             continue;
         };
         let mut ext_idx = 0u32;

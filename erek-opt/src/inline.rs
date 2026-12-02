@@ -10,10 +10,11 @@
 //!   and constant materializations (`Op::LoadConst`) receive fresh caller-owned
 //!   IDs — `ValueDef::Const` `frame_init_consts` `ValueId`s are never shared
 //!   across functions (`VerifyErrorKind::DuplicateValueDef`).
-//! - **Canonical [`erek_ir::FrameSlots`] parameter binding**: leading implicit
-//!   frame slots `[func][new.target][this]` + left-aligned `undefined`-padded
-//!   formals derive directly from [`erek_ir::FrameSlots`] (honoring
-//!   `L_ESCallTypeAnnotation;` and `FrameSlots::has_extra`).
+//! - **Canonical [`erek_ir::FrameAbi`] / [`erek_ir::FrameSlots`] parameter
+//!   binding**: leading implicit frame slots `[func][new.target][this]` +
+//!   left-aligned `undefined`-padded formals derive directly from
+//!   [`erek_ir::FunctionData::frame_abi`] (zero container-annotation string
+//!   inspection, `#107`).
 //! - **Complete transitive closure / lexical-environment scan**: nested
 //!   functions referenced via `Op::for_each_func_id`, `Op::AllocClosure`,
 //!   `Op::DefineMethod`, and transitive `ConstPool` literal shapes
@@ -35,7 +36,8 @@ use std::rc::Rc;
 
 use erek_ir::{
     BlockId, CallKind, Const, ConstId, Dialect, Edge, EdgeKind, FrameSlots, FuncId, FunctionKind,
-    Inst, InstId, Modifiers, Module, Op, PropKey, Ty, UnOp, ValueDef, ValueId, normal_succs_inline,
+    Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PropKey, Ty, UnOp, ValueDef, ValueId,
+    normal_succs,
 };
 
 use crate::const_eval::{
@@ -181,6 +183,8 @@ enum SlotRole {
 #[derive(Clone)]
 struct CalleeSummary {
     class_id: erek_ir::ClassId,
+    module_record: Option<ModuleRecordId>,
+    has_es_module: bool,
     inst_count: usize,
     ic8_slots: usize,
     ic_total_slots: usize,
@@ -269,6 +273,7 @@ fn op_ic_slots(op: &Op) -> (usize, usize) {
                 (2, 2)
             }
         }
+        Op::Switch(sw) => (sw.cases.len(), sw.cases.len()),
         Op::LoadProp { .. }
         | Op::LoadPropIdx { .. }
         | Op::LoadPropDyn { .. }
@@ -309,6 +314,8 @@ fn inline_func(
     }
     let caller_dialect = module.func_dialect(caller_func);
     let caller_class = caller_func.class_id;
+    let caller_module_record = module.class(caller_class).and_then(|c| c.module_record);
+    let caller_has_es_module = module.class_es_module(caller_class).is_some();
 
     // Single linear pre-pass over `caller`: collect candidate call `InstId`s
     // and compute initial `(ic8, ic_total)` slot counts.
@@ -324,8 +331,8 @@ fn inline_func(
                 continue;
             };
             let (ic8, ict) = op_ic_slots(&inst.op);
-            caller_ic8 += ic8;
-            caller_ic_total += ict;
+            caller_ic8 = caller_ic8.saturating_add(ic8);
+            caller_ic_total = caller_ic_total.saturating_add(ict);
             if matches!(inst.op, Op::Call { .. }) {
                 sites.push(iid);
             }
@@ -368,6 +375,8 @@ fn inline_func(
             caller,
             caller_dialect,
             caller_class,
+            caller_module_record,
+            caller_has_es_module,
             call_block,
             iid,
             callee_val,
@@ -377,9 +386,12 @@ fn inline_func(
 
         let skip_reason = match check {
             Ok((callee, summary)) => {
-                let next_ic8 = caller_ic8.saturating_sub(site_ic8) + summary.ic8_slots;
-                let next_ic_total =
-                    caller_ic_total.saturating_sub(site_ic_total) + summary.ic_total_slots;
+                let next_ic8 = caller_ic8
+                    .saturating_sub(site_ic8)
+                    .saturating_add(summary.ic8_slots);
+                let next_ic_total = caller_ic_total
+                    .saturating_sub(site_ic_total)
+                    .saturating_add(summary.ic_total_slots);
                 let ic_overflow = (summary.ic8_slots > site_ic8 && next_ic8 > MAX_CALLER_IC8_SLOTS)
                     || (summary.ic_total_slots > site_ic_total
                         && next_ic_total > MAX_CALLER_TOTAL_IC_SLOTS);
@@ -809,33 +821,34 @@ fn slot_roles(slots: FrameSlots, param_count: usize) -> Option<Vec<SlotRole>> {
     Some(roles)
 }
 
-/// Resolve `callee`'s [`FrameSlots`] for inlining (`D6`): explicit
-/// `L_ESCallTypeAnnotation;` wins; unannotated `STATIC` callees in
-/// `DynamicEcma` take [`FrameSlots::of`] (`0xF` default, `has_extra == true`
+/// Resolve `callee`'s [`FrameSlots`] for inlining (`D6`, `#107`): explicit
+/// [`erek_ir::FrameAbi::explicit`] wins; unannotated `STATIC` callees in
+/// `DynamicEcma` take `func.frame_abi.slots` (`0xF` default, `has_extra_argc`
 /// verified unobservable because `arguments` ops are barred); unannotated
 /// non-static callees return `None` (`SkipReason::CallTypeUnknown`).
-fn resolve_callee_frame_slots(module: &Module, func: &erek_ir::FunctionData) -> Option<FrameSlots> {
-    if let Some(annotated) = FrameSlots::from_call_type_annotation(module, func) {
-        let _ = FrameSlots::has_extra(module, func);
-        return Some(annotated);
-    }
-    if func.modifiers.contains(Modifiers::STATIC) {
-        let _ = FrameSlots::has_extra(module, func);
-        Some(FrameSlots::of(module, func))
+fn resolve_callee_frame_slots(func: &erek_ir::FunctionData) -> Option<FrameSlots> {
+    if func.frame_abi.explicit || func.modifiers.contains(Modifiers::STATIC) {
+        Some(func.frame_abi.slots)
     } else {
         None
     }
 }
 
-fn is_concurrent_or_sendable_func(module: &Module, func: &erek_ir::FunctionData) -> bool {
-    func.annotations.iter().any(|ann| {
-        matches!(
-            module
-                .class(ann.class)
-                .and_then(|c| module.sym.resolve(c.descriptor)),
-            Some("L_ESConcurrentModuleRequestsAnnotation;" | "L_ESSendableAnnotation;")
-        )
-    })
+fn is_concurrent_or_sendable_func(func: &erek_ir::FunctionData) -> bool {
+    func.modifiers
+        .intersects(Modifiers::CONCURRENT | Modifiers::SENDABLE)
+}
+
+#[inline]
+const fn is_module_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::LoadModuleVar { .. }
+            | Op::StoreModuleVar { .. }
+            | Op::GetModuleNamespace { .. }
+            | Op::DynamicImport { .. }
+            | Op::RequireModule { .. }
+    )
 }
 
 /// Build and memoize the callee summary for `callee`.
@@ -845,59 +858,40 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
     }
     let func = module.func(callee)?;
     let class_id = func.class_id;
+    let module_record = module.class(class_id).and_then(|c| c.module_record);
+    let has_es_module = module.class_es_module(class_id).is_some();
+    let early_summary = |skip: SkipReason| CalleeSummary {
+        class_id,
+        module_record,
+        has_es_module,
+        inst_count: 0,
+        ic8_slots: 0,
+        ic_total_slots: 0,
+        has_module_ops: false,
+        base_skip: Some(skip),
+        roles: Vec::new(),
+    };
     if func.blocks.is_empty() || func.is_external {
-        let s = CalleeSummary {
-            class_id,
-            inst_count: 0,
-            ic8_slots: 0,
-            ic_total_slots: 0,
-            has_module_ops: false,
-            base_skip: Some(SkipReason::CalleeNoBody),
-            roles: Vec::new(),
-        };
+        let s = early_summary(SkipReason::CalleeNoBody);
         ctx.callee_cache.insert(callee, s.clone());
         return Some(s);
     }
     if func.kind != FunctionKind::Function
         || module.func_dialect(func) != Dialect::DynamicEcma
-        || is_concurrent_or_sendable_func(module, func)
+        || is_concurrent_or_sendable_func(func)
     {
-        let s = CalleeSummary {
-            class_id,
-            inst_count: 0,
-            ic8_slots: 0,
-            ic_total_slots: 0,
-            has_module_ops: false,
-            base_skip: Some(SkipReason::CalleeKind),
-            roles: Vec::new(),
-        };
+        let s = early_summary(SkipReason::CalleeKind);
         ctx.callee_cache.insert(callee, s.clone());
         return Some(s);
     }
     if !func.try_regions.is_empty() {
-        let s = CalleeSummary {
-            class_id,
-            inst_count: 0,
-            ic8_slots: 0,
-            ic_total_slots: 0,
-            has_module_ops: false,
-            base_skip: Some(SkipReason::CalleeHasTryRegions),
-            roles: Vec::new(),
-        };
+        let s = early_summary(SkipReason::CalleeHasTryRegions);
         ctx.callee_cache.insert(callee, s.clone());
         return Some(s);
     }
     let entry = func.blocks[0];
     if module.block(entry).is_some_and(|b| !b.preds.is_empty()) {
-        let s = CalleeSummary {
-            class_id,
-            inst_count: 0,
-            ic8_slots: 0,
-            ic_total_slots: 0,
-            has_module_ops: false,
-            base_skip: Some(SkipReason::CalleeEntryHasPreds),
-            roles: Vec::new(),
-        };
+        let s = early_summary(SkipReason::CalleeEntryHasPreds);
         ctx.callee_cache.insert(callee, s.clone());
         return Some(s);
     }
@@ -911,19 +905,11 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
     let mut ic_total_slots = 0usize;
     for &bb in &blocks {
         let Some(block) = module.block(bb) else {
-            let s = CalleeSummary {
-                class_id,
-                inst_count: 0,
-                ic8_slots: 0,
-                ic_total_slots: 0,
-                has_module_ops: false,
-                base_skip: Some(SkipReason::CalleeNoBody),
-                roles: Vec::new(),
-            };
+            let s = early_summary(SkipReason::CalleeNoBody);
             ctx.callee_cache.insert(callee, s.clone());
             return Some(s);
         };
-        inst_count += block.insts.len();
+        inst_count = inst_count.saturating_add(block.insts.len());
     }
 
     let mut nested_roots: Vec<FuncId> = Vec::new();
@@ -943,16 +929,10 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
                 break 'scan;
             };
             let (ic8, ict) = op_ic_slots(&inst.op);
-            ic8_slots += ic8;
-            ic_total_slots += ict;
+            ic8_slots = ic8_slots.saturating_add(ic8);
+            ic_total_slots = ic_total_slots.saturating_add(ict);
 
-            if matches!(
-                inst.op,
-                Op::LoadModuleVar { .. }
-                    | Op::StoreModuleVar { .. }
-                    | Op::GetModuleNamespace { .. }
-                    | Op::DynamicImport { .. }
-            ) {
+            if is_module_op(&inst.op) {
                 has_module_ops = true;
             }
             if !collect_nested_funcs_from_op(
@@ -998,9 +978,7 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
     let mut roles = Vec::new();
     if body_skip.is_none() {
         let func_ref = module.func(callee)?;
-        match resolve_callee_frame_slots(module, func_ref)
-            .and_then(|slots| slot_roles(slots, params_len))
-        {
+        match resolve_callee_frame_slots(func_ref).and_then(|slots| slot_roles(slots, params_len)) {
             Some(r) => roles = r,
             None => body_skip = Some(SkipReason::CallTypeUnknown),
         }
@@ -1008,6 +986,8 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
 
     let summary = CalleeSummary {
         class_id,
+        module_record,
+        has_es_module,
         inst_count,
         ic8_slots,
         ic_total_slots,
@@ -1021,7 +1001,7 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "site validation inspects caller, dialect, class, block, inst, callee, receiver, kind, policy, and cache"
+    reason = "site validation inspects caller, dialect, class/module record, block, inst, callee, receiver, kind, policy, and cache"
 )]
 fn check_site_eligibility(
     module: &Module,
@@ -1030,6 +1010,8 @@ fn check_site_eligibility(
     caller: FuncId,
     caller_dialect: Dialect,
     caller_class: erek_ir::ClassId,
+    caller_module_record: Option<ModuleRecordId>,
+    caller_has_es_module: bool,
     call_block: BlockId,
     call_iid: InstId,
     callee_val: ValueId,
@@ -1063,7 +1045,11 @@ fn check_site_eligibility(
     if summary.inst_count > policy.max_callee_insts {
         return Err(SkipReason::CalleeTooLarge);
     }
-    if summary.has_module_ops && summary.class_id != caller_class {
+    if summary.has_module_ops
+        && (summary.class_id != caller_class
+            || summary.module_record != caller_module_record
+            || summary.has_es_module != caller_has_es_module)
+    {
         // `'scan` in `summarize_callee` halts immediately on the first
         // `forbidden_op` or foreign operand/block, so `has_module_ops == true`
         // guarantees a module op preceded any later `forbidden_op`.
@@ -1096,7 +1082,8 @@ fn check_site_eligibility(
 fn forbidden_op(op: &Op) -> Option<SkipReason> {
     use Op::*;
     match op {
-        GetLexVar { .. }
+        GetEnv { .. }
+        | GetLexVar { .. }
         | PutLexVar { .. }
         | NewLexEnv { .. }
         | NewLexEnvWithName { .. }
@@ -1184,7 +1171,8 @@ fn nested_definitions_read_outer_env(
                     };
                     if matches!(
                         inst.op,
-                        Op::GetLexVar { .. }
+                        Op::GetEnv { .. }
+                            | Op::GetLexVar { .. }
                             | Op::PutLexVar { .. }
                             | Op::NewLexEnv { .. }
                             | Op::NewLexEnvWithName { .. }
@@ -1589,10 +1577,7 @@ fn inline_site(
         .block(cont)
         .and_then(|b| b.insts.last().copied())
         .and_then(|iid| module.inst(iid))
-        .map(|inst| {
-            let (targets, count) = normal_succs_inline(&inst.op);
-            targets[..count].to_vec()
-        })
+        .map(|inst| normal_succs(&inst.op).as_slice().to_vec())
         .unwrap_or_default();
     for succ in moved_succs {
         if let Some(succ_block) = module.block_mut(succ) {

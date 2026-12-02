@@ -29,7 +29,7 @@ use erek_ir::ValueDef;
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
-use erek_ir::module::{FunctionKind, Modifiers, Module};
+use erek_ir::module::{FuncRole, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CallKind, Op};
 use erek_ir::ty::Ty;
 
@@ -152,12 +152,13 @@ impl EntryPlan {
         let host_cid = m
             .classes
             .iter()
-            .position(|c| sym_str(m, c.descriptor) == "L_GLOBAL;")
+            .position(|c| crate::module_link::is_global_class(m, c))
             .map_or(ClassId::new(0), |idx| ClassId::new(idx as u32));
         let harness_sym = m.sym.intern(OHOS_HARNESS_FUNC);
         let harness_fid = FuncId::new(m.functions.len() as u32);
         let mut hfd = FunctionData::new(host_cid, harness_sym, FunctionKind::Function);
         hfd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        hfd.role = FuncRole::SyntheticHarness;
         m.functions.push(hfd);
         if let Some(cls) = m.classes.get_mut(host_cid.index()) {
             cls.methods.push(harness_fid);
@@ -908,7 +909,10 @@ fn build_entry_model(module: &Module, manifest_json: Option<&str>) -> EntryModel
 fn default_single_module_entries(module: &Module) -> Vec<FuncId> {
     let mut mains = Vec::new();
     for (fi, fd) in module.functions.iter().enumerate() {
-        if !fd.is_external && !fd.blocks.is_empty() && sym_str(module, fd.name) == "func_main_0" {
+        if !fd.is_external
+            && !fd.blocks.is_empty()
+            && crate::module_link::is_module_init_func(module, fd)
+        {
             mains.push(FuncId::new(fi as u32));
         }
     }

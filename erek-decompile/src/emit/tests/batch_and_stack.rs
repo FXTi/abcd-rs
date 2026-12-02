@@ -26,6 +26,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -36,6 +37,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: v,
@@ -46,6 +48,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 3,
                 slot: 2,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -181,8 +184,8 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: mv2,
-                right: mv,
+                lhs: mv,
+                rhs: mv2,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(sum) });
@@ -201,6 +204,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b_p,
             Op::NewLexEnvWithName {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 scope_names: arr,
             },
@@ -211,6 +215,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b_p,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: v,
@@ -221,6 +226,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b_p,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_named_child,
                 captures: vec![],
                 length: 0,
@@ -233,6 +239,7 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
             &mut m,
             b_c,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -306,6 +313,7 @@ fn decompile_module_to_writer_multi_batch_and_shared_inline_closures_match() {
                     &mut m,
                     b,
                     Op::DefineFunc {
+                        env: erek_ir::EnvBase::Current,
                         body: child,
                         captures: vec![],
                         length: 0,
@@ -319,8 +327,8 @@ fn decompile_module_to_writer_multi_batch_and_shared_inline_closures_match() {
                         b,
                         Op::BinaryOp {
                             op: BinOp::Add,
-                            left: cl,
-                            right: prev,
+                            lhs: prev,
+                            rhs: cl,
                         },
                     ),
                 });
@@ -334,6 +342,7 @@ fn decompile_module_to_writer_multi_batch_and_shared_inline_closures_match() {
                 &mut m,
                 b,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: shared_inline,
                     captures: vec![],
                     length: 1,
@@ -344,6 +353,7 @@ fn decompile_module_to_writer_multi_batch_and_shared_inline_closures_match() {
                 &mut m,
                 b,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: shared_inline,
                     captures: vec![],
                     length: 1,
@@ -355,8 +365,8 @@ fn decompile_module_to_writer_multi_batch_and_shared_inline_closures_match() {
                 b,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: cl2,
-                    right: cl1,
+                    lhs: cl1,
+                    rhs: cl2,
                 },
             );
             push_inst(&mut m, b, Op::Return { value: Some(pair) });
@@ -496,6 +506,7 @@ fn emit_walkers_survive_deep_nesting_and_cycles_on_256k_stack() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: next,
                 captures: vec![],
                 length: 0,
@@ -743,6 +754,7 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         &mut m,
         b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 3,
             kind: erek_ir::LexEnvKind::Sendable,
         },
@@ -751,6 +763,7 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             value: cls_init,
@@ -761,6 +774,7 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             value: tpk_dyn,
@@ -771,6 +785,7 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             kind: erek_ir::LexEnvKind::Patch,
@@ -780,6 +795,7 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: super_arrow,
             captures: vec![],
             length: 1,
@@ -791,8 +807,8 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         b,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: rest,
-            right: a_prop,
+            lhs: rest,
+            rhs: a_prop,
         },
     );
     let sum1 = emit_val(
@@ -800,8 +816,8 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         b,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: sum0,
-            right: rd_patch,
+            lhs: sum0,
+            rhs: rd_patch,
         },
     );
     let sum2 = emit_val(
@@ -809,8 +825,8 @@ fn round3_call_kinds_topropertykey_symbol_concurrent_and_patch_lex() {
         b,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: sum1,
-            right: cl,
+            lhs: sum1,
+            rhs: cl,
         },
     );
     push_inst(&mut m, b, Op::Return { value: Some(sum2) });
@@ -910,8 +926,8 @@ fn round3_async_generator_ops_full_fold() {
         b_try,
         Op::Compare {
             op: CmpOp::Eq,
-            left: m1,
-            right: one1,
+            lhs: m1,
+            rhs: one1,
         },
     );
     let cond1 = emit_val(
@@ -953,8 +969,8 @@ fn round3_async_generator_ops_full_fold() {
         b_yield,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: zero,
+            lhs: my,
+            rhs: zero,
         },
     );
     let cond_ret = emit_val(
@@ -1000,8 +1016,8 @@ fn round3_async_generator_ops_full_fold() {
         b_ret_arm,
         Op::Compare {
             op: CmpOp::Eq,
-            left: m_ret,
-            right: one_r,
+            lhs: m_ret,
+            rhs: one_r,
         },
     );
     let cond_rt = emit_val(
@@ -1041,8 +1057,8 @@ fn round3_async_generator_ops_full_fold() {
         b_chk_throw,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: one2,
+            lhs: my,
+            rhs: one2,
         },
     );
     let cond_th = emit_val(
@@ -1167,8 +1183,8 @@ fn batch_inst_weight_deduplicates_shared_inline_closures_and_rolls_back_cleanly(
                 b,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: cur,
-                    right: v,
+                    lhs: cur,
+                    rhs: v,
                 },
             );
         }
@@ -1199,6 +1215,7 @@ fn batch_inst_weight_deduplicates_shared_inline_closures_and_rolls_back_cleanly(
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: shared_cb,
                 captures: vec![],
                 length: 1,
@@ -1227,8 +1244,8 @@ fn batch_inst_weight_deduplicates_shared_inline_closures_and_rolls_back_cleanly(
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: obj,
-                right: v1,
+                lhs: obj,
+                rhs: v1,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(sum) });
@@ -1379,6 +1396,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 2,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -1389,8 +1407,8 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: p,
-                right: lex,
+                lhs: p,
+                rhs: lex,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(sum) });
@@ -1471,6 +1489,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: shared_fn,
                 captures: vec![],
                 length: 1,
@@ -1481,6 +1500,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: shared_fn,
                 captures: vec![],
                 length: 1,
@@ -1492,8 +1512,8 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: cls_v,
-                right: cl1,
+                lhs: cls_v,
+                rhs: cl1,
             },
         );
         let res = emit_val(
@@ -1501,8 +1521,8 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: cl2,
+                lhs: acc,
+                rhs: cl2,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(res) });
@@ -1522,8 +1542,8 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
                 b,
                 Op::BinaryOp {
                     op: if k % 2 == 0 { BinOp::Add } else { BinOp::Sub },
-                    left: acc,
-                    right: v,
+                    lhs: acc,
+                    rhs: v,
                 },
             );
         }
@@ -1531,6 +1551,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: shared_fn,
                 captures: vec![],
                 length: 1,
@@ -1542,8 +1563,8 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: cl,
+                lhs: acc,
+                rhs: cl,
             },
         );
         push_inst(&mut m, b, Op::Return { value: Some(res) });
@@ -1586,6 +1607,7 @@ fn decompile_module_with_limits_matches_byte_for_byte_across_budgets() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: shared_fn,
                 captures: vec![],
                 length: 1,
@@ -1668,20 +1690,25 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     let req_ui = m.sym.intern("@bundle:com.demo/app/ets/pages/UiPage");
     let s_page = m.sym.intern("UiPage");
     let s_run = m.sym.intern("runDeep");
-    m.classes[0].es_module = Some(EsModule {
-        module_requests: vec![ModuleRequest {
-            specifier: req_ui,
-            lazy: false,
-        }],
-        imports: vec![ImportDecl::Regular {
-            local_name: s_page,
-            import_name: s_page,
-            module_request: req_ui,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: s_run,
-            export_name: s_run,
-        }],
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: r0_sym,
+        owner_class: Some(r0_cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: req_ui,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_page,
+                import_name: s_page,
+                module_request: req_ui,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: s_run,
+                export_name: s_run,
+            }],
+        }),
     });
 
     let add_cls_fn = |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind| -> FuncId {
@@ -1853,16 +1880,16 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
             } else {
                 let c = m.consts.push(Const::number((i % 7) as f64));
                 let rhs = emit_val(&mut m, b, Op::LoadConst(c));
-                // Per N36 (`BinaryOp` emits `right + left` in JS), place `cur` in `right`
-                // and `rhs` in `left` so `cur` evaluates before `rhs` without eviction
-                // and Stage A materializes a true 1,000-deep `Expr` tree!
+                // Place `cur` in `lhs` and `rhs` in `rhs` (`#107` left-to-right `lhs + rhs`)
+                // so `cur` evaluates before `rhs` without eviction and Stage A materializes
+                // a true 1,000-deep `Expr` tree!
                 cur = emit_val(
                     &mut m,
                     b,
                     Op::BinaryOp {
                         op: BinOp::Add,
-                        left: rhs,
-                        right: cur,
+                        lhs: cur,
+                        rhs,
                     },
                 );
             }
@@ -1880,8 +1907,8 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
             b,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: ext,
-                right: cur,
+                lhs: cur,
+                rhs: ext,
             },
         );
         push_inst(
@@ -1899,13 +1926,18 @@ fn decompile_module_to_writer_and_split_survive_256k_worker_stacks() {
     let r1_sym = m.sym.intern("Lcom.demo/app/ets/pages/UiPage;");
     let r1_cid = ClassId::new(1);
     m.classes.push(ClassData::new(r1_sym, r1_sym));
-    m.classes[1].es_module = Some(EsModule {
-        module_requests: vec![],
-        imports: vec![],
-        exports: vec![ExportDecl::Local {
-            local_name: s_page,
-            export_name: s_page,
-        }],
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: r1_sym,
+        owner_class: Some(r1_cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![],
+            imports: vec![],
+            exports: vec![ExportDecl::Local {
+                local_name: s_page,
+                export_name: s_page,
+            }],
+        }),
     });
     let ui_ctor = add_cls_fn(&mut m, r1_cid, "UiPage", FunctionKind::Constructor);
     {

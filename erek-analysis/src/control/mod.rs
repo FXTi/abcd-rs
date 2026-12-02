@@ -43,6 +43,7 @@ pub use loops::{back_edges, back_edges_in_blocks, natural_loop};
 pub use reach::{reachable_blocks, reachable_from};
 pub use rpo::{compute_rpo, compute_rpo_with};
 pub use succs::{
-    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, awaited_values_for_resume,
-    block_may_throw, block_succs, build_await_resume_map, inst_succs,
+    NormalSuccs, augmented_succs, augmented_succs_throwing, augmented_succs_with_map,
+    awaited_values_for_resume, block_may_throw, block_succs, build_await_resume_map, inst_succs,
+    normal_succs,
 };

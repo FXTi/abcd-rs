@@ -9,8 +9,8 @@
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::FactId;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::{BinOp, DefineClassData};
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{BinOp, DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, FuncId, FunctionData, FunctionKind, Inst,
@@ -31,8 +31,14 @@ fn mk_esm_module(desc: &str) -> (Module, ClassId) {
     let d_sym = m.sym.intern(desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_sym, d_sym);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_sym,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -47,6 +53,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -126,8 +144,8 @@ fn emit_padding(m: &mut Module, bid: BlockId, c_one: ConstId, count: usize) {
                 bid,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: acc,
-                    right: one,
+                    lhs: acc,
+                    rhs: one,
                 },
                 true,
             )
@@ -368,6 +386,7 @@ fn native_identity_and_primitive_coercions_avoid_phantom_field_chain_multiplicat
         b_main,
         Op::DefineFunc {
             body: f_init,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1158,8 +1177,8 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
         b_main,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_c0,
-            right: v_c1,
+            lhs: v_c0,
+            rhs: v_c1,
         },
         true,
     );
@@ -1193,6 +1212,7 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
         b_main,
         Op::DefineFunc {
             body: f_plain,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1217,6 +1237,7 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
             b_main,
             Op::DefineFunc {
                 body: var_fn,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -1836,6 +1857,7 @@ fn for_of_iterator_next_preserves_element_fields_and_bounds_any_dynamic() {
             b_main,
             Op::DefineFunc {
                 body: f_arm,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

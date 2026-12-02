@@ -18,11 +18,15 @@ fn make_esm_module() -> (Module, ClassId) {
     let n = m.sym.intern("@bundle:app/entry/ets/pages/Index");
     m.classes.push(ClassData::new(d, n));
     let cid = ClassId::new(0);
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
     (m, cid)
 }
 
@@ -33,10 +37,16 @@ fn add_cls_fn(
     kind: FunctionKind,
     formals: usize,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bb = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bb);
@@ -891,6 +901,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         ocb_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -900,6 +911,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         ocb_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -991,6 +1003,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         ir_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: ir_p[2],
@@ -1001,6 +1014,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         ir_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1275,6 +1289,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         pc_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1284,6 +1299,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         pc_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1405,6 +1421,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         main_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 3,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1437,6 +1454,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         main_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             value: album_cls,
@@ -1466,6 +1484,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         main_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: ds_cls,
@@ -1498,6 +1517,7 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
         &mut m,
         main_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: child_cls,
@@ -1605,11 +1625,15 @@ fn viewpu_super_under_dyn_global_declare_watch_render_closures_bookkeeping_param
     let d2 = m.sym.intern("L@bundle:app/entry/ets/pages/Helper;");
     let n2 = m.sym.intern("@bundle:app/entry/ets/pages/Helper");
     m.classes.push(ClassData::new(d2, n2));
-    m.classes[1].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        ClassId::new(1),
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
 
     let (aug, harness_fid) = synthesize_ohos_harness(&m, None).expect("harness");
     let links = ModuleLinkTable::build_with_harness(&aug, Some(harness_fid));

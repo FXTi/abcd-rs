@@ -179,31 +179,20 @@ impl IfdsProblem for SparseDiffProblem {
                 }
                 match &inst.op {
                     Op::Mov { src } => *src == v,
-                    Op::BinaryOp { left, right, .. } => *left == v || *right == v,
+                    Op::BinaryOp { lhs, rhs, .. } => *lhs == v || *rhs == v,
                     Op::Phi { entries } => entries.iter().any(|&(_, inc)| inc == v),
-                    Op::Branch { dest } => {
-                        // Edge-sensitive `Phi` on `dest` first instruction.
-                        module
-                            .block(*dest)
-                            .and_then(|bb| bb.insts.first().copied())
-                            .and_then(|first| module.inst(first))
-                            .is_some_and(|fi| {
-                                matches!(&fi.op, Op::Phi { entries } if entries.iter().any(|&(e, inc)| e.from == inst.block && inc == v))
-                            })
+                    Op::Branch { .. } | Op::CondBranch { .. } | Op::Switch(_) => {
+                        // Edge-sensitive `Phi` on any normal successor's first instruction.
+                        erek_ir::cfg::normal_succs(&inst.op).iter().any(|&d| {
+                            module
+                                .block(d)
+                                .and_then(|bb| bb.insts.first().copied())
+                                .and_then(|first| module.inst(first))
+                                .is_some_and(|fi| {
+                                    matches!(&fi.op, Op::Phi { entries } if entries.iter().any(|&(e, inc)| e.from == inst.block && inc == v))
+                                })
+                        })
                     }
-                    Op::CondBranch {
-                        true_dest,
-                        false_dest,
-                        ..
-                    } => [*true_dest, *false_dest].into_iter().any(|d| {
-                        module
-                            .block(d)
-                            .and_then(|bb| bb.insts.first().copied())
-                            .and_then(|first| module.inst(first))
-                            .is_some_and(|fi| {
-                                matches!(&fi.op, Op::Phi { entries } if entries.iter().any(|&(e, inc)| e.from == inst.block && inc == v))
-                            })
-                    }),
                     Op::Call { args, .. } => args.contains(&v),
                     Op::Return { value: Some(rv) } => *rv == v,
                     Op::Throw { value } => *value == v,
@@ -288,7 +277,7 @@ impl IfdsProblem for SparseDiffProblem {
                             out.emit(DslFact::Local(r));
                         }
                     }
-                    Op::BinaryOp { left, right, .. } if *left == v || *right == v => {
+                    Op::BinaryOp { lhs, rhs, .. } if *lhs == v || *rhs == v => {
                         if let Some(r) = inst.result {
                             out.emit(DslFact::Local(r));
                         }

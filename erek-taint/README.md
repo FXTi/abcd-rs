@@ -17,12 +17,12 @@ tabulation solver over `erek_ir::Module`:
 | Module | Responsibility |
 | :--- | :--- |
 | [`fact`](src/fact.rs) | `Fact = Zero \| Taint(TaintFact)` access-path lattice (`TaintBase` + `k`-capped `FieldChain`, default `k = 5`). |
-| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES `ModuleLinkTable` (`GetModuleNamespace` / `export * as ns`), `OhmUrl` / `@kit.*` aliases, and SDK factories. |
+| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES / CJS / Metro `ModuleRecord`s (`ModuleLinkTable`, `GetModuleNamespace`, `export * as ns`, `Op::RequireModule`), `OhmUrl` / `@kit.*` aliases, and SDK factories. |
 | [`summary`](src/summary.rs) | `(Sym, Option<usize>)` summary registry with `Endpoint::parse` validation, endpoint flows, clears, `is_alias`, `exclusive` call-edge kills, negative caching, and miss telemetry. |
 | [`gap`](src/gap.rs) | Eager callback-gap propagator (`GapCallGraph`) materializing synthetic IFDS call edges into user closures and `DefineMethod` / `MethodRef` callbacks passed to higher-order builtins. |
 | [`prototype`](src/prototype.rs) | DAG-memoized receiver prototype-family resolver (`Array`, `Object`, `RegExp`, `Function`, `String`, `Number`, `Boolean`, `Iterator`, `Promise`). |
 | [`oracle`](src/oracle.rs) | Uniform point-aware adapter (`Oracle`) over Alias Oracle Rungs `0`, `1`, and `2`, `ClosedDispatchOracle`, and `SingletonSiteClassifier` concrete-singleton gating. |
-| [`problem/`](src/problem/mod.rs) | Cohesive `TaintProblem` subsystem: `mod.rs` state & constructors, `channel.rs` / `channel_index.rs` `StrongKillIndex` + `ChannelObserverIndex` monotone global state channel routing, `sparse.rs` lazy `FuncSparseIndex` & non-materializing post-solve skipped-call reconciliation, `uncaught.rs` multi-frame exception-unwind gating, `corridor.rs` / `corridor_harness.rs` sink-corridor (`S_corridor_safe`) & iterative Tarjan Root-SCC `Zero` seeding, `arkui.rs` / `arkui_storage.rs` / `arkui_storage_wrappers.rs` / `arkui_view.rs` / `arkui_hierarchy.rs` ArkUI reactive wrapper/bridge, `@Provide`/`@Consume`, imperative `AppStorage`/`LocalStorage` (reusing `ArkUiPropertyIndex::resolve_const_string_sym` plus thin storage forwarding wrapper call-site specialization), & OHOS SDK `super` modeling, `cones.rs` / `cones_prop.rs` reader/writer/heap/property cones, `escape.rs` / `harness_escape.rs` local & OHOS harness escape gating, `dyn_key.rs` dynamic key sealing, `classify.rs` fallback ladder & return observation, `transfer.rs` load/store/summary/GAP rules, `store_widen.rs` iterative Tarjan SCC cyclic Rung-2 store-chain cut, `ifds.rs` zero-copy `IfdsProblem` flow functions, `lex_env.rs` synthetic `#private`/`@Provide`/storage/lexical slots, `indexes.rs` source/guard/variadic indexes, and `liveness.rs` backward SSA liveness & JSBridge seeds. |
+| [`problem/`](src/problem/mod.rs) | Cohesive `TaintProblem` subsystem: `mod.rs` state & constructors, `channel.rs` / `channel_index.rs` `StrongKillIndex` + `ChannelObserverIndex` monotone global state channel routing, `sparse.rs` lazy `FuncSparseIndex` & non-materializing post-solve skipped-call reconciliation, `uncaught.rs` multi-frame exception-unwind gating, `corridor.rs` / `corridor_harness.rs` sink-corridor (`S_corridor_safe`) & iterative Tarjan Root-SCC `Zero` seeding, `arkui.rs` / `arkui_storage.rs` / `arkui_storage_wrappers.rs` / `arkui_view.rs` / `arkui_hierarchy.rs` ArkUI reactive wrapper/bridge, `@Provide`/`@Consume`, imperative `AppStorage`/`LocalStorage` (reusing `ArkUiPropertyIndex::resolve_const_string_sym` plus thin storage forwarding wrapper call-site specialization), & OHOS SDK `super` modeling, `cones.rs` / `cones_prop.rs` reader/writer/heap/property cones, `escape.rs` / `harness_escape.rs` local & OHOS harness escape gating, `dyn_key.rs` dynamic key sealing, `classify.rs` fallback ladder & return observation (`Op::Call` + `Op::RequireModule` + `Op::Switch`), `transfer.rs` load/store/summary/GAP rules, `store_widen.rs` iterative Tarjan SCC cyclic Rung-2 store-chain cut, `ifds.rs` zero-copy `IfdsProblem` flow functions, `lex_env.rs` synthetic `#private`/`@Provide`/storage/lexical slots & `ExplicitLexEnvIndex` (`EnvBase::Value` + `Op::GetEnv`), `indexes.rs` source/guard/variadic/`RequireModule` indexes (`FuncRole`/`ClassRole`), and `liveness.rs` backward SSA liveness & JSBridge seeds. |
 | [`ohos`](src/ohos.rs) | Versioned OpenHarmony (`@ohos.*` / `@kit.*`) sources, sinks, and ArkUI declarative component summaries (`ohos_preset`). |
 | [`driver/`](src/driver/mod.rs) | Pipeline driver (`PreparedModule`, `run_taint`, `run_taint_prepared`), in-place zero-clone `OhosHarness` lifecycle synthesis, sink matching, and `path_replay.rs` factored `EdgeKey` witness-path reconstruction over `IfdsResult` without triple materialization. |
 
@@ -42,9 +42,12 @@ lexical slots) with one of five bases:
 - `Global(Sym)` — global property/lexical-record binding (`StoreGlobal*`, `TryGetGlobal`,
   and `Mov`-peeled `LoadGlobalObject` `globalThis.<name>` accesses), always weak-updated.
 - `ModuleVar(ClassId, u32)` — per-record ES module slot bridged across `import`,
-  `export`, `export *`, `export * as ns`, and `GetModuleNamespace` via `ModuleLinkTable`.
-- `LexVar(u32, u16)` — closure lexical slot `(scope_id, slot)` resolved via static
-  enclosing `NewLexEnv` / closure capture chains at Rungs `0` and `1` (handling nested
+  `export`, `export *`, `export * as ns`, `GetModuleNamespace`, and `Op::RequireModule`
+  (plus CJS/Metro `exports` / `module.exports`, `ModuleImport` sources, `SummaryRegistry`
+  module summaries, and dynamic tainted specifiers) via `ModuleLinkTable`.
+- `LexVar(u32, u16)` — closure lexical slot `(scope_id, slot)` resolved across both
+  implicit (`EnvBase::Current`) and explicit SSA (`EnvBase::Value` + `Op::GetEnv`
+  via `ExplicitLexEnvIndex`) lexical environments at Rungs `0` and `1` (handling nested
   `level` shifts) and refined at Rung `2` into `Heap(NewLexEnv)` environment sites.
 
 ### Fallback Ladder, Summaries, Callback Gaps & Receiver Prototype Resolver

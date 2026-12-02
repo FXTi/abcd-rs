@@ -14,8 +14,11 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, ModuleRequest};
-use erek_ir::op::{BinOp, DefineClassData, ModuleVarKind, OwnStoreKind, SuperKey, UnOp};
+use erek_ir::module::{
+    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, ImportDecl, ModuleRecord,
+    ModuleRecordKind, ModuleRequest,
+};
+use erek_ir::op::{BinOp, DefineClassData, EnvBase, ModuleVarKind, OwnStoreKind, SuperKey, UnOp};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData,
@@ -40,6 +43,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -204,41 +219,47 @@ fn ohos_ability_and_extension_super_lifecycle_calls_do_not_host_escape_this() {
     let s_dse = m.sym.intern("DataShareExtAbility");
     let s_mce = m.sym.intern("MediaControlExtensionAbility");
     let s_default = m.sym.intern("default");
-    c0.es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_uiab,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_dse,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_mce,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_uiab,
-                import_name: s_default,
-                module_request: req_uiab,
-            },
-            ImportDecl::Regular {
-                local_name: s_dse,
-                import_name: s_default,
-                module_request: req_dse,
-            },
-            ImportDecl::Regular {
-                local_name: s_mce,
-                import_name: s_mce,
-                module_request: req_mce,
-            },
-        ],
-        ..EsModule::default()
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_uiab,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_dse,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_mce,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_uiab,
+                    import_name: s_default,
+                    module_request: req_uiab,
+                },
+                ImportDecl::Regular {
+                    local_name: s_dse,
+                    import_name: s_default,
+                    module_request: req_dse,
+                },
+                ImportDecl::Regular {
+                    local_name: s_mce,
+                    import_name: s_mce,
+                    module_request: req_mce,
+                },
+            ],
+            ..EsModule::default()
+        }),
+    });
 
     let s_on_create = m.sym.intern("onCreate");
     let s_on_win = m.sym.intern("onWindowStageCreate");
@@ -482,6 +503,7 @@ fn ohos_ability_and_extension_super_lifecycle_calls_do_not_host_escape_this() {
         b_boc,
         Op::DefineFunc {
             body: bad_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -727,58 +749,70 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
 
     let cid_consts = ClassId::new(0);
     let mut c0 = ClassData::new(d_consts, d_consts);
-    c0.es_module = Some(EsModule {
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_enum_export,
-                export_name: s_enum_export,
-            },
-            ExportDecl::Local {
-                local_name: s_cls_export,
-                export_name: s_cls_export,
-            },
-        ],
-        ..EsModule::default()
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_consts,
+        owner_class: Some(cid_consts),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_enum_export,
+                    export_name: s_enum_export,
+                },
+                ExportDecl::Local {
+                    local_name: s_cls_export,
+                    export_name: s_cls_export,
+                },
+            ],
+            ..EsModule::default()
+        }),
+    });
 
     let s_picker_cls = m.sym.intern("PickerUIExtensionAbility");
     let cid_picker = ClassId::new(1);
     let mut c1 = ClassData::new(d_picker, d_picker);
-    c1.es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_const_req,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_uiext,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_enum_export,
-                import_name: s_enum_export,
-                module_request: s_const_req,
-            },
-            ImportDecl::Regular {
-                local_name: s_cls_export,
-                import_name: s_cls_export,
-                module_request: s_const_req,
-            },
-            ImportDecl::Regular {
-                local_name: s_uiext,
-                import_name: s_default,
-                module_request: req_uiext,
-            },
-        ],
-        exports: vec![ExportDecl::Local {
-            local_name: s_picker_cls,
-            export_name: s_default,
-        }],
-    });
+    c1.role = ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(ModuleRecord {
+        name: d_picker,
+        owner_class: Some(cid_picker),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_const_req,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_uiext,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_enum_export,
+                    import_name: s_enum_export,
+                    module_request: s_const_req,
+                },
+                ImportDecl::Regular {
+                    local_name: s_cls_export,
+                    import_name: s_cls_export,
+                    module_request: s_const_req,
+                },
+                ImportDecl::Regular {
+                    local_name: s_uiext,
+                    import_name: s_default,
+                    module_request: req_uiext,
+                },
+            ],
+            exports: vec![ExportDecl::Local {
+                local_name: s_picker_cls,
+                export_name: s_default,
+            }],
+        }),
+    });
 
     let s_picker_prop = m.sym.intern("PHOTO_PICKER_PARAMS_KEY");
     let s_picker_val = m.sym.intern("photo_picker_params_key");
@@ -940,6 +974,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         b_cm_merge,
         Op::DefineFunc {
             body: enum_iife,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -977,6 +1012,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         b_cm_merge,
         Op::DefineFunc {
             body: cc_sinit,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1086,6 +1122,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         &mut m,
         b_pks,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -1095,6 +1132,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         &mut m,
         b_pks,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: p_pks_this,
@@ -1125,6 +1163,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         &mut m,
         b_pks,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1200,8 +1239,8 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         b_pks,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_got_cc,
-            right: v_empty,
+            lhs: v_got_cc,
+            rhs: v_empty,
         },
         true,
     );
@@ -1214,8 +1253,8 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         b_pks,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_got_unrel,
-            right: v_empty,
+            lhs: v_got_unrel,
+            rhs: v_empty,
         },
         true,
     );
@@ -1602,6 +1641,7 @@ fn non_escaping_shallow_spread_refines_unk_named_wild_funcs_soundly() {
         b_main,
         Op::DefineFunc {
             body: f_clone_copy,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1626,6 +1666,7 @@ fn non_escaping_shallow_spread_refines_unk_named_wild_funcs_soundly() {
         b_main,
         Op::DefineFunc {
             body: f_clone_rest,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1652,6 +1693,7 @@ fn non_escaping_shallow_spread_refines_unk_named_wild_funcs_soundly() {
         b_main,
         Op::DefineFunc {
             body: f_clone_dyn,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },

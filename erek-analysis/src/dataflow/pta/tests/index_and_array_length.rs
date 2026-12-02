@@ -160,8 +160,8 @@ fn loop_indexed_store_prop_dyn_routes_to_slot_index_without_polluting_length_or_
         b_copy_body,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: j_phi,
-            right: one_val,
+            lhs: j_phi,
+            rhs: one_val,
         },
     );
     emit_void(&mut m, b_copy_body, Op::Branch { dest: b_copy_loop });

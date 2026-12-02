@@ -7,16 +7,17 @@
 //! walks execute iteratively over explicit heap workstacks (`O(1)` call stack).
 
 use crate::consts::Const;
+use crate::frame::{FrameAbi, FrameSlots};
 use crate::function::{
     Block, Catch, ColumnEntry, DebugData, Edge, FunctionData, Inst, LineEntry, LocalName,
     LocalScope, TryRegion, Value, ValueDef,
 };
-use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, Sym, ValueId};
+use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use crate::module::{
     AnnValue, Annotation, ClassData, EsModule, ExportDecl, FieldData, ImportDecl, Module,
-    ModuleRequest, Signature,
+    ModuleRecord, ModuleRecordKind, ModuleRequest, Signature,
 };
-use crate::op::Op;
+use crate::op::{EnvBase, Op, SwitchData};
 use crate::ty::{StaticTy, Ty};
 
 // ============================================================================
@@ -609,6 +610,24 @@ impl EsModule {
     }
 }
 
+impl ModuleRecordKind {
+    /// Visit every [`Sym`] inside this [`ModuleRecordKind`].
+    pub fn for_each_sym<F: FnMut(Sym)>(&self, mut f: F) {
+        match self {
+            ModuleRecordKind::Esm(esm) => esm.for_each_sym(&mut f),
+            ModuleRecordKind::Cjs { module_id: _ } | ModuleRecordKind::Metro { module_id: _ } => {}
+        }
+    }
+
+    /// Visit each mutable [`Sym`] inside this [`ModuleRecordKind`].
+    pub fn for_each_sym_mut<'a, F: FnMut(&'a mut Sym)>(&'a mut self, mut f: F) {
+        match self {
+            ModuleRecordKind::Esm(esm) => esm.for_each_sym_mut(&mut f),
+            ModuleRecordKind::Cjs { module_id: _ } | ModuleRecordKind::Metro { module_id: _ } => {}
+        }
+    }
+}
+
 // ============================================================================
 // Unified `IdRemapper` trait + ready-to-use `FragmentRemapper`
 // ============================================================================
@@ -616,8 +635,8 @@ impl EsModule {
 /// Policy trait for remapping arena and table IDs across IR fragments or modules.
 ///
 /// Every method defaults to the identity mapping so callers (such as parallel
-/// per-function lifting in `erek-abc-lift` or function cloning in `erek-opt`) only
-/// override the ID spaces that actually move.
+/// per-function lifting or function cloning) only override the ID spaces that
+/// actually move.
 pub trait IdRemapper {
     /// Remap a [`Sym`].
     #[inline]
@@ -650,6 +669,12 @@ pub trait IdRemapper {
         id
     }
 
+    /// Remap a [`ModuleRecordId`].
+    #[inline]
+    fn remap_module_record(&mut self, id: ModuleRecordId) -> ModuleRecordId {
+        id
+    }
+
     /// Remap a [`BlockId`].
     #[inline]
     fn remap_block(&mut self, id: BlockId) -> BlockId {
@@ -670,11 +695,13 @@ pub trait IdRemapper {
 }
 
 /// Zero-allocation slice + arena-offset [`IdRemapper`] for merging a locally
-/// lifted or cloned function fragment into a module's global arenas (`#84`).
+/// lifted or cloned function/module fragment into a module's global arenas
+/// (`#84`, `#107`).
 ///
 /// Optional remap slices leave out-of-bounds or `None` tables unchanged;
-/// `block_offset`, `inst_offset`, and `value_offset` are added to local arena
-/// indices via `wrapping_add` (callers validate total arena sizes beforehand).
+/// `module_record_offset` (when `module_record_map` is `None`), `block_offset`,
+/// `inst_offset`, and `value_offset` are added to local arena indices via
+/// `wrapping_add` (callers validate total arena sizes beforehand).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FragmentRemapper<'a> {
     /// Optional local-to-global [`Sym`] table (`sym_map[local.index()]`).
@@ -685,12 +712,31 @@ pub struct FragmentRemapper<'a> {
     pub class_map: Option<&'a [ClassId]>,
     /// Optional local-to-global [`FuncId`] table.
     pub func_map: Option<&'a [FuncId]>,
+    /// Optional local-to-global [`ModuleRecordId`] table.
+    pub module_record_map: Option<&'a [ModuleRecordId]>,
+    /// Base offset added to every [`ModuleRecordId`] when `module_record_map` is `None`.
+    pub module_record_offset: u32,
     /// Base offset added to every [`BlockId`].
     pub block_offset: u32,
     /// Base offset added to every [`InstId`].
     pub inst_offset: u32,
     /// Base offset added to every [`ValueId`].
     pub value_offset: u32,
+}
+
+impl FragmentRemapper<'_> {
+    /// Remap `rec` in place through `self` and emit it into `dst.module_records`
+    /// via [`Module::add_module_record`] (automatically linking
+    /// `dst.classes[owner_class].module_record = Some(id)` when `owner_class`
+    /// is present).
+    pub fn emit_module_record(
+        &mut self,
+        dst: &mut Module,
+        mut rec: ModuleRecord,
+    ) -> ModuleRecordId {
+        rec.remap_ids(self);
+        dst.add_module_record(rec)
+    }
 }
 
 impl IdRemapper for FragmentRemapper<'_> {
@@ -720,6 +766,15 @@ impl IdRemapper for FragmentRemapper<'_> {
         self.func_map
             .and_then(|m| m.get(id.index()).copied())
             .unwrap_or(id)
+    }
+
+    #[inline]
+    fn remap_module_record(&mut self, id: ModuleRecordId) -> ModuleRecordId {
+        if let Some(m) = self.module_record_map {
+            m.get(id.index()).copied().unwrap_or(id)
+        } else {
+            ModuleRecordId::new(id.raw().wrapping_add(self.module_record_offset))
+        }
     }
 
     #[inline]
@@ -768,6 +823,34 @@ impl Signature {
     pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
         self.for_each_sym_mut(|s| *s = remapper.remap_sym(*s));
         self.for_each_class_id_mut(|c| *c = remapper.remap_class(*c));
+    }
+}
+
+impl EnvBase {
+    /// Remap the SSA [`ValueId`] carried by [`EnvBase::Value`], if present.
+    #[inline]
+    pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
+        match self {
+            EnvBase::Current => {}
+            EnvBase::Value(v) => *v = remapper.remap_value(*v),
+        }
+    }
+}
+
+impl SwitchData {
+    /// Remap `discriminant`, all `(ConstId, BlockId)` `cases`, and `default_dest`.
+    pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
+        let SwitchData {
+            discriminant,
+            cases,
+            default_dest,
+        } = self;
+        *discriminant = remapper.remap_value(*discriminant);
+        for (cid, bid) in cases {
+            *cid = remapper.remap_const(*cid);
+            *bid = remapper.remap_block(*bid);
+        }
+        *default_dest = remapper.remap_block(*default_dest);
     }
 }
 
@@ -1025,23 +1108,54 @@ impl EsModule {
     }
 }
 
+impl ModuleRecordKind {
+    /// Remap all ID references inside this [`ModuleRecordKind`].
+    pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
+        match self {
+            ModuleRecordKind::Esm(esm) => esm.remap_ids(remapper),
+            ModuleRecordKind::Cjs { module_id: _ } | ModuleRecordKind::Metro { module_id: _ } => {}
+        }
+    }
+}
+
+impl ModuleRecord {
+    /// Remap `name`, `owner_class`, `entry_func`, and `kind` of this [`ModuleRecord`].
+    pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
+        let ModuleRecord {
+            name,
+            owner_class,
+            entry_func,
+            kind,
+        } = self;
+        *name = remapper.remap_sym(*name);
+        if let Some(cid) = owner_class {
+            *cid = remapper.remap_class(*cid);
+        }
+        if let Some(fid) = entry_func {
+            *fid = remapper.remap_func(*fid);
+        }
+        kind.remap_ids(remapper);
+    }
+}
+
 impl ClassData {
     /// Remap every ID reference inside this [`ClassData`] (`descriptor`, `name`,
     /// `super_class`, `interfaces`, `fields`, `methods`, `annotations`,
-    /// `source_file`, `es_module`, and `scope_names`).
+    /// `source_file`, `module_record`, and `scope_names`).
     pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
         let ClassData {
             descriptor,
             name,
             modifiers: _,
             source_lang: _,
+            role: _,
             super_class,
             interfaces,
             fields,
             methods,
             annotations,
             source_file,
-            es_module,
+            module_record,
             scope_names,
         } = self;
         *descriptor = remapper.remap_sym(*descriptor);
@@ -1064,8 +1178,8 @@ impl ClassData {
         if let Some(sf) = source_file {
             *sf = remapper.remap_sym(*sf);
         }
-        if let Some(esm) = es_module {
-            esm.remap_ids(remapper);
+        if let Some(mrid) = module_record {
+            *mrid = remapper.remap_module_record(*mrid);
         }
         if let Some(sn) = scope_names {
             *sn = remapper.remap_const(*sn);
@@ -1084,6 +1198,19 @@ impl FunctionData {
             sig,
             kind: _,
             modifiers: _,
+            dialect: _,
+            frame_abi:
+                FrameAbi {
+                    slots:
+                        FrameSlots {
+                            func: _,
+                            new_target: _,
+                            this: _,
+                        },
+                    has_extra_argc: _,
+                    explicit: _,
+                },
+            role: _,
             is_external: _,
             params,
             frame_init_consts,
@@ -1119,7 +1246,8 @@ impl FunctionData {
 }
 
 /// Remap every non-table arena/entity record in `module` (`classes`, `functions`,
-/// `imports`, `exports`, `module_requests`, `insts`, `blocks`, and `values`).
+/// `module_records`, `imports`, `exports`, `module_requests`, `insts`, `blocks`,
+/// and `values`).
 ///
 /// `module.sym` and `module.consts` are append-only identity pools and are left
 /// untouched (callers rebuild or merge pools separately before remapping body
@@ -1131,6 +1259,7 @@ pub fn remap_module_body<R: IdRemapper>(module: &mut Module, remapper: &mut R) {
         consts: _,
         classes,
         functions,
+        module_records,
         imports,
         exports,
         module_requests,
@@ -1143,6 +1272,9 @@ pub fn remap_module_body<R: IdRemapper>(module: &mut Module, remapper: &mut R) {
     }
     for func in functions {
         func.remap_ids(remapper);
+    }
+    for rec in module_records {
+        rec.remap_ids(remapper);
     }
     for imp in imports {
         imp.remap_ids(remapper);
@@ -1228,6 +1360,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         consts: a_consts,
         classes: a_classes,
         functions: a_functions,
+        module_records: a_module_records,
         imports: a_imports,
         exports: a_exports,
         module_requests: a_module_requests,
@@ -1241,6 +1374,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         consts: b_consts,
         classes: b_classes,
         functions: b_functions,
+        module_records: b_module_records,
         imports: b_imports,
         exports: b_exports,
         module_requests: b_module_requests,
@@ -1294,7 +1428,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         }
     }
 
-    // 3. Classes (`ClassData` + `FieldData` + `EsModule`).
+    // 3. Classes (`ClassData` + `FieldData` + `ClassRole` + `module_record`).
     check_eq("classes.len()", &a_classes.len(), &b_classes.len())?;
     for (ci, (ca, cb)) in a_classes.iter().zip(b_classes.iter()).enumerate() {
         let ClassData {
@@ -1302,13 +1436,14 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             name: a_name,
             modifiers: a_mods,
             source_lang: a_lang,
+            role: a_role,
             super_class: a_super,
             interfaces: a_ifaces,
             fields: a_fields,
             methods: a_methods,
             annotations: a_anns,
             source_file: a_sf,
-            es_module: a_esm,
+            module_record: a_mrec,
             scope_names: a_sn,
         } = ca;
         let ClassData {
@@ -1316,13 +1451,14 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             name: b_name,
             modifiers: b_mods,
             source_lang: b_lang,
+            role: b_role,
             super_class: b_super,
             interfaces: b_ifaces,
             fields: b_fields,
             methods: b_methods,
             annotations: b_anns,
             source_file: b_sf,
-            es_module: b_esm,
+            module_record: b_mrec,
             scope_names: b_sn,
         } = cb;
         let p = format!("classes[{ci}]");
@@ -1330,6 +1466,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         check_eq(&format!("{p}.name"), a_name, b_name)?;
         check_eq(&format!("{p}.modifiers"), a_mods, b_mods)?;
         check_eq(&format!("{p}.source_lang"), a_lang, b_lang)?;
+        check_eq(&format!("{p}.role"), a_role, b_role)?;
         check_eq(&format!("{p}.super_class"), a_super, b_super)?;
         check_slice_eq(&format!("{p}.interfaces"), a_ifaces, b_ifaces)?;
         check_eq(
@@ -1362,20 +1499,68 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         check_slice_eq(&format!("{p}.methods"), a_methods, b_methods)?;
         check_slice_eq(&format!("{p}.annotations"), a_anns, b_anns)?;
         check_eq(&format!("{p}.source_file"), a_sf, b_sf)?;
-        match (a_esm, b_esm) {
-            (None, None) => {}
-            (Some(ea), Some(eb)) => check_es_module_eq(&format!("{p}.es_module"), ea, eb)?,
-            _ => return Err(format!("{p}.es_module mismatch: {a_esm:?} != {b_esm:?}")),
-        }
+        check_eq(&format!("{p}.module_record"), a_mrec, b_mrec)?;
         check_eq(&format!("{p}.scope_names"), a_sn, b_sn)?;
     }
 
-    // 4. Standalone module records (`imports`, `exports`, `module_requests`).
+    // 4. Module records (`module_records` + top-level standalone `imports`/`exports`/`module_requests`).
+    check_eq(
+        "module_records.len()",
+        &a_module_records.len(),
+        &b_module_records.len(),
+    )?;
+    for (mi, (ma, mb)) in a_module_records
+        .iter()
+        .zip(b_module_records.iter())
+        .enumerate()
+    {
+        let ModuleRecord {
+            name: ma_name,
+            owner_class: ma_owner,
+            entry_func: ma_entry,
+            kind: ma_kind,
+        } = ma;
+        let ModuleRecord {
+            name: mb_name,
+            owner_class: mb_owner,
+            entry_func: mb_entry,
+            kind: mb_kind,
+        } = mb;
+        let mp = format!("module_records[{mi}]");
+        check_eq(&format!("{mp}.name"), ma_name, mb_name)?;
+        check_eq(&format!("{mp}.owner_class"), ma_owner, mb_owner)?;
+        check_eq(&format!("{mp}.entry_func"), ma_entry, mb_entry)?;
+        match (ma_kind, mb_kind) {
+            (ModuleRecordKind::Esm(ea), ModuleRecordKind::Esm(eb)) => {
+                check_es_module_eq(&format!("{mp}.kind.Esm"), ea, eb)?;
+            }
+            (
+                ModuleRecordKind::Cjs { module_id: id_a },
+                ModuleRecordKind::Cjs { module_id: id_b },
+            ) => {
+                check_eq(&format!("{mp}.kind.Cjs.module_id"), id_a, id_b)?;
+            }
+            (
+                ModuleRecordKind::Metro { module_id: id_a },
+                ModuleRecordKind::Metro { module_id: id_b },
+            ) => {
+                check_eq(&format!("{mp}.kind.Metro.module_id"), id_a, id_b)?;
+            }
+            (ModuleRecordKind::Esm(_), ModuleRecordKind::Cjs { module_id: _ })
+            | (ModuleRecordKind::Esm(_), ModuleRecordKind::Metro { module_id: _ })
+            | (ModuleRecordKind::Cjs { module_id: _ }, ModuleRecordKind::Esm(_))
+            | (ModuleRecordKind::Cjs { module_id: _ }, ModuleRecordKind::Metro { module_id: _ })
+            | (ModuleRecordKind::Metro { module_id: _ }, ModuleRecordKind::Esm(_))
+            | (ModuleRecordKind::Metro { module_id: _ }, ModuleRecordKind::Cjs { module_id: _ }) => {
+                return Err(format!("{mp}.kind mismatch: {ma_kind:?} != {mb_kind:?}"));
+            }
+        }
+    }
     check_slice_eq("imports", a_imports, b_imports)?;
     check_slice_eq("exports", a_exports, b_exports)?;
     check_slice_eq("module_requests", a_module_requests, b_module_requests)?;
 
-    // 5. Functions (`FunctionData`, `Signature`, `TryRegion`, `DebugData`).
+    // 5. Functions (`FunctionData`, `FrameAbi`, `Signature`, `TryRegion`, `DebugData`).
     check_eq("functions.len()", &a_functions.len(), &b_functions.len())?;
     for (fi, (fa, fb)) in a_functions.iter().zip(b_functions.iter()).enumerate() {
         let FunctionData {
@@ -1384,6 +1569,19 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             sig: a_sig,
             kind: a_kind,
             modifiers: a_mods,
+            dialect: a_f_dialect,
+            frame_abi:
+                FrameAbi {
+                    slots:
+                        FrameSlots {
+                            func: a_s_func,
+                            new_target: a_s_nt,
+                            this: a_s_this,
+                        },
+                    has_extra_argc: a_extra,
+                    explicit: a_explicit,
+                },
+            role: a_f_role,
             is_external: a_ext,
             params: a_params,
             frame_init_consts: a_fic,
@@ -1398,6 +1596,19 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             sig: b_sig,
             kind: b_kind,
             modifiers: b_mods,
+            dialect: b_f_dialect,
+            frame_abi:
+                FrameAbi {
+                    slots:
+                        FrameSlots {
+                            func: b_s_func,
+                            new_target: b_s_nt,
+                            this: b_s_this,
+                        },
+                    has_extra_argc: b_extra,
+                    explicit: b_explicit,
+                },
+            role: b_f_role,
             is_external: b_ext,
             params: b_params,
             frame_init_consts: b_fic,
@@ -1412,6 +1623,13 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         check_eq(&format!("{p}.sig"), a_sig, b_sig)?;
         check_eq(&format!("{p}.kind"), a_kind, b_kind)?;
         check_eq(&format!("{p}.modifiers"), a_mods, b_mods)?;
+        check_eq(&format!("{p}.dialect"), a_f_dialect, b_f_dialect)?;
+        check_eq(&format!("{p}.frame_abi.slots.func"), a_s_func, b_s_func)?;
+        check_eq(&format!("{p}.frame_abi.slots.new_target"), a_s_nt, b_s_nt)?;
+        check_eq(&format!("{p}.frame_abi.slots.this"), a_s_this, b_s_this)?;
+        check_eq(&format!("{p}.frame_abi.has_extra_argc"), a_extra, b_extra)?;
+        check_eq(&format!("{p}.frame_abi.explicit"), a_explicit, b_explicit)?;
+        check_eq(&format!("{p}.role"), a_f_role, b_f_role)?;
         check_eq(&format!("{p}.is_external"), a_ext, b_ext)?;
         check_slice_eq(&format!("{p}.params"), a_params, b_params)?;
         check_slice_eq(&format!("{p}.frame_init_consts"), a_fic, b_fic)?;

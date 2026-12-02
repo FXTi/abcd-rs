@@ -14,10 +14,16 @@ fn add_fn(
     kind: FunctionKind,
     total_params: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => FuncRole::ModuleInit,
+        "<cctor>" => FuncRole::ClassStaticInit,
+        _ => FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bid);
@@ -233,6 +239,7 @@ fn synthesize_harness_wires_ability_extension_and_viewpu_with_distinct_receivers
         b_main,
         Op::DefineFunc {
             body: builder,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -255,6 +262,10 @@ fn synthesize_harness_wires_ability_extension_and_viewpu_with_distinct_receivers
     assert!(entries.contains("ets/entryability/EntryAbility"));
 
     let (aug, harness_fid) = synthesize_ohos_harness(&m, Some(manifest)).expect("harness");
+    assert_eq!(
+        aug.func(harness_fid).unwrap().role,
+        FuncRole::SyntheticHarness
+    );
     let rep = verify_module(&aug);
     assert!(rep.errors.is_empty(), "verify errors: {:?}", rep.errors);
 

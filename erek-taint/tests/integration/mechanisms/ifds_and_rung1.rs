@@ -853,6 +853,7 @@ fn rung1_store_through_call_result_keys_precisely() {
             entry,
             Op::DefineFunc {
                 body: mkobj,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 0,
             },
@@ -939,6 +940,7 @@ fn rung1_strong_update_through_call_result_alias() {
             entry,
             Op::DefineFunc {
                 body: id,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 1,
             },
@@ -1056,6 +1058,7 @@ fn rung1_param_callee_bridge_enters_callback() {
             entry,
             Op::DefineFunc {
                 body: register,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 2,
             },
@@ -1066,6 +1069,7 @@ fn rung1_param_callee_bridge_enters_callback() {
             entry,
             Op::DefineFunc {
                 body: cb,
+                env: erek_ir::EnvBase::Current,
                 captures: vec![],
                 length: 1,
             },
@@ -1217,6 +1221,7 @@ fn rung1_determinism_two_runs_identical() {
         entry,
         Op::DefineFunc {
             body: mkobj,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 0,
         },

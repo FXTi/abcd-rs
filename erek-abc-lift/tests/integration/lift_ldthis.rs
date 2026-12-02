@@ -79,6 +79,10 @@ fn ldthis_binds_this_role_slot_under_0xf_default() {
     let file = build_file(&[Bytecode::Ldthis, Bytecode::Return], 3);
     let module = lift_file(&file).expect("lift");
     assert_eq!(
+        module.functions[0].frame_abi,
+        erek_ir::FrameAbi::DYNAMIC_DEFAULT
+    );
+    assert_eq!(
         module.functions[0].params.len(),
         3,
         "three code-header arg slots"
@@ -101,6 +105,10 @@ fn ldthis_binds_this_role_slot_with_calltype_annotation() {
     // this is params[1].
     let file = build_annotated(&[Bytecode::Ldthis, Bytecode::Return], 2, 0b1001);
     let module = lift_file(&file).expect("lift");
+    assert_eq!(
+        module.functions[0].frame_abi,
+        erek_ir::FrameAbi::from_call_type_bits(0b1001)
+    );
     match return_value_def(&module) {
         ValueDef::Param(1) => {}
         other => panic!("annotated 0b1001: ldthis must bind params[1], got {other:?}"),

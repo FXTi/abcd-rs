@@ -159,7 +159,7 @@ impl FuncSupergraph {
 
                 let mut fl = 0u8;
                 match &inst.op {
-                    Op::Call { .. } => {
+                    Op::Call { .. } | Op::RequireModule { .. } => {
                         fl |= FLAG_IS_CALL;
                         if !has_catch_all {
                             fl |= FLAG_CALL_MAY_THROW_UNCAUGHT;

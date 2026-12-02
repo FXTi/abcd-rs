@@ -237,6 +237,7 @@ fn probe_dynamic_dispatch() {
         t,
         Op::DefineFunc {
             body: f1,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },
@@ -248,6 +249,7 @@ fn probe_dynamic_dispatch() {
         e,
         Op::DefineFunc {
             body: f2,
+            env: erek_ir::EnvBase::Current,
             captures: vec![],
             length: 1,
         },

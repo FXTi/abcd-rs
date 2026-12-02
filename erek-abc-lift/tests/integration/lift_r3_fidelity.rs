@@ -244,6 +244,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain
         }
@@ -251,6 +252,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 4,
             kind: LexEnvKind::Sendable
         }
@@ -258,6 +260,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain
@@ -266,6 +269,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 2,
             kind: LexEnvKind::Sendable
@@ -274,6 +278,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 7,
             kind: LexEnvKind::Patch
@@ -282,6 +287,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -291,6 +297,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 2,
             kind: LexEnvKind::Sendable,
@@ -300,6 +307,7 @@ fn r3_c3_lex_env_kinds_preserve_plain_sendable_and_patch() {
     assert!(ops.iter().any(|op| matches!(
         op,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 7,
             kind: LexEnvKind::Patch,

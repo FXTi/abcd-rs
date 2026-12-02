@@ -201,37 +201,42 @@ fn split_modules_isolates_per_record_slots_and_rewrites_ohmurl_and_json() {
     let s_def = m.sym.intern("default");
     let s_ns = m.sym.intern("mathNs");
     let s_run = m.sym.intern("run");
-    m.classes[cid_main.index()].es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: req_math,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: req_cfg,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_calc,
-                import_name: s_calc,
-                module_request: req_math,
-            },
-            ImportDecl::Regular {
-                local_name: s_cfg,
-                import_name: s_def,
-                module_request: req_cfg,
-            },
-            ImportDecl::Namespace {
-                local_name: s_ns,
-                module_request: req_math,
-            },
-        ],
-        exports: vec![ExportDecl::Local {
-            local_name: s_run,
-            export_name: s_run,
-        }],
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: m.classes[cid_main.index()].descriptor,
+        owner_class: Some(cid_main),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: req_math,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: req_cfg,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_calc,
+                    import_name: s_calc,
+                    module_request: req_math,
+                },
+                ImportDecl::Regular {
+                    local_name: s_cfg,
+                    import_name: s_def,
+                    module_request: req_cfg,
+                },
+                ImportDecl::Namespace {
+                    local_name: s_ns,
+                    module_request: req_math,
+                },
+            ],
+            exports: vec![ExportDecl::Local {
+                local_name: s_run,
+                export_name: s_run,
+            }],
+        }),
     });
     let f_main = add_fn_in_class(&mut m, cid_main, "func_main_0", FunctionKind::Function);
     {
@@ -287,13 +292,18 @@ fn split_modules_isolates_per_record_slots_and_rewrites_ohmurl_and_json() {
     // Also uses Local slot 0, but here Local slot 0 is `calc` (would collide
     // with `Main`'s slot 0 if module slots were not isolated per `ClassId`!).
     let cid_math = add_record_class(&mut m, "Lcom.demo/entry/ets/util/Math;");
-    m.classes[cid_math.index()].es_module = Some(EsModule {
-        module_requests: vec![],
-        imports: vec![],
-        exports: vec![ExportDecl::Local {
-            local_name: s_calc,
-            export_name: s_calc,
-        }],
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: m.classes[cid_math.index()].descriptor,
+        owner_class: Some(cid_math),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![],
+            imports: vec![],
+            exports: vec![ExportDecl::Local {
+                local_name: s_calc,
+                export_name: s_calc,
+            }],
+        }),
     });
     let f_calc_body = add_fn_in_class(&mut m, cid_math, "calc", FunctionKind::Function);
     {
@@ -308,6 +318,7 @@ fn split_modules_isolates_per_record_slots_and_rewrites_ohmurl_and_json() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_calc_body,
                 captures: vec![],
                 length: 1,
@@ -833,6 +844,7 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
                 &mut m,
                 b,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: obs_body,
                     captures: vec![],
                     length: 2,
@@ -898,6 +910,7 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_txt_obs,
                 captures: vec![],
                 length: 2,
@@ -942,8 +955,8 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
             b0,
             Op::Compare {
                 op: CmpOp::In,
-                left: fc_str,
-                right: vpu_proto,
+                lhs: fc_str,
+                rhs: vpu_proto,
             },
         );
         let not_fc = emit_val(
@@ -1037,6 +1050,7 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
             &mut m,
             b_join,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f_hdr_builder,
                 captures: vec![],
                 length: 1,
@@ -1187,13 +1201,18 @@ fn split_each_multi_batch_matches_decompile_module_split_and_propagates_errors()
                     module_request: target_math_req,
                 });
             }
-            m.classes[cid.index()].es_module = Some(EsModule {
-                module_requests: reqs,
-                imports,
-                exports: vec![ExportDecl::Local {
-                    local_name: s_val,
-                    export_name: s_val,
-                }],
+            let _ = m.add_module_record(erek_ir::ModuleRecord {
+                name: m.classes[cid.index()].descriptor,
+                owner_class: Some(cid),
+                entry_func: None,
+                kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                    module_requests: reqs,
+                    imports,
+                    exports: vec![ExportDecl::Local {
+                        local_name: s_val,
+                        export_name: s_val,
+                    }],
+                }),
             });
         }
 
@@ -1206,6 +1225,7 @@ fn split_each_multi_batch_matches_decompile_module_split_and_propagates_errors()
                     &mut m,
                     b,
                     Op::GetLexVar {
+                        env: erek_ir::EnvBase::Current,
                         level: 2,
                         slot: 1,
                         kind: erek_ir::LexEnvKind::Plain,
@@ -1216,8 +1236,8 @@ fn split_each_multi_batch_matches_decompile_module_split_and_propagates_errors()
                     b,
                     Op::BinaryOp {
                         op: erek_ir::op::BinOp::Add,
-                        left: x,
-                        right: lex,
+                        lhs: x,
+                        rhs: lex,
                     },
                 );
                 emit_void(&mut m, b, Op::Return { value: Some(sum) });
@@ -1233,6 +1253,7 @@ fn split_each_multi_batch_matches_decompile_module_split_and_propagates_errors()
                 &mut m,
                 b,
                 Op::DefineFunc {
+                    env: erek_ir::EnvBase::Current,
                     body: helper,
                     captures: vec![],
                     length: 1,

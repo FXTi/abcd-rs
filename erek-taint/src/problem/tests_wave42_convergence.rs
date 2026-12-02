@@ -23,8 +23,8 @@ use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::DefineClassData;
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData,
@@ -55,8 +55,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -64,8 +70,14 @@ fn add_esm_class(m: &mut Module, record_desc: &str) -> ClassId {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(m.classes.len() as u32);
     let mut c = ClassData::new(d_rec, d_rec);
-    c.es_module = Some(EsModule::default());
+    c.role = ClassRole::ModuleRecord;
     m.classes.push(c);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     cid
 }
 
@@ -80,6 +92,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -452,6 +476,7 @@ fn global_lane_scope_key_tag_isolation_and_260_user_call_roots_non_saturation() 
             bw,
             Op::DefineFunc {
                 body: f_pub,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -474,6 +499,7 @@ fn global_lane_scope_key_tag_isolation_and_260_user_call_roots_non_saturation() 
                 bw,
                 Op::DefineFunc {
                     body: f_reader,
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: 0,
                 },
@@ -506,6 +532,7 @@ fn global_lane_scope_key_tag_isolation_and_260_user_call_roots_non_saturation() 
             b_main,
             Op::DefineFunc {
                 body: fw,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -648,6 +675,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
                 bh,
                 Op::DefineFunc {
                     body: inner,
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: 1,
                 },
@@ -691,6 +719,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         b_cr,
         Op::DefineFunc {
             body: top_delay_hop,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -716,6 +745,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         b_fg,
         Op::DefineFunc {
             body: f_shared,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -753,6 +783,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         b_bg,
         Op::DefineFunc {
             body: f_shared,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -841,6 +872,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
             h_entry,
             Op::DefineFunc {
                 body: target_fn,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1177,6 +1209,7 @@ fn call_return_skipped_summary_and_dead_branch_summary_exact_dense_parity() {
             b_main,
             Op::DefineFunc {
                 body: f_helper,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -1395,6 +1428,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
         b_exit,
         Op::DefineFunc {
             body: f_ignore,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1416,6 +1450,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
         b_exit,
         Op::DefineFunc {
             body: f_run,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },

@@ -18,8 +18,8 @@ use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::DefineClassData;
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData,
@@ -40,8 +40,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -60,6 +66,18 @@ fn add_fn_in(
     } else {
         Modifiers::PUBLIC.union(Modifiers::STATIC)
     };
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -180,6 +198,7 @@ fn call_direct(
 ) -> (InstId, ValueId) {
     let def_op = Op::DefineFunc {
         body: fn_fid,
+        env: EnvBase::Current,
         captures: Vec::new(),
         length: args.len() as u16,
     };
@@ -458,14 +477,26 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
     let cid_a = ClassId::new(0);
     let d_a = m.sym.intern("Lentry/src/main/ets/pages/CompA;");
     let mut ca = ClassData::new(d_a, d_a);
-    ca.es_module = Some(EsModule::default());
+    ca.role = ClassRole::ModuleRecord;
     m.classes.push(ca);
+    m.add_module_record(ModuleRecord {
+        name: d_a,
+        owner_class: Some(cid_a),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let cid_b = ClassId::new(1);
     let d_b = m.sym.intern("Lentry/src/main/ets/pages/CompB;");
     let mut cb = ClassData::new(d_b, d_b);
-    cb.es_module = Some(EsModule::default());
+    cb.role = ClassRole::ModuleRecord;
     m.classes.push(cb);
+    m.add_module_record(ModuleRecord {
+        name: d_b,
+        owner_class: Some(cid_b),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
 
     let s_src_a = m.sym.intern("TAINT_COMP_A");
     let s_src_early = m.sym.intern("TAINT_INIT_EARLY");
@@ -502,6 +533,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
         &mut m,
         b_ca_r,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -511,6 +543,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
         &mut m,
         b_ca_r,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_ta,
@@ -557,6 +590,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
         &mut m,
         b_cb_r,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -812,6 +846,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         &mut m,
         b_rc,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -843,6 +878,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         b_rc,
         Op::DefineFunc {
             body: f_fe_gen,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -893,6 +929,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         &mut m,
         b_r,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -902,6 +939,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         &mut m,
         b_r,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: p_r_this,
@@ -915,6 +953,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
         b_r,
         Op::DefineFunc {
             body: f_rc,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1256,9 +1295,16 @@ fn build_wave35_multi_root_fixture() -> Wave35Fixture {
         "Lentry/src/main/ets/pages/W35CompC;",
     ] {
         let d = m.sym.intern(desc);
+        let cid = ClassId::new(m.classes.len() as u32);
         let mut cd = ClassData::new(d, d);
-        cd.es_module = Some(EsModule::default());
+        cd.role = ClassRole::ModuleRecord;
         m.classes.push(cd);
+        m.add_module_record(ModuleRecord {
+            name: d,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
     }
     let (cid_a, cid_b, cid_c) = (ClassId::new(0), ClassId::new(1), ClassId::new(2));
     let s_src_early = m.sym.intern("TAINT_W35_EARLY");

@@ -389,7 +389,13 @@ fn run_taint_prepared_full_inner(
     let work_mod = prepared.module();
     let links = prepared.links();
     let harness = prepared.harness();
-    let harness_fid = harness.and_then(|h| h.func);
+    let harness_fid = harness.and_then(|h| h.func).or_else(|| {
+        work_mod
+            .functions
+            .iter()
+            .position(|fd| fd.role == erek_ir::FuncRole::SyntheticHarness)
+            .map(|i| FuncId::new(i as u32))
+    });
     let has_augmented = harness_fid.is_some();
     let orig_func_len = harness.map_or(work_mod.functions.len(), |h| h.base_funcs);
     let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
@@ -514,7 +520,8 @@ fn run_taint_prepared_full_inner(
     // Callback-gap layer: the eager scan's callback edges ride the
     // solver's call-graph oracle (the base graph itself is untouched —
     // sink collection and path reconstruction keep consuming it).
-    let gap_graph = GapCallGraph::new(callgraph, problem.gap_edges());
+    let gap_graph = GapCallGraph::new(callgraph, problem.gap_edges())
+        .with_extra_edges(problem.require_module_edges());
     let solver = IfdsSolver::new(
         work_mod,
         &problem,
@@ -696,6 +703,39 @@ fn collect_hits(
                     seed: (FuncId::new(0), Fact::Zero), // filled by reconstruct
                     path: Vec::new(),                   // filled by reconstruct
                 });
+            }
+        }
+    }
+    if config
+        .sinks
+        .iter()
+        .any(|SinkSpec::Call { name }| name == "require")
+    {
+        for raw in 0..orig_inst_len {
+            let iid = InstId::new(raw as u32);
+            if !problem.is_sink_call_site(iid) || !result.has_non_zero_fact_at(iid, &zero) {
+                continue;
+            }
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let Op::RequireModule { specifier } = &inst.op else {
+                continue;
+            };
+            let facts = result.facts_at(iid, &zero);
+            for fact in &facts {
+                let Fact::Taint(tf) = fact else { continue };
+                if problem.operand_matches_fact(*specifier, tf, iid) {
+                    hits.push(SinkHit {
+                        sink: "require".to_owned(),
+                        call: iid,
+                        loc: inst.loc,
+                        position: "arg 0".to_owned(),
+                        fact: tf.clone(),
+                        seed: (FuncId::new(0), Fact::Zero),
+                        path: Vec::new(),
+                    });
+                }
             }
         }
     }

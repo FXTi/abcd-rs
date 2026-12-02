@@ -1356,3 +1356,183 @@ fn const_defined_value_ownership_is_checked() {
         )
     );
 }
+
+#[test]
+fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() {
+    use crate::op::SwitchData;
+
+    // 1. Valid 4-target Switch (`entry -> {b1, b2, b3}` with duplicate case target `b1`).
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let disc = add_param(&mut m, f, 0);
+    let b1 = add_block(&mut m, f);
+    let b2 = add_block(&mut m, f);
+    let b3 = add_block(&mut m, f);
+
+    let c1 = m.consts.push(Const::Int32(10));
+    let c2 = m.consts.push(Const::Int32(20));
+    let c3 = m.consts.push(Const::String(m.sym.intern("thirty")));
+    emit_void(
+        &mut m,
+        entry,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases: vec![(c1, b1), (c2, b2), (c3, b1)],
+            default_dest: b3,
+        })),
+    );
+    for succ in [b1, b2, b3] {
+        link(&mut m, entry, succ);
+        emit_void(&mut m, succ, Op::Return { value: None });
+    }
+    let ok = verify_module(&m);
+    assert!(ok.is_ok(), "valid Switch must pass: {:?}", ok.errors);
+
+    // 2. Switch negative checks: aggregate/accessor case const, ConstOutOfRange,
+    //    missing pred on `b2`, spurious pred on `b4`, foreign successor `gx`,
+    //    and `LexEnvKind::Patch` with `EnvBase::Value(disc)`.
+    let b4 = add_block(&mut m, f);
+    link(&mut m, entry, b4); // PredDoesNotTarget
+    let _ = emit(
+        &mut m,
+        b4,
+        Op::GetLexVar {
+            env: EnvBase::Value(disc),
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Patch,
+        },
+    );
+    emit_void(
+        &mut m,
+        b4,
+        Op::PutLexVar {
+            env: EnvBase::Value(disc),
+            level: 0,
+            slot: 0,
+            value: disc,
+            kind: LexEnvKind::Patch,
+        },
+    );
+    emit_void(&mut m, b4, Op::Return { value: None });
+
+    let g = add_func(&mut m);
+    let gx = entry_of(&m, g);
+    emit_void(&mut m, gx, Op::Return { value: None });
+
+    m.block_mut(b2).unwrap().preds.clear(); // SuccessorMissingPred(b2)
+    let c_arr = m.consts.push_array(vec![c1]);
+    let c_acc = m.consts.push(Const::Accessor(0));
+    let sw_iid = m.block(entry).unwrap().insts[0];
+    m.inst_mut(sw_iid).unwrap().op = Op::Switch(Box::new(SwitchData {
+        discriminant: disc,
+        cases: vec![(c_arr, b1), (c_acc, b2), (ConstId::new(999), b3)],
+        default_dest: gx,
+    }));
+
+    let bad = verify_func(&m, f);
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_arr),
+        "InvalidConstShape(Switch ArrayLiteral)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_acc),
+        "InvalidConstShape(Switch Accessor)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::ConstOutOfRange(cid) if *cid == ConstId::new(999)),
+        "ConstOutOfRange(Switch)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::SuccessorMissingPred(b) if *b == b2),
+        "SuccessorMissingPred(Switch -> b2)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::ForeignSuccessor(b) if *b == gx),
+        "ForeignSuccessor(Switch -> gx)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::PredDoesNotTarget(b) if *b == entry),
+        "PredDoesNotTarget(entry -> b4)",
+    );
+    let patch_errs = bad
+        .errors
+        .iter()
+        .filter(|e| matches!(e.kind, VerifyErrorKind::InvalidOpModifier { .. }))
+        .count();
+    assert_eq!(
+        patch_errs, 2,
+        "expected 2 Patch EnvBase::Value errors: {:?}",
+        bad.errors
+    );
+}
+
+#[test]
+fn wide_switch_predecessor_lookup_verifies_targets_and_catches_spurious_pred() {
+    use crate::op::SwitchData;
+
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let entry = entry_of(&m, f);
+    let disc = add_param(&mut m, f, 0);
+
+    // Build a 64-way `Switch` (plus distinct `default_dest`, 65 unique normal targets)
+    // exercising `BlockNormalTargets` sorted binary-search lookup.
+    let mut cases = Vec::with_capacity(64);
+    let mut targets = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let cid = m.consts.push(Const::Int32(i));
+        let bb = add_block(&mut m, f);
+        link(&mut m, entry, bb);
+        emit_void(&mut m, bb, Op::Return { value: None });
+        cases.push((cid, bb));
+        targets.push(bb);
+    }
+    let default_dest = add_block(&mut m, f);
+    link(&mut m, entry, default_dest);
+    emit_void(&mut m, default_dest, Op::Return { value: None });
+    emit_void(
+        &mut m,
+        entry,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases,
+            default_dest,
+        })),
+    );
+
+    let ok = verify_func(&m, f);
+    assert!(
+        ok.is_ok(),
+        "65-target Switch must verify clean: {:?}",
+        ok.errors
+    );
+
+    // Add a non-targeted block claiming `entry` as a Normal predecessor -> `PredDoesNotTarget`,
+    // and drop `entry` from `targets[31].preds` -> `SuccessorMissingPred`.
+    let spurious = add_block(&mut m, f);
+    link(&mut m, entry, spurious);
+    emit_void(&mut m, spurious, Op::Return { value: None });
+    let missing_target = targets[31];
+    m.block_mut(missing_target).unwrap().preds.clear();
+
+    let bad = verify_func(&m, f);
+    let pred_err = expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::PredDoesNotTarget(b) if *b == entry),
+        "PredDoesNotTarget(wide Switch)",
+    );
+    assert_eq!(pred_err.block, Some(spurious));
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::SuccessorMissingPred(b) if *b == missing_target),
+        "SuccessorMissingPred(wide Switch)",
+    );
+}

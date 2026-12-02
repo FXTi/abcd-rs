@@ -41,7 +41,7 @@ use erek_ir::frame::this_param_index;
 use erek_ir::op::Op;
 use erek_ir::{ConstId, FuncId, InstId, Module, ValueDef};
 
-use crate::names::{DecompileIndex, NameScopes};
+use crate::names::{DecompileIndex, NameScopes, effective_env_level};
 
 /// One class's folded field initializers plus the elided ctor calls.
 #[derive(Clone, Debug)]
@@ -115,6 +115,7 @@ pub fn plan_with_index(
                 continue;
             };
             let Op::GetLexVar {
+                env,
                 level,
                 slot,
                 kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
@@ -122,6 +123,7 @@ pub fn plan_with_index(
             else {
                 continue;
             };
+            let eff_level = effective_env_level(module, *env, *level);
             // The call result must be unused (elision drops it).
             if let Some(result) = inst.result {
                 let mut used = false;
@@ -137,7 +139,7 @@ pub fn plan_with_index(
                     continue;
                 }
             }
-            calls.push((iid, *level, *slot));
+            calls.push((iid, eff_level, *slot));
         }
     }
     if calls.is_empty() {
@@ -160,6 +162,7 @@ pub fn plan_with_index(
                     for &iid in &block.insts {
                         let inst = module.inst(iid)?;
                         let Op::PutLexVar {
+                            env,
                             level: l,
                             slot: s,
                             value,
@@ -168,7 +171,8 @@ pub fn plan_with_index(
                         else {
                             continue;
                         };
-                        if *l != level || *s != slot {
+                        let eff_l = effective_env_level(module, *env, *l);
+                        if eff_l != level || *s != slot {
                             continue;
                         }
                         if let Some(body) = peel_closure_body(module, *value) {
@@ -265,7 +269,7 @@ mod tests {
     use erek_ir::function::{Block, FunctionData, Inst, Value};
     use erek_ir::module::{ClassData, FunctionKind};
     use erek_ir::ty::Ty;
-    use erek_ir::{BlockId, CallKind, ClassId, Const, DefineClassData, ValueId};
+    use erek_ir::{BlockId, CallKind, ClassId, Const, DefineClassData, EnvBase, ValueId};
 
     // ── Hand-built module scaffolding (mirrors src/recover.rs's tests) ──
 
@@ -412,6 +416,7 @@ mod tests {
             wire_b,
             Op::DefineFunc {
                 body: init,
+                env: EnvBase::Current,
                 captures: vec![],
                 length: 0,
             },
@@ -420,6 +425,7 @@ mod tests {
             &mut m,
             wire_b,
             Op::PutLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: df_v,
@@ -433,6 +439,7 @@ mod tests {
             &mut m,
             ctor_b,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -692,6 +699,7 @@ mod tests {
                 fx.wire_b,
                 Op::DefineFunc {
                     body: init2,
+                    env: EnvBase::Current,
                     captures: vec![],
                     length: 0,
                 },
@@ -700,6 +708,7 @@ mod tests {
                 m,
                 fx.wire_b,
                 Op::PutLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: 0,
                     value: df2,

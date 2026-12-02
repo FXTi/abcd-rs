@@ -44,6 +44,7 @@ fn refine_bridges_param_callee() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: register,
                 captures: vec![],
                 length: 1,
@@ -54,6 +55,7 @@ fn refine_bridges_param_callee() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: cb,
                 captures: vec![],
                 length: 0,

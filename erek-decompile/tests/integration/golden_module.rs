@@ -131,6 +131,7 @@ fn g02_defined_names_and_default_export() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: add_fn,
                 captures: vec![],
                 length: 2,
@@ -307,6 +308,7 @@ fn g04_duplicate_name_across_slots_falls_back() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f,
                 captures: vec![],
                 length: 0,
@@ -324,6 +326,7 @@ fn g04_duplicate_name_across_slots_falls_back() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: f,
                 captures: vec![],
                 length: 0,
@@ -375,6 +378,7 @@ fn g05_mangled_internal_names_demangle() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: add_fn,
                 captures: vec![],
                 length: 0,

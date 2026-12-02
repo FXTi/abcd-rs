@@ -1,8 +1,9 @@
 //! Function graph: SSA bodies, blocks, edges, try regions, debug info
 //! (`design/ir.md`).
 
+use crate::frame::FrameAbi;
 use crate::id::{BlockId, ClassId, ConstId, InstId, Sym, ValueId};
-use crate::module::{Annotation, FunctionKind, Modifiers, Signature};
+use crate::module::{Annotation, Dialect, FuncRole, FunctionKind, Modifiers, Signature};
 use crate::op::Op;
 use crate::ty::Ty;
 
@@ -165,8 +166,8 @@ pub struct DebugData {
     /// Parameter names, in parameter order (may be shorter than
     /// [`FunctionData::params`]).
     pub param_names: Vec<Sym>,
-    /// The lexical scope-names constant of the function's home record
-    /// (the `_ESScopeNamesRecord` field blob), when present.
+    /// The lexical scope-names constant of the function's home record, when
+    /// present.
     pub scope_names: Option<ConstId>,
 }
 
@@ -231,25 +232,27 @@ pub struct FunctionData {
     pub kind: FunctionKind,
     /// Modifiers.
     pub modifiers: Modifiers,
+    /// Per-function execution [`Dialect`] (`#107`, `ADR-26`).
+    pub dialect: Dialect,
+    /// Per-function calling-convention descriptor (`#107`, `ADR-26`).
+    pub frame_abi: FrameAbi,
+    /// Semantic execution role (`Normal`, `ModuleInit`, `ClassStaticInit`, or
+    /// `SyntheticHarness`).
+    pub role: FuncRole,
     /// External/native attachment point (T6): the IR carries no native
     /// bodies; taint summaries register against `(name, arity)` keys
     /// outside the IR.
     pub is_external: bool,
-    /// SSA values for the parameters, in code-header argument order (`T4`,
-    /// `D6` — see [`crate::frame`]):
+    /// SSA values for the parameters, in calling-convention argument order
+    /// (`T4`, `D6`, `ADR-26` — see [`crate::frame`]):
     ///
-    /// - Under [`crate::Dialect::DynamicEcma`]: leading slots are the vendored
-    ///   implicit frame slots `[func][new.target][this]` (`H = 3` under
-    ///   [`crate::frame::FrameSlots::DEFAULT`], or decoded from
-    ///   `L_ESCallTypeAnnotation;`), followed by source formals at
-    ///   `params[H..]`. The `this` slot is [`crate::frame::this_param_index`]
-    ///   (`params[2]` under `0xF`, never `params[0]`; `design/decisions.md`
-    ///   N66/N67).
-    /// - Under [`crate::Dialect::StaticArkTS`]: zero hidden closure or
-    ///   `new.target` slots (`H = 0` via [`crate::frame::FrameSlots::NONE`] on
-    ///   `static` methods so `params[0..]` are declared formals; `H = 1` via
-    ///   [`crate::frame::FrameSlots::STATIC_INSTANCE`] on instance methods and
-    ///   constructors with `this` at `params[0]` and formals at `params[1..]`).
+    /// - Leading implicit slots follow [`Self::frame_abi`]
+    ///   (`params[0..H]` where `H = frame_abi.slots.implicit_count()`, e.g.
+    ///   `H = 3` `[func][new.target][this]` under
+    ///   [`FrameAbi::DYNAMIC_DEFAULT`], `H = 1` `[this]` under
+    ///   [`FrameAbi::HERMES_DEFAULT`] or static ArkTS instance methods, and
+    ///   `H = 0` on static ArkTS `static` methods), followed by declared source
+    ///   formals at `params[H..]`.
     pub params: Vec<ValueId>,
     /// Per-function frame-initial constant values ([`ValueDef::Const`], e.g.
     /// `Undefined` for unread virtual registers and `Hole` for unread
@@ -267,15 +270,44 @@ pub struct FunctionData {
 }
 
 impl FunctionData {
-    /// A minimal function record with no blocks. `class_id`/`name` are
-    /// the required identities; everything else starts empty.
+    /// A minimal [`Dialect::DynamicEcma`] function record with
+    /// [`FrameAbi::DYNAMIC_DEFAULT`], [`FuncRole::Normal`], and no blocks.
+    #[must_use]
     pub fn new(class_id: ClassId, name: Sym, kind: FunctionKind) -> Self {
+        Self::with_dialect(class_id, name, kind, Dialect::DynamicEcma)
+    }
+
+    /// A minimal function record initialized for `dialect` (deriving the
+    /// initial [`FrameAbi`] from `(dialect, Modifiers::NONE)`).
+    #[must_use]
+    pub fn with_dialect(
+        class_id: ClassId,
+        name: Sym,
+        kind: FunctionKind,
+        dialect: Dialect,
+    ) -> Self {
+        Self::with_dialect_and_modifiers(class_id, name, kind, dialect, Modifiers::NONE)
+    }
+
+    /// A minimal function record initialized for `(dialect, modifiers)`
+    /// (deriving the initial [`FrameAbi`] via [`FrameAbi::for_dialect`]).
+    #[must_use]
+    pub fn with_dialect_and_modifiers(
+        class_id: ClassId,
+        name: Sym,
+        kind: FunctionKind,
+        dialect: Dialect,
+        modifiers: Modifiers,
+    ) -> Self {
         Self {
             class_id,
             name,
             sig: None,
             kind,
-            modifiers: Modifiers::NONE,
+            modifiers,
+            dialect,
+            frame_abi: FrameAbi::for_dialect(dialect, modifiers),
+            role: FuncRole::Normal,
             is_external: false,
             params: Vec::new(),
             frame_init_consts: Vec::new(),
@@ -286,9 +318,69 @@ impl FunctionData {
         }
     }
 
+    /// Update [`Self::modifiers`] and, when [`Self::dialect`] is
+    /// [`Dialect::StaticArkTS`], synchronize [`Self::frame_abi`] to
+    /// `FrameAbi::for_static_arkts(modifiers.contains(Modifiers::STATIC))`.
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        if self.dialect == Dialect::StaticArkTS {
+            self.frame_abi = FrameAbi::for_static_arkts(modifiers.contains(Modifiers::STATIC));
+        }
+    }
+
     /// The entry block (`blocks[0]`); `None` when the function has no
     /// blocks (e.g. an external function).
+    #[must_use]
     pub fn entry(&self) -> Option<BlockId> {
         self.blocks.first().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameSlots;
+
+    #[test]
+    fn with_dialect_and_modifiers_and_set_modifiers_keep_static_arkts_frame_abi_in_sync() {
+        let cid = ClassId::new(0);
+        let fname = Sym::new(1);
+
+        // 1. StaticArkTS static vs instance initialization.
+        let mut s_fn = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fname,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        assert_eq!(s_fn.dialect, Dialect::StaticArkTS);
+        assert_eq!(s_fn.modifiers, Modifiers::PUBLIC | Modifiers::STATIC);
+        assert_eq!(s_fn.frame_abi, FrameAbi::for_static_arkts(true));
+        assert_eq!(s_fn.frame_abi.slots, FrameSlots::NONE);
+        assert!(s_fn.frame_abi.explicit);
+
+        // Dropping STATIC flips frame_abi to STATIC_INSTANCE; re-adding STATIC restores NONE.
+        s_fn.set_modifiers(Modifiers::PUBLIC);
+        assert_eq!(s_fn.modifiers, Modifiers::PUBLIC);
+        assert_eq!(s_fn.frame_abi, FrameAbi::for_static_arkts(false));
+        assert_eq!(s_fn.frame_abi.slots, FrameSlots::STATIC_INSTANCE);
+
+        s_fn.set_modifiers(Modifiers::STATIC);
+        assert_eq!(s_fn.frame_abi, FrameAbi::for_static_arkts(true));
+
+        // 2. DynamicEcma preserves explicit or default frame_abi across set_modifiers.
+        let mut d_fn = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fname,
+            FunctionKind::Function,
+            Dialect::DynamicEcma,
+            Modifiers::STATIC,
+        );
+        assert_eq!(d_fn.frame_abi, FrameAbi::DYNAMIC_DEFAULT);
+        d_fn.frame_abi = FrameAbi::HERMES_DEFAULT;
+        d_fn.set_modifiers(Modifiers::PUBLIC | Modifiers::CONCURRENT);
+        assert_eq!(d_fn.modifiers, Modifiers::PUBLIC | Modifiers::CONCURRENT);
+        assert_eq!(d_fn.frame_abi, FrameAbi::HERMES_DEFAULT);
     }
 }

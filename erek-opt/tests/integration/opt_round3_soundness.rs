@@ -18,9 +18,9 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    AnnValue, Annotation, BinOp, BlockId, CallKind, ClassData, ClassId, CmpOp, Const, DynPrim,
-    Edge, EdgeKind, FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module, ModuleVarKind,
-    Op, StaticTy, Ty, UnOp, ValueDef, verify_module,
+    BinOp, BlockId, CallKind, ClassData, ClassId, CmpOp, Const, DynPrim, Edge, EdgeKind, EnvBase,
+    FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module, ModuleVarKind, Op, StaticTy, Ty,
+    UnOp, ValueDef, verify_module,
 };
 use erek_opt::dce::CfgSimplify;
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
@@ -103,11 +103,11 @@ fn sccp_phi_pos_neg_zero_meets_to_bottom_and_preserves_reciprocal() {
         phi_iid = p_inst;
         let phi_val = p_val.unwrap();
         let one = b.emit_number(1.0);
-        // N36: `right / left` = `one / phi_val` = `1.0 / ±0.0`.
+        // `lhs / rhs` = `one / phi_val` = `1.0 / ±0.0`.
         let (d_inst, d_val) = b.emit(Op::BinaryOp {
             op: BinOp::Div,
-            left: phi_val,
-            right: one,
+            lhs: one,
+            rhs: phi_val,
         });
         div_iid = d_inst;
         b.emit_void(Op::Return { value: d_val });
@@ -152,12 +152,12 @@ fn strict_and_loose_eq_keep_ieee_zero_and_nan_semantics() {
         let cmp_iid;
         {
             let mut b = V2Builder::new(&mut module, func);
-            let acc = b.emit_number(rhs);
-            let reg = b.emit_number(lhs);
+            let lhs_v = b.emit_number(lhs);
+            let rhs_v = b.emit_number(rhs);
             let (id, res) = b.emit(Op::Compare {
                 op,
-                left: acc,
-                right: reg,
+                lhs: lhs_v,
+                rhs: rhs_v,
             });
             cmp_iid = id;
             b.emit_void(Op::Return { value: res });
@@ -180,10 +180,13 @@ fn eval_binop_bits_both(op: BinOp, lhs: f64, rhs: f64) -> (u64, u64) {
         let bin_iid;
         {
             let mut b = V2Builder::new(&mut module, func);
-            // N36: `right OP left` = `lhs OP rhs`.
-            let left = b.emit_number(rhs);
-            let right = b.emit_number(lhs);
-            let (id, res) = b.emit(Op::BinaryOp { op, left, right });
+            let lhs_v = b.emit_number(lhs);
+            let rhs_v = b.emit_number(rhs);
+            let (id, res) = b.emit(Op::BinaryOp {
+                op,
+                lhs: lhs_v,
+                rhs: rhs_v,
+            });
             bin_iid = id;
             b.emit_void(Op::Return { value: res });
         }
@@ -370,8 +373,8 @@ fn jump_eqz_nez_topropertykey_and_static_ty_gate() {
             b.module.values[s_rhs.index()].ty = Ty::Static(StaticTy::I32);
             let (s_id, s_res) = b.emit(Op::BinaryOp {
                 op: BinOp::Add,
-                left: s_lhs,
-                right: s_rhs,
+                lhs: s_lhs,
+                rhs: s_rhs,
             });
             b.module.values[s_res.unwrap().index()].ty = Ty::Static(StaticTy::I32);
             static_add_iid = s_id;
@@ -499,6 +502,7 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
 
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -560,8 +564,8 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
 
 /// `R3-M5`: cross-class `LoadModuleVar` is rejected (`CalleeForeignValue`),
 /// same-class `LoadModuleVar` inlines cleanly, and `SuperArrow` /
-/// `CreateAsyncGenerator` / `NotifyConcurrentResult` / concurrent annotations
-/// are rejected.
+/// `CreateAsyncGenerator` / `NotifyConcurrentResult` /
+/// `Modifiers::{CONCURRENT, SENDABLE}` functions are rejected.
 #[test]
 fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
     let mut module = Module::new();
@@ -571,9 +575,6 @@ fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
     module.classes.push(ClassData::new(sym_a, sym_a));
     let class_b = ClassId::new(module.classes.len() as u32);
     module.classes.push(ClassData::new(sym_b, sym_b));
-    let ann_sym = module.sym.intern("L_ESConcurrentModuleRequestsAnnotation;");
-    let concurrent_ann_class = ClassId::new(module.classes.len() as u32);
-    module.classes.push(ClassData::new(ann_sym, ann_sym));
 
     let make_callee = |module: &mut Module, cid: ClassId, name: &str| -> FuncId {
         let sym = module.sym.intern(name);
@@ -637,17 +638,19 @@ fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
         b.emit_void(Op::Return { value: Some(c) });
     }
 
-    // 5) Concurrent-annotated function -> rejected (`CalleeKind`).
+    // 5) `Modifiers::CONCURRENT` and `Modifiers::SENDABLE` -> rejected (`CalleeKind`).
     let g_conc_fn = make_callee(&mut module, class_a, "g_conc_fn");
-    module.functions[g_conc_fn.index()]
-        .annotations
-        .push(Annotation {
-            class: concurrent_ann_class,
-            elements: Vec::new(),
-        });
+    module.functions[g_conc_fn.index()].modifiers |= Modifiers::CONCURRENT;
     {
         let mut b = V2Builder::new(&mut module, g_conc_fn);
         let c = b.emit_number(2.0);
+        b.emit_void(Op::Return { value: Some(c) });
+    }
+    let g_send_fn = make_callee(&mut module, class_a, "g_send_fn");
+    module.functions[g_send_fn.index()].modifiers |= Modifiers::SENDABLE;
+    {
+        let mut b = V2Builder::new(&mut module, g_send_fn);
+        let c = b.emit_number(3.0);
         b.emit_void(Op::Return { value: Some(c) });
     }
 
@@ -655,9 +658,10 @@ fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
     {
         let mut b = V2Builder::new(&mut module, caller);
         let mut last_res = None;
-        for callee in [g_cross, g_same, g_super, g_conc_op, g_conc_fn] {
+        for callee in [g_cross, g_same, g_super, g_conc_op, g_conc_fn, g_send_fn] {
             let df = b.emit_val(Op::DefineFunc {
                 body: callee,
+                env: EnvBase::Current,
                 captures: vec![],
                 length: 0,
             });
@@ -669,8 +673,6 @@ fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
                 kind: CallKind::Dynamic,
             }));
         }
-        let k_sym = b.sym("k");
-        let _ = AnnValue::Name(k_sym);
         b.emit_void(Op::Return { value: last_res });
     }
     verify_ok(&module);
@@ -684,7 +686,7 @@ fn inline_rejects_cross_class_module_vars_and_stage1_forbidden_ops() {
     assert_eq!(report.skips.get(&SkipReason::CalleeForeignValue), Some(&1));
     assert_eq!(report.skips.get(&SkipReason::CalleeUsesSuper), Some(&1));
     assert_eq!(report.skips.get(&SkipReason::CalleeSuspends), Some(&1));
-    assert_eq!(report.skips.get(&SkipReason::CalleeKind), Some(&1));
+    assert_eq!(report.skips.get(&SkipReason::CalleeKind), Some(&2));
 }
 
 /// `R3-A1` & `R3-A12`: `CfgSimplify` and `optimize_func` contract a `10,000`-block

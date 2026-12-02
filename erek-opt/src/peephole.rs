@@ -1,29 +1,32 @@
-//! Peephole optimization: local constant folding and conditional-branch
-//! folding backed by [`crate::const_eval`] (`design/ir.md`,
-//! `design/decisions.md` `N23`, `N36`–`N42`).
+//! Peephole optimization: local constant folding and conditional-branch /
+//! switch folding backed by [`crate::const_eval`] (`design/ir.md`,
+//! `design/decisions.md` `N23`, `N37`–`N42`, `#107`).
 //!
 //! Key design invariants:
 //!
 //! - Arithmetic, relational/equality, and unary folds delegate to the single
-//!   shared ECMA-262 constant-evaluation kernel in [`crate::const_eval`].
+//!   shared ECMA-262 constant-evaluation kernel in [`crate::const_eval`] using
+//!   left-to-right `lhs OP rhs` operand order.
 //! - Folded value instructions become [`Op::LoadConst`] of a freshly interned
 //!   [`Const`] (append-only pool; the instruction keeps its result
 //!   [`erek_ir::ValueId`], so no use rewrites are needed).
-//! - Block-ending [`Op::CondBranch`] instructions fold to [`Op::Branch`] when
-//!   `true_dest == false_dest` or when `cond`'s ECMA-262 `ToBoolean` truthiness
-//!   is statically known, pruning any dropped normal predecessor edge and
-//!   matching [`Op::Phi`] incoming entries (`N23`) while leaving `cond`'s
-//!   producer instruction intact if it has observable effects.
+//! - Block-ending [`Op::CondBranch`] and [`Op::Switch`] instructions fold to
+//!   [`Op::Branch`] when all normal arms share one unique target
+//!   (`normal_succs(&op).len() == 1`), when `cond`'s ECMA-262 `ToBoolean`
+//!   truthiness is statically known, or when `discriminant` is a local constant
+//!   resolved by ECMA-262 `===`, pruning any dropped normal predecessor edges
+//!   and matching [`Op::Phi`] incoming entries (`N23`) while leaving producer
+//!   instructions intact if they have observable effects.
 
-use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op};
+use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, normal_succs};
 
 use crate::FuncPass;
 use crate::const_eval::{
-    block_phis, const_ref_of_value, eval_binary_op, eval_compare_op, eval_truthiness,
-    eval_unary_op, fold_cond_branch_to_jump, has_static_ty,
+    SwitchEval, const_ref_of_value, eval_binary_op, eval_compare_op, eval_switch, eval_truthiness,
+    eval_unary_op, fold_terminator_to_jump, has_static_ty,
 };
 
-/// The peephole pass: local constant folding and branch simplification.
+/// The peephole pass: local constant folding and branch/switch simplification.
 pub struct Peephole;
 
 impl FuncPass for Peephole {
@@ -51,7 +54,7 @@ impl FuncPass for Peephole {
                     }
                     continue;
                 }
-                if try_fold_cond_branch(module, entry, bb, inst_id) {
+                if try_fold_terminator(module, entry, bb, inst_id) {
                     changed = true;
                 }
             }
@@ -68,14 +71,14 @@ fn try_fold(module: &Module, inst_id: InstId) -> Option<Const> {
     let inst = module.inst(inst_id)?;
     inst.result?;
     match &inst.op {
-        Op::BinaryOp { op, left, right } => {
-            let lc = const_ref_of_value(module, *left)?;
-            let rc = const_ref_of_value(module, *right)?;
+        Op::BinaryOp { op, lhs, rhs } => {
+            let lc = const_ref_of_value(module, *lhs)?;
+            let rc = const_ref_of_value(module, *rhs)?;
             eval_binary_op(*op, lc, rc)
         }
-        Op::Compare { op, left, right } => {
-            let lc = const_ref_of_value(module, *left)?;
-            let rc = const_ref_of_value(module, *right)?;
+        Op::Compare { op, lhs, rhs } => {
+            let lc = const_ref_of_value(module, *lhs)?;
+            let rc = const_ref_of_value(module, *rhs)?;
             eval_compare_op(&module.sym, *op, lc, rc)
         }
         Op::UnaryOp { op, operand } => {
@@ -86,36 +89,45 @@ fn try_fold(module: &Module, inst_id: InstId) -> Option<Const> {
     }
 }
 
-/// Try to fold a `CondBranch` (`true_dest == false_dest` or statically known
-/// `ToBoolean` condition) into an unconditional `Branch`.
-fn try_fold_cond_branch(module: &mut Module, entry: BlockId, bb: BlockId, inst_id: InstId) -> bool {
-    let Some(inst) = module.inst(inst_id) else {
+/// Try to fold a `CondBranch` or `Switch` (single unique normal successor,
+/// statically known `ToBoolean` condition, or constant `Switch` discriminant)
+/// into an unconditional `Branch`.
+fn try_fold_terminator(module: &mut Module, entry: BlockId, bb: BlockId, inst_id: InstId) -> bool {
+    let target = {
+        let Some(inst) = module.inst(inst_id) else {
+            return false;
+        };
+        match &inst.op {
+            Op::CondBranch {
+                cond,
+                true_dest,
+                false_dest,
+            } => {
+                if *true_dest == *false_dest {
+                    Some(*true_dest)
+                } else {
+                    let known_const = const_ref_of_value(module, *cond);
+                    eval_truthiness(module, *cond, known_const)
+                        .map(|is_true| if is_true { *true_dest } else { *false_dest })
+                }
+            }
+            op @ Op::Switch(data) => {
+                if normal_succs(op).len() == 1 {
+                    Some(data.default_dest)
+                } else if let Some(disc_c) = const_ref_of_value(module, data.discriminant) {
+                    match eval_switch(module, disc_c, data) {
+                        SwitchEval::Resolved(dest) => Some(dest),
+                        SwitchEval::UnknownFrom(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let Some(target) = target else {
         return false;
     };
-    let Op::CondBranch {
-        cond,
-        true_dest,
-        false_dest,
-    } = inst.op
-    else {
-        return false;
-    };
-    if true_dest == false_dest {
-        return fold_cond_branch_to_jump(module, bb, inst_id, true_dest, false_dest);
-    }
-    let known_const = const_ref_of_value(module, cond);
-    let Some(is_true) = eval_truthiness(module, cond, known_const) else {
-        return false;
-    };
-    let target = if is_true { true_dest } else { false_dest };
-    let dead = if is_true { false_dest } else { true_dest };
-    // Defensive guard for unverified IR: never leave a reachable zero-predecessor
-    // phi on `entry` (`N27`).
-    if dead == entry
-        && !block_phis(module, entry).is_empty()
-        && module.block(entry).is_some_and(|b| b.preds.len() <= 1)
-    {
-        return false;
-    }
-    fold_cond_branch_to_jump(module, bb, inst_id, target, dead)
+    fold_terminator_to_jump(module, entry, bb, inst_id, target)
 }

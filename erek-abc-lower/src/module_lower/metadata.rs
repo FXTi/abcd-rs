@@ -11,8 +11,9 @@ use erek_abc_file::{
 };
 use erek_abc_isa::EntityKind;
 use erek_ir::{
-    AnnValue, ClassData, Const, ExportDecl, FieldData, FuncId, FunctionKind as IrFunctionKind,
-    ImportDecl, Modifiers, Module, ModuleRequest, SourceLang as IrSourceLang, StaticTy, Sym, Ty,
+    AnnValue, ClassData, ClassId, Const, ExportDecl, FieldData, FuncId,
+    FunctionKind as IrFunctionKind, ImportDecl, Modifiers, Module, ModuleRequest,
+    SourceLang as IrSourceLang, StaticTy, Sym, Ty,
 };
 
 use super::{intern_sym, rebuild_method_debug};
@@ -48,6 +49,9 @@ pub(super) fn modifiers_to_access_flags(m: Modifiers) -> AccessFlags {
     if m.contains(Modifiers::ANNOTATION) {
         out |= AccessFlags::ANNOTATION;
     }
+    if m.contains(Modifiers::NATIVE) {
+        out |= AccessFlags::NATIVE;
+    }
     out
 }
 
@@ -59,9 +63,18 @@ pub(super) fn source_lang_to_file(lang: IrSourceLang) -> FileSourceLang {
     }
 }
 
-fn function_kind_to_file(kind: IrFunctionKind) -> FileFunctionKind {
+fn function_kind_to_file(kind: IrFunctionKind, modifiers: Modifiers) -> FileFunctionKind {
     match kind {
-        IrFunctionKind::Function | IrFunctionKind::Constructor => FileFunctionKind::Function,
+        IrFunctionKind::Function => {
+            if modifiers.contains(Modifiers::CONCURRENT) {
+                FileFunctionKind::ConcurrentFunction
+            } else if modifiers.contains(Modifiers::SENDABLE) {
+                FileFunctionKind::SendableFunction
+            } else {
+                FileFunctionKind::Function
+            }
+        }
+        IrFunctionKind::Constructor => FileFunctionKind::Function,
         IrFunctionKind::Getter | IrFunctionKind::Setter => FileFunctionKind::Function,
         IrFunctionKind::Generator => FileFunctionKind::GeneratorFunction,
         IrFunctionKind::Async => FileFunctionKind::AsyncFunction,
@@ -109,11 +122,13 @@ fn ty_to_file(ty: &Ty, class_desc_sids: &[StringId]) -> Type {
     }
 }
 
-pub(super) fn is_external_class(cls: &ClassData, module: &Module) -> bool {
+pub(super) fn is_external_class(cid: ClassId, cls: &ClassData, module: &Module) -> bool {
     let desc = module.sym.as_str(cls.descriptor).unwrap_or("");
-    if desc == "L_GLOBAL;"
+    if cls.role.is_global()
+        || cls.role.is_module_record()
+        || desc == "L_GLOBAL;"
         || !cls.fields.is_empty()
-        || cls.es_module.is_some()
+        || module.class_es_module(cid).is_some()
         || cls.scope_names.is_some()
     {
         return false;
@@ -168,7 +183,7 @@ pub(super) fn build_method_shell(
         name,
         offset: 0,
         access_flags: flags,
-        function_kind: function_kind_to_file(func_data.kind),
+        function_kind: function_kind_to_file(func_data.kind, func_data.modifiers),
         source_lang,
         is_external: func_data.is_external,
         return_type,

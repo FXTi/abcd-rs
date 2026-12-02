@@ -72,6 +72,10 @@ define_id!(
     FuncId
 );
 define_id!(
+    /// Index into [`crate::module::Module::module_records`].
+    ModuleRecordId
+);
+define_id!(
     /// Index into [`crate::module::Module::blocks`].
     BlockId
 );

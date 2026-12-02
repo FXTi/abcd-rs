@@ -566,6 +566,7 @@ fn two_runs_are_identical() {
             &mut m,
             entry,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: o,
@@ -726,6 +727,7 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: closed_fn,
             captures: Vec::new(),
             length: 1,
@@ -751,6 +753,7 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: heap_fn,
             captures: Vec::new(),
             length: 0,
@@ -791,6 +794,7 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: late_fn,
             captures: Vec::new(),
             length: 0,
@@ -943,6 +947,7 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
             &mut mh,
             bi,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: next,
                 captures: Vec::new(),
                 length: 0,
@@ -967,6 +972,7 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
             &mut mh,
             b5,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: h6,
                 captures: Vec::new(),
                 length: 1,

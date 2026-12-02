@@ -132,6 +132,21 @@ pub(in crate::structure) enum Term {
     Branch(BlockId),
     /// Conditional branch.
     Cond(Expr, BlockId, BlockId),
+    /// Multi-way switch (`Op::Switch`).
+    Switch {
+        disc: Expr,
+        cases: Vec<(Expr, BlockId)>,
+        default_dest: BlockId,
+    },
+}
+
+/// One target arm scheduled during `RegionNode::Switch` emission.
+pub(in crate::structure) struct SwitchArmPlan {
+    pub(in crate::structure) tests: Vec<Expr>,
+    pub(in crate::structure) target: BlockId,
+    pub(in crate::structure) is_default: bool,
+    pub(in crate::structure) phi: Vec<Stmt>,
+    pub(in crate::structure) arm_r: Option<RegionId>,
 }
 
 pub(in crate::structure) struct Ctx<'m> {
@@ -301,6 +316,49 @@ impl<'m> Ctx<'m> {
         self.suppress_wraps.contains(&protected)
     }
 
+    pub(in crate::structure) fn init_frame_irreducibles(
+        &mut self,
+        frame: &mut Frame,
+        frame_entry: Option<BlockId>,
+    ) -> Vec<SNode> {
+        let mut decls = Vec::new();
+        let node_count = frame.tree.nodes().len();
+        for raw in 0..node_count {
+            let id = RegionId(raw as u32);
+            let blocks = match frame.node(id) {
+                RegionNode::Irreducible { blocks, .. } => blocks.clone(),
+                _ => continue,
+            };
+            let idx = self.state_counter;
+            self.state_counter += 1;
+            let state_var = format!("s${idx}");
+            let dispatch_label = format!("D${idx}");
+            let entry_label = format!("L$irr{idx}");
+            let catch_tmp = format!("e${idx}");
+            let initial_entry = frame_entry.filter(|fe| blocks.contains(fe));
+            self.safe_idents.insert(state_var.clone());
+            for &b in &blocks {
+                frame.irr_of_block.insert(b, id);
+            }
+            decls.push(SNode::Stmts(vec![Leaf::Decl {
+                name: state_var.clone(),
+                mutable: true,
+                value: initial_entry.map(|e| num_lit(e.index() as f64)),
+            }]));
+            frame.irr_plans.insert(
+                id,
+                IrrNodePlan {
+                    state_var,
+                    dispatch_label,
+                    entry_label,
+                    catch_tmp,
+                    initial_entry,
+                },
+            );
+        }
+        decls
+    }
+
     pub(in crate::structure) fn build(mut self) -> Structured {
         let tree = structure_regions(self.module, self.rf.func);
         self.build_shims(&tree);
@@ -315,7 +373,23 @@ impl<'m> Ctx<'m> {
             })
             .collect();
         let mut body = Vec::new();
-        self.frames.push(Frame::new(tree, plans));
+        let mut root_frame = Frame::new(tree, plans);
+        let has_cross_edge = root_frame
+            .tree
+            .escape_hatches
+            .iter()
+            .any(|e| matches!(e, EscapeHatch::CrossEdge { .. }));
+        let use_whole_fn_sm = !root_frame.tree.irreducible.is_empty() || has_cross_edge;
+        let root_irr_decls = if use_whole_fn_sm {
+            Vec::new()
+        } else {
+            let entry = self
+                .module
+                .func(self.rf.func)
+                .and_then(|f| f.blocks.first().copied());
+            self.init_frame_irreducibles(&mut root_frame, entry)
+        };
+        self.frames.push(root_frame);
         // Whole-function irreducibility: d-P1 detects irreducible cores
         // (cycles minus dominance back edges) and records the
         // unclaimable backward edges as CrossEdge escape hatches, but
@@ -324,18 +398,13 @@ impl<'m> Ctx<'m> {
         // state-machine dispatch over the whole reachable function
         // (design §4.2.4; expected count on the es2abc corpus: zero —
         // the d-P1 gate proved it; the path exists for crafted input).
-        let has_cross_edge = self
-            .f()
-            .tree
-            .escape_hatches
-            .iter()
-            .any(|e| matches!(e, EscapeHatch::CrossEdge { .. }));
-        if !self.f().tree.irreducible.is_empty() || has_cross_edge {
+        if use_whole_fn_sm {
             self.emit_whole_function_state_machine(&mut body);
             if !self.deferred_try_catches.is_empty() {
                 self.run_emit_tasks(StructTask::Noop, &mut body);
             }
         } else if let Some(root) = self.f().tree.root {
+            body.extend(root_irr_decls);
             self.emit_node(root, None, Follow::Tail, &mut body);
         }
         // d-P1's cross-arm hint, d-P4's tail-duplication fold: edges
@@ -389,7 +458,7 @@ impl<'m> Ctx<'m> {
         let phi = stmts[end..].to_vec();
         let mut term = Term::None;
         let mut main_end = end;
-        let mut extra_cond_expr: Option<Expr> = None;
+        let mut extra_exprs: Vec<Expr> = Vec::new();
         if end > 0 {
             match &stmts[end - 1] {
                 Stmt::Branch { dest } => {
@@ -403,7 +472,7 @@ impl<'m> Ctx<'m> {
                 } => {
                     if true_dest == false_dest {
                         if !expr_is_pure(cond, &self.safe_idents) {
-                            extra_cond_expr = Some(cond.clone());
+                            extra_exprs.push(cond.clone());
                         }
                         term = Term::Branch(*true_dest);
                     } else {
@@ -411,12 +480,36 @@ impl<'m> Ctx<'m> {
                     }
                     main_end = end - 1;
                 }
+                Stmt::Switch {
+                    disc,
+                    cases,
+                    default_dest,
+                } => {
+                    if cases.iter().all(|(_, tgt)| *tgt == *default_dest) {
+                        if !expr_is_pure(disc, &self.safe_idents) {
+                            extra_exprs.push(disc.clone());
+                        }
+                        for (ce, _) in cases {
+                            if !expr_is_pure(ce, &self.safe_idents) {
+                                extra_exprs.push(ce.clone());
+                            }
+                        }
+                        term = Term::Branch(*default_dest);
+                    } else {
+                        term = Term::Switch {
+                            disc: disc.clone(),
+                            cases: cases.clone(),
+                            default_dest: *default_dest,
+                        };
+                    }
+                    main_end = end - 1;
+                }
                 _ => {}
             }
         }
         let mut main = stmts[..main_end].to_vec();
-        if let Some(cond_e) = extra_cond_expr {
-            main.push(Stmt::Expr(cond_e));
+        for extra_e in extra_exprs {
+            main.push(Stmt::Expr(extra_e));
         }
         BlockParts { main, phi, term }
     }
@@ -448,6 +541,63 @@ impl<'m> Ctx<'m> {
             }
         }
         (pt, pf, rest)
+    }
+
+    /// Multi-way counterpart of [`Self::partition_phi`] for `Op::Switch`.
+    pub(in crate::structure) fn partition_phi_multi(
+        phi: &[Stmt],
+        targets: &[BlockId],
+    ) -> (Vec<Vec<Stmt>>, Vec<Stmt>) {
+        let mut per_target: Vec<Vec<Stmt>> = vec![Vec::new(); targets.len()];
+        let mut rest = Vec::new();
+        for s in phi {
+            match s {
+                Stmt::PhiAssign {
+                    to,
+                    exceptional: false,
+                    ..
+                } => {
+                    if let Some(pos) = targets.iter().position(|t| t == to) {
+                        per_target[pos].push(s.clone());
+                    } else {
+                        rest.push(s.clone());
+                    }
+                }
+                _ => rest.push(s.clone()),
+            }
+        }
+        (per_target, rest)
+    }
+
+    /// Group `(case_expr, target)` pairs by `target` in deterministic encounter
+    /// order, dropping unreachable duplicate literals under JS `===` semantics
+    /// (`+0.0 === -0.0`, while `NaN !== NaN` never shadows subsequent cases)
+    /// and cases redundant with the trailing `default_dest`.
+    pub(in crate::structure) fn group_switch_arms(
+        cases: Vec<(Expr, BlockId)>,
+        default_dest: BlockId,
+    ) -> Vec<(Vec<Expr>, BlockId)> {
+        let mut seen_lits: HashSet<SwitchStrictEqKey> = HashSet::new();
+        let mut group_idx: HashMap<BlockId, usize> = HashMap::new();
+        let mut groups: Vec<(Vec<Expr>, BlockId)> = Vec::new();
+        for (expr, target) in cases {
+            if let Expr::Lit(lit) = &expr
+                && let Some(key) = strict_eq_key_of_lit(lit)
+                && !seen_lits.insert(key)
+            {
+                continue;
+            }
+            if target == default_dest {
+                continue;
+            }
+            if let Some(&gi) = group_idx.get(&target) {
+                groups[gi].0.push(expr);
+            } else {
+                group_idx.insert(target, groups.len());
+                groups.push((vec![expr], target));
+            }
+        }
+        groups
     }
 
     pub(in crate::structure) fn stmts_leaves(stmts: &[Stmt]) -> Vec<Leaf> {
@@ -546,23 +696,47 @@ impl<'m> Ctx<'m> {
 
     // ── Edge actions ─────────────────────────────────────────────────
 
-    /// The statement an out-edge `from → to` forces at a leaf
-    /// terminator: a (labeled) break/continue, or nothing when the tree
-    /// already encodes the flow.
-    pub(in crate::structure) fn edge_action(
-        &mut self,
+    /// When `from → to` enters a local [`RegionNode::Irreducible`] node from
+    /// outside its block set, returns `(irr_id, state_var)`.
+    pub(in crate::structure) fn edge_enters_irreducible(
+        &self,
         from: BlockId,
         to: BlockId,
-    ) -> Option<SNode> {
-        self.edge_action_with_follow(from, to, Follow::Unknown)
+    ) -> Option<(RegionId, String)> {
+        let &irr_id = self.f().irr_of_block.get(&to)?;
+        if self.f().irr_of_block.get(&from) == Some(&irr_id) {
+            return None;
+        }
+        let plan = self.f().irr_plans.get(&irr_id)?;
+        Some((irr_id, plan.state_var.clone()))
     }
 
-    pub(in crate::structure) fn edge_action_with_follow(
+    /// Structural control-transfer statement (`break` / `continue`) forced by
+    /// `from → to`, without any irreducible state-variable assignment.
+    pub(in crate::structure) fn edge_structural_action(
         &mut self,
         from: BlockId,
         to: BlockId,
         follow: Follow,
     ) -> Option<SNode> {
+        // 0. Forward Ramsey scope targeting a pending `RegionNode::Irreducible`.
+        if let Some(&irr_id) = self.f().irr_of_block.get(&to)
+            && self.f().irr_of_block.get(&from) != Some(&irr_id)
+            && let Some(scope) = self
+                .f()
+                .irr_scopes
+                .iter()
+                .rev()
+                .find(|s| s.irr_id == irr_id)
+                .cloned()
+        {
+            if follow == Follow::Irreducible(irr_id) && self.f().arm_bodies.is_empty() {
+                return None;
+            }
+            return Some(SNode::Break {
+                label: Some(scope.label),
+            });
+        }
         // 1. An arm entry of a pending Alternates or Ramsey forward merge:
         //    `break L$entry` unless natural fallthrough directly enters `to`.
         let matched_scope = self
@@ -623,10 +797,37 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// The statement(s) an out-edge `from → to` forces at a leaf terminator:
+    /// an irreducible entry state assignment `s$k = <to>;` (when entering a
+    /// local [`RegionNode::Irreducible`]) followed by any structural
+    /// `break` / `continue`.
+    pub(in crate::structure) fn edge_action(&mut self, from: BlockId, to: BlockId) -> Vec<SNode> {
+        self.edge_action_with_follow(from, to, Follow::Unknown)
+    }
+
+    pub(in crate::structure) fn edge_action_with_follow(
+        &mut self,
+        from: BlockId,
+        to: BlockId,
+        follow: Follow,
+    ) -> Vec<SNode> {
+        let mut out = Vec::new();
+        if let Some((_, sv)) = self.edge_enters_irreducible(from, to) {
+            out.push(irr_entry_assign(sv, to));
+        }
+        if let Some(act) = self.edge_structural_action(from, to, follow) {
+            out.push(act);
+        }
+        out
+    }
+
     /// Whether an unlabeled `break` from `from → to` lands at the
     /// loop's structural continuation (the clean-loop-form
     /// precondition; also the defensive body-break audit).
     pub(in crate::structure) fn plain_break_ok(&self, to: BlockId, follow: Follow) -> bool {
+        if self.f().irr_of_block.contains_key(&to) {
+            return false;
+        }
         if self
             .f()
             .arm_scopes
@@ -643,7 +844,7 @@ impl<'m> Ctx<'m> {
         match follow {
             Follow::Tail => true,
             Follow::Entry(e) => e == to,
-            Follow::Unknown => false,
+            Follow::Irreducible(_) | Follow::Unknown => false,
         }
     }
 
@@ -696,12 +897,14 @@ pub(in crate::structure) enum StructTask {
     },
     FinishRamseyScope {
         label: String,
+        is_irr: bool,
     },
     RamseyIfAfterSrc {
         head: BlockId,
         if_cond: Expr,
         src_dest: BlockId,
         src_r_is_none: bool,
+        tgt_entry: BlockId,
         tgt_label: String,
         tgt_phi: Vec<Stmt>,
         tgt_r: RegionId,
@@ -743,7 +946,6 @@ pub(in crate::structure) enum StructTask {
     SeqAfterAlt {
         children: Vec<RegionId>,
         next_idx: usize,
-        popped: usize,
         active: Option<usize>,
         follow: Follow,
     },
@@ -774,7 +976,7 @@ pub(in crate::structure) enum StructTask {
         t: BlockId,
         f: BlockId,
         phi_f: Vec<Stmt>,
-        act_t: Option<SNode>,
+        act_t: Vec<SNode>,
         no_act_t: bool,
         then_r_is_none: bool,
         duped_t: bool,
@@ -786,10 +988,30 @@ pub(in crate::structure) enum StructTask {
         cond: Expr,
         then: Vec<SNode>,
         f: BlockId,
-        act_f: Option<SNode>,
+        act_f: Vec<SNode>,
         no_act_f: bool,
         else_r_is_none: bool,
         duped_f: bool,
+    },
+    EmitSwitch {
+        id: RegionId,
+        active: Option<usize>,
+        follow: Follow,
+    },
+    SwitchStep {
+        head: BlockId,
+        disc: Expr,
+        follow: Follow,
+        active: Option<usize>,
+        plans: Vec<SwitchArmPlan>,
+        idx: usize,
+        built_cases: Vec<SwitchCase>,
+        cur_tests: Vec<Expr>,
+        cur_target: BlockId,
+        cur_is_default: bool,
+        cur_act: Vec<SNode>,
+        cur_no_act: bool,
+        cur_arm_is_none: bool,
     },
     EmitLoop {
         id: RegionId,
@@ -968,8 +1190,12 @@ impl<'m> Ctx<'m> {
                     let marker = deferred_try_marker(tok);
                     resolve_deferred_try_in_task_state(&mut ts, &marker, catches, note);
                 }
-                StructTask::FinishRamseyScope { label } => {
-                    self.f_mut().arm_scopes.pop();
+                StructTask::FinishRamseyScope { label, is_irr } => {
+                    if is_irr {
+                        self.f_mut().irr_scopes.pop();
+                    } else {
+                        self.f_mut().arm_scopes.pop();
+                    }
                     let inner = ts.sinks.pop().unwrap_or_default();
                     if let Some(sink) = ts.sinks.last_mut() {
                         if nodes_use_label(&inner, &label) {
@@ -985,6 +1211,7 @@ impl<'m> Ctx<'m> {
                     if_cond,
                     src_dest,
                     src_r_is_none,
+                    tgt_entry,
                     tgt_label,
                     tgt_phi,
                     tgt_r,
@@ -993,10 +1220,9 @@ impl<'m> Ctx<'m> {
                 } => {
                     let mut src_body = ts.sinks.pop().unwrap_or_default();
                     if src_r_is_none {
-                        if let Some(act) =
-                            self.edge_action_with_follow(head, src_dest, Follow::Unknown)
-                        {
-                            src_body.push(act);
+                        let act = self.edge_action_with_follow(head, src_dest, Follow::Unknown);
+                        if !act.is_empty() {
+                            src_body.extend(act);
                         } else if let Some((tail, _)) = self.shim_tail_dup(src_dest) {
                             src_body.extend(tail);
                         }
@@ -1015,6 +1241,9 @@ impl<'m> Ctx<'m> {
                     };
                     let mut other_body = Vec::new();
                     Self::push_stmts(&mut other_body, Self::stmts_leaves(&tgt_phi));
+                    if let Some((_, sv)) = self.edge_enters_irreducible(head, tgt_entry) {
+                        other_body.push(irr_entry_assign(sv, tgt_entry));
+                    }
                     self.stats.ifs += 1;
                     let if_node = SNode::If {
                         cond: if_cond,
@@ -1137,6 +1366,9 @@ impl<'m> Ctx<'m> {
                         RegionNode::If { .. } => {
                             ts.tasks.push(StructTask::EmitIf { id, active, follow });
                         }
+                        RegionNode::Switch { .. } => {
+                            ts.tasks.push(StructTask::EmitSwitch { id, active, follow });
+                        }
                         RegionNode::Loop { header, kind, body } => {
                             ts.tasks.push(StructTask::EmitLoop {
                                 id,
@@ -1189,19 +1421,13 @@ impl<'m> Ctx<'m> {
                         }
                     }
                     if idx < alt_idx {
-                        if let Some((off, m)) = self.find_ramsey_forward_merge(
+                        if let Some((off, tgt)) = self.find_ramsey_forward_merge(
                             &children[idx..alt_idx],
                             active,
                             Follow::Unknown,
                         ) {
                             let d_max = idx + off;
-                            let label = format!("L${}", m.index());
-                            self.f_mut().arm_scopes.push(ArmScope {
-                                entry: m,
-                                label: label.clone(),
-                                fallthrough_ok: true,
-                                ramsey: true,
-                            });
+                            let (label, inner_fl, is_irr) = self.open_ramsey_scope(tgt);
                             ts.sinks.push(Vec::new());
                             ts.tasks.push(StructTask::SeqAltPrefixStep {
                                 children: children.clone(),
@@ -1211,12 +1437,13 @@ impl<'m> Ctx<'m> {
                                 active,
                                 follow,
                             });
-                            ts.tasks.push(StructTask::FinishRamseyScope { label });
+                            ts.tasks
+                                .push(StructTask::FinishRamseyScope { label, is_irr });
                             ts.tasks.push(StructTask::SeqStep {
                                 children: children[idx..d_max].to_vec(),
                                 idx: 0,
                                 active,
-                                follow: Follow::Entry(m),
+                                follow: inner_fl,
                             });
                             continue;
                         }
@@ -1240,12 +1467,14 @@ impl<'m> Ctx<'m> {
                             follow: fl,
                         });
                     } else {
+                        for _ in 0..popped {
+                            self.f_mut().arm_scopes.pop();
+                        }
                         let prefix = ts.sinks.last_mut().map(std::mem::take).unwrap_or_default();
                         let alt_id = children[alt_idx];
                         ts.tasks.push(StructTask::SeqAfterAlt {
                             children,
                             next_idx: alt_idx + 1,
-                            popped,
                             active,
                             follow,
                         });
@@ -1259,13 +1488,9 @@ impl<'m> Ctx<'m> {
                 StructTask::SeqAfterAlt {
                     children,
                     next_idx,
-                    popped,
                     active,
                     follow,
                 } => {
-                    for _ in 0..popped {
-                        self.f_mut().arm_scopes.pop();
-                    }
                     if next_idx < children.len() {
                         ts.tasks.push(StructTask::SeqStep {
                             children,
@@ -1337,8 +1562,19 @@ impl<'m> Ctx<'m> {
                     let finished = ts.sinks.pop().unwrap_or_default();
                     self.f_mut().arm_bodies.pop();
                     let prev_entry = arms[idx - 1].0;
-                    bodies.push((format!("L${}", prev_entry.index()), finished));
+                    let prev_label = format!("L${}", prev_entry.index());
+                    bodies.push((prev_label.clone(), finished));
                     if idx < arms.len() {
+                        // `arms[idx]` is physically enclosed by `L$<arms[0]>` ..
+                        // `L$<arms[idx - 1]>`, so stages may jump forward into
+                        // outer stages (e.g. `N`-level switch fallthrough cascades)
+                        // without exposing `arms[idx]`'s own label to itself.
+                        self.f_mut().arm_scopes.push(ArmScope {
+                            entry: prev_entry,
+                            label: prev_label,
+                            fallthrough_ok: false,
+                            ramsey: false,
+                        });
                         let body_r = arms[idx].1;
                         let slice = self.f_mut().node_blocks(body_r);
                         self.f_mut().arm_bodies.push(ArmBody {
@@ -1360,6 +1596,9 @@ impl<'m> Ctx<'m> {
                             follow: Follow::Tail,
                         });
                     } else {
+                        for _ in 0..arms.len().saturating_sub(1) {
+                            self.f_mut().arm_scopes.pop();
+                        }
                         let mut iter = bodies.into_iter();
                         let Some((first_label, first_body)) = iter.next() else {
                             continue;
@@ -1421,13 +1660,21 @@ impl<'m> Ctx<'m> {
                     let act_f = if else_r.is_none() {
                         self.edge_action_with_follow(head, f, follow)
                     } else {
-                        self.edge_action(head, f)
+                        self.edge_structural_action(head, f, Follow::Unknown)
+                            .into_iter()
+                            .collect()
                     };
-                    let no_act_f = act_f.is_none();
+                    let no_act_f =
+                        act_f.is_empty() && self.edge_enters_irreducible(head, f).is_none();
                     let mut otherwise: Vec<SNode> = Vec::new();
                     Self::push_stmts(&mut otherwise, Self::stmts_leaves(&phi_f));
+                    if else_r.is_some()
+                        && let Some((_, sv)) = self.edge_enters_irreducible(head, f)
+                    {
+                        otherwise.push(irr_entry_assign(sv, f));
+                    }
                     let mut duped_f = false;
-                    if act_f.is_none()
+                    if no_act_f
                         && self.f().cross_arm.contains(&(head, f))
                         && let Some(dup) = self.try_cross_arm_fold(head, f, follow)
                     {
@@ -1479,6 +1726,110 @@ impl<'m> Ctx<'m> {
                             then,
                             otherwise,
                         });
+                    }
+                }
+                StructTask::EmitSwitch { id, active, follow } => {
+                    self.step_emit_switch(id, active, follow, &mut ts);
+                }
+                StructTask::SwitchStep {
+                    head,
+                    disc,
+                    follow,
+                    active,
+                    plans,
+                    idx,
+                    mut built_cases,
+                    cur_tests,
+                    cur_target,
+                    cur_is_default,
+                    cur_act,
+                    cur_no_act,
+                    cur_arm_is_none,
+                } => {
+                    let mut arm_body = ts.sinks.pop().unwrap_or_default();
+                    if !arm_body.last().is_some_and(is_terminal_node) {
+                        arm_body.extend(cur_act);
+                    }
+                    if cur_no_act
+                        && cur_arm_is_none
+                        && Follow::Entry(cur_target) != follow
+                        && let Some((tail, _)) = self.shim_tail_dup(cur_target)
+                    {
+                        arm_body.extend(tail);
+                    }
+                    if cur_is_default {
+                        if !arm_body.is_empty() {
+                            built_cases.push(SwitchCase {
+                                tests: Vec::new(),
+                                body: arm_body,
+                            });
+                        }
+                    } else {
+                        if !arm_body.last().is_some_and(is_terminal_node) {
+                            arm_body.push(SNode::Break { label: None });
+                        }
+                        built_cases.push(SwitchCase {
+                            tests: cur_tests,
+                            body: arm_body,
+                        });
+                    }
+                    if idx < plans.len() {
+                        let next = &plans[idx];
+                        let arm_r = next.arm_r;
+                        let target = next.target;
+                        let act = if arm_r.is_none() {
+                            self.edge_action_with_follow(head, target, follow)
+                        } else {
+                            self.edge_structural_action(head, target, Follow::Unknown)
+                                .into_iter()
+                                .collect()
+                        };
+                        let no_act =
+                            act.is_empty() && self.edge_enters_irreducible(head, target).is_none();
+                        let mut init = Vec::new();
+                        Self::push_stmts(&mut init, Self::stmts_leaves(&next.phi));
+                        if arm_r.is_some()
+                            && let Some((_, sv)) = self.edge_enters_irreducible(head, target)
+                        {
+                            init.push(irr_entry_assign(sv, target));
+                        }
+                        let tests = next.tests.clone();
+                        let is_default = next.is_default;
+                        ts.sinks.push(init);
+                        ts.tasks.push(StructTask::SwitchStep {
+                            head,
+                            disc,
+                            follow,
+                            active,
+                            plans,
+                            idx: idx + 1,
+                            built_cases,
+                            cur_tests: tests,
+                            cur_target: target,
+                            cur_is_default: is_default,
+                            cur_act: act,
+                            cur_no_act: no_act,
+                            cur_arm_is_none: arm_r.is_none(),
+                        });
+                        if let Some(r) = arm_r {
+                            ts.tasks.push(StructTask::EmitNode {
+                                id: r,
+                                active,
+                                follow,
+                            });
+                        }
+                    } else if let Some(sink) = ts.sinks.last_mut() {
+                        if built_cases.is_empty() {
+                            if !expr_is_pure(&disc, &self.safe_idents) {
+                                Self::push_stmts(sink, vec![Leaf::Raw(Stmt::Expr(disc))]);
+                            }
+                        } else {
+                            self.stats.switches += 1;
+                            sink.push(SNode::Switch {
+                                disc,
+                                cases: built_cases,
+                            });
+                        }
                     }
                 }
                 StructTask::EmitLoop {
@@ -1587,8 +1938,9 @@ impl<'m> Ctx<'m> {
                     let mut frame = Frame::new(tree, plans);
                     frame.shim_of = Some(h);
                     frame.shim_uniq = uniq;
+                    let init_decls = self.init_frame_irreducibles(&mut frame, Some(h));
                     self.frames.push(frame);
-                    ts.sinks.push(Vec::new());
+                    ts.sinks.push(init_decls);
                     ts.tasks.push(StructTask::FinishHandler {
                         binding,
                         extra_continue,
@@ -1626,6 +1978,10 @@ impl<'m> Ctx<'m> {
                     };
                     let mut frame = Frame::new(tree, plans);
                     frame.join_shim = true;
+                    let init_decls = self.init_frame_irreducibles(&mut frame, Some(head));
+                    if let Some(sink) = ts.sinks.last_mut() {
+                        sink.extend(init_decls);
+                    }
                     self.frames.push(frame);
                     ts.tasks.push(StructTask::PopFrame);
                     if let Some(root) = self.f().tree.root {
@@ -1706,6 +2062,12 @@ pub(in crate::structure) fn stmt_reads_any_name(stmt: &Stmt, names: &HashSet<&st
         Stmt::DefineMethod { object, func, .. } => {
             collect_expr_ident_refs(object, &mut refs);
             collect_expr_ident_refs(func, &mut refs);
+        }
+        Stmt::Switch { disc, cases, .. } => {
+            collect_expr_ident_refs(disc, &mut refs);
+            for (ce, _) in cases {
+                collect_expr_ident_refs(ce, &mut refs);
+            }
         }
         Stmt::CatchBind { .. }
         | Stmt::PhiDecl { .. }
@@ -1804,6 +2166,10 @@ pub(in crate::structure) fn stmt_may_throw(s: &Stmt, safe_idents: &HashSet<Strin
         | Stmt::PhiAssign { value, .. }
         | Stmt::LexStore { value, .. }
         | Stmt::ModuleStore { value, .. } => expr_may_throw(value, safe_idents),
+        Stmt::Switch { disc, cases, .. } => {
+            expr_may_throw(disc, safe_idents)
+                || cases.iter().any(|(c, _)| expr_may_throw(c, safe_idents))
+        }
     }
 }
 
@@ -1835,6 +2201,10 @@ pub(in crate::structure) fn tree_blocks(tree: &RegionTree) -> BTreeSet<BlockId> 
                 out.insert(*head);
                 stack.extend([then, otherwise].into_iter().flatten().copied());
             }
+            RegionNode::Switch { head, arms, .. } => {
+                out.insert(*head);
+                stack.extend(arms.iter().map(|&(_, r)| r));
+            }
         }
     }
     out
@@ -1846,7 +2216,7 @@ pub(in crate::structure) fn tree_entry(tree: &RegionTree, mut id: RegionId) -> O
     loop {
         match tree.node(id) {
             RegionNode::Block(b) => return Some(*b),
-            RegionNode::If { head, .. } => return Some(*head),
+            RegionNode::If { head, .. } | RegionNode::Switch { head, .. } => return Some(*head),
             RegionNode::Loop { header, .. } => return Some(*header),
             RegionNode::Labeled { label, .. } => return Some(*label),
             RegionNode::Seq(children) => {
@@ -2002,19 +2372,118 @@ pub(in crate::structure) fn nodes_use_label(nodes: &[SNode], target: &str) -> bo
     false
 }
 
-/// An out-of-set edge inside the irreducible fallback: emit a labeled
-/// `break <dispatch_label>` to exit the dispatch loop when no enclosing
-/// structural action applies, plus an honesty note.
+/// Canonical key matching JavaScript strict equality (`===`) for scalar
+/// switch case literals (`+0.0 === -0.0`, while `NaN !== NaN` yields `None`
+/// and never shadows subsequent cases).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SwitchStrictEqKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(u64),
+    String(String),
+    Utf16(Vec<u16>),
+    BigInt(String),
+}
+
+fn canon_bigint_decimal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (neg, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    let stripped = digits.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0".to_string()
+    } else if neg {
+        format!("-{stripped}")
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn strict_eq_key_of_lit(lit: &crate::expr::Lit) -> Option<SwitchStrictEqKey> {
+    const MAX_SAFE_INT_MAG: u64 = 9_007_199_254_740_991;
+    use crate::expr::Lit;
+    match lit {
+        Lit::Undefined | Lit::Hole | Lit::MethodRef(_) => Some(SwitchStrictEqKey::Undefined),
+        Lit::Null => Some(SwitchStrictEqKey::Null),
+        Lit::Bool(b) => Some(SwitchStrictEqKey::Bool(*b)),
+        Lit::Number(bits) => {
+            let f = f64::from_bits(*bits);
+            if f.is_nan() {
+                None
+            } else if f == 0.0 {
+                Some(SwitchStrictEqKey::Number(0.0_f64.to_bits()))
+            } else {
+                Some(SwitchStrictEqKey::Number(*bits))
+            }
+        }
+        Lit::Int64(v) => {
+            if v.unsigned_abs() <= MAX_SAFE_INT_MAG {
+                let f = *v as f64;
+                let bits = if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                Some(SwitchStrictEqKey::Number(bits))
+            } else {
+                Some(SwitchStrictEqKey::BigInt(v.to_string()))
+            }
+        }
+        Lit::UInt64(v) => {
+            if *v <= MAX_SAFE_INT_MAG {
+                let f = *v as f64;
+                let bits = if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                Some(SwitchStrictEqKey::Number(bits))
+            } else {
+                Some(SwitchStrictEqKey::BigInt(v.to_string()))
+            }
+        }
+        Lit::BigInt(s) => Some(SwitchStrictEqKey::BigInt(canon_bigint_decimal(s))),
+        Lit::String(s) => Some(SwitchStrictEqKey::String(s.clone())),
+        Lit::Utf16(u) => Some(SwitchStrictEqKey::Utf16(u.clone())),
+        Lit::Array(_) | Lit::Object(_) => None,
+    }
+}
+
+pub(in crate::structure) fn irr_entry_assign(state_var: String, to: BlockId) -> SNode {
+    SNode::Stmts(vec![Leaf::Assign {
+        target: state_var,
+        value: num_lit(to.index() as f64),
+    }])
+}
+
+/// An out-of-set edge inside the irreducible fallback: reset any local
+/// hoisted state variable to `undefined`, emit incoming assignments/actions
+/// for the destination, and append a labeled `break <dispatch_label>` when
+/// the edge action does not already jump out.
 pub(in crate::structure) fn out_exits(
     ctx: &mut Ctx,
     body: &mut Vec<SNode>,
     from: BlockId,
     to: BlockId,
     dispatch_label: &str,
+    reset_state: Option<&str>,
 ) {
-    if let Some(act) = ctx.edge_action(from, to) {
-        body.push(act);
-    } else {
+    if let Some(sv) = reset_state {
+        body.push(SNode::Stmts(vec![Leaf::Assign {
+            target: sv.to_string(),
+            value: Expr::Lit(crate::expr::Lit::Undefined),
+        }]));
+    }
+    let act = ctx.edge_action(from, to);
+    let ends_terminal = act.last().is_some_and(is_terminal_node);
+    body.extend(act);
+    if !ends_terminal {
         body.push(SNode::Honest(format!(
             "state-machine exit B{}→B{}: target outside the irreducible core — break {dispatch_label} assumes the structured continuation follows",
             from.index(),

@@ -86,8 +86,8 @@ fn by_index_bails_when_the_def_is_not_a_loadconst() {
         let p = b.create_param();
         let index = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p,
-            right: p,
+            lhs: p,
+            rhs: p,
         });
         b.emit_val(Op::LoadPropIdx { object: p, index });
     });
@@ -169,8 +169,8 @@ fn try_get_global_bails_when_the_default_is_not_undefined() {
         let name = b.sym("G");
         let dflt = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: p,
-            right: p,
+            lhs: p,
+            rhs: p,
         });
         b.emit_val(Op::TryGetGlobal {
             name,
@@ -320,6 +320,7 @@ fn define_chain_bails_on_a_multi_use_closure() {
         let mut b = V2Builder::new(&mut module, func);
         let p = b.create_param();
         df = b.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
             captures: Vec::new(),
             length: 0,
@@ -391,8 +392,24 @@ fn define_chain_bails_on_explicit_captures() {
         let p = b.create_param();
         let cap = b.sym("captured");
         let df = b.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
             captures: vec![(cap, p)],
+            length: 0,
+        });
+        b.emit_val(Op::AllocClosure { func: df });
+    });
+    assert_unfused(&suppression);
+}
+
+#[test]
+fn define_chain_bails_on_explicit_env_value() {
+    let suppression = analyze1(|b| {
+        let p = b.create_param();
+        let df = b.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Value(p),
+            body: FuncId::new(0),
+            captures: Vec::new(),
             length: 0,
         });
         b.emit_val(Op::AllocClosure { func: df });
@@ -406,6 +423,7 @@ fn define_chain_bails_on_a_multi_use_definefunc() {
     let suppression = analyze1(|b| {
         let name = b.sym("g");
         let df = b.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
             captures: Vec::new(),
             length: 0,
@@ -432,6 +450,7 @@ fn define_chain_bails_when_not_adjacent_and_lowers_unfused() {
     {
         let mut b = V2Builder::new(&mut module, func);
         let df = b.emit_val(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: Vec::new(),
             length: 0,

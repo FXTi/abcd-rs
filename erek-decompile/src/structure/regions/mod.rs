@@ -164,6 +164,18 @@ pub enum RegionNode {
         /// lies inside the parent region.
         merge: Option<BlockId>,
     },
+    /// `switch (head-disc) { case … }`, reconverging at `merge` when one
+    /// exists inside the parent region. `head` doubles as the block emission
+    /// (its terminator is [`erek_ir::Op::Switch`]).
+    Switch {
+        /// The switch head block.
+        head: BlockId,
+        /// Per-target structured arm regions `(target_block, arm_region)` for
+        /// targets owning an exclusive single-entry subgraph inside this region.
+        arms: Vec<(BlockId, RegionId)>,
+        /// The merge block, when it lies inside the parent region.
+        merge: Option<BlockId>,
+    },
     /// A cyclic region; `body` contains `header` (emitted in place).
     Loop {
         /// The loop header (unique entry of the body).
@@ -854,6 +866,17 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
         }
     }
 
+    let mut is_multi_switch = vec![false; u_len];
+    for (bi, &b) in u_blocks.iter().enumerate() {
+        if let Some(last_iid) = module.block(b).and_then(|bb| bb.insts.last())
+            && let Some(inst) = module.inst(*last_iid)
+            && matches!(inst.op, erek_ir::Op::Switch(_))
+            && erek_ir::cfg::normal_succs(&inst.op).len() >= 2
+        {
+            is_multi_switch[bi] = true;
+        }
+    }
+
     // Build the tree.
     let mut builder = Builder {
         u_blocks,
@@ -861,6 +884,7 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
         word_len,
         succs,
         preds,
+        is_multi_switch,
         dom,
         postdom,
         nodes: Vec::new(),
@@ -880,6 +904,119 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
         let empty_disabled = BitSet::empty(word_len);
         Some(builder.structure_set(full, entry_idx, &empty_disabled))
     };
+
+    // Map each universe block to its innermost enclosing `SNode::Switch` head
+    // and record `RegionNode::Loop` subtree block sets (including absorbed exit
+    // tails) so loop breaks emitted inside a `switch` (where JS unlabeled
+    // `break;` exits the `switch`, not the loop) receive `labeled: true`.
+    let mut enclosing_switch_head: Vec<Option<u32>> = vec![None; u_len];
+    let mut region_loops: Vec<(BlockId, BitSet)> = Vec::new();
+    if let Some(r0) = root {
+        enum SwWalk {
+            Visit(RegionId, Option<u32>),
+            PopLoop,
+        }
+        let mut active_loops: Vec<usize> = Vec::new();
+        let mut sw_stack: Vec<SwWalk> = vec![SwWalk::Visit(r0, None)];
+        let mark_block = |bi: u32,
+                          cur_sw: Option<u32>,
+                          enc_sw: &mut [Option<u32>],
+                          act: &[usize],
+                          rloops: &mut [(BlockId, BitSet)]| {
+            enc_sw[bi as usize] = cur_sw;
+            for &rli in act {
+                rloops[rli].1.insert(bi);
+            }
+        };
+        while let Some(step) = sw_stack.pop() {
+            match step {
+                SwWalk::PopLoop => {
+                    active_loops.pop();
+                }
+                SwWalk::Visit(rid, cur_sw) => match &builder.nodes[rid.index()] {
+                    RegionNode::Block(b) => {
+                        if let Some(&bi) = builder.u_idx.get(b) {
+                            let sw = if builder.is_multi_switch[bi as usize] {
+                                Some(bi)
+                            } else {
+                                cur_sw
+                            };
+                            mark_block(
+                                bi,
+                                sw,
+                                &mut enclosing_switch_head,
+                                &active_loops,
+                                &mut region_loops,
+                            );
+                        }
+                    }
+                    RegionNode::Switch { head, arms, .. } => {
+                        let sw_bi = builder.u_idx.get(head).copied();
+                        let inner_sw = sw_bi.or(cur_sw);
+                        if let Some(bi) = sw_bi {
+                            mark_block(
+                                bi,
+                                Some(bi),
+                                &mut enclosing_switch_head,
+                                &active_loops,
+                                &mut region_loops,
+                            );
+                        }
+                        for &(_, arm_r) in arms.iter().rev() {
+                            sw_stack.push(SwWalk::Visit(arm_r, inner_sw));
+                        }
+                    }
+                    RegionNode::If {
+                        head,
+                        then,
+                        otherwise,
+                        ..
+                    } => {
+                        if let Some(&bi) = builder.u_idx.get(head) {
+                            mark_block(
+                                bi,
+                                cur_sw,
+                                &mut enclosing_switch_head,
+                                &active_loops,
+                                &mut region_loops,
+                            );
+                        }
+                        for c in [otherwise, then].into_iter().flatten() {
+                            sw_stack.push(SwWalk::Visit(*c, cur_sw));
+                        }
+                    }
+                    RegionNode::Loop { header, body, .. } => {
+                        let rli = region_loops.len();
+                        region_loops.push((*header, BitSet::empty(builder.word_len)));
+                        active_loops.push(rli);
+                        sw_stack.push(SwWalk::PopLoop);
+                        sw_stack.push(SwWalk::Visit(*body, cur_sw));
+                    }
+                    RegionNode::Labeled { body, .. } => {
+                        sw_stack.push(SwWalk::Visit(*body, cur_sw));
+                    }
+                    RegionNode::Seq(cs) | RegionNode::Alternates(cs) => {
+                        for &c in cs.iter().rev() {
+                            sw_stack.push(SwWalk::Visit(c, cur_sw));
+                        }
+                    }
+                    RegionNode::Irreducible { blocks, .. } => {
+                        for b in blocks {
+                            if let Some(&bi) = builder.u_idx.get(b) {
+                                mark_block(
+                                    bi,
+                                    cur_sw,
+                                    &mut enclosing_switch_head,
+                                    &active_loops,
+                                    &mut region_loops,
+                                );
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
 
     // Classify every Normal edge in the universe (RPO order, then
     // successor order — fully deterministic).
@@ -924,7 +1061,7 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
         for si in 0..u_succ_len {
             let vi = builder.succs[ui as usize][si];
             let v = builder.u_blocks[vi as usize];
-            let class = classify_edge(
+            let mut class = classify_edge(
                 u,
                 ui,
                 v,
@@ -937,6 +1074,37 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
                 &rpo_pos,
                 &mut builder.escape_hatches,
             );
+            if let Some(sw_hi) = enclosing_switch_head[ui as usize] {
+                match class {
+                    EdgeClass::Break {
+                        header,
+                        labeled: ref mut lbl @ false,
+                    } => {
+                        let in_nat = builder
+                            .u_idx
+                            .get(&header)
+                            .and_then(|&hi| header_loop[hi as usize])
+                            .is_some_and(|li| builder.loop_bits[li].contains(sw_hi));
+                        let in_reg = region_loops
+                            .iter()
+                            .any(|(h, bits)| *h == header && bits.contains(sw_hi));
+                        if in_nat || in_reg {
+                            *lbl = true;
+                        }
+                    }
+                    EdgeClass::Internal => {
+                        if let Some(&(hdr, _)) = region_loops.iter().find(|(_, bits)| {
+                            bits.contains(ui) && bits.contains(sw_hi) && !bits.contains(vi)
+                        }) {
+                            class = EdgeClass::Break {
+                                header: hdr,
+                                labeled: true,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
             edges.push(ClassifiedEdge {
                 from: u,
                 to: v,
@@ -978,6 +1146,7 @@ struct Builder {
     word_len: usize,
     succs: Vec<Vec<u32>>,
     preds: Vec<Vec<u32>>,
+    is_multi_switch: Vec<bool>,
     dom: Dominators,
     postdom: PostDominators,
     nodes: Vec<RegionNode>,
@@ -1199,12 +1368,8 @@ impl Builder {
 }
 
 /// Pending labeled arms of an alternates decomposition: per-entry block
-/// sets in entry order.
+/// sets in entry / sink-to-source stage order.
 type ArmSets = VecDeque<(u32, BitSet)>;
-
-/// The shared-tail decomposition plan: tail entry, tail set, pending
-/// prefix arms.
-type SharedTailPlan = (u32, BitSet, ArmSets);
 
 /// One work item of the iterative structuring driver.
 ///
@@ -1240,16 +1405,8 @@ enum Task {
     /// `peel_loop` resume after the continuation is structured; `child`
     /// is the continuation region.
     LoopCont { loop_r: RegionId },
-    /// Shared-tail resume after the tail is structured; `child` is the
-    /// tail body. `pending` holds the per-entry non-empty exclusive
-    /// prefixes, in entry order.
-    TailBody {
-        t0: u32,
-        pending: ArmSets,
-        disabled: Rc<BitSet>,
-    },
     /// Labeled-arm accumulation (disjoint alternates arms and shared-tail
-    /// prefix arms alike): on entry `child` is the body of the arm
+    /// cascade stages alike): on entry `child` is the body of the arm
     /// entered by `last` (`None` before the first arm).
     Arms {
         pending: ArmSets,
@@ -1289,6 +1446,17 @@ enum Task {
         head: BlockId,
         cond_arm_is_then: bool,
         rest: BitSet,
+        disabled: Rc<BitSet>,
+    },
+    /// `structure_acyclic` multi-way `Op::Switch` arm driver.
+    AcycSwitch {
+        items: Vec<RegionId>,
+        head: BlockId,
+        merge: Option<BlockId>,
+        rest: BitSet,
+        pending: ArmSets,
+        arms: Vec<(BlockId, RegionId)>,
+        last: Option<u32>,
         disabled: Rc<BitSet>,
     },
 }
@@ -1342,23 +1510,6 @@ impl Builder {
                 Task::LoopCont { loop_r } => {
                     let cont = child.expect("loop continuation region");
                     child = Some(self.push_node(RegionNode::Seq(vec![loop_r, cont])));
-                }
-                Task::TailBody {
-                    t0,
-                    pending,
-                    disabled,
-                } => {
-                    let tail_body = child.expect("shared-tail body region");
-                    let arms = vec![self.push_node(RegionNode::Labeled {
-                        label: self.u_blocks[t0 as usize],
-                        body: tail_body,
-                    })];
-                    stack.push(Task::Arms {
-                        pending,
-                        arms,
-                        last: None,
-                        disabled,
-                    });
                 }
                 Task::Arms {
                     mut pending,
@@ -1477,6 +1628,53 @@ impl Builder {
                             set: rest,
                             disabled,
                         });
+                    }
+                }
+                Task::AcycSwitch {
+                    mut items,
+                    head,
+                    merge,
+                    rest,
+                    mut pending,
+                    mut arms,
+                    last,
+                    disabled,
+                } => {
+                    if let Some(e) = last
+                        && let Some(r) = child
+                    {
+                        arms.push((self.u_blocks[e as usize], r));
+                    }
+                    match pending.pop_front() {
+                        Some((e, arm_set)) => {
+                            stack.push(Task::AcycSwitch {
+                                items,
+                                head,
+                                merge,
+                                rest,
+                                pending,
+                                arms,
+                                last: Some(e),
+                                disabled: disabled.clone(),
+                            });
+                            stack.push(Task::Set {
+                                set: arm_set,
+                                entry: e,
+                                disabled,
+                            });
+                        }
+                        None => {
+                            items.push(self.push_node(RegionNode::Switch { head, arms, merge }));
+                            if rest.is_empty() {
+                                child = Some(self.wrap_seq(items));
+                            } else {
+                                stack.push(Task::AcycAppend { items });
+                                stack.push(Task::Cont {
+                                    set: rest,
+                                    disabled,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1702,20 +1900,17 @@ impl Builder {
                     }
                 }
                 if !disjoint || covered != set {
-                    // Overlapping slices: the es2abc switch fall-through
-                    // shape — several entries converge on a SHARED TAIL
-                    // (case bodies falling into each other). Try the
-                    // tail-arm decomposition before escaping.
-                    match self.shared_tail_plan(&set, &entries, &slices) {
-                        Some((t0, tail, pending)) => {
-                            stack.push(Task::TailBody {
-                                t0,
+                    // Overlapping slices: switch / conditional fall-through
+                    // cascades where multiple entries converge on single-entry
+                    // shared tails (including N >= 2 cascading fall-through
+                    // chains). Decompose iteratively into ordered labeled
+                    // stages before escaping.
+                    match self.shared_tail_plan(&set) {
+                        Some(pending) => {
+                            stack.push(Task::Arms {
                                 pending,
-                                disabled: disabled.clone(),
-                            });
-                            stack.push(Task::Set {
-                                set: tail,
-                                entry: t0,
+                                arms: Vec::new(),
+                                last: None,
                                 disabled,
                             });
                         }
@@ -1743,67 +1938,136 @@ impl Builder {
         }
     }
 
-    /// Shared-tail decomposition of a multi-entry set whose per-entry
-    /// slices OVERLAP (the switch fall-through shape: `case A: …` falls
-    /// into `case B: …`, and `B` is also a direct dispatch target).
-    fn shared_tail_plan(
-        &self,
-        set: &BitSet,
-        entries: &[u32],
-        slices: &[BitSet],
-    ) -> Option<SharedTailPlan> {
-        // The tail: reachable from every entry.
-        let mut tail = slices.first()?.clone();
-        for slice in &slices[1..] {
-            tail.intersect_with(slice);
-        }
-        if tail.is_empty() {
-            return None;
-        }
-        // Suffix-closed: no edge from the tail back into an exclusive
-        // prefix (that would be a cycle crossing the split — genuinely
-        // irreducible).
-        for b in tail.iter() {
-            for &s in &self.succs[b as usize] {
-                if set.contains(s) && !tail.contains(s) {
-                    return None;
+    /// Iterative shared-tail decomposition of a multi-entry set whose
+    /// per-entry slices OVERLAP (including `N >= 2` cascading `Op::Switch`
+    /// fall-through chains `case 1 -> B1 -> B2 -> B3 -> ... -> Bn` and
+    /// multiple independent fall-through components).
+    ///
+    /// At each step over the remaining block set `rem`, builds the first
+    /// connected component of overlapping entry slices and peels its
+    /// suffix-closed, single-entry shared tail `(t0, tail)` until every
+    /// remaining slice is disjoint and single-entry. Returns stages ordered
+    /// from outermost sink (`arms[0]`) to innermost entry (`arms[k - 1]`).
+    fn shared_tail_plan(&mut self, set: &BitSet) -> Option<ArmSets> {
+        let mut rem = set.clone();
+        let mut stages: Vec<(u32, BitSet)> = Vec::new();
+
+        while !rem.is_empty() {
+            let mut cur_entries: Vec<u32> = Vec::new();
+            for b in rem.iter() {
+                if self.preds[b as usize].iter().any(|&p| !rem.contains(p)) {
+                    cur_entries.push(b);
                 }
             }
-        }
-        // Exclusive prefixes: pairwise disjoint, and with the tail they
-        // cover the set exactly.
-        let prefixes: Vec<BitSet> = slices.iter().map(|s| s.difference(&tail)).collect();
-        let mut seen = BitSet::empty(self.word_len);
-        for prefix in &prefixes {
-            for b in prefix.iter() {
-                if !seen.insert(b) {
+            if cur_entries.is_empty() {
+                return None;
+            }
+            if cur_entries.len() == 1 {
+                let e = cur_entries[0];
+                if self.reach(e, &rem, None, None) != rem {
                     return None;
                 }
+                stages.push((e, rem));
+                break;
             }
-        }
-        if seen.len + tail.len != set.len {
-            return None;
-        }
-        // Single tail entry `t0`: every edge into the tail — from a
-        // prefix or from outside the set — targets it.
-        let mut t0: Option<u32> = None;
-        for b in tail.iter() {
-            for &p in &self.preds[b as usize] {
-                if tail.contains(p) {
+
+            let slices: Vec<BitSet> = cur_entries
+                .iter()
+                .map(|&e| self.reach(e, &rem, None, None))
+                .collect();
+            let mut covered = BitSet::empty(self.word_len);
+            let mut disjoint = true;
+            for slice in &slices {
+                for b in slice.iter() {
+                    if !covered.insert(b) {
+                        disjoint = false;
+                    }
+                }
+            }
+            if covered != rem {
+                return None;
+            }
+            if disjoint {
+                stages.extend(cur_entries.into_iter().zip(slices));
+                break;
+            }
+
+            // Build the connected component of overlapping slices starting at
+            // `cur_entries[0]`. If `slices[0]` is isolated from all other
+            // slices, peel it directly as an independent single-entry stage.
+            let mut in_comp = vec![false; cur_entries.len()];
+            in_comp[0] = true;
+            let mut comp_union = slices[0].clone();
+            let mut comp_count = 1usize;
+            loop {
+                let mut grew = false;
+                for i in 1..cur_entries.len() {
+                    if !in_comp[i] && comp_union.intersects(&slices[i]) {
+                        in_comp[i] = true;
+                        comp_union.union_with(&slices[i]);
+                        comp_count += 1;
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+
+            if comp_count == 1 {
+                let e = cur_entries[0];
+                let isolated = slices.into_iter().next()?;
+                rem.remove_all(&isolated);
+                stages.push((e, isolated));
+                continue;
+            }
+
+            let mut tail: Option<BitSet> = None;
+            for (i, slice) in slices.iter().enumerate() {
+                if !in_comp[i] {
                     continue;
                 }
-                match t0 {
-                    None => t0 = Some(b),
-                    Some(t) if t == b => {}
-                    Some(_) => return None,
+                match &mut tail {
+                    None => tail = Some(slice.clone()),
+                    Some(t) => t.intersect_with(slice),
                 }
             }
+            let tail = tail?;
+            if tail.is_empty() {
+                return None;
+            }
+            // Suffix-closed within `rem`: no edge from `tail` back into `rem \ tail`.
+            for b in tail.iter() {
+                for &s in &self.succs[b as usize] {
+                    if rem.contains(s) && !tail.contains(s) {
+                        return None;
+                    }
+                }
+            }
+            // Single tail entry `t0`: every edge into `tail` from outside `tail`
+            // (whether from `rem \ tail` or from outside `set`) must target `t0`.
+            let mut t0: Option<u32> = None;
+            for b in tail.iter() {
+                for &p in &self.preds[b as usize] {
+                    if tail.contains(p) {
+                        continue;
+                    }
+                    match t0 {
+                        None => t0 = Some(b),
+                        Some(t) if t == b => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            let t0 = t0?;
+            rem.remove_all(&tail);
+            stages.push((t0, tail));
         }
-        let t0 = t0?;
-        // Fold-compatibility bail: an arm entry targeted by an edge
-        // from a loop that is not wholly inside this set would force a
-        // LABELED break/continue at that loop's exit.
-        let arm_entry_has_loop_pred = std::iter::once(&t0).chain(entries.iter()).any(|&e| {
+
+        // Fold-compatibility bail: an arm entry targeted by an edge from a loop
+        // that is not wholly inside this set would force a labeled break/continue
+        // at that loop's exit.
+        let arm_entry_has_loop_pred = stages.iter().any(|&(e, _)| {
             self.preds[e as usize]
                 .iter()
                 .any(|&p| match self.block_loop[p as usize] {
@@ -1814,13 +2078,8 @@ impl Builder {
         if arm_entry_has_loop_pred {
             return None;
         }
-        let pending: ArmSets = entries
-            .iter()
-            .copied()
-            .zip(prefixes)
-            .filter(|(_, prefix)| !prefix.is_empty())
-            .collect();
-        Some((t0, tail, pending))
+
+        Some(stages.into_iter().collect())
     }
 
     /// Acyclic structuring: iterative straight-line runs, conditional
@@ -1853,6 +2112,95 @@ impl Builder {
             }
             rest.remove(cur);
             let cur_block = self.u_blocks[cur as usize];
+            if self.is_multi_switch[cur as usize] {
+                let arm_entries: Vec<u32> = self.succs[cur as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&s| rest.contains(s))
+                    .collect();
+                if arm_entries.is_empty() {
+                    items.push(self.push_node(RegionNode::Block(cur_block)));
+                    break;
+                }
+                let merge_bi = self
+                    .postdom
+                    .ipostdom(cur_block)
+                    .and_then(|mb| self.u_idx.get(&mb).copied())
+                    .filter(|&m| rest.contains(m));
+                let cands: Vec<u32> = arm_entries
+                    .into_iter()
+                    .filter(|&e| Some(e) != merge_bi)
+                    .collect();
+                let mut slices: Vec<BitSet> = cands
+                    .iter()
+                    .map(|&e| self.reach(e, &rest, merge_bi, None))
+                    .collect();
+                let mut seen_once = BitSet::empty(self.word_len);
+                let mut shared = BitSet::empty(self.word_len);
+                for sl in &slices {
+                    for b in sl.iter() {
+                        if !seen_once.insert(b) {
+                            shared.insert(b);
+                        }
+                    }
+                }
+                let mut pending: ArmSets = VecDeque::new();
+                for (&e_i, sl) in cands.iter().zip(slices.iter_mut()) {
+                    sl.remove_all(&shared);
+                    if !sl.contains(e_i)
+                        || (merge_bi.is_none() && self.external_preds.contains(e_i))
+                    {
+                        continue;
+                    }
+                    loop {
+                        *sl = self.reach(e_i, sl, None, None);
+                        let mut bad = Vec::new();
+                        for b in sl.iter() {
+                            if b != e_i && self.preds[b as usize].iter().any(|&p| !sl.contains(p)) {
+                                bad.push(b);
+                            }
+                        }
+                        if bad.is_empty() {
+                            break;
+                        }
+                        for b in bad {
+                            sl.remove(b);
+                        }
+                    }
+                    if !sl.is_empty() {
+                        rest.remove_all(sl);
+                        pending
+                            .push_back((e_i, std::mem::replace(sl, BitSet::empty(self.word_len))));
+                    }
+                }
+                let merge = merge_bi.map(|m| self.u_blocks[m as usize]).or_else(|| {
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    let mut rest_entry: Option<u32> = None;
+                    for b in rest.iter() {
+                        if self.preds[b as usize].iter().any(|&p| !rest.contains(p)) {
+                            if rest_entry.is_some() {
+                                return None;
+                            }
+                            rest_entry = Some(b);
+                        }
+                    }
+                    rest_entry.map(|m| self.u_blocks[m as usize])
+                });
+                stack.push(Task::AcycSwitch {
+                    items,
+                    head: cur_block,
+                    merge,
+                    rest,
+                    pending,
+                    arms: Vec::new(),
+                    last: None,
+                    disabled,
+                });
+                *child = None;
+                return;
+            }
             let mut s0: Option<u32> = None;
             let mut s1: Option<u32> = None;
             let mut in_len = 0usize;

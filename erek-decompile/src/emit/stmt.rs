@@ -458,15 +458,16 @@ impl<'m> Emitter<'m> {
                                 slice: body,
                                 indent: indent + 2,
                             });
+                            tasks.push(PrintTask::Raw(": {\n"));
                         } else {
                             tasks.push(PrintTask::SwitchCaseTests {
                                 tests: rest_tests,
                                 body,
                                 indent,
                             });
+                            tasks.push(PrintTask::Raw(":\n"));
                         }
                         out.push_str(&format!("{pad}case "));
-                        tasks.push(PrintTask::Raw(": {\n"));
                         tasks.push(PrintTask::Expr {
                             expr: first_test,
                             prec: 0,
@@ -1266,6 +1267,12 @@ impl<'m> Emitter<'m> {
                     false_dest.index()
                 ));
             }
+            Stmt::Switch { default_dest, .. } => {
+                out.push_str(&format!(
+                    "{pad}/* switch default B{} (structurer residue) */\n",
+                    default_dest.index()
+                ));
+            }
             Stmt::CatchBind { name } => {
                 out.push_str(&format!(
                     "{pad}/* catch-bind {name} (projection residue) */\n"
@@ -1428,6 +1435,9 @@ pub(crate) fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
         Stmt::Throw(e) => vec![e],
         Stmt::Return(Some(e)) => vec![e],
         Stmt::CondBranch { cond, .. } => vec![cond],
+        Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
+            .chain(cases.iter().map(|(e, _)| e))
+            .collect(),
         _ => Vec::new(),
     }
 }

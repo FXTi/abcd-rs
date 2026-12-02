@@ -558,10 +558,16 @@ fn wide_ldpatchvar_lifts_to_get_lex_var() {
     let file = build(&[Bytecode::WideLdpatchvar(Imm(300)), Bytecode::Return], 0);
     let m = lift_file(&file).expect("lift");
     verify_clean(&m);
-    let Op::GetLexVar { level, slot, kind } = find_op(&m, |o| matches!(o, Op::GetLexVar { .. }))
+    let Op::GetLexVar {
+        env,
+        level,
+        slot,
+        kind,
+    } = find_op(&m, |o| matches!(o, Op::GetLexVar { .. }))
     else {
         unreachable!()
     };
+    assert_eq!(*env, erek_ir::EnvBase::Current);
     assert_eq!(*level, 0, "patch vars live at level 0");
     assert_eq!(*slot, 300);
     assert_eq!(*kind, erek_ir::LexEnvKind::Patch);
@@ -580,6 +586,7 @@ fn wide_stpatchvar_lifts_to_put_lex_var() {
     let m = lift_file(&file).expect("lift");
     verify_clean(&m);
     let Op::PutLexVar {
+        env,
         level,
         slot,
         value,
@@ -588,6 +595,7 @@ fn wide_stpatchvar_lifts_to_put_lex_var() {
     else {
         unreachable!()
     };
+    assert_eq!(*env, erek_ir::EnvBase::Current);
     assert_eq!(*level, 0);
     assert_eq!(*slot, 301);
     assert_eq!(*kind, erek_ir::LexEnvKind::Patch);

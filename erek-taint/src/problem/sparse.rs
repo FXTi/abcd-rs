@@ -802,6 +802,149 @@ impl<'m> TaintProblem<'m> {
                             );
                         }
                     }
+                    Op::RequireModule { .. } => {
+                        has_heap_non_call_op = true;
+                        if has_res {
+                            if let Some(info) = self.require_module_info_at(iid) {
+                                for target_cid in &info.owner_classes {
+                                    if let Some(ns_map) = self.links.namespace_exports(*target_cid)
+                                        && !ns_map.is_empty()
+                                    {
+                                        for slots in ns_map.values() {
+                                            for sr in slots {
+                                                raw_modvar_by_slot
+                                                    .entry((sr.class_id, sr.slot))
+                                                    .or_default()
+                                                    .push(iid);
+                                            }
+                                        }
+                                    } else {
+                                        let mut mod_slots: Vec<u32> = Vec::new();
+                                        if let Some(cls) = module.class(*target_cid) {
+                                            for &mfid in &cls.methods {
+                                                if let Some(mfd) = module.func(mfid) {
+                                                    for &mb in &mfd.blocks {
+                                                        if let Some(mbb) = module.block(mb) {
+                                                            for &miid in &mbb.insts {
+                                                                if let Some(Op::StoreModuleVar {
+                                                                    index,
+                                                                    ..
+                                                                }) =
+                                                                    module.inst(miid).map(|i| &i.op)
+                                                                    && !mod_slots.contains(index)
+                                                                {
+                                                                    mod_slots.push(*index);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for sl in mod_slots {
+                                            raw_modvar_by_slot
+                                                .entry((*target_cid, sl))
+                                                .or_default()
+                                                .push(iid);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(efs) = self.require_module_edges.get(&iid) {
+                                for &ef in efs {
+                                    if let Some(efd) = module.func(ef) {
+                                        for &eb in &efd.blocks {
+                                            if let Some(ebb) = module.block(eb) {
+                                                for &eiid in &ebb.insts {
+                                                    if let Some(Op::Return { value: Some(rv) }) =
+                                                        module.inst(eiid).map(|i| &i.op)
+                                                    {
+                                                        let pv = peel_movs_fast(module, *rv);
+                                                        if let Some(ValueDef::Inst(di)) =
+                                                            module.value(pv).map(|v| v.def)
+                                                            && let Some(Op::TryGetGlobal {
+                                                                name,
+                                                                ..
+                                                            }) = module.inst(di).map(|i| &i.op)
+                                                        {
+                                                            raw_global_by_sym
+                                                                .entry(*name)
+                                                                .or_default()
+                                                                .push(iid);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut cals: Vec<FuncId> = Vec::new();
+                        let mut push_cal = |c: FuncId| {
+                            if c.index() >= n_funcs {
+                                return;
+                            }
+                            if Some(c) != self.harness.fid && !self.in_sink_corridor(c) {
+                                return;
+                            }
+                            if module
+                                .func(c)
+                                .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
+                                && !cals.contains(&c)
+                            {
+                                cals.push(c);
+                                all_callees_vec.push(c);
+                            }
+                        };
+                        for &c in self.callgraph.callees_of_call_at(iid) {
+                            push_cal(c);
+                        }
+                        if let Some(r_cals) = self.require_module_edges.get(&iid) {
+                            for &c in r_cals {
+                                push_cal(c);
+                            }
+                        }
+                        let mut flags = 0u8;
+                        let cls = self
+                            .site_class
+                            .borrow()
+                            .get(&iid)
+                            .cloned()
+                            .or_else(|| self.peek_site_class.borrow().get(&iid).cloned())
+                            .unwrap_or_else(|| {
+                                let c = self.compute_class(iid, true).0;
+                                self.peek_site_class.borrow_mut().insert(iid, c.clone());
+                                c
+                            });
+                        if matches!(cls, SiteClass::Summary { .. }) {
+                            flags |= CALL_SUMMARY;
+                        }
+                        if self.is_sink_call_site(iid) {
+                            flags |= CALL_SINK;
+                        }
+                        if flags != 0 || !cals.is_empty() || self.config.native_identity {
+                            has_heap_call_op = true;
+                            let direct_obs = CallDirectObsSpec {
+                                param_mask: 1,
+                                any_param_from: u16::MAX,
+                                has_direct_call_obs: true,
+                                check_callee: false,
+                                check_base: false,
+                                check_base_container_may: false,
+                            };
+                            call_info.insert(
+                                iid,
+                                CallSparseInfo {
+                                    flags: flags | CALL_SUMMARY,
+                                    arkui_mask: 0,
+                                    direct_obs,
+                                    callees: cals.into_boxed_slice(),
+                                },
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -921,7 +1064,7 @@ impl<'m> TaintProblem<'m> {
         if eid == LEX_ENV_WILDCARD_ID {
             return true;
         }
-        let ids = self.static_lex_env.env_ids_at(inst);
+        let ids = self.lex_env_ids_at(inst);
         ids.is_empty() || ids.iter().any(|&id| normalize_lex_env_id(id) == eid)
     }
 
@@ -999,8 +1142,7 @@ impl<'m> TaintProblem<'m> {
             }
             TaintBase::LexVar(eid, slot) => {
                 self.ensure_func_sparse_index(module, func);
-                let enc =
-                    Some(TAG_LEXVAR | ((u64::from(*eid) & 0x1fff_ffff) << 16) | u64::from(*slot));
+                let enc = Some(TAG_LEXVAR | (u64::from(*eid) << 16) | u64::from(*slot));
                 let has_callees = {
                     let b = self.func_sparse_index.borrow();
                     let Some(Some(fidx)) = b.get(func.index()) else {
@@ -1113,6 +1255,8 @@ impl<'m> TaintProblem<'m> {
 
         self.ensure_func_sparse_index(module, func);
         let is_call = matches!(curr_inst.op, Op::Call { .. });
+        let is_require = matches!(curr_inst.op, Op::RequireModule { .. });
+        let is_call_like = is_call || is_require;
 
         let rel = match &tf.base {
             TaintBase::Global(sym) => {
@@ -1123,7 +1267,7 @@ impl<'m> TaintProblem<'m> {
                     };
                     (
                         fidx.is_direct_global_inst(inst, *sym),
-                        is_call.then(|| fidx.solver_callees_buf(inst)),
+                        is_call_like.then(|| fidx.solver_callees_buf(inst)),
                     )
                 };
                 if direct_hit {
@@ -1144,7 +1288,7 @@ impl<'m> TaintProblem<'m> {
                     };
                     (
                         fidx.is_direct_modvar_inst(inst, *cid, *slot),
-                        is_call.then(|| fidx.solver_callees_buf(inst)),
+                        is_call_like.then(|| fidx.solver_callees_buf(inst)),
                     )
                 };
                 if direct_hit {
@@ -1158,7 +1302,7 @@ impl<'m> TaintProblem<'m> {
                 }
             }
             TaintBase::LexVar(eid, slot) => {
-                if !is_call {
+                if !is_call_like {
                     curr_inst.result.is_some()
                         && matches!(&curr_inst.op, Op::GetLexVar { slot: s, .. } if *s == *slot)
                         && self.lex_var_matches_at(inst, *eid)
@@ -1179,6 +1323,12 @@ impl<'m> TaintProblem<'m> {
                 if is_call {
                     self.is_heap_call_sparse_relevant(
                         module, func, inst, curr_inst, *hk, fact_id, tf,
+                    )
+                } else if is_require {
+                    self.is_heap_call_sparse_relevant(
+                        module, func, inst, curr_inst, *hk, fact_id, tf,
+                    ) || self.is_heap_non_call_sparse_relevant(
+                        module, func, inst, curr_inst, *hk, tf, true,
                     )
                 } else {
                     self.is_heap_non_call_sparse_relevant(
@@ -1210,6 +1360,7 @@ impl<'m> TaintProblem<'m> {
         };
         self.ensure_func_sparse_index(module, func);
         let is_call = matches!(curr_inst.op, Op::Call { .. });
+        let is_require = matches!(curr_inst.op, Op::RequireModule { .. });
         match &tf.base {
             TaintBase::Global(sym) => {
                 let b = self.func_sparse_index.borrow();
@@ -1227,6 +1378,7 @@ impl<'m> TaintProblem<'m> {
             }
             TaintBase::LexVar(eid, slot) => {
                 !is_call
+                    && !is_require
                     && curr_inst.result.is_some()
                     && matches!(&curr_inst.op, Op::GetLexVar { slot: s, .. } if *s == *slot)
                     && self.lex_var_matches_at(inst, *eid)
@@ -1234,6 +1386,11 @@ impl<'m> TaintProblem<'m> {
             TaintBase::Heap(hk) => {
                 if is_call {
                     self.is_heap_call_direct_observer(module, func, inst, curr_inst, *hk, tf)
+                } else if is_require {
+                    self.is_heap_call_direct_observer(module, func, inst, curr_inst, *hk, tf)
+                        || self.is_heap_non_call_sparse_relevant(
+                            module, func, inst, curr_inst, *hk, tf, false,
+                        )
                 } else {
                     self.is_heap_non_call_sparse_relevant(
                         module, func, inst, curr_inst, *hk, tf, false,
@@ -1288,12 +1445,8 @@ impl<'m> TaintProblem<'m> {
             | Op::CreateObjectWithExcludedKeys { .. }
             | Op::ArraySpread { .. }
             | Op::CopyDataProps { .. } => true,
-            Op::Call { .. } => {
-                self.ensure_func_sparse_index(module, func);
-                let TaintBase::Heap(hk) = tf.base else {
-                    return false;
-                };
-                self.is_heap_call_direct_observer(module, func, inst, curr_inst, hk, tf)
+            Op::Call { .. } | Op::RequireModule { .. } => {
+                self.is_direct_state_observer(module, func, inst, fact_id, tf)
             }
             _ => false,
         };
@@ -1469,7 +1622,9 @@ impl<'m> TaintProblem<'m> {
             | Op::Throw { value } => {
                 !sites.is_empty() && self.operand_matches_fact(*value, tf, inst)
             }
-            Op::GetLexVar { level, slot, .. } => {
+            Op::GetLexVar {
+                env, level, slot, ..
+            } => {
                 let Some(site) = sites.site() else {
                     return false;
                 };
@@ -1477,15 +1632,35 @@ impl<'m> TaintProblem<'m> {
                 {
                     return false;
                 }
-                let Some(env) = self.oracle.borrow().lex_env_at(inst, *level) else {
-                    return false;
-                };
-                if !env.has_unknown && !env.sites.is_empty() {
-                    env.sites.contains(site)
+                if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none() {
+                    let Some(env_info) = self.oracle.borrow().lex_env_at(inst, *level) else {
+                        return false;
+                    };
+                    if !env_info.has_unknown && !env_info.sites.is_empty() {
+                        env_info.sites.contains(site)
+                    } else {
+                        let static_sites = self.static_lex_env.explicit_sites_at(inst);
+                        if !static_sites.is_empty() {
+                            static_sites.contains(&site)
+                        } else {
+                            let curr_cid = self.links.func_class(func);
+                            self.func_may_hold_env_site(func, site)
+                                && (!self.links.has_multi_record_esm()
+                                    || self.links.inst_class(module, site) == curr_cid)
+                        }
+                    }
                 } else {
-                    let static_sites = self.static_lex_env.explicit_sites_at(inst);
-                    if !static_sites.is_empty() {
-                        static_sites.contains(&site)
+                    let resolved = self.resolve_lex_env_sites(inst, *env, *level);
+                    if !resolved.has_unknown && !resolved.sites.is_empty() {
+                        resolved.sites.contains(site)
+                    } else if !resolved.sites.is_empty() {
+                        resolved.sites.contains(site)
+                            || (resolved.has_unknown && {
+                                let curr_cid = self.links.func_class(func);
+                                self.func_may_hold_env_site(func, site)
+                                    && (!self.links.has_multi_record_esm()
+                                        || self.links.inst_class(module, site) == curr_cid)
+                            })
                     } else {
                         let curr_cid = self.links.func_class(func);
                         self.func_may_hold_env_site(func, site)
@@ -1493,6 +1668,27 @@ impl<'m> TaintProblem<'m> {
                                 || self.links.inst_class(module, site) == curr_cid)
                     }
                 }
+            }
+            Op::RequireModule { specifier } => {
+                (!sites.is_empty() && self.operand_matches_fact(*specifier, tf, inst))
+                    || (has_res
+                        && self.require_module_edges.get(&inst).is_some_and(|efs| {
+                            efs.iter().any(|&ef| {
+                                module.func(ef).is_some_and(|efd| {
+                                    efd.blocks.iter().any(|&b| {
+                                        module.block(b).is_some_and(|bb| {
+                                            bb.insts.iter().any(|&riid| {
+                                                matches!(
+                                                    module.inst(riid).map(|i| &i.op),
+                                                    Some(Op::Return { value: Some(rv) })
+                                                        if self.heap_may_reach(sites, *rv, riid)
+                                                )
+                                            })
+                                        })
+                                    })
+                                })
+                            })
+                        }))
             }
             Op::GetIterator { obj } | Op::CreateObjectWithExcludedKeys { obj, .. } => {
                 has_res && self.heap_may_reach(sites, *obj, inst)
@@ -1576,6 +1772,12 @@ impl<'m> TaintProblem<'m> {
     ) -> bool {
         if flags == 0 {
             return false;
+        }
+        if let Op::RequireModule { specifier } = &call_inst.op {
+            return sites.site().is_some()
+                && spec.has_direct_call_obs
+                && spec.uses_arg(0)
+                && self.operand_matches_fact(*specifier, tf, inst);
         }
         let Op::Call {
             callee, this, args, ..
@@ -1976,6 +2178,7 @@ impl<'m> TaintProblem<'m> {
                 | Op::TryStoreGlobal { value, .. }
                 | Op::StoreModuleVar { value, .. }
                 | Op::PutLexVar { value, .. }
+                | Op::RequireModule { specifier: value }
                 | Op::Throw { value } => peel_movs_fast(module, *value) == pv,
                 Op::GetUnmappedArgs | Op::CopyRestArgs { .. } => {
                     curr_inst.result.is_some()
@@ -2067,7 +2270,7 @@ impl<'m> TaintProblem<'m> {
         // Step 1: O(insts/64 + bypassed) direct scan of solver-tracked bypassed calls.
         result.for_each_sparse_bypassed_call(|call| {
             if let Some(inst) = module.inst(call)
-                && matches!(inst.op, Op::Call { .. })
+                && matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. })
                 && needs_reconcile(call, inst)
             {
                 mark_call_bit(&mut marked_words, &mut any_marked, call);
@@ -2120,7 +2323,7 @@ impl<'m> TaintProblem<'m> {
                                 .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0);
                             if !already
                                 && let Some(inst) = module.inst(iid)
-                                && matches!(inst.op, Op::Call { .. })
+                                && matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. })
                                 && needs_reconcile(iid, inst)
                             {
                                 rem_calls.push(iid);

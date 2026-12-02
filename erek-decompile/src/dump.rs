@@ -286,6 +286,23 @@ fn dump_stmt(out: &mut String, s: &Stmt) {
                 false_dest.index()
             );
         }
+        Stmt::Switch {
+            disc,
+            cases,
+            default_dest,
+        } => {
+            let arms: Vec<String> = cases
+                .iter()
+                .map(|(e, b)| format!("{} => B{}", dump_expr(e), b.index()))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    switch {} [{}] default B{}",
+                dump_expr(disc),
+                arms.join(", "),
+                default_dest.index()
+            );
+        }
         Stmt::CatchBind { name } => {
             let _ = writeln!(out, "    catch {name}");
         }

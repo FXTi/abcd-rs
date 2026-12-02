@@ -2,8 +2,11 @@ use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::FactId;
 use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots};
 use erek_ir::function::{Block, FunctionData, Inst, Value};
-use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, Modifiers};
-use erek_ir::op::{ModuleVarKind, UnOp};
+use erek_ir::module::{
+    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, Modifiers, ModuleRecord,
+    ModuleRecordKind,
+};
+use erek_ir::op::{EnvBase, ModuleVarKind, UnOp};
 use erek_ir::ty::Ty;
 use erek_ir::{CallKind, Const, DefineClassData, Edge, EdgeKind, LexEnvKind, ValueDef};
 
@@ -18,22 +21,28 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
     let s_mod_idx = m.sym.intern("MOD_IDX");
     let s_helper_exp = m.sym.intern("helperCall");
     let mut cls = ClassData::new(d_rec, d_rec);
-    cls.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_mod_idx,
-                export_name: s_mod_idx,
-            },
-            ExportDecl::Local {
-                local_name: s_helper_exp,
-                export_name: s_helper_exp,
-            },
-        ],
-    });
+    cls.role = ClassRole::ModuleRecord;
     let cid = ClassId::new(0);
     m.classes.push(cls);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_mod_idx,
+                    export_name: s_mod_idx,
+                },
+                ExportDecl::Local {
+                    local_name: s_helper_exp,
+                    export_name: s_helper_exp,
+                },
+            ],
+        }),
+    });
 
     let add_fn_kind =
         |m: &mut Module, name: &str, kind: FunctionKind, n_params: usize| -> (FuncId, BlockId) {
@@ -41,6 +50,14 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
             let fid = FuncId::new(m.functions.len() as u32);
             let mut fd = FunctionData::new(cid, sym, kind);
             fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = FuncRole::ModuleInit;
+                if let Some(mrid) = m.classes[cid.index()].module_record
+                    && let Some(rec) = m.module_record_mut(mrid)
+                {
+                    rec.entry_func = Some(fid);
+                }
+            }
             for i in 0..n_params {
                 let pv = ValueId::new(m.values.len() as u32);
                 m.values.push(Value {
@@ -116,6 +133,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_cb_ok,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -136,10 +154,11 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_own_ok,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let (_, v_live_ok) = push_inst(
         &mut m,
@@ -154,6 +173,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_own_ok,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_live_ok,
@@ -166,6 +186,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         b_own_ok,
         Op::DefineFunc {
             body: fid_cb_ok,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -250,6 +271,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_sib_imp,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 5,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -267,6 +289,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         b_own_esc,
         Op::DefineFunc {
             body: fid_cb_esc,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -394,6 +417,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_dk_entry,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -414,6 +438,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_dk_entry,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -434,6 +459,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_dk_entry,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 2,
             kind: LexEnvKind::Plain,
@@ -607,10 +633,11 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 3,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let c_two = m.consts.push(Const::Int32(2));
     let c_five = m.consts.push(Const::Int32(5));
@@ -624,6 +651,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_two,
@@ -635,6 +663,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_exact,
@@ -646,6 +675,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 2,
             value: v_undef,
@@ -657,6 +687,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 2,
             value: v_two,
@@ -747,6 +778,7 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         b_main,
         Op::DefineFunc {
             body: fid_dk,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -889,20 +921,33 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     let d_rec = m.sym.intern("Llazy_fe;");
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-    });
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
-    let d_peer = m.sym.intern("Llazy_peer;");
-    let mut c1 = ClassData::new(d_peer, d_peer);
-    c1.es_module = Some(EsModule {
-        module_requests: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
     });
+    let d_peer = m.sym.intern("Llazy_peer;");
+    let cid1 = ClassId::new(1);
+    let mut c1 = ClassData::new(d_peer, d_peer);
+    c1.role = ClassRole::ModuleRecord;
     m.classes.push(c1);
+    m.add_module_record(ModuleRecord {
+        name: d_peer,
+        owner_class: Some(cid1),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }),
+    });
 
     let add_fn_kind =
         |m: &mut Module, name: &str, kind: FunctionKind, n_params: usize| -> (FuncId, BlockId) {
@@ -910,6 +955,14 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
             let fid = FuncId::new(m.functions.len() as u32);
             let mut fd = FunctionData::new(cid, sym, kind);
             fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = FuncRole::ModuleInit;
+                if let Some(mrid) = m.classes[cid.index()].module_record
+                    && let Some(rec) = m.module_record_mut(mrid)
+                {
+                    rec.entry_func = Some(fid);
+                }
+            }
             for i in 0..n_params {
                 let pv = ValueId::new(m.values.len() as u32);
                 m.values.push(Value {
@@ -1080,6 +1133,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         &mut m,
         b_vc,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -1125,6 +1179,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         b_vr,
         Op::DefineFunc {
             body: f_item_gen,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1135,6 +1190,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         b_vr,
         Op::DefineFunc {
             body: f_key_gen,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1229,10 +1285,11 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let c_gd_n = m.consts.push(Const::String(s_get_data));
     let c_gd_r = m.consts.push(Const::method_ref(ds_get));
@@ -1255,6 +1312,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_ds_cls,
@@ -1405,6 +1463,9 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
             let fid = FuncId::new(m.functions.len() as u32);
             let mut fd = FunctionData::new(cid, sym, kind);
             fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = FuncRole::ModuleInit;
+            }
             for i in 0..n_params {
                 let pv = ValueId::new(m.values.len() as u32);
                 m.values.push(Value {
@@ -1458,6 +1519,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         &mut m,
         b_cb,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1491,6 +1553,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         &mut m,
         b_fin,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
@@ -1524,10 +1587,11 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         &mut m,
         b_run,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
-        false,
+        true,
     );
     let (_, v_sec) = push_inst(
         &mut m,
@@ -1542,6 +1606,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         &mut m,
         b_run,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 1,
             value: v_sec,
@@ -1555,6 +1620,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         b_run,
         Op::DefineFunc {
             body: f_fin,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1575,6 +1641,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         b_run,
         Op::DefineFunc {
             body: f_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1976,16 +2043,22 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
         let d_rec = m.sym.intern("Lasync_get;");
         let s_exp = m.sym.intern("asyncGetData");
         let mut cls = ClassData::new(d_rec, d_rec);
-        cls.es_module = Some(EsModule {
-            module_requests: Vec::new(),
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: s_exp,
-                export_name: s_exp,
-            }],
-        });
+        cls.role = ClassRole::ModuleRecord;
         let cid = ClassId::new(0);
         m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                module_requests: Vec::new(),
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_exp,
+                    export_name: s_exp,
+                }],
+            }),
+        });
 
         let add_fn_kind = |m: &mut Module,
                            name: &str,
@@ -1996,6 +2069,14 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             let fid = FuncId::new(m.functions.len() as u32);
             let mut fd = FunctionData::new(cid, sym, kind);
             fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = FuncRole::ModuleInit;
+                if let Some(mrid) = m.classes[cid.index()].module_record
+                    && let Some(rec) = m.module_record_mut(mrid)
+                {
+                    rec.entry_func = Some(fid);
+                }
+            }
             for i in 0..n_params {
                 let pv = ValueId::new(m.values.len() as u32);
                 m.values.push(Value {
@@ -2048,6 +2129,7 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             &mut m,
             b_inner,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -2074,15 +2156,17 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             &mut m,
             b_gd,
             Op::NewLexEnv {
+                parent: EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
-            false,
+            true,
         );
         let _ = push_inst(
             &mut m,
             b_gd,
             Op::PutLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: p_gd_cb,
@@ -2095,6 +2179,7 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             b_gd,
             Op::DefineFunc {
                 body: f_inner,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -2173,6 +2258,7 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             &mut m,
             b_cbo,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: LexEnvKind::Plain,
@@ -2206,10 +2292,11 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             &mut m,
             b_own,
             Op::NewLexEnv {
+                parent: EnvBase::Current,
                 num_vars: 2,
                 kind: LexEnvKind::Plain,
             },
-            false,
+            true,
         );
         let (_, v_sec) = push_inst(
             &mut m,
@@ -2224,6 +2311,7 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             &mut m,
             b_own,
             Op::PutLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: v_sec,
@@ -2236,6 +2324,7 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
             b_own,
             Op::DefineFunc {
                 body: f_cb_own,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

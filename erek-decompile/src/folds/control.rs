@@ -404,6 +404,12 @@ pub(in crate::folds) fn canon_stmt(s: &mut Stmt, map: &std::collections::HashMap
         Stmt::LexStore { value, .. }
         | Stmt::GlobalStore { value, .. }
         | Stmt::ModuleStore { value, .. } => canon_expr(value, map),
+        Stmt::Switch { disc, cases, .. } => {
+            canon_expr(disc, map);
+            for (c, _) in cases {
+                canon_expr(c, map);
+            }
+        }
         Stmt::CatchBind { name } => canon_name(name, map),
         Stmt::Elided { loc, .. } | Stmt::Fallback { loc, .. } => *loc = None,
         _ => {}

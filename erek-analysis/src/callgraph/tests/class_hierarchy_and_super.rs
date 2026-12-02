@@ -190,6 +190,7 @@ fn constructor_field_provenance_resolves_service_method() {
         &mut m,
         b_cc,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -264,6 +265,7 @@ fn constructor_field_provenance_resolves_service_method() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -287,6 +289,7 @@ fn constructor_field_provenance_resolves_service_method() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: svc_cls,
@@ -343,6 +346,7 @@ fn static_singleton_get_instance_fetch_resolves() {
         &mut m,
         b_gi,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -389,6 +393,7 @@ fn static_singleton_get_instance_fetch_resolves() {
         &mut m,
         b_ca,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -443,6 +448,7 @@ fn static_singleton_get_instance_fetch_resolves() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -470,6 +476,7 @@ fn static_singleton_get_instance_fetch_resolves() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: repo_cls,
@@ -480,6 +487,7 @@ fn static_singleton_get_instance_fetch_resolves() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: caller_fn,
             captures: vec![],
             length: 0,
@@ -531,6 +539,7 @@ fn deep_500_inheritance_and_field_chain_runs_on_256k_stack() {
                 &mut m,
                 b_main,
                 Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
                     num_vars: DEPTH as u16,
                     kind: erek_ir::LexEnvKind::Plain,
                 },
@@ -555,6 +564,7 @@ fn deep_500_inheritance_and_field_chain_runs_on_256k_stack() {
                 &mut m,
                 b_main,
                 Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     value: prev_cls,
@@ -579,6 +589,7 @@ fn deep_500_inheritance_and_field_chain_runs_on_256k_stack() {
                     &mut m,
                     b_main,
                     Op::PutLexVar {
+                        env: erek_ir::EnvBase::Current,
                         level: 0,
                         slot: i as u16,
                         value: prev_cls,
@@ -589,6 +600,7 @@ fn deep_500_inheritance_and_field_chain_runs_on_256k_stack() {
                     &mut m,
                     ctor_blocks[i],
                     Op::GetLexVar {
+                        env: erek_ir::EnvBase::Current,
                         level: 0,
                         slot: (i - 1) as u16,
                         kind: erek_ir::LexEnvKind::Plain,
@@ -792,6 +804,7 @@ fn sendable_class_prototype_attachment_getter_and_object_literal_resolve() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: extra_fn,
             captures: vec![],
             length: 0,
@@ -899,6 +912,7 @@ fn async_generator_new_spread_and_super_arrow_resolve() {
         &mut m,
         b_sa,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -927,6 +941,7 @@ fn async_generator_new_spread_and_super_arrow_resolve() {
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -950,6 +965,7 @@ fn async_generator_new_spread_and_super_arrow_resolve() {
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: base_cls,
@@ -960,6 +976,7 @@ fn async_generator_new_spread_and_super_arrow_resolve() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: sup_arrow,
             captures: vec![],
             length: 0,
@@ -1015,6 +1032,7 @@ fn async_generator_new_spread_and_super_arrow_resolve() {
         &mut m,
         b_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: agen_fn,
             captures: vec![],
             length: 0,
@@ -1157,6 +1175,7 @@ fn super_forward_all_args_static_hierarchy_and_sendable_loop_lex_resolve() {
         &mut m,
         b_entry,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Sendable,
         },
@@ -1165,6 +1184,7 @@ fn super_forward_all_args_static_hierarchy_and_sendable_loop_lex_resolve() {
         &mut m,
         b_entry,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: dyn_base,
@@ -1175,6 +1195,7 @@ fn super_forward_all_args_static_hierarchy_and_sendable_loop_lex_resolve() {
         &mut m,
         b_entry,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -1187,6 +1208,7 @@ fn super_forward_all_args_static_hierarchy_and_sendable_loop_lex_resolve() {
         &mut m,
         b_hdr,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Sendable,

@@ -56,6 +56,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -64,6 +65,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: h_obj,
@@ -74,6 +76,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -106,6 +109,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -114,6 +118,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: ch_obj,
@@ -124,6 +129,7 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -514,37 +520,57 @@ fn with_links_constructors_after_drop_index_and_with_harness_func() {
 
     let cid_a = ClassId::new(0);
     let mut cls_a = ClassData::new(m.sym.intern("Lmod_a;"), m.sym.intern("mod_a"));
-    cls_a.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: s_shared,
-            export_name: s_shared,
-        }],
-        module_requests: Vec::new(),
-    });
+    cls_a.role = erek_ir::ClassRole::ModuleRecord;
+    let na = cls_a.name;
     m.classes.push(cls_a);
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: na,
+        owner_class: Some(cid_a),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_shared,
+                export_name: s_shared,
+            }],
+            module_requests: Vec::new(),
+        }),
+    });
 
     let cid_b = ClassId::new(1);
     let mut cls_b = ClassData::new(m.sym.intern("Lmod_b;"), m.sym.intern("mod_b"));
-    cls_b.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_shared,
-            import_name: s_shared,
-            module_request: req_a,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: req_a,
-            lazy: false,
-        }],
-    });
+    cls_b.role = erek_ir::ClassRole::ModuleRecord;
+    let nb = cls_b.name;
     m.classes.push(cls_b);
+    let _ = m.add_module_record(erek_ir::ModuleRecord {
+        name: nb,
+        owner_class: Some(cid_b),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_shared,
+                import_name: s_shared,
+                module_request: req_a,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: req_a,
+                lazy: false,
+            }],
+        }),
+    });
 
     let mk_rec_fn = |m: &mut Module, cid: ClassId, name: &str| {
+        let role = match name {
+            "func_main_0" => erek_ir::FuncRole::ModuleInit,
+            "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+            _ => erek_ir::FuncRole::Normal,
+        };
         let sym = m.sym.intern(name);
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = erek_ir::FunctionData::new(cid, sym, FunctionKind::Function);
         fd.modifiers = erek_ir::Modifiers::STATIC;
+        fd.role = role;
         m.functions.push(fd);
         m.classes[cid.index()].methods.push(fid);
         let b = add_block(m, fid);

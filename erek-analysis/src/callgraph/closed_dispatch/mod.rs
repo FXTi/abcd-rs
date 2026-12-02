@@ -211,6 +211,11 @@ impl ClosedDispatchIndex {
         has_dyn_global_store: bool,
     ) -> Self {
         let n_insts = module.insts.len();
+        let harness_fid = harness_fid.or_else(|| {
+            (0..module.functions.len())
+                .map(|fi| FuncId::new(fi as u32))
+                .find(|&fid| crate::module_link::is_synthetic_harness_func(module, fid, None))
+        });
         let mut harvest = ClosedHarvest::build(
             module,
             links,

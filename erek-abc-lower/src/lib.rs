@@ -22,7 +22,7 @@ pub mod method_body;
 pub mod module_lower;
 pub mod regalloc;
 
-use erek_ir::{BlockId, FuncId, Module, ValueId};
+use erek_ir::{BlockId, FuncId, Module, ModuleRecordId, ValueId};
 
 pub use layout::{LayoutResult, LoweredCatchBlock, LoweredTryBlock};
 pub use method_body::{EntityResolver, lower_module_bodies, to_method_body};
@@ -243,6 +243,45 @@ pub enum LowerError {
         value: u64,
         /// Maximum encodable value.
         max: u64,
+    },
+    /// Dynamic Panda `.abc` bytecode manages lexical environments on an
+    /// implicit VM scope stack and has no encoding for explicit SSA lexical
+    /// environment values ([`erek_ir::EnvBase::Value`] or [`erek_ir::Op::GetEnv`]).
+    #[error(
+        "function {func:?}: explicit SSA lexical environment value (`EnvBase::Value` or `Op::GetEnv`) \
+         has no dynamic .abc stack-scoped bytecode encoding"
+    )]
+    ExplicitLexEnvValue {
+        /// The owning function.
+        func: FuncId,
+    },
+    /// Dynamic Panda `.abc` bytecode has no synchronous CommonJS/Metro
+    /// [`erek_ir::Op::RequireModule`] instruction.
+    #[error("function {func:?}: `Op::RequireModule` has no dynamic .abc bytecode encoding")]
+    RequireModule {
+        /// The owning function.
+        func: FuncId,
+    },
+    /// Dynamic Panda `.abc` containers carry only ECMAScript `ModuleData`
+    /// records and cannot represent CommonJS or Metro [`erek_ir::ModuleRecord`]s.
+    #[error(
+        "module record {record} has kind `{kind}`, which has no dynamic .abc ModuleData representation"
+    )]
+    NonEsmModuleRecord {
+        /// Offending module record in `Module::module_records`.
+        record: ModuleRecordId,
+        /// Non-ESM module record kind (`"Cjs"` or `"Metro"`).
+        kind: &'static str,
+    },
+    /// Unowned top-level [`erek_ir::ModuleRecordKind::Esm`] records conflict
+    /// with each other, with top-level `Module.{imports, exports, module_requests}`,
+    /// or with a pre-existing standalone `ModuleData` record.
+    #[error("standalone ESM module record {record} cannot be lowered cleanly: {reason}")]
+    ConflictingStandaloneEsm {
+        /// Offending unowned ESM module record in `Module::module_records`.
+        record: ModuleRecordId,
+        /// Conflict explanation.
+        reason: &'static str,
     },
 }
 

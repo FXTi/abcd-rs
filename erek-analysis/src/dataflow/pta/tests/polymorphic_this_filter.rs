@@ -15,11 +15,15 @@ fn make_esm_module() -> (Module, ClassId) {
     let n = m.sym.intern("@bundle:app/entry/ets/pages/DataSources");
     m.classes.push(ClassData::new(d, n));
     let cid = ClassId::new(0);
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
     (m, cid)
 }
 
@@ -30,10 +34,16 @@ fn add_cls_fn(
     kind: FunctionKind,
     formals: usize,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bb = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bb);
@@ -1111,31 +1121,35 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
         values: Vec::new(),
     });
 
-    m.classes[cid.index()].es_module = Some(EsModule {
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_req_uiab,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_req_unk,
-                lazy: false,
-            },
-        ],
-        imports: vec![
-            ImportDecl::Regular {
-                module_request: s_req_uiab,
-                import_name: s_uiab,
-                local_name: s_uiab,
-            },
-            ImportDecl::Regular {
-                module_request: s_req_unk,
-                import_name: s_unk,
-                local_name: s_unk,
-            },
-        ],
-        exports: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_req_uiab,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_req_unk,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    module_request: s_req_uiab,
+                    import_name: s_uiab,
+                    local_name: s_uiab,
+                },
+                ImportDecl::Regular {
+                    module_request: s_req_unk,
+                    import_name: s_unk,
+                    local_name: s_unk,
+                },
+            ],
+            exports: Vec::new(),
+        },
+    );
 
     // 1. `abstract class CommonAbility extends UIAbility` calling `this.getTimelineDataSourceManagerInstance()`
     //    and `this.onCreate()` (an OHOS SDK lifecycle method name).

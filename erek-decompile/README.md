@@ -7,20 +7,20 @@ Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`desi
 `erek-decompile` consumes a lifted `erek_ir::Module` and emits readable, semantics-preserving JS/TS/ArkTS source code.
 
 - **Strict crate-graph boundary**: the library depends **only** on `erek-ir` and `erek-analysis` (plus `rayon` for deterministic parallel per-function preparation). It never depends on container or ISA crates (`erek-abc-file*`, `erek-abc-isa*`), nor on `erek-abc-lift`, `erek-abc-lower`, or `erek-opt`.
-- **Pipeline contract (`design/decompile.md` §3.2)**: **never run `erek-opt::inline` before decompilation**. Function inlining erases source call boundaries — the primary structural unit readers rely on — and expression recovery expects pre-inlined SSA definitions and `Module::dialect` / `FunctionData::frame_slots` (`Dialect::DynamicEcma` `[func][new.target][this]` vs. `Dialect::StaticArkTS` typed frames; [`design/ir.md`](../design/ir.md)).
+- **Pipeline contract (`design/decompile.md` §3.2)**: **never run `erek-opt::inline` before decompilation**. Function inlining erases source call boundaries — the primary structural unit readers rely on — and expression recovery expects pre-inlined SSA definitions and per-function `FunctionData::dialect` / `FunctionData::frame_abi` (`FrameAbi::DYNAMIC_DEFAULT` `[func][new.target][this]`, `FrameAbi::HERMES_DEFAULT` `[this]`, and `Dialect::StaticArkTS` typed frames; [`design/ir.md`](../design/ir.md)).
 
 ## Three-Stage Pipeline & Presentation Modes
 
 ### Stage A — Expression Recovery (`src/recover/`)
 
-- **Def-use expression building (`src/recover/mod.rs`, `src/recover/ops.rs`, `src/expr/`)**: folds single-use SSA definitions into expression trees across block-local instructions using $O(1)$ prefix-sum barrier checks plus fixed-point effect-commutativity and JS evaluation-order validation (`D11`, `N36`), refusing to inline coercing or effectful ops onto conditional or exceptional `PhiAssign` edges.
-- **Dialect-driven ABI & out-of-SSA parallel-copy scheduling (`src/recover/mod.rs`, `src/recover/phi.rs`)**: decodes parameter frames directly from `Module::func_dialect` (`Dialect::DynamicEcma` vs. `Dialect::StaticArkTS`) and `L_ESCallTypeAnnotation;`, deduplicates shared catch handler bindings, and schedules `(pred, to, exceptional)` `Op::Phi` parallel copies via a single shared topological / cycle-breaking solver.
+- **Def-use expression building (`src/recover/mod.rs`, `src/recover/ops.rs`, `src/expr/`)**: folds single-use SSA definitions into expression trees across block-local instructions using $O(1)$ prefix-sum barrier checks plus fixed-point effect-commutativity and left-to-right JS evaluation-order validation (`D11`, `lhs OP rhs` on `Op::BinaryOp` / `Op::Compare`, `Op::RequireModule` → `require(...)`), refusing to inline coercing or effectful ops onto conditional or exceptional `PhiAssign` edges.
+- **Per-function `FrameAbi` & out-of-SSA parallel-copy scheduling (`src/recover/mod.rs`, `src/recover/phi.rs`)**: decodes parameter frames directly from `FunctionData::frame_abi` / `FrameSlots::of(module, func)` (`DYNAMIC_DEFAULT`, `HERMES_DEFAULT`, explicit call-type masks, and `StaticArkTS`), deduplicates shared catch handler bindings, and schedules `(pred, to, exceptional)` `Op::Phi` parallel copies via a single shared topological / cycle-breaking solver.
 - **Literal & template fidelity (`src/consts.rs`, `src/recover/ops.rs`)**: renders shortest round-trip `f64` literals, MUTF-8 / lone-surrogate UTF-16 strings, RegExp flags, and raw + cooked `GetTemplateObject` pairs.
-- **Evidence-only naming (`src/names.rs`, `src/legalize.rs`)**: resolves module-var slots from TDZ guards and stored definitions (`DecompileIndex`), disambiguates ES `import` locals colliding with hoisted module-top declarations, propagates seeded parent lexical environments and enclosing `#private` names (`NameScopes`), and legalizes every emitted identifier.
+- **Evidence-only naming & SSA lexical environments (`src/names.rs`, `src/legalize.rs`)**: resolves module-var slots from `ModuleRecord`s (`Module::class_es_module`), TDZ guards, and stored definitions (`DecompileIndex`), honors `ClassRole` (`Global`, `Metadata`) and `FuncRole` (`ModuleInit`), tracks SSA lexical environments across `EnvBase::{Current, Value}` and `Op::GetEnv` chains (`NameScopes`), propagates seeded parent lexical environments and enclosing `#private` names, and legalizes every emitted identifier.
 
 ### Stage B — Structuring & Desugaring (`src/structure/`, `src/folds/`, `src/classfold.rs`)
 
-- **Region structuring (`src/structure/regions/`, `src/structure/xarm.rs`)**: owns the CFG region structurer (`structure_regions`, `structure_subgraph`), using single-pass iterative Tarjan SCC over `G \ back_edges` for irreducible-core discovery, $O(|U| + \sum |L_j|)$ natural-loop nesting, `TryPlan` forest projection (`RegionTree::try_plan_forest`), and **Ramsey (*ICFP* 2022) complete forward labeled-block merges** (`L$M: { … break L$M; }`) so unfolded cross-arm jumps and forward sequence skips never drop control-flow edges (`D4`).
+- **Region structuring (`src/structure/regions/`, `src/structure/xarm.rs`)**: owns the CFG region structurer (`structure_regions`, `structure_subgraph`), supporting first-class multi-way `Op::Switch` (`RegionNode::Switch` → `SNode::Switch` with shared multi-`case` targets, `default:`, post-switch merges, and labeled loop breaks), single-pass iterative Tarjan SCC over `G \ back_edges` for irreducible-core discovery, $O(|U| + \sum |L_j|)$ natural-loop nesting, `TryPlan` forest projection (`RegionTree::try_plan_forest`), and **Ramsey (*ICFP* 2022) complete forward labeled-block merges** (`L$M: { … break L$M; }`) so unfolded cross-arm jumps and forward sequence skips never drop control-flow edges (`D4`).
 - **Laminar `TryRegion` projection, cut-try hoisting & irreducible dispatch (`src/structure/try_project.rs`, `src/structure/try_cut.rs`, `src/structure/control.rs`)**: wraps protected regions, de-absorbs shared handler continuations, flushes exceptional-edge phis prior to throwing or fallback statements, hoists unprotected joins out of cut `If` / `Seq` / `do..while` loop constructs, and preserves `TryRegion` routing, edge-partitioned `CondBranch` phis, and labeled `D$k` `continue` / `break` inside irreducible state-machine fallbacks.
 - **State-machine & iterator folds (`src/folds/machines/`, `src/folds/loops.rs`, `src/folds/for_await.rs`)**: reverses `es2abc` state machines back into `function*` (`yield`), `async` (`await`), `async function*`, `yield*`, `for await..of`, `for..of`, and `for..in`, while emitting executable JS generator fallbacks for unfolded `GetPropIterator` / `NextPropName`.
 - **Literals, scopes & classes (`src/folds/literals.rs`, `src/folds/control.rs`, `src/folds/scope.rs`, `src/classfold.rs`)**: reconstructs object/array/spread literals, guarded object rest destructuring, strict-equality (`===`) `switch` cascades, alpha-equivalent `finally` blocks, balanced `{ let … }` lexical scope blocks (`SNode::Block`), late-TDZ declarations, `...rest` parameters, and ES/TS classes with private-field initializers.
@@ -80,10 +80,10 @@ fn emit_sources(module: &Module) {
 Run package-scoped formatting, unit/integration tests, Clippy, and rustdoc gates directly:
 
 ```sh
-cargo fmt -p erek-decompile -- --check
-cargo test -p erek-decompile
-cargo clippy -p erek-decompile --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p erek-decompile --no-deps
+./scripts/run-capped.sh cargo fmt -p erek-decompile -- --check
+./scripts/run-capped.sh cargo test -p erek-decompile
+./scripts/run-capped.sh cargo clippy -p erek-decompile --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" ./scripts/run-capped.sh cargo doc -p erek-decompile --no-deps
 ```
 
 ## License

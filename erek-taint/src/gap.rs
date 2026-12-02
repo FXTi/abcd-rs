@@ -233,6 +233,44 @@ impl<'m> GapCallGraph<'m> {
             merged_callers,
         }
     }
+
+    /// Merge additional static call-like edges (such as resolved `Op::RequireModule`
+    /// entry functions; `#107`) into the solver-facing oracle without marking them
+    /// as callback-gap sites.
+    pub(crate) fn with_extra_edges(mut self, extra: &BTreeMap<InstId, Vec<FuncId>>) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        let mut extra_callers: BTreeMap<FuncId, Vec<InstId>> = BTreeMap::new();
+        for (&site, funcs) in extra {
+            let mut all: Vec<FuncId> = match self.merged_callees.get(&site) {
+                Some(existing) => existing.clone(),
+                None => self.base.callees_of_call_at(site).to_vec(),
+            };
+            for &f in funcs {
+                if !all.contains(&f) {
+                    all.push(f);
+                }
+                extra_callers.entry(f).or_default().push(site);
+            }
+            all.sort();
+            self.merged_callees.insert(site, all);
+        }
+        for (func, sites) in extra_callers {
+            let mut all: Vec<InstId> = match self.merged_callers.get(&func) {
+                Some(existing) => existing.clone(),
+                None => self.base.callers_of(func).to_vec(),
+            };
+            for s in sites {
+                if !all.contains(&s) {
+                    all.push(s);
+                }
+            }
+            all.sort();
+            self.merged_callers.insert(func, all);
+        }
+        self
+    }
 }
 
 impl CallGraphOracle for GapCallGraph<'_> {

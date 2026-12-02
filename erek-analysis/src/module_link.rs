@@ -19,8 +19,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_ir::consts::{Const, ConstPool};
-use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
-use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, Module};
+use erek_ir::function::FunctionData;
+use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
+use erek_ir::module::{
+    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, ImportDecl, Module, ModuleRecord,
+    ModuleRecordKind,
+};
 use erek_ir::op::Op;
 use erek_ir::remap::{IdRemapper, remap_module_body};
 use erek_ir::symbol::SymbolTable;
@@ -35,6 +39,55 @@ const SYNTHETIC_DESCRIPTORS: &[&str] = &[
     "L_ESSlotNumberAnnotation;",
     "L_ESConcurrentModuleRequestsAnnotation;",
 ];
+
+/// Whether `cls` plays the global host-class role (`ClassRole::Global` or
+/// legacy `ClassRole::Normal` with descriptor `"L_GLOBAL;"`).
+#[inline]
+pub(crate) fn is_global_class(module: &Module, cls: &ClassData) -> bool {
+    cls.role.is_global()
+        || (cls.role == ClassRole::Normal && sym_str(module, cls.descriptor) == "L_GLOBAL;")
+}
+
+/// Whether `cls` is a compiler-synthetic metadata record (`ClassRole::Metadata`
+/// or legacy `ClassRole::Normal` matching [`SYNTHETIC_DESCRIPTORS`]).
+#[inline]
+pub(crate) fn is_metadata_class(module: &Module, cls: &ClassData) -> bool {
+    cls.role.is_metadata()
+        || (cls.role == ClassRole::Normal
+            && SYNTHETIC_DESCRIPTORS.contains(&sym_str(module, cls.descriptor)))
+}
+
+/// Whether `fd` is a top-level module initializer (`FuncRole::ModuleInit` or
+/// legacy `FuncRole::Normal` named `"func_main_0"`).
+#[inline]
+pub(crate) fn is_module_init_func(module: &Module, fd: &FunctionData) -> bool {
+    fd.role.is_module_init()
+        || (fd.role == FuncRole::Normal && sym_str(module, fd.name) == "func_main_0")
+}
+
+/// Whether `fd` is a single-invocation initializer (`FuncRole::ModuleInit` /
+/// `FuncRole::ClassStaticInit` or legacy `FuncRole::Normal` named
+/// `"func_main_0"` / `"<cctor>"`).
+#[inline]
+pub(crate) fn is_singleton_init_func(module: &Module, fd: &FunctionData) -> bool {
+    fd.role.is_singleton_init()
+        || (fd.role == FuncRole::Normal
+            && matches!(sym_str(module, fd.name), "func_main_0" | "<cctor>"))
+}
+
+/// Whether `fid` is a synthesized entry harness (`explicit_harness == Some(fid)`
+/// or `fd.role == FuncRole::SyntheticHarness`).
+#[inline]
+pub(crate) fn is_synthetic_harness_func(
+    module: &Module,
+    fid: FuncId,
+    explicit_harness: Option<FuncId>,
+) -> bool {
+    explicit_harness == Some(fid)
+        || module
+            .func(fid)
+            .is_some_and(|fd| fd.role == FuncRole::SyntheticHarness)
+}
 
 fn for_each_transitive_dynamic_import_slot(
     namespace_exports: &BTreeMap<ClassId, BTreeMap<Sym, Vec<ModuleSlotRef>>>,
@@ -150,6 +203,16 @@ pub struct ModuleLinkTable {
     has_unknown_dynamic_import: bool,
     /// Whether this module carries multi-record `--merge-abc` ES module tables.
     has_multi_record_esm: bool,
+    /// Numeric `module_id` (`Cjs` / `Metro`) → target `ModuleRecord::entry_func`s.
+    require_by_id: BTreeMap<u32, Vec<FuncId>>,
+    /// Exact `ModuleRecord::name` `Sym` → target `ModuleRecord::entry_func`s.
+    require_by_sym: BTreeMap<Sym, Vec<FuncId>>,
+    /// Normalized specifier lookup keys → target `ModuleRecord::entry_func`s.
+    require_by_key: HashMap<String, Vec<FuncId>>,
+    /// Owner `ClassId` → target `ModuleRecord::entry_func`.
+    require_by_class: BTreeMap<ClassId, FuncId>,
+    /// `ModuleRecord::entry_func` → normalized logical path (for relative `require` in CJS/Metro).
+    func_rel_path: BTreeMap<FuncId, String>,
 }
 
 impl ModuleLinkTable {
@@ -183,18 +246,17 @@ impl ModuleLinkTable {
 
         for (ci, cls) in module.classes.iter().enumerate() {
             let cid = ClassId::new(ci as u32);
-            let desc = sym_str(module, cls.descriptor);
-            if SYNTHETIC_DESCRIPTORS.contains(&desc) {
+            if is_metadata_class(module, cls) {
                 continue;
             }
             if let Some(jc) = json_const_of(module, cls) {
                 json_by_class.insert(cid, jc);
             }
-            if let Some(esm) = &cls.es_module {
+            if let Some(esm) = module.class_es_module(cid) {
                 esm_by_class.insert(cid, esm.clone());
                 esm_record_count += 1;
             } else if standalone
-                && desc == "L_GLOBAL;"
+                && is_global_class(module, cls)
                 && (!module.imports.is_empty()
                     || !module.exports.is_empty()
                     || !module.module_requests.is_empty())
@@ -209,6 +271,7 @@ impl ModuleLinkTable {
                 );
             }
 
+            let desc = sym_str(module, cls.descriptor);
             let raw_name = strip_descriptor(desc);
             if !raw_name.is_empty() && !is_sdk_specifier(raw_name) {
                 let norm = normalize_logical_path(raw_name);
@@ -219,6 +282,18 @@ impl ModuleLinkTable {
                 for k in candidate_keys(raw_name, &norm) {
                     key_to_class.entry(k).or_insert(cid);
                 }
+            }
+        }
+
+        // Also incorporate any `ModuleRecordKind::Esm` records with an `owner_class`
+        // not yet in `esm_by_class`.
+        for rec in &module.module_records {
+            if let (Some(cid), ModuleRecordKind::Esm(esm)) = (rec.owner_class, &rec.kind)
+                && module.class(cid).is_some()
+                && let std::collections::btree_map::Entry::Vacant(e) = esm_by_class.entry(cid)
+            {
+                e.insert(esm.clone());
+                esm_record_count += 1;
             }
         }
 
@@ -432,13 +507,23 @@ impl ModuleLinkTable {
             }
         }
 
-        // Compute deterministic post-order `func_main_0` initialization sequence.
+        // Compute deterministic post-order module-init (`func_main_0` / `FuncRole::ModuleInit`) sequence.
         let mut main_of_class: BTreeMap<ClassId, FuncId> = BTreeMap::new();
         for (fi, f) in module.functions.iter().enumerate() {
-            if !f.is_external && !f.blocks.is_empty() && sym_str(module, f.name) == "func_main_0" {
+            if !f.is_external && !f.blocks.is_empty() && is_module_init_func(module, f) {
                 main_of_class
                     .entry(f.class_id)
                     .or_insert(FuncId::new(fi as u32));
+            }
+        }
+        for rec in &module.module_records {
+            if let (Some(cid), Some(efid), ModuleRecordKind::Esm(_)) =
+                (rec.owner_class, rec.entry_func, &rec.kind)
+                && module
+                    .func(efid)
+                    .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+            {
+                main_of_class.entry(cid).or_insert(efid);
             }
         }
         let mut init_order = Vec::new();
@@ -471,6 +556,64 @@ impl ModuleLinkTable {
             }
         }
 
+        // Index `ModuleRecord` (`Esm | Cjs | Metro`) entries for `Op::RequireModule` resolution.
+        let mut require_by_id: BTreeMap<u32, Vec<FuncId>> = BTreeMap::new();
+        let mut require_by_sym: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+        let mut require_by_key: HashMap<String, Vec<FuncId>> = HashMap::new();
+        let mut require_by_class: BTreeMap<ClassId, FuncId> = BTreeMap::new();
+        let mut func_rel_path: BTreeMap<FuncId, String> = BTreeMap::new();
+        for rec in &module.module_records {
+            let entry_fid = rec
+                .entry_func
+                .filter(|&fid| module.func(fid).is_some())
+                .or_else(|| {
+                    rec.owner_class
+                        .and_then(|cid| main_of_class.get(&cid).copied())
+                });
+            let Some(efid) = entry_fid else {
+                continue;
+            };
+            match &rec.kind {
+                ModuleRecordKind::Cjs {
+                    module_id: Some(mid),
+                }
+                | ModuleRecordKind::Metro { module_id: mid } => {
+                    push_unique_func(require_by_id.entry(*mid).or_default(), efid);
+                }
+                ModuleRecordKind::Cjs { module_id: None } | ModuleRecordKind::Esm(_) => {}
+            }
+            let mut register_sym = |sym: Sym, set_func_path: bool| {
+                let raw_sym_str = sym_str(module, sym);
+                if raw_sym_str.is_empty() || is_sdk_specifier(raw_sym_str) {
+                    return;
+                }
+                push_unique_func(require_by_sym.entry(sym).or_default(), efid);
+                push_unique_func(
+                    require_by_key.entry(raw_sym_str.to_owned()).or_default(),
+                    efid,
+                );
+                let raw_clean = strip_descriptor(raw_sym_str);
+                if !raw_clean.is_empty() && !is_sdk_specifier(raw_clean) {
+                    let norm = normalize_logical_path(raw_clean);
+                    if set_func_path && !norm.is_empty() {
+                        func_rel_path.entry(efid).or_insert_with(|| norm.clone());
+                    }
+                    for k in candidate_keys(raw_clean, &norm) {
+                        push_unique_func(require_by_key.entry(k).or_default(), efid);
+                    }
+                }
+            };
+            register_sym(rec.name, true);
+            if let Some(cid) = rec.owner_class
+                && let Some(cls) = module.class(cid)
+                && !is_global_class(module, cls)
+            {
+                require_by_class.entry(cid).or_insert(efid);
+                register_sym(cls.name, false);
+                register_sym(cls.descriptor, false);
+            }
+        }
+
         let mut table = ModuleLinkTable {
             func_class,
             block_func,
@@ -489,6 +632,11 @@ impl ModuleLinkTable {
             dynamic_import_slots: BTreeSet::new(),
             has_unknown_dynamic_import: false,
             has_multi_record_esm: esm_record_count > 0,
+            require_by_id,
+            require_by_sym,
+            require_by_key,
+            require_by_class,
+            func_rel_path,
         };
         for (inst_id, from_cid, spec_val) in dyn_imports {
             table.record_dynamic_import(module, inst_id, from_cid, spec_val);
@@ -856,6 +1004,134 @@ impl ModuleLinkTable {
     /// `class_id` may expose unmodeled properties).
     pub fn has_unresolved_star(&self, class_id: ClassId) -> bool {
         self.unresolved_star_classes.contains(&class_id)
+    }
+
+    /// Resolve a synchronous [`Op::RequireModule`] specifier (constant numeric
+    /// or decimal-string `module_id`, or constant relative/bare/record `Sym`)
+    /// from `caller_func` to its registered [`ModuleRecord::entry_func`]
+    /// targets (`#107`, `P3-5`).
+    ///
+    /// Returns an empty `Vec` when `specifier` is non-constant, external, or
+    /// matches no registered [`ModuleRecord`] carrying an `entry_func`.
+    #[must_use]
+    pub fn resolve_require_module(
+        &self,
+        module: &Module,
+        caller_func: Option<FuncId>,
+        specifier: ValueId,
+    ) -> Vec<FuncId> {
+        if let Some(mid) = const_module_id_u32(module, specifier)
+            && let Some(fids) = self.require_by_id.get(&mid)
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+        let Some(spec_sym) = crate::dataflow::callable::const_string_sym(module, specifier) else {
+            return Vec::new();
+        };
+        let raw = sym_str(module, spec_sym);
+        if raw.is_empty() || is_sdk_specifier(raw) {
+            return Vec::new();
+        }
+        if raw.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(mid) = raw.parse::<u32>()
+            && let Some(fids) = self.require_by_id.get(&mid)
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+        if raw.starts_with("./") || raw.starts_with("../") {
+            let base = caller_func.and_then(|fid| {
+                self.func_rel_path.get(&fid).or_else(|| {
+                    self.func_class(fid).and_then(|cid| {
+                        let is_glob = module
+                            .class(cid)
+                            .is_some_and(|c| is_global_class(module, c));
+                        (!is_glob).then(|| self.class_rel_path.get(&cid)).flatten()
+                    })
+                })
+            });
+            if let Some(base) = base {
+                let resolved_opt = if base.contains('/') {
+                    resolve_posix_relative(base, raw)
+                } else {
+                    resolve_dot_relative(base, raw)
+                };
+                if let Some(resolved) = resolved_opt {
+                    let stripped = strip_known_ext(&resolved);
+                    let mut rel_candidates = Vec::with_capacity(3);
+                    push_unique(&mut rel_candidates, resolved.clone());
+                    push_unique(&mut rel_candidates, stripped.to_owned());
+                    if base.contains('/') {
+                        push_unique(&mut rel_candidates, stripped.replace('/', "."));
+                    }
+                    let hits = lookup_func_candidates_in(&self.require_by_key, &rel_candidates);
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                    if let Some(cid) = lookup_candidates_in(&self.key_to_class, &rel_candidates)
+                        && let Some(&efid) = self.require_by_class.get(&cid)
+                    {
+                        return vec![efid];
+                    }
+                }
+                if let Some(fids) = self.require_by_sym.get(&spec_sym)
+                    && !fids.is_empty()
+                {
+                    return fids.clone();
+                }
+                return Vec::new();
+            }
+            return self
+                .require_by_sym
+                .get(&spec_sym)
+                .cloned()
+                .unwrap_or_default();
+        }
+
+        if let Some(fids) = self.require_by_sym.get(&spec_sym)
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+        let raw_clean = strip_descriptor(raw);
+        let norm_opt = (!raw_clean.is_empty() && !is_sdk_specifier(raw_clean))
+            .then(|| normalize_logical_path(raw_clean));
+        let mut candidates = collect_candidates(raw, norm_opt.as_deref());
+        if raw_clean != raw {
+            for c in collect_candidates(raw_clean, norm_opt.as_deref()) {
+                push_unique(&mut candidates, c);
+            }
+        }
+        let hits = lookup_func_candidates_in(&self.require_by_key, &candidates);
+        if !hits.is_empty() {
+            return hits;
+        }
+        if let Some(cid) = lookup_candidates_in(&self.key_to_class, &candidates)
+            && let Some(&efid) = self.require_by_class.get(&cid)
+        {
+            return vec![efid];
+        }
+        let mut ohpm_hits = Vec::new();
+        for cand in &candidates {
+            for probe in [
+                Some(cand.as_str()),
+                cand.strip_suffix("/index")
+                    .or_else(|| cand.strip_suffix(".index")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(cids) = self.ohpm_subpath_classes.get(probe) {
+                    for &cid in cids {
+                        if let Some(&efid) = self.require_by_class.get(&cid) {
+                            push_unique_func(&mut ohpm_hits, efid);
+                        }
+                    }
+                }
+            }
+        }
+        ohpm_hits
     }
 }
 
@@ -1327,6 +1603,78 @@ impl<'a> ExportResolveCtx<'a> {
     }
 }
 
+fn push_unique_func(out: &mut Vec<FuncId>, fid: FuncId) {
+    if !out.contains(&fid) {
+        out.push(fid);
+    }
+}
+
+fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
+    let root = crate::dataflow::heap::peel_movs(module, specifier);
+    let cid = match module.value(root)?.def {
+        erek_ir::ValueDef::Const(c) => c,
+        erek_ir::ValueDef::Inst(iid) => match &module.inst(iid)?.op {
+            Op::LoadConst(c) => *c,
+            _ => return None,
+        },
+        erek_ir::ValueDef::Param(_) | erek_ir::ValueDef::ExceptionParam(_) => return None,
+    };
+    match module.consts.get(cid)? {
+        Const::Int8(v) => Some(u32::from(*v)),
+        Const::Int32(v) => Some(*v),
+        Const::Int64(v) => u32::try_from(*v).ok(),
+        Const::UInt64(v) => u32::try_from(*v).ok(),
+        Const::Float32(bits) => {
+            let f = f32::from_bits(*bits);
+            if f.is_finite() && f >= 0.0 && f <= (u32::MAX as f32) && f.fract() == 0.0 {
+                Some(f as u32)
+            } else {
+                None
+            }
+        }
+        Const::Number(bits) => {
+            let f = f64::from_bits(*bits);
+            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
+                Some(f as u32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lookup_func_candidates_in(
+    key_to_funcs: &HashMap<String, Vec<FuncId>>,
+    candidates: &[String],
+) -> Vec<FuncId> {
+    for c in candidates {
+        if let Some(fids) = key_to_funcs.get(c)
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+    }
+    for c in candidates {
+        if let Some(fids) = key_to_funcs
+            .get(&format!("{c}/index"))
+            .or_else(|| key_to_funcs.get(&format!("{c}.index")))
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+        if let Some(stem) = c
+            .strip_suffix("/index")
+            .or_else(|| c.strip_suffix(".index"))
+            && let Some(fids) = key_to_funcs.get(stem)
+            && !fids.is_empty()
+        {
+            return fids.clone();
+        }
+    }
+    Vec::new()
+}
+
 fn lookup_candidates_in(
     key_to_class: &HashMap<String, ClassId>,
     candidates: &[String],
@@ -1604,17 +1952,23 @@ fn json_const_of(module: &Module, cls: &ClassData) -> Option<ConstId> {
 pub(crate) fn is_standalone_single_module(module: &Module, harness_func: Option<FuncId>) -> bool {
     let mut non_synth = 0usize;
     let mut has_global = false;
-    for cls in &module.classes {
-        let desc = sym_str(module, cls.descriptor);
-        if SYNTHETIC_DESCRIPTORS.contains(&desc) {
+    for (ci, cls) in module.classes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
+        if is_metadata_class(module, cls) {
             continue;
         }
-        let has_real_methods = cls.methods.iter().any(|&fid| Some(fid) != harness_func);
-        if !has_real_methods && cls.es_module.is_none() && json_const_of(module, cls).is_none() {
+        let has_real_methods = cls
+            .methods
+            .iter()
+            .any(|&fid| !is_synthetic_harness_func(module, fid, harness_func));
+        if !has_real_methods
+            && module.class_module_record(cid).is_none()
+            && json_const_of(module, cls).is_none()
+        {
             continue;
         }
         non_synth += 1;
-        if desc == "L_GLOBAL;" {
+        if is_global_class(module, cls) {
             has_global = true;
         }
     }
@@ -1625,12 +1979,12 @@ pub(crate) fn is_standalone_single_module(module: &Module, harness_func: Option<
 
 /// Combine multiple lifted [`Module`]s (for example, `entry.hap` + shared
 /// `.hsp` libraries from an `.app` container) into one unified [`Module`] so
-/// cross-container `@bundle:` / ES module imports resolve in a single whole-app
-/// call-graph, PTA, and IFDS pass.
+/// cross-container `@bundle:` / ES / CJS / Metro module imports resolve in a
+/// single whole-app call-graph, PTA, and IFDS pass.
 ///
 /// Each input pair `(module_name, module)` has standalone `L_GLOBAL;` records
 /// renamed to `L<module_name>;` with top-level `imports`/`exports`/`module_requests`
-/// promoted onto that class's [`ClassData::es_module`].
+/// promoted into a [`ModuleRecord`] attached via [`ClassData::module_record`].
 ///
 /// Prefer [`merge_ir_modules_owned`] when the caller can yield owned [`Module`]s
 /// by value to avoid cloning module `0` and stream modules `1..N` one at a time.
@@ -1641,12 +1995,13 @@ pub fn merge_ir_modules(inputs: &[(&str, &Module)]) -> Module {
 /// Streaming by-value multi-`.abc` [`Module`] combiner (`#71`).
 ///
 /// - **Single-element fast path**: returns `m` directly without cloning when
-///   `m` already carries per-record [`ClassData::es_module`] metadata, or
-///   normalizes standalone `L_GLOBAL;` in-place when `m` is a standalone module.
+///   `m` already carries [`Module::module_records`] metadata, or normalizes
+///   standalone `L_GLOBAL;` in-place when `m` is a standalone module.
 /// - **Multi-module streaming path**: normalizes module `0` in-place as the
 ///   accumulator, then streams modules `1..N` one at a time by value, remapping
-///   and moving each module's arenas into the accumulator and dropping each
-///   input [`Module`] before advancing `inputs`.
+///   and moving each module's arenas (including [`Module::module_records`])
+///   into the accumulator and dropping each input [`Module`] before advancing
+///   `inputs`.
 pub fn merge_ir_modules_owned<I, S>(inputs: I) -> Module
 where
     I: IntoIterator<Item = (S, Module)>,
@@ -1657,7 +2012,7 @@ where
         return Module::new();
     };
     let Some((second_name, second_mod)) = iter.next() else {
-        if out.classes.iter().any(|c| c.es_module.is_some()) {
+        if !out.module_records.is_empty() {
             return out;
         }
         normalize_module_in_place(&mut out, first_name.as_ref());
@@ -1691,19 +2046,49 @@ fn normalize_module_in_place(m: &mut Module, mod_name: &str) {
         let n = m.sym.intern(mod_name);
         (d, n)
     });
-    for cls in &mut m.classes {
-        if m.sym.resolve(cls.descriptor) == Some("L_GLOBAL;") {
-            if let Some((new_desc, new_name)) = renamed_syms {
-                cls.descriptor = new_desc;
-                cls.name = new_name;
+    let global_indices: Vec<usize> = (0..m.classes.len())
+        .filter(|&ci| is_global_class(m, &m.classes[ci]))
+        .collect();
+    for ci in global_indices {
+        let cid = ClassId::new(ci as u32);
+        if let Some((new_desc, new_name)) = renamed_syms {
+            m.classes[ci].descriptor = new_desc;
+            m.classes[ci].name = new_name;
+            if m.classes[ci].role == ClassRole::Global {
+                m.classes[ci].role = if has_top_esm || m.classes[ci].module_record.is_some() {
+                    ClassRole::ModuleRecord
+                } else {
+                    ClassRole::Normal
+                };
             }
-            if cls.es_module.is_none() && has_top_esm {
-                cls.es_module = Some(EsModule {
+            if let Some(mrid) = m.classes[ci].module_record {
+                let should_rename = m
+                    .module_record(mrid)
+                    .and_then(|rec| m.sym.resolve(rec.name))
+                    .is_some_and(|s| s.is_empty() || s == "L_GLOBAL;" || s == "_GLOBAL");
+                if should_rename && let Some(rec) = m.module_record_mut(mrid) {
+                    rec.name = new_name;
+                }
+            }
+        }
+        if m.classes[ci].module_record.is_none() && has_top_esm {
+            let entry_func = m.classes[ci].methods.iter().copied().find(|&fid| {
+                m.func(fid).is_some_and(|fd| {
+                    !fd.is_external && !fd.blocks.is_empty() && is_module_init_func(m, fd)
+                })
+            });
+            let rec_name = m.classes[ci].name;
+            m.add_module_record(ModuleRecord {
+                name: rec_name,
+                owner_class: Some(cid),
+                entry_func,
+                kind: ModuleRecordKind::Esm(EsModule {
                     imports: top_imports.clone(),
                     exports: top_exports.clone(),
                     module_requests: top_reqs.clone(),
-                });
-            }
+                }),
+            });
+            m.classes[ci].role = ClassRole::ModuleRecord;
         }
     }
 }
@@ -1718,6 +2103,7 @@ struct AppendRemapper<'a> {
     block_offset: u32,
     inst_offset: u32,
     value_offset: u32,
+    module_record_offset: u32,
 }
 
 impl IdRemapper for AppendRemapper<'_> {
@@ -1759,6 +2145,11 @@ impl IdRemapper for AppendRemapper<'_> {
     fn remap_value(&mut self, id: ValueId) -> ValueId {
         ValueId::new(self.value_offset.wrapping_add(id.raw()))
     }
+
+    #[inline]
+    fn remap_module_record(&mut self, id: ModuleRecordId) -> ModuleRecordId {
+        ModuleRecordId::new(self.module_record_offset.wrapping_add(id.raw()))
+    }
 }
 
 fn append_module_owned(dst: &mut Module, mod_name: &str, mut src: Module) {
@@ -1769,6 +2160,7 @@ fn append_module_owned(dst: &mut Module, mod_name: &str, mut src: Module) {
     let block_offset = dst.blocks.len() as u32;
     let inst_offset = dst.insts.len() as u32;
     let value_offset = dst.values.len() as u32;
+    let module_record_offset = dst.module_records.len() as u32;
 
     let mut sym_map = Vec::with_capacity(src.sym.len());
     for i in 0..src.sym.len() {
@@ -1804,10 +2196,12 @@ fn append_module_owned(dst: &mut Module, mod_name: &str, mut src: Module) {
         block_offset,
         inst_offset,
         value_offset,
+        module_record_offset,
     };
     remap_module_body(&mut src, &mut remapper);
 
     dst.classes.append(&mut src.classes);
+    dst.module_records.append(&mut src.module_records);
     dst.functions.append(&mut src.functions);
     dst.blocks.append(&mut src.blocks);
     dst.insts.append(&mut src.insts);

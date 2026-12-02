@@ -78,13 +78,13 @@ fn phi_swap_across_loop_back_edge_executes_correctly() {
         });
         let dec = builder.emit_val(Op::BinaryOp {
             op: BinOp::Sub,
-            left: i,
-            right: one,
+            lhs: i,
+            rhs: one,
         });
         let cond = builder.emit_val(Op::Compare {
             op: CmpOp::Greater,
-            left: i,
-            right: one,
+            lhs: i,
+            rhs: one,
         });
         builder.emit_void(Op::CondBranch {
             cond,
@@ -110,8 +110,8 @@ fn phi_swap_across_loop_back_edge_executes_correctly() {
         });
         let diff = builder.emit_val(Op::BinaryOp {
             op: BinOp::Sub,
-            left: px,
-            right: py,
+            lhs: px,
+            rhs: py,
         });
         builder.emit_void(Op::Return { value: Some(diff) });
 

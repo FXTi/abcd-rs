@@ -16,8 +16,8 @@ use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::consts::LitMethodKind;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::{BinOp, DefineClassData};
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{BinOp, DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, ConstId, FuncId, FunctionData, FunctionKind, Inst,
@@ -39,8 +39,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -55,6 +61,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -446,6 +464,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         b_main,
         Op::DefineFunc {
             body: f_ret_link,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -592,8 +611,8 @@ fn wave47_rung2_primitive_method_store_flattens_suffix_fields_and_caps_container
         b_main,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_one,
-            right: v_one,
+            lhs: v_one,
+            rhs: v_one,
         },
         true,
     );
@@ -710,6 +729,7 @@ fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() 
         &mut m,
         b_cb,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -729,6 +749,7 @@ fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() 
         &mut m,
         b_main,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -745,6 +766,7 @@ fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() 
         &mut m,
         b_main,
         Op::PutLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_obj,
@@ -757,6 +779,7 @@ fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() 
         b_main,
         Op::DefineFunc {
             body: f_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },

@@ -24,11 +24,15 @@ fn make_multi_record_esm(records: &[(&str, &str)]) -> (Module, Vec<ClassId>) {
         let n = m.sym.intern(name);
         let cid = ClassId::new(m.classes.len() as u32);
         m.classes.push(ClassData::new(d, n));
-        m.classes[cid.index()].es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: Vec::new(),
-            module_requests: Vec::new(),
-        });
+        set_class_es_module(
+            &mut m,
+            cid,
+            EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: Vec::new(),
+            },
+        );
         cids.push(cid);
     }
     (m, cids)
@@ -41,10 +45,16 @@ fn add_cls_method(
     kind: FunctionKind,
     formals: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bb = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());
     fd.blocks.push(bb);
@@ -513,27 +523,21 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
 
     let s_constants = m.sym.intern("Constants");
     let s_spec_const = m.sym.intern("@bundle:app/entry/ets/common/Constants");
-    m.classes[const_cid.index()]
-        .es_module
-        .as_mut()
+    m.class_es_module_mut(const_cid)
         .unwrap()
         .exports
         .push(ExportDecl::Local {
             local_name: s_constants,
             export_name: s_constants,
         });
-    m.classes[helper_cid.index()]
-        .es_module
-        .as_mut()
+    m.class_es_module_mut(helper_cid)
         .unwrap()
         .module_requests
         .push(ModuleRequest {
             specifier: s_spec_const,
             lazy: false,
         });
-    m.classes[helper_cid.index()]
-        .es_module
-        .as_mut()
+    m.class_es_module_mut(helper_cid)
         .unwrap()
         .imports
         .push(ImportDecl::Regular {
@@ -592,6 +596,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         cm_entry,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -612,6 +617,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         cm_entry,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: const_cls_def,
@@ -645,6 +651,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         cm_then,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -667,6 +674,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         cm_else,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -691,6 +699,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         cm_merge,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -775,6 +784,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         chk_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -806,8 +816,8 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
             chk_b,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: dyn_v,
-                right: undef_v,
+                lhs: dyn_v,
+                rhs: undef_v,
             },
         );
         let bool_g = emit(
@@ -838,6 +848,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         hm_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -864,6 +875,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         &mut m,
         hm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: ash_cls,

@@ -443,9 +443,9 @@ impl CoroutineIndex {
         }
 
         // Match polarity-verified `GetResumeMode` -> `Compare(..., 1)` ->
-        // `CondBranch` synthetic rethrow blocks across `fd.blocks`, verifying
-        // no intervening `ResumeGenerator` on `mode_handle` can execute between
-        // `resume_inst` and `GetResumeMode`.
+        // `CondBranch` or `GetResumeMode` -> `Switch` synthetic rethrow blocks
+        // across `fd.blocks`, verifying no intervening `ResumeGenerator` on
+        // `mode_handle` can execute between `resume_inst` and `GetResumeMode`.
         for (branch_bi, &branch_bb_id) in fd.blocks.iter().enumerate() {
             let Some(branch_bb) = module.block(branch_bb_id) else {
                 continue;
@@ -453,26 +453,30 @@ impl CoroutineIndex {
             let Some(&last_iid) = branch_bb.insts.last() else {
                 continue;
             };
-            let Some(Op::CondBranch {
-                cond,
-                true_dest,
-                false_dest,
-            }) = module.inst(last_iid).map(|i| &i.op)
-            else {
-                continue;
+            let matched = match module.inst(last_iid).map(|i| &i.op) {
+                Some(Op::CondBranch {
+                    cond,
+                    true_dest,
+                    false_dest,
+                }) if *true_dest != *false_dest => match_throw_mode_branch(
+                    module,
+                    *cond,
+                    *true_dest,
+                    *false_dest,
+                    &mut mov_memo,
+                    &mut mov_trail,
+                    &mut mov_seen,
+                ),
+                Some(Op::Switch(sw)) => match_throw_mode_switch(
+                    module,
+                    sw,
+                    &mut mov_memo,
+                    &mut mov_trail,
+                    &mut mov_seen,
+                ),
+                _ => None,
             };
-            if *true_dest == *false_dest {
-                continue;
-            }
-            let Some((mode_iid, mode_handle, throw_target)) = match_throw_mode_branch(
-                module,
-                *cond,
-                *true_dest,
-                *false_dest,
-                &mut mov_memo,
-                &mut mov_trail,
-                &mut mov_seen,
-            ) else {
+            let Some((mode_iid, mode_handle, throw_target)) = matched else {
                 continue;
             };
 
@@ -745,24 +749,7 @@ fn traces_to_async_enter(module: &Module, handle: ValueId) -> bool {
     saw_enter
 }
 
-/// Extract an integer [`ResumeMode`] code (`0..=2`) from a constant SSA value,
-/// returning `None` for non-integer or out-of-range constants.
-fn const_resume_mode(
-    module: &Module,
-    val: ValueId,
-    memo: &mut HashMap<ValueId, ValueId>,
-    trail: &mut Vec<ValueId>,
-    seen: &mut HashSet<ValueId>,
-) -> Option<ResumeMode> {
-    let root = peel_mov_memo(module, val, memo, trail, seen);
-    let cid = match module.value(root)?.def {
-        ValueDef::Const(c) => c,
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(c) => *c,
-            _ => return None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-    };
+fn const_id_resume_mode(module: &Module, cid: erek_ir::ConstId) -> Option<ResumeMode> {
     let code: i64 = match module.consts.get(cid)? {
         Const::Int8(v) => i64::from(*v),
         Const::Int32(v) => i64::from(*v as i32),
@@ -787,6 +774,66 @@ fn const_resume_mode(
     ResumeMode::from_code(code)
 }
 
+/// Extract an integer [`ResumeMode`] code (`0..=2`) from a constant SSA value,
+/// returning `None` for non-integer or out-of-range constants.
+fn const_resume_mode(
+    module: &Module,
+    val: ValueId,
+    memo: &mut HashMap<ValueId, ValueId>,
+    trail: &mut Vec<ValueId>,
+    seen: &mut HashSet<ValueId>,
+) -> Option<ResumeMode> {
+    let root = peel_mov_memo(module, val, memo, trail, seen);
+    let cid = match module.value(root)?.def {
+        ValueDef::Const(c) => c,
+        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
+            Op::LoadConst(c) => *c,
+            _ => return None,
+        },
+        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
+    };
+    const_id_resume_mode(module, cid)
+}
+
+/// Match `GetResumeMode { genobj }` dispatched via [`Op::Switch`] where an
+/// explicit `ResumeMode::Throw` (`1`) case jumps to a dedicated target block
+/// distinct from `default_dest` and from all non-`Throw` cases.
+fn match_throw_mode_switch(
+    module: &Module,
+    sw: &erek_ir::SwitchData,
+    memo: &mut HashMap<ValueId, ValueId>,
+    trail: &mut Vec<ValueId>,
+    seen: &mut HashSet<ValueId>,
+) -> Option<(InstId, ValueId, BlockId)> {
+    let disc = peel_mov_memo(module, sw.discriminant, memo, trail, seen);
+    let ValueDef::Inst(mode_iid) = module.value(disc)?.def else {
+        return None;
+    };
+    let Op::GetResumeMode { genobj } = &module.inst(mode_iid)?.op else {
+        return None;
+    };
+    let mode_handle = peel_mov_memo(module, *genobj, memo, trail, seen);
+
+    // First matching case wins in `Op::Switch` evaluation order.
+    let mut throw_target = None;
+    for &(cid, dest) in &sw.cases {
+        if const_id_resume_mode(module, cid) == Some(ResumeMode::Throw) {
+            throw_target = Some(dest);
+            break;
+        }
+    }
+    let target = throw_target?;
+    if sw.default_dest == target {
+        return None;
+    }
+    for &(cid, dest) in &sw.cases {
+        if dest == target && const_id_resume_mode(module, cid) != Some(ResumeMode::Throw) {
+            return None;
+        }
+    }
+    Some((mode_iid, mode_handle, target))
+}
+
 /// Match `GetResumeMode { genobj }` compared against `ResumeMode::Throw` (`1`)
 /// through optional `Mov` and boolean negation/truthiness `UnaryOp`s, returning
 /// `(peeled_genobj_handle, exact_throw_branch_target)`.
@@ -802,7 +849,7 @@ fn match_throw_mode_branch(
     let mut cur = cond;
     let mut negated = false;
     let mut visited = HashSet::new();
-    let (cmp_op, left, right) = loop {
+    let (cmp_op, lhs, rhs) = loop {
         if !visited.insert(cur) {
             return None;
         }
@@ -824,7 +871,7 @@ fn match_throw_mode_branch(
             } => {
                 cur = *operand;
             }
-            Op::Compare { op, left, right } => break (*op, *left, *right),
+            Op::Compare { op, lhs, rhs } => break (*op, *lhs, *rhs),
             _ => return None,
         }
     };
@@ -846,12 +893,12 @@ fn match_throw_mode_branch(
         }
     };
 
-    let (mode_iid, mode_handle) = if let Some(mh) = extract_mode_handle(left, memo, trail, seen)
-        && const_resume_mode(module, right, memo, trail, seen) == Some(ResumeMode::Throw)
+    let (mode_iid, mode_handle) = if let Some(mh) = extract_mode_handle(lhs, memo, trail, seen)
+        && const_resume_mode(module, rhs, memo, trail, seen) == Some(ResumeMode::Throw)
     {
         mh
-    } else if let Some(mh) = extract_mode_handle(right, memo, trail, seen)
-        && const_resume_mode(module, left, memo, trail, seen) == Some(ResumeMode::Throw)
+    } else if let Some(mh) = extract_mode_handle(rhs, memo, trail, seen)
+        && const_resume_mode(module, lhs, memo, trail, seen) == Some(ResumeMode::Throw)
     {
         mh
     } else {
@@ -1016,8 +1063,8 @@ mod tests {
             b_entry,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: mode,
-                right: one,
+                lhs: mode,
+                rhs: one,
             },
         );
         emit_void(
@@ -1088,8 +1135,8 @@ mod tests {
                 b0,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: one,
-                    right: mode,
+                    lhs: one,
+                    rhs: mode,
                 },
             );
             emit_void(
@@ -1149,8 +1196,8 @@ mod tests {
                 b0,
                 Op::Compare {
                     op: CmpOp::StrictNotEq,
-                    left: m1,
-                    right: one,
+                    lhs: m1,
+                    rhs: one,
                 },
             );
             emit_void(
@@ -1185,8 +1232,8 @@ mod tests {
                 b_ok1,
                 Op::Compare {
                     op: CmpOp::NotEq,
-                    left: m2,
-                    right: one,
+                    lhs: m2,
+                    rhs: one,
                 },
             );
             let not_cmp2 = emit(
@@ -1237,8 +1284,8 @@ mod tests {
                 b0,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: mode,
-                    right: zero,
+                    lhs: mode,
+                    rhs: zero,
                 },
             );
             emit_void(
@@ -1318,8 +1365,8 @@ mod tests {
                 b_try,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: m1,
-                    right: one,
+                    lhs: m1,
+                    rhs: one,
                 },
             );
             emit_void(
@@ -1365,8 +1412,8 @@ mod tests {
                 b_after,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: m2,
-                    right: one,
+                    lhs: m2,
+                    rhs: one,
                 },
             );
             emit_void(
@@ -1501,8 +1548,8 @@ mod tests {
                 b_join,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: m_h1,
-                    right: one,
+                    lhs: m_h1,
+                    rhs: one,
                 },
             );
             emit_void(
@@ -1545,5 +1592,57 @@ mod tests {
         // Stale-epoch `Throw(r_stale)` guarded by `GetResumeMode(h1)` after `r_h1` MUST NOT match!
         assert!(!idx.is_synth_rethrow_inst(throw_stale_iid));
         assert!(!idx.is_unused_await_resume(res_stale_iid));
+    }
+
+    #[test]
+    fn switch_on_resume_mode_detects_synth_rethrow_block() {
+        let mut m = mk_module();
+        let f = add_func(&mut m);
+        let b0 = entry_of(&m, f);
+        let b_ret = add_block(&mut m, f);
+        let b_rethrow = add_block(&mut m, f);
+        let b_next = add_block(&mut m, f);
+
+        let genobj = emit(&mut m, b0, Op::AsyncFunctionEnter);
+        let p = load_string(&mut m, b0, "awaited");
+        let aw = emit(
+            &mut m,
+            b0,
+            Op::AwaitUncaught {
+                funcobj: genobj,
+                value: p,
+            },
+        );
+        let _ = emit(&mut m, b0, Op::SuspendGenerator { genobj, value: aw });
+        let r = emit(&mut m, b0, Op::ResumeGenerator { genobj });
+        let mode = emit(&mut m, b0, Op::GetResumeMode { genobj });
+
+        let c_ret = m.consts.push(Const::Int32(0));
+        let c_throw = m.consts.push(Const::Int32(1));
+        emit_void(
+            &mut m,
+            b0,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: mode,
+                cases: vec![(c_ret, b_ret), (c_throw, b_rethrow)],
+                default_dest: b_next,
+            })),
+        );
+        link(&mut m, b0, b_ret);
+        link(&mut m, b0, b_rethrow);
+        link(&mut m, b0, b_next);
+
+        emit_void(&mut m, b_ret, Op::Return { value: None });
+        let t_synth = emit_void(&mut m, b_rethrow, Op::Throw { value: r });
+        emit_void(&mut m, b_rethrow, Op::Unreachable);
+        emit_void(&mut m, b_next, Op::Return { value: None });
+
+        let idx = CoroutineIndex::build(&m);
+        let r_iid = inst_of(&m, r);
+        assert!(idx.is_unused_await_resume(r_iid));
+        assert!(idx.is_synth_rethrow_inst(t_synth));
+        assert!(idx.is_rethrow_block(b_rethrow));
+        assert!(!idx.is_rethrow_block(b_ret));
+        assert!(!idx.is_rethrow_block(b_next));
     }
 }

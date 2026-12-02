@@ -1441,6 +1441,22 @@ impl<'m> Ctx<'m> {
                     ts.tasks.push(StructTask::EmitIf { id, active, follow });
                 }
             }
+            RegionNode::Switch { head, .. } => {
+                let hp = self.f_mut().plan_of(head);
+                if let Some(p) = hp
+                    && active != Some(p)
+                    && !self.is_suppressed(p)
+                {
+                    ts.tasks.push(StructTask::WrapTryRun {
+                        ids: vec![id],
+                        p,
+                        prologues: Vec::new(),
+                        follow,
+                    });
+                } else {
+                    ts.tasks.push(StructTask::EmitSwitch { id, active, follow });
+                }
+            }
             RegionNode::Loop { header, kind, body } => {
                 let hp = self.f_mut().plan_of(header);
                 if let Some(p) = hp

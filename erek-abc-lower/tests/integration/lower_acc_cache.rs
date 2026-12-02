@@ -482,8 +482,8 @@ fn handler_entry_never_inherits_predecessor_acc_content() {
         builder.set_insert_block(handler);
         let sum = builder.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: x,
-            right: v,
+            lhs: v,
+            rhs: x,
         });
         builder.emit_void(Op::Return { value: Some(sum) });
     }

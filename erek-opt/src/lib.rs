@@ -21,9 +21,10 @@
 //! ## ECMAScript & exception soundness invariants (`design/decisions.md`)
 //!
 //! - **Single shared ECMA-262 fold kernel**: [`peephole`] and [`sccp`] share
-//!   [`const_eval`], evaluating non-commutative binary/comparison operators in
-//!   ArkCompiler's operand order (`vreg OP acc`, encoded on IR instructions as
-//!   `right OP left`, `N36`).
+//!   [`const_eval`], evaluating binary and comparison operators in canonical
+//!   left-to-right `lhs OP rhs` operand order (`#107`) and folding both
+//!   [`erek_ir::Op::CondBranch`] (`ToBoolean`) and [`erek_ir::Op::Switch`]
+//!   (ECMA-262 `===` case order + single-target collapse).
 //! - **Signed zero, canonical `NaN`, & ECMA-262 `**`**: folds preserve `-0.0`
 //!   bit-exactly via [`erek_ir::Const::Number`] while canonicalizing computed
 //!   `NaN` values to `0x7ff8_0000_0000_0000` (`#60`) and evaluating
@@ -130,15 +131,24 @@ pub fn optimize_module(module: &mut Module) -> bool {
 #[cfg(test)]
 mod tests {
     use erek_ir::{
-        BinOp, Block, BlockId, CallKind, ClassData, ClassId, CmpOp, ColumnEntry, Const, DebugData,
-        Edge, EdgeKind, FuncId, FunctionData, FunctionKind, Inst, InstId, LexEnvKind, LineEntry,
-        LocalName, LocalScope, Modifiers, Module, Op, Ty, UnOp, Value, ValueDef, ValueId,
-        verify_module,
+        BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, CmpOp, ColumnEntry, Const,
+        DebugData, Edge, EdgeKind, EnvBase, FuncId, FunctionData, FunctionKind, Inst, InstId,
+        LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module, Op, Ty, UnOp, Value,
+        ValueDef, ValueId, verify_module,
     };
 
     use super::*;
     use crate::const_eval::CANONICAL_NAN_BITS;
     use crate::inline::{InlinePolicy, SkipReason, inline_module};
+
+    fn add_global_class(module: &mut Module) -> ClassId {
+        let cname = module.sym.intern("LMain;");
+        let cid = ClassId::new(module.classes.len() as u32);
+        let mut cls = ClassData::new(cname, cname);
+        cls.role = ClassRole::Global;
+        module.classes.push(cls);
+        cid
+    }
 
     fn new_func(module: &mut Module, class_id: ClassId, name: &str) -> (FuncId, BlockId) {
         let sym = module.sym.intern(name);
@@ -185,9 +195,7 @@ mod tests {
     #[test]
     fn unit_copyprop_mov_chain_and_adce_debug_pruning_verify() {
         let mut module = Module::new();
-        let cname = module.sym.intern("L_GLOBAL;");
-        let cid = ClassId::new(0);
-        module.classes.push(ClassData::new(cname, cname));
+        let cid = add_global_class(&mut module);
 
         let (fid, entry) = new_func(&mut module, cid, "main");
         let c42 = module.consts.intern(Const::number(42.0));
@@ -279,9 +287,7 @@ mod tests {
     fn unit_peephole_and_sccp_parity_and_inline_methodref_guard() {
         for run_sccp in [false, true] {
             let mut module = Module::new();
-            let cname = module.sym.intern("L_GLOBAL;");
-            let cid = ClassId::new(0);
-            module.classes.push(ClassData::new(cname, cname));
+            let cid = add_global_class(&mut module);
             let (fid, entry) = new_func(&mut module, cid, "f");
 
             let empty_s = module.sym.intern("");
@@ -303,8 +309,8 @@ mod tests {
                 entry,
                 Op::BinaryOp {
                     op: BinOp::Exp,
-                    left: v_ten,
-                    right: v_two,
+                    lhs: v_two,
+                    rhs: v_ten,
                 },
             );
             let (i_nan, _) = emit_val(
@@ -312,8 +318,8 @@ mod tests {
                 entry,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: v_two,
-                    right: v_undef,
+                    lhs: v_two,
+                    rhs: v_undef,
                 },
             );
             let (i_t_empty, _) = emit_val(
@@ -337,8 +343,8 @@ mod tests {
                 entry,
                 Op::Compare {
                     op: CmpOp::StrictEq,
-                    left: v_empty,
-                    right: v_hi,
+                    lhs: v_empty,
+                    rhs: v_hi,
                 },
             );
             let b_true = BlockId::new(module.blocks.len() as u32);
@@ -397,9 +403,7 @@ mod tests {
         // Inline guard: MethodRef inside ObjectLiteral referencing a nested
         // function that reads outer lexenv must reject with CalleeDefinesClosure.
         let mut module = Module::new();
-        let cname = module.sym.intern("L_GLOBAL;");
-        let cid = ClassId::new(0);
-        module.classes.push(ClassData::new(cname, cname));
+        let cid = add_global_class(&mut module);
 
         let (nested, nested_entry) = new_func(&mut module, cid, "nested");
         for i in 0..3 {
@@ -414,6 +418,7 @@ mod tests {
             &mut module,
             nested_entry,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -450,6 +455,7 @@ mod tests {
             caller_entry,
             Op::DefineFunc {
                 body: callee,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -485,9 +491,7 @@ mod tests {
         // 1a) Verified CondBranch(throwing_cond, T, T) -> Branch(T), preserving
         //     TryGetGlobal side effects after Adce + CfgSimplify!
         let mut module = Module::new();
-        let cname = module.sym.intern("L_GLOBAL;");
-        let cid = ClassId::new(0);
-        module.classes.push(ClassData::new(cname, cname));
+        let cid = add_global_class(&mut module);
         let (fid, entry) = new_func(&mut module, cid, "f_same_arm");
         let g_sym = module.sym.intern("maybeGetter");
         let (get_iid, cond_v) = emit_val(
@@ -544,9 +548,8 @@ mod tests {
         // 1b) Unverified duplicate-pred CondBranch(c, T, T) deduplicates both
         //     `preds` and `Phi` entries into a verifier-clean `Branch(T)`!
         let mut dup_mod = Module::new();
-        let cname = dup_mod.sym.intern("L_GLOBAL;");
-        dup_mod.classes.push(ClassData::new(cname, cname));
-        let (dfid, d_entry) = new_func(&mut dup_mod, ClassId::new(0), "f_dup_arm");
+        let dup_cid = add_global_class(&mut dup_mod);
+        let (dfid, d_entry) = new_func(&mut dup_mod, dup_cid, "f_dup_arm");
         let c1 = dup_mod.consts.intern(Const::Bool(true));
         let (_, dc) = emit_val(&mut dup_mod, d_entry, Op::LoadConst(c1));
         let d_target = BlockId::new(dup_mod.blocks.len() as u32);
@@ -601,9 +604,8 @@ mod tests {
 
         // 2) Sccp entry CondBranch seeding folds downstream diamond phi in Round 1.
         let mut s_mod = Module::new();
-        let cname = s_mod.sym.intern("L_GLOBAL;");
-        s_mod.classes.push(ClassData::new(cname, cname));
-        let (sf, s_entry) = new_func(&mut s_mod, ClassId::new(0), "f_seed");
+        let s_cid = add_global_class(&mut s_mod);
+        let (sf, s_entry) = new_func(&mut s_mod, s_cid, "f_seed");
         let live_bb = BlockId::new(s_mod.blocks.len() as u32);
         s_mod.blocks.push(Block {
             preds: vec![Edge {
@@ -687,9 +689,8 @@ mod tests {
 
         // 3) Inline fresh caller const materialization + ic8 (254) budget check.
         let mut i_mod = Module::new();
-        let cname = i_mod.sym.intern("L_GLOBAL;");
-        i_mod.classes.push(ClassData::new(cname, cname));
-        let (callee, c_entry) = new_func(&mut i_mod, ClassId::new(0), "callee_const");
+        let i_cid = add_global_class(&mut i_mod);
+        let (callee, c_entry) = new_func(&mut i_mod, i_cid, "callee_const");
         for idx in 0..4 {
             let pv = ValueId::new(i_mod.values.len() as u32);
             i_mod.values.push(Value {
@@ -713,18 +714,19 @@ mod tests {
             c_entry,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: frame_c7,
-                right: x_param,
+                lhs: frame_c7,
+                rhs: x_param,
             },
         );
         emit_void(&mut i_mod, c_entry, Op::Return { value: Some(sum_v) });
 
-        let (_caller, caller_entry) = new_func(&mut i_mod, ClassId::new(0), "caller_const");
+        let (_caller, caller_entry) = new_func(&mut i_mod, i_cid, "caller_const");
         let (_, df) = emit_val(
             &mut i_mod,
             caller_entry,
             Op::DefineFunc {
                 body: callee,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },
@@ -764,9 +766,8 @@ mod tests {
         // Caller: 251 BinaryOps (251 ic8) + DefineFunc (1 ic8) + Call (2 ic8) = 254 ic8.
         // Callee: 3 BinaryOps (3 ic8) -> 254 - 2 + 3 = 255 > 254!
         let mut b_mod = Module::new();
-        let cname = b_mod.sym.intern("L_GLOBAL;");
-        b_mod.classes.push(ClassData::new(cname, cname));
-        let (ic_callee, ic_c_entry) = new_func(&mut b_mod, ClassId::new(0), "ic_callee");
+        let b_cid = add_global_class(&mut b_mod);
+        let (ic_callee, ic_c_entry) = new_func(&mut b_mod, b_cid, "ic_callee");
         for idx in 0..4 {
             let pv = ValueId::new(b_mod.values.len() as u32);
             b_mod.values.push(Value {
@@ -783,15 +784,15 @@ mod tests {
                 ic_c_entry,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: acc,
-                    right: arg0,
+                    lhs: acc,
+                    rhs: arg0,
                 },
             );
             acc = next;
         }
         emit_void(&mut b_mod, ic_c_entry, Op::Return { value: Some(acc) });
 
-        let (ic_caller, ic_caller_entry) = new_func(&mut b_mod, ClassId::new(0), "ic_caller");
+        let (ic_caller, ic_caller_entry) = new_func(&mut b_mod, b_cid, "ic_caller");
         let pv0 = ValueId::new(b_mod.values.len() as u32);
         b_mod.values.push(Value {
             def: ValueDef::Param(0),
@@ -805,8 +806,8 @@ mod tests {
                 ic_caller_entry,
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: cur,
-                    right: pv0,
+                    lhs: cur,
+                    rhs: pv0,
                 },
             );
             cur = next;
@@ -816,6 +817,7 @@ mod tests {
             ic_caller_entry,
             Op::DefineFunc {
                 body: ic_callee,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 1,
             },

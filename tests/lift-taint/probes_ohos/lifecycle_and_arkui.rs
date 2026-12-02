@@ -25,95 +25,111 @@ fn probe_ohos_01_cross_module_reexport_star_and_namespace() {
     let s_http = m.sym.intern("http");
     let s_ns = m.sym.intern("ns");
 
-    m.classes[c_src.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_get_oaid,
-            import_name: s_get_oaid,
-            module_request: s_oaid_mod,
-        }],
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_tok,
-                export_name: s_tok,
-            },
-            ExportDecl::Local {
-                local_name: s_clean,
-                export_name: s_clean,
-            },
-        ],
-        module_requests: vec![ModuleRequest {
-            specifier: s_oaid_mod,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        c_src,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_get_oaid,
+                import_name: s_get_oaid,
+                module_request: s_oaid_mod,
+            }],
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_tok,
+                    export_name: s_tok,
+                },
+                ExportDecl::Local {
+                    local_name: s_clean,
+                    export_name: s_clean,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: s_oaid_mod,
+                lazy: false,
+            }],
+        },
+    );
 
-    m.classes[c_cyc.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Star {
-            module_request: s_rel_bar,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_rel_bar,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        c_cyc,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Star {
+                module_request: s_rel_bar,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_rel_bar,
+                lazy: false,
+            }],
+        },
+    );
 
-    m.classes[c_bar.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![
-            ExportDecl::Indirect {
-                export_name: s_api_tok,
-                import_name: s_tok,
-                module_request: s_rel_src,
-            },
-            ExportDecl::Star {
-                module_request: s_rel_src,
-            },
-            ExportDecl::Star {
-                module_request: s_rel_cyc,
-            },
-        ],
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_rel_src,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_rel_cyc,
-                lazy: false,
-            },
-        ],
-    });
+    set_record_esm(
+        &mut m,
+        c_bar,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Indirect {
+                    export_name: s_api_tok,
+                    import_name: s_tok,
+                    module_request: s_rel_src,
+                },
+                ExportDecl::Star {
+                    module_request: s_rel_src,
+                },
+                ExportDecl::Star {
+                    module_request: s_rel_cyc,
+                },
+            ],
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_rel_src,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_rel_cyc,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
-    m.classes[c_snk.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_api_tok,
-                import_name: s_api_tok,
-                module_request: s_ohm_bar,
-            },
-            ImportDecl::Regular {
-                local_name: s_http,
-                import_name: s_default,
-                module_request: s_http_mod,
-            },
-            ImportDecl::Namespace {
-                local_name: s_ns,
-                module_request: s_ohm_bar,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_ohm_bar,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_http_mod,
-                lazy: false,
-            },
-        ],
-    });
+    set_record_esm(
+        &mut m,
+        c_snk,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_api_tok,
+                    import_name: s_api_tok,
+                    module_request: s_ohm_bar,
+                },
+                ImportDecl::Regular {
+                    local_name: s_http,
+                    import_name: s_default,
+                    module_request: s_http_mod,
+                },
+                ImportDecl::Namespace {
+                    local_name: s_ns,
+                    module_request: s_ohm_bar,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_ohm_bar,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_http_mod,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // source_mod `func_main_0`: slot 0 = getOAID() (tainted), slot 1 = "public" (clean).
     let (_, b_src, _) = add_fn(&mut m, c_src, "func_main_0", FunctionKind::Function, 3);
@@ -252,58 +268,66 @@ fn probe_ohos_02_kit_imports_cross_module_closure_and_class_instance() {
     let s_sess = m.sym.intern("SessionStore");
     let s_rel_svc = m.sym.intern("./service");
 
-    m.classes[c_svc.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_hilog,
-            import_name: s_hilog,
-            module_request: s_perf_kit,
-        }],
-        exports: vec![
-            ExportDecl::Local {
-                local_name: s_send_leak,
-                export_name: s_send_leak,
-            },
-            ExportDecl::Local {
-                local_name: s_sess,
-                export_name: s_sess,
-            },
-        ],
-        module_requests: vec![ModuleRequest {
-            specifier: s_perf_kit,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        c_svc,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_hilog,
+                import_name: s_hilog,
+                module_request: s_perf_kit,
+            }],
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_send_leak,
+                    export_name: s_send_leak,
+                },
+                ExportDecl::Local {
+                    local_name: s_sess,
+                    export_name: s_sess,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: s_perf_kit,
+                lazy: false,
+            }],
+        },
+    );
 
-    m.classes[c_page.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_pb,
-                import_name: s_pb,
-                module_request: s_basic_kit,
-            },
-            ImportDecl::Regular {
-                local_name: s_send_leak,
-                import_name: s_send_leak,
-                module_request: s_rel_svc,
-            },
-            ImportDecl::Regular {
-                local_name: s_sess,
-                import_name: s_sess,
-                module_request: s_rel_svc,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_basic_kit,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_rel_svc,
-                lazy: false,
-            },
-        ],
-    });
+    set_record_esm(
+        &mut m,
+        c_page,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_pb,
+                    import_name: s_pb,
+                    module_request: s_basic_kit,
+                },
+                ImportDecl::Regular {
+                    local_name: s_send_leak,
+                    import_name: s_send_leak,
+                    module_request: s_rel_svc,
+                },
+                ImportDecl::Regular {
+                    local_name: s_sess,
+                    import_name: s_sess,
+                    module_request: s_rel_svc,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_basic_kit,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_rel_svc,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // `service.ets`: `export function sendLeak(msg)` + `export class SessionStore { constructor(v) { this.secret = v; } }`.
     let (f_leak, b_leak, p_leak) = add_fn(&mut m, c_svc, "sendLeak", FunctionKind::Function, 4);
@@ -470,9 +494,7 @@ fn probe_ohos_02_kit_imports_cross_module_closure_and_class_instance() {
     let hilog_svc_fn = {
         // Import hilog in svc? Let's call `@ohos.hilog.warn` via `TryGetGlobal` or `@ohos.hilog` import on page:
         // Add `@kit.PerformanceAnalysisKit` import slot 3 on `c_page`!
-        m.classes[c_page.index()]
-            .es_module
-            .as_mut()
+        m.class_es_module_mut(c_page)
             .unwrap()
             .imports
             .push(ImportDecl::Regular {
@@ -480,9 +502,7 @@ fn probe_ohos_02_kit_imports_cross_module_closure_and_class_instance() {
                 import_name: s_hilog,
                 module_request: s_perf_kit,
             });
-        m.classes[c_page.index()]
-            .es_module
-            .as_mut()
+        m.class_es_module_mut(c_page)
             .unwrap()
             .module_requests
             .push(ModuleRequest {
@@ -530,18 +550,22 @@ fn probe_ohos_03_uiability_want_lifecycle_and_receiver_isolation() {
     );
     let s_kit_ab = m.sym.intern("@kit.AbilityKit");
     let s_uiab = m.sym.intern("UIAbility");
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_uiab,
-            import_name: s_uiab,
-            module_request: s_kit_ab,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_kit_ab,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        cid,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_uiab,
+                import_name: s_uiab,
+                module_request: s_kit_ab,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_kit_ab,
+                lazy: false,
+            }],
+        },
+    );
 
     // EntryAbility: `onCreate(want, launchParam)` + `onForeground()`.
     let (ctor1, bc1, _) = add_fn(&mut m, cid, "EntryAbility", FunctionKind::Constructor, 3);
@@ -663,18 +687,22 @@ fn probe_ohos_04_extension_ability_manifest_discovery_and_fs_sink() {
     let cid = add_record(&mut m, "L@bundle:com.demo/entry/ets/form/PayFormAbility;");
     let s_core_file = m.sym.intern("@kit.CoreFileKit");
     let s_file_io = m.sym.intern("fileIo");
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_file_io,
-            import_name: s_file_io,
-            module_request: s_core_file,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_core_file,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        cid,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_file_io,
+                import_name: s_file_io,
+                module_request: s_core_file,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_core_file,
+                lazy: false,
+            }],
+        },
+    );
 
     let (ctor, bc, _) = add_fn(&mut m, cid, "PayFormAbility", FunctionKind::Constructor, 3);
     emit_void(&mut m, bc, Op::Return { value: None });
@@ -757,31 +785,35 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
     let s_ark_web = m.sym.intern("@kit.ArkWeb");
     let s_prefs = m.sym.intern("preferences");
     let s_webview = m.sym.intern("webview");
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_prefs,
-                import_name: s_prefs,
-                module_request: s_ark_data,
-            },
-            ImportDecl::Regular {
-                local_name: s_webview,
-                import_name: s_webview,
-                module_request: s_ark_web,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_ark_data,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_ark_web,
-                lazy: false,
-            },
-        ],
-    });
+    set_record_esm(
+        &mut m,
+        cid,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_prefs,
+                    import_name: s_prefs,
+                    module_request: s_ark_data,
+                },
+                ImportDecl::Regular {
+                    local_name: s_webview,
+                    import_name: s_webview,
+                    module_request: s_ark_web,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_ark_data,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_ark_web,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // Component 1: `ProfileCard extends ViewPU`
     let (ctor1, bc1, pc1) = add_fn(&mut m, cid, "ProfileCard", FunctionKind::Constructor, 3);
@@ -848,6 +880,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         bclk1,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -902,6 +935,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         brn1,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -910,6 +944,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         brn1,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: prn1[2],
@@ -966,6 +1001,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         bclk2,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -992,6 +1028,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         brn2,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1000,6 +1037,7 @@ fn probe_ohos_05_arkui_viewpu_lifecycle_lexenv_and_onclick_isolation() {
         &mut m,
         brn2,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: prn2[2],

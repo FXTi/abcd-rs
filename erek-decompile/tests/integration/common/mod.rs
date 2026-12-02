@@ -195,17 +195,15 @@ pub fn const_object(m: &mut Module, keys: Vec<Const>, values: Vec<Const>) -> Con
     m.consts.push_object(kids, vids)
 }
 
-/// `left + right` (semantic order — N36: the IR stores `left` = acc
-/// operand, `right` = vreg operand, and the vendored handlers compute
-/// `vreg OP acc`, so the fields are swapped on construction).
+/// `lhs + rhs` in left-to-right JS evaluation order (`#107`).
 pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
     emit(
         m,
         b,
         Op::BinaryOp {
             op: erek_ir::op::BinOp::Add,
-            left: r,
-            right: l,
+            lhs: l,
+            rhs: r,
         },
     )
 }

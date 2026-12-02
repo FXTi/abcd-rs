@@ -102,54 +102,66 @@ fn mk_two_esm_records(m: &mut Module, import_telemetry_in_a: bool) -> (ClassId, 
     let default_sym = m.sym.intern("default");
     let d_a = m.sym.intern("LrecA;");
     let mut cls_a = ClassData::new(d_a, d_a);
-    cls_a.es_module = Some(if import_telemetry_in_a {
-        EsModule {
-            imports: vec![
-                ImportDecl::Regular {
-                    local_name: hi_sym,
-                    import_name: hi_sym,
-                    module_request: req_perf_kit,
-                },
-                ImportDecl::Regular {
-                    local_name: trace_sym,
-                    import_name: trace_sym,
-                    module_request: req_perf_kit,
-                },
-                ImportDecl::Regular {
-                    local_name: bytrace_sym,
-                    import_name: default_sym,
-                    module_request: req_bytrace,
-                },
-            ],
-            exports: vec![],
-            module_requests: vec![
-                ModuleRequest {
-                    specifier: req_perf_kit,
-                    lazy: false,
-                },
-                ModuleRequest {
-                    specifier: req_bytrace,
-                    lazy: false,
-                },
-            ],
-        }
-    } else {
-        EsModule {
-            imports: vec![],
-            exports: vec![],
-            module_requests: vec![],
-        }
-    });
+    cls_a.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(cls_a);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_a,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(if import_telemetry_in_a {
+            EsModule {
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: hi_sym,
+                        import_name: hi_sym,
+                        module_request: req_perf_kit,
+                    },
+                    ImportDecl::Regular {
+                        local_name: trace_sym,
+                        import_name: trace_sym,
+                        module_request: req_perf_kit,
+                    },
+                    ImportDecl::Regular {
+                        local_name: bytrace_sym,
+                        import_name: default_sym,
+                        module_request: req_bytrace,
+                    },
+                ],
+                exports: vec![],
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: req_perf_kit,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_bytrace,
+                        lazy: false,
+                    },
+                ],
+            }
+        } else {
+            EsModule {
+                imports: vec![],
+                exports: vec![],
+                module_requests: vec![],
+            }
+        }),
+    });
 
     let d_b = m.sym.intern("LrecB;");
     let mut cls_b = ClassData::new(d_b, d_b);
-    cls_b.es_module = Some(EsModule {
-        imports: vec![],
-        exports: vec![],
-        module_requests: vec![],
-    });
+    cls_b.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(cls_b);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_b,
+        owner_class: Some(ClassId::new(1)),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+            imports: vec![],
+            exports: vec![],
+            module_requests: vec![],
+        }),
+    });
     (ClassId::new(0), ClassId::new(1))
 }
 
@@ -187,6 +199,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 &mut m,
                 b_cb,
                 Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: LexEnvKind::Plain,
@@ -284,6 +297,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 &mut m,
                 b_main_a,
                 Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
                     num_vars: 1,
                     kind: LexEnvKind::Plain,
                 },
@@ -315,6 +329,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 &mut m,
                 b_main_a,
                 Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
                     level: 0,
                     slot: 0,
                     value: cap_obj,
@@ -327,6 +342,7 @@ fn plain_shallow_copy_into_hisysevent_hits_sink_without_leaking_to_unknown_dyn_o
                 b_main_a,
                 Op::DefineFunc {
                     body: cb_fid,
+                    env: erek_ir::EnvBase::Current,
                     captures: vec![],
                     length: 1,
                 },
@@ -804,6 +820,7 @@ fn locked_screen_boolean_singleton_does_not_escape_while_direct_boolean_coercion
             &mut m,
             b_entry,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -945,6 +962,7 @@ fn locked_screen_boolean_singleton_does_not_escape_while_direct_boolean_coercion
             &mut m,
             b_main_a,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -979,6 +997,7 @@ fn locked_screen_boolean_singleton_does_not_escape_while_direct_boolean_coercion
             &mut m,
             b_main_a,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: mgr_cls,

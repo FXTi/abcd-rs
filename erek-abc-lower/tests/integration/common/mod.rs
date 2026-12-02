@@ -376,31 +376,31 @@ impl Machine {
                     self.acc = EMPTY_OBJECT;
                     pc += 1;
                 }
-                // `add2 imm, v0` — acc = acc + v0 (ic slot ignored).
+                // `add2 imm, v0` — acc = v0 + acc (ic slot ignored).
                 Bytecode::Add2(_, r) => {
                     self.acc += self.reg(r.0);
                     pc += 1;
                 }
-                // `sub2 imm, v0` — acc = acc - v0 (ic slot ignored).
+                // `sub2 imm, v0` — acc = v0 - acc (`N36`: Panda `vreg OP acc`).
                 Bytecode::Sub2(_, r) => {
-                    self.acc -= self.reg(r.0);
+                    self.acc = self.reg(r.0) - self.acc;
                     pc += 1;
                 }
-                // `less` / `lesseq` / `greater` / `greatereq` (ic slot ignored).
+                // `less` / `lesseq` / `greater` / `greatereq` — `v0 OP acc` (`N36`).
                 Bytecode::Less(_, r) => {
-                    self.acc = i64::from(self.acc < self.reg(r.0));
+                    self.acc = i64::from(self.reg(r.0) < self.acc);
                     pc += 1;
                 }
                 Bytecode::Lesseq(_, r) => {
-                    self.acc = i64::from(self.acc <= self.reg(r.0));
+                    self.acc = i64::from(self.reg(r.0) <= self.acc);
                     pc += 1;
                 }
                 Bytecode::Greater(_, r) => {
-                    self.acc = i64::from(self.acc > self.reg(r.0));
+                    self.acc = i64::from(self.reg(r.0) > self.acc);
                     pc += 1;
                 }
                 Bytecode::Greatereq(_, r) => {
-                    self.acc = i64::from(self.acc >= self.reg(r.0));
+                    self.acc = i64::from(self.reg(r.0) >= self.acc);
                     pc += 1;
                 }
                 // `eq imm, v0` — acc = (acc == v0) (ic slot ignored).

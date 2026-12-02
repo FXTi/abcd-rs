@@ -240,8 +240,8 @@ fn await_dispatch(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -331,8 +331,8 @@ fn case_d() -> erek_ir::Module {
         hdr,
         Op::Compare {
             op: CmpOp::Eq,
-            left: i_phi,
-            right: zero,
+            lhs: i_phi,
+            rhs: zero,
         },
     );
     let cond = emit(
@@ -358,16 +358,14 @@ fn case_d() -> erek_ir::Module {
     let five = load_number(&mut m, body, 5.0);
     let (r, mode) = await_site(&mut m, body, funcobj, five);
     await_dispatch(&mut m, body, mode, r, throw_b, back);
-    // Back edge: accumulate + count down. (N36: the IR's BinaryOp
-    // stores left=acc/right=vreg and the semantic expression is
-    // `right OP left` — the operands below are wired accordingly.)
+    // Back edge: accumulate + count down in canonical left-to-right `lhs OP rhs` order.
     let s2 = emit(
         &mut m,
         back,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: r,
-            right: s_phi,
+            lhs: s_phi,
+            rhs: r,
         },
     );
     let one = load_number(&mut m, back, 1.0);
@@ -376,8 +374,8 @@ fn case_d() -> erek_ir::Module {
         back,
         Op::BinaryOp {
             op: BinOp::Sub,
-            left: one,
-            right: i_phi,
+            lhs: i_phi,
+            rhs: one,
         },
     );
     emit_void(&mut m, back, Op::Branch { dest: hdr });
@@ -439,8 +437,8 @@ fn case_e2() -> erek_ir::Module {
         user_h,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: u,
-            right: hundred,
+            lhs: u,
+            rhs: hundred,
         },
     );
     async_resolve_return(&mut m, user_h, funcobj, sum);
@@ -656,8 +654,8 @@ fn agen_throw_dispatch(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -735,8 +733,8 @@ fn agen_yield(
         cont,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: zero,
+            lhs: my,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -772,8 +770,8 @@ fn agen_yield(
         not_ret,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: one,
+            lhs: my,
+            rhs: one,
         },
     );
     let t1 = emit(

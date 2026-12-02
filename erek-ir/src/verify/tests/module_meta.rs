@@ -377,7 +377,7 @@ fn error_and_warning_display_cover_all_location_combos() {
 #[test]
 fn readme_quick_start_module_verifies_clean() {
     let mut module = Module::new();
-    let desc = module.sym.intern("L_GLOBAL;");
+    let desc = module.sym.intern("LMain;");
     module.classes.push(ClassData::new(desc, desc));
 
     let fname = module.sym.intern("add");
@@ -407,8 +407,8 @@ fn readme_quick_start_module_verifies_clean() {
     module.insts.push(Inst {
         op: Op::BinaryOp {
             op: BinOp::Add,
-            left: a,
-            right: b,
+            lhs: a,
+            rhs: b,
         },
         result: Some(sum_val),
         block: entry,
@@ -428,4 +428,310 @@ fn readme_quick_start_module_verifies_clean() {
         .extend([sum_inst, ret_inst]);
 
     assert!(verify_module(&module).is_ok());
+}
+
+#[test]
+fn module_records_esm_cjs_metro_and_owner_bijection_are_verified() {
+    use crate::module::{EsModule, ModuleRecord, ModuleRecordKind, ModuleRequest};
+
+    // 1. Valid Esm + Cjs + Metro records verify clean.
+    let (mut m, f) = minimal_func_module();
+    let esm_name = m.sym.intern("mod_esm");
+    let cjs_name = m.sym.intern("mod_cjs");
+    let metro_name = m.sym.intern("mod_metro");
+    let spec = m.sym.intern("./dep");
+
+    let esm_id = m.add_module_record(ModuleRecord {
+        name: esm_name,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: Some(f),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Namespace {
+                local_name: esm_name,
+                module_request: spec,
+            }],
+            exports: vec![ExportDecl::Star {
+                module_request: spec,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: spec,
+                lazy: false,
+            }],
+        }),
+    });
+    assert_eq!(m.classes[0].module_record, Some(esm_id));
+    let _cjs_id = m.add_module_record(ModuleRecord {
+        name: cjs_name,
+        owner_class: None,
+        entry_func: Some(f),
+        kind: ModuleRecordKind::Cjs { module_id: Some(1) },
+    });
+    let _metro_id = m.add_module_record(ModuleRecord {
+        name: metro_name,
+        owner_class: None,
+        entry_func: Some(f),
+        kind: ModuleRecordKind::Metro { module_id: 2 },
+    });
+    let ok = verify_module(&m);
+    assert!(
+        ok.is_ok(),
+        "valid module_records must pass: {:?}",
+        ok.errors
+    );
+
+    // 2. Negative checks: out-of-range `ClassData::module_record`, `owner_class`,
+    //    `entry_func`, `Sym` in Esm, and bidirectional ownership mismatches.
+    let c1_sym = m.sym.intern("LCarrier1;");
+    let mut c1 = ClassData::new(c1_sym, c1_sym);
+    c1.module_record = Some(ModuleRecordId::new(777)); // ModuleRecordOutOfRange
+    m.classes.push(c1);
+
+    let c2_sym = m.sym.intern("LCarrier2;");
+    let mut c2 = ClassData::new(c2_sym, c2_sym);
+    c2.module_record = Some(ModuleRecordId::new(1)); // points at CJS record whose owner_class is None!
+    m.classes.push(c2);
+
+    // Record claiming ClassId(0) while ClassId(0) still points to `esm_id` (ModuleRecordId(0))!
+    m.module_records.push(ModuleRecord {
+        name: Sym::new(888),
+        owner_class: Some(ClassId::new(0)),
+        entry_func: Some(FuncId::new(999)),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: Sym::new(889),
+                lazy: false,
+            }],
+        }),
+    });
+    // Record with out-of-range owner_class.
+    m.module_records.push(ModuleRecord {
+        name: metro_name,
+        owner_class: Some(ClassId::new(555)),
+        entry_func: None,
+        kind: ModuleRecordKind::Metro { module_id: 99 },
+    });
+
+    let bad = verify_module(&m);
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::ModuleRecordOutOfRange(id) if *id == ModuleRecordId::new(777)),
+        "ModuleRecordOutOfRange",
+    );
+    expect_error(
+        &bad,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::ModuleRecordOwnerMismatch {
+                    class,
+                    module_record,
+                    class_record: Some(cr),
+                    record_owner: None,
+                } if *class == ClassId::new(2)
+                    && *module_record == ModuleRecordId::new(1)
+                    && *cr == ModuleRecordId::new(1)
+            )
+        },
+        "ModuleRecordOwnerMismatch(class -> unowned record)",
+    );
+    expect_error(
+        &bad,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::ModuleRecordOwnerMismatch {
+                    class,
+                    module_record,
+                    class_record: Some(cr),
+                    record_owner: Some(ro),
+                } if *class == ClassId::new(0)
+                    && *module_record == ModuleRecordId::new(3)
+                    && *cr == esm_id
+                    && *ro == ClassId::new(0)
+            )
+        },
+        "ModuleRecordOwnerMismatch(duplicate record claiming class 0)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::ClassOutOfRange(id) if *id == ClassId::new(555)),
+        "ClassOutOfRange(owner_class)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::FuncOutOfRange(id) if *id == FuncId::new(999)),
+        "FuncOutOfRange(entry_func)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::SymOutOfRange(s) if *s == Sym::new(888)),
+        "SymOutOfRange(rec.name)",
+    );
+    expect_error(
+        &bad,
+        |k| matches!(k, VerifyErrorKind::SymOutOfRange(s) if *s == Sym::new(889)),
+        "SymOutOfRange(rec.kind.Esm)",
+    );
+}
+
+#[test]
+fn module_record_entry_class_mismatch_and_frame_abi_invariants_are_verified() {
+    use crate::frame::FrameSlots;
+    use crate::module::ModuleRecord;
+
+    // 1. ModuleRecordEntryClassMismatch: owner_class != entry_func.class_id.
+    let (mut m, f0) = minimal_func_module();
+    let carrier_sym = m.sym.intern("LCarrierMod;");
+    let carrier_cid = ClassId::new(m.classes.len() as u32);
+    m.classes.push(ClassData::new(carrier_sym, carrier_sym));
+    let rec_name = m.sym.intern("carrier_mod");
+    // `f0` belongs to `ClassId(0)`, while `mrid` is owned by `carrier_cid` (`ClassId(1)`).
+    let mrid = m.add_module_record(ModuleRecord {
+        name: rec_name,
+        owner_class: Some(carrier_cid),
+        entry_func: Some(f0),
+        kind: ModuleRecordKind::Cjs { module_id: Some(7) },
+    });
+    let r_mismatch = verify_module(&m);
+    expect_error(
+        &r_mismatch,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::ModuleRecordEntryClassMismatch {
+                    module_record,
+                    owner_class,
+                    entry_func,
+                    actual_class,
+                } if *module_record == mrid
+                    && *owner_class == carrier_cid
+                    && *entry_func == f0
+                    && *actual_class == ClassId::new(0)
+            )
+        },
+        "ModuleRecordEntryClassMismatch",
+    );
+
+    // Moving `entry_func` to a function owned by `carrier_cid` resolves the error.
+    let f_carrier_name = m.sym.intern("carrier_init");
+    let f_carrier = FuncId::new(m.functions.len() as u32);
+    let mut fd_carrier = FunctionData::new(carrier_cid, f_carrier_name, FunctionKind::Function);
+    fd_carrier.is_external = true;
+    m.functions.push(fd_carrier);
+    m.classes[carrier_cid.index()].methods.push(f_carrier);
+    m.module_record_mut(mrid).unwrap().entry_func = Some(f_carrier);
+    let r_fixed = verify_module(&m);
+    assert!(
+        r_fixed.is_ok(),
+        "matching entry_func.class_id must verify clean: {:?}",
+        r_fixed.errors
+    );
+
+    // 2. InvalidFrameAbi positive cases:
+    //    - DynamicEcma with DYNAMIC_DEFAULT, HERMES_DEFAULT, and from_call_type_bits(0)
+    //    - StaticArkTS instance & static methods (even with `params: []`)
+    let mut m_abi = mk_module();
+    let n_dyn_h = m_abi.sym.intern("dyn_hermes");
+    let n_dyn_zero = m_abi.sym.intern("dyn_zero");
+    let n_st_inst = m_abi.sym.intern("st_inst");
+    let n_st_stat = m_abi.sym.intern("st_stat");
+
+    let mut fd_dyn_h = FunctionData::new(ClassId::new(0), n_dyn_h, FunctionKind::Function);
+    fd_dyn_h.is_external = true;
+    fd_dyn_h.frame_abi = FrameAbi::HERMES_DEFAULT;
+
+    let mut fd_dyn_zero = FunctionData::new(ClassId::new(0), n_dyn_zero, FunctionKind::Function);
+    fd_dyn_zero.is_external = true;
+    fd_dyn_zero.frame_abi = FrameAbi::from_call_type_bits(0);
+
+    let mut fd_st_inst = FunctionData::with_dialect_and_modifiers(
+        ClassId::new(0),
+        n_st_inst,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC,
+    );
+    fd_st_inst.is_external = true;
+
+    let mut fd_st_stat = FunctionData::with_dialect_and_modifiers(
+        ClassId::new(0),
+        n_st_stat,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+    );
+    fd_st_stat.is_external = true;
+
+    for fd in [fd_dyn_h, fd_dyn_zero, fd_st_inst, fd_st_stat] {
+        let fid = FuncId::new(m_abi.functions.len() as u32);
+        m_abi.functions.push(fd);
+        m_abi.classes[0].methods.push(fid);
+    }
+    let r_abi_ok = verify_module(&m_abi);
+    assert!(
+        r_abi_ok.is_ok(),
+        "valid DynamicEcma & StaticArkTS FrameAbis must pass: {:?}",
+        r_abi_ok.errors
+    );
+
+    // 3. InvalidFrameAbi negative cases:
+    //    (a) `!explicit` with non-`DYNAMIC_DEFAULT` layout (`THIS_ONLY` / `NONE`)
+    m_abi.functions[0].frame_abi = FrameAbi {
+        slots: FrameSlots::THIS_ONLY,
+        has_extra_argc: false,
+        explicit: false,
+    };
+    let r_bad_a = verify_func(&m_abi, FuncId::new(0));
+    expect_error(
+        &r_bad_a,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::InvalidFrameAbi {
+                    dialect: Dialect::DynamicEcma,
+                    ..
+                }
+            )
+        },
+        "InvalidFrameAbi(non-explicit THIS_ONLY)",
+    );
+
+    //    (b1) `StaticArkTS` method carrying `DYNAMIC_DEFAULT`
+    m_abi.functions[2].frame_abi = FrameAbi::DYNAMIC_DEFAULT;
+    let r_bad_b1 = verify_func(&m_abi, FuncId::new(2));
+    expect_error(
+        &r_bad_b1,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::InvalidFrameAbi {
+                    dialect: Dialect::StaticArkTS,
+                    ..
+                }
+            )
+        },
+        "InvalidFrameAbi(StaticArkTS with DYNAMIC_DEFAULT)",
+    );
+
+    //    (b2) `StaticArkTS` method whose `STATIC` modifier disagrees with `frame_abi`,
+    //         then repaired via `FunctionData::set_modifiers`.
+    m_abi.functions[3].modifiers = Modifiers::PUBLIC; // still carriesSTATIC_STATIC frame_abi!
+    let r_bad_b2 = verify_func(&m_abi, FuncId::new(3));
+    expect_error(
+        &r_bad_b2,
+        |k| {
+            matches!(
+                k,
+                VerifyErrorKind::InvalidFrameAbi {
+                    dialect: Dialect::StaticArkTS,
+                    ..
+                }
+            )
+        },
+        "InvalidFrameAbi(StaticArkTS modifier/frame_abi desync)",
+    );
+    m_abi.functions[3].set_modifiers(Modifiers::PUBLIC);
+    assert!(verify_func(&m_abi, FuncId::new(3)).is_ok());
 }

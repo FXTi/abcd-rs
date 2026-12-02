@@ -18,10 +18,16 @@ pub(super) fn add_method_fn(
     kind: FunctionKind,
     formals: u16,
 ) -> (FuncId, erek_ir::BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     m.functions.push(fd);
     m.classes[cid.index()].methods.push(fid);
     let b = add_block(m, fid);

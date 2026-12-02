@@ -789,4 +789,47 @@ mod tests {
         assert_eq!(post.ipostdom(entry), None);
         assert!(post.post_dominates(entry, entry));
     }
+
+    /// Multi-way `Op::Switch`: entry -> {c0, c1, def} -> join.
+    #[test]
+    fn switch_multiway_dominators_and_post_dominators() {
+        let mut m = mk_module();
+        let f = add_func(&mut m);
+        let entry = entry_of(&m, f);
+        let c0 = add_block(&mut m, f);
+        let c1 = add_block(&mut m, f);
+        let def = add_block(&mut m, f);
+        let join = add_block(&mut m, f);
+
+        let disc = load_number(&mut m, entry, 1.0);
+        let k0 = m.consts.push(erek_ir::Const::Int32(0));
+        let k1 = m.consts.push(erek_ir::Const::Int32(1));
+        emit_void(
+            &mut m,
+            entry,
+            Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: disc,
+                cases: vec![(k0, c0), (k1, c1)],
+                default_dest: def,
+            })),
+        );
+        for arm in [c0, c1, def] {
+            link(&mut m, entry, arm);
+            emit_void(&mut m, arm, Op::Branch { dest: join });
+            link(&mut m, arm, join);
+        }
+        emit_void(&mut m, join, Op::Return { value: None });
+
+        let dom = Dominators::normal(&m, f);
+        let post = PostDominators::normal(&m, f);
+        let rpo = crate::control::compute_rpo(&m, f);
+        assert_eq!(rpo.first().copied(), Some(entry));
+        assert_eq!(rpo.last().copied(), Some(join));
+        for arm in [c0, c1, def] {
+            assert_eq!(dom.idom(arm), Some(entry));
+            assert_eq!(post.ipostdom(arm), Some(join));
+        }
+        assert_eq!(dom.idom(join), Some(entry));
+        assert_eq!(post.ipostdom(entry), Some(join));
+    }
 }

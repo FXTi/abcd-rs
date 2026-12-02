@@ -311,8 +311,8 @@ fn balanced_only_callee_does_not_leak_to_unseeded_caller_under_follow_returns_pa
             b,
             Op::BinaryOp {
                 op: erek_ir::BinOp::Add,
-                left: h_params[3],
-                right: internal_src,
+                lhs: h_params[3],
+                rhs: internal_src,
             },
         );
         emit_void(&mut m, b, Op::Return { value: Some(sum) });
@@ -1449,8 +1449,8 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             b_entry,
             Op::BinaryOp {
                 op: erek_ir::BinOp::Add,
-                left: w_params[3],
-                right: w_params[4],
+                lhs: w_params[3],
+                rhs: w_params[4],
             },
         );
         let m34 = emit(
@@ -1458,8 +1458,8 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             b_entry,
             Op::BinaryOp {
                 op: erek_ir::BinOp::Add,
-                left: w_params[5],
-                right: w_params[6],
+                lhs: w_params[5],
+                rhs: w_params[6],
             },
         );
         let mut cur = emit(
@@ -1467,8 +1467,8 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             b_entry,
             Op::BinaryOp {
                 op: erek_ir::BinOp::Add,
-                left: m12,
-                right: m34,
+                lhs: m12,
+                rhs: m34,
             },
         );
         for _ in 0..6 {

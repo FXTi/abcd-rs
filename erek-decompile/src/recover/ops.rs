@@ -127,10 +127,15 @@ impl<'a> Recover<'a> {
 
         // 2. Phi → temporary + per-predecessor assignments.
         if let Op::Phi { entries } = op {
-            self.record(op, Outcome::Expressed);
             let Some(result) = self.inst_result(iid) else {
+                self.record(op, Outcome::Expressed);
                 return;
             };
+            if self.is_env_only_value(result) {
+                self.record(op, Outcome::Plumbing);
+                return;
+            }
+            self.record(op, Outcome::Expressed);
             let name = self.mint_temp(result);
             out.push(Stmt::PhiDecl {
                 name: name.clone(),
@@ -181,6 +186,17 @@ impl<'a> Recover<'a> {
             });
             return;
         };
+        if matches!(op, Op::GetEnv { .. } | Op::Mov { .. }) && self.is_env_only_value(result) {
+            self.record(
+                op,
+                if matches!(op, Op::GetEnv { .. }) {
+                    Outcome::Plumbing
+                } else {
+                    Outcome::Expressed
+                },
+            );
+            return;
+        }
         if self.inline.contains(&result) || self.alias.contains_key(&result) {
             self.record(op, base_outcome(op));
             return;
@@ -239,6 +255,7 @@ impl<'a> Recover<'a> {
             Op::NewLexEnvWithName {
                 num_vars,
                 scope_names,
+                ..
             } => {
                 self.record(op, Outcome::Expressed);
                 let mut names: Vec<Option<String>> = lit_of(self.module, *scope_names)
@@ -414,12 +431,14 @@ impl<'a> Recover<'a> {
                 });
             }
             Op::PutLexVar {
+                env: _,
                 level,
                 slot,
                 value,
                 kind,
             } => {
                 self.record(op, Outcome::Expressed);
+                let resolved_level = self.scopes.effective_level_of(iid).unwrap_or(*level);
                 let name =
                     self.scopes
                         .name_of(iid)
@@ -427,13 +446,13 @@ impl<'a> Recover<'a> {
                         .unwrap_or_else(|| match kind {
                             erek_ir::LexEnvKind::Patch => format!("v999999_{slot}"),
                             erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable => {
-                                format!("v{level}_{slot}")
+                                format!("v{resolved_level}_{slot}")
                             }
                         });
                 let (eff_level, own) = match kind {
                     erek_ir::LexEnvKind::Patch => (u16::MAX, false),
                     erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable => {
-                        (*level, self.scopes.is_own_lex(iid))
+                        (resolved_level, self.scopes.is_own_lex(iid))
                     }
                 };
                 out.push(Stmt::LexStore {
@@ -491,6 +510,30 @@ impl<'a> Recover<'a> {
                     false_dest: *false_dest,
                 });
             }
+            Op::Switch(data) => {
+                self.record(op, Outcome::Expressed);
+                let disc = self.expr_of(data.discriminant);
+                let cases = data
+                    .cases
+                    .iter()
+                    .map(|&(cid, target)| {
+                        let case_expr = match lit_of(self.module, cid) {
+                            Some(lit) => Expr::Lit(lit),
+                            None => Expr::Fallback {
+                                op: "Switch",
+                                note: "unknown case ConstId",
+                                operands: vec![],
+                            },
+                        };
+                        (case_expr, target)
+                    })
+                    .collect();
+                out.push(Stmt::Switch {
+                    disc,
+                    cases,
+                    default_dest: data.default_dest,
+                });
+            }
             Op::Return { value } => {
                 self.record(op, Outcome::Expressed);
                 out.push(Stmt::Return(value.map(|v| self.expr_of(v))));
@@ -517,12 +560,15 @@ impl<'a> Recover<'a> {
         }
     }
 
-    /// `NewLexEnv*` yields the environment value; SSA consumers are not
-    /// expected (the env is implicit), but if one appears, bind it to a
-    /// loud fallback temp rather than dropping it.
+    /// `NewLexEnv*` yields the SSA lexical-environment handle (`#107`).
+    /// When the handle is unused or consumed exclusively by [`erek_ir::EnvBase::Value`]
+    /// operands, no JS temporary is needed; if it genuinely escapes as a JS
+    /// runtime value, bind an explicit fallback placeholder rather than a
+    /// silent `undefined`.
     fn emit_env_result_if_used(&mut self, iid: InstId, op: &Op, out: &mut Vec<Stmt>) {
         if let Some(result) = self.inst_result(iid)
             && !self.chains.all_users(result).is_empty()
+            && !self.is_env_only_value(result)
         {
             let name = self.mint_temp(result);
             out.push(Stmt::Declare {
@@ -530,12 +576,164 @@ impl<'a> Recover<'a> {
                 mutable: false,
                 value: Expr::Fallback {
                     op: op_name(op),
-                    note: "lexenv value used as an SSA operand (unexpected)",
-                    operands: vec![],
+                    note: "escaped lexical environment handle has no JS source value",
+                    operands: Vec::new(),
                 },
                 value_id: result,
             });
         }
+    }
+
+    /// Precompute `self.env_only_values` once in `O(|V| + |E|)` across the
+    /// function's `(Mov, Phi)` copy components so [`Self::is_env_only_value`]
+    /// answers in `O(1)` time.
+    pub(super) fn precompute_env_only_values(&mut self) {
+        let Some(f) = self.module.func(self.func) else {
+            return;
+        };
+        let mut cand_list: Vec<ValueId> = Vec::new();
+        let mut cand_set: HashSet<ValueId> = HashSet::new();
+        let mut env_defs: HashSet<ValueId> = HashSet::new();
+        let mut copy_inputs: Vec<(ValueId, Vec<ValueId>)> = Vec::new();
+
+        for &b in &f.blocks {
+            let Some(block) = self.module.block(b) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = self.module.inst(iid) else {
+                    continue;
+                };
+                let Some(res) = inst.result else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } | Op::GetEnv { .. } => {
+                        if cand_set.insert(res) {
+                            cand_list.push(res);
+                        }
+                        env_defs.insert(res);
+                    }
+                    Op::Mov { src } => {
+                        if cand_set.insert(res) {
+                            cand_list.push(res);
+                        }
+                        copy_inputs.push((res, vec![*src]));
+                    }
+                    Op::Phi { entries } if !entries.is_empty() => {
+                        if cand_set.insert(res) {
+                            cand_list.push(res);
+                        }
+                        copy_inputs.push((res, entries.iter().map(|&(_, v)| v).collect()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if cand_list.is_empty() {
+            return;
+        }
+
+        let mut adj: HashMap<ValueId, Vec<ValueId>> = HashMap::with_capacity(cand_list.len());
+        let mut poisoned: HashSet<ValueId> = HashSet::new();
+        let mut env_consumers: HashSet<ValueId> = HashSet::new();
+
+        for (res, inputs) in copy_inputs {
+            for inp in inputs {
+                if !cand_set.contains(&inp) {
+                    poisoned.insert(res);
+                } else {
+                    adj.entry(res).or_default().push(inp);
+                    adj.entry(inp).or_default().push(res);
+                }
+            }
+        }
+
+        for &cur in &cand_list {
+            for &(phi_iid, _) in self.chains.phi_users(cur) {
+                match self.inst_result(phi_iid) {
+                    Some(phi_res) if cand_set.contains(&phi_res) => {}
+                    _ => {
+                        poisoned.insert(cur);
+                    }
+                }
+            }
+            for &user_iid in self.chains.users_of(cur) {
+                let Some(uinst) = self.module.inst(user_iid) else {
+                    poisoned.insert(cur);
+                    continue;
+                };
+                match &uinst.op {
+                    Op::Mov { src } if *src == cur => match uinst.result {
+                        Some(mv_res) if cand_set.contains(&mv_res) => {}
+                        _ => {
+                            poisoned.insert(cur);
+                        }
+                    },
+                    Op::GetEnv { env, .. }
+                    | Op::NewLexEnv { parent: env, .. }
+                    | Op::NewLexEnvWithName { parent: env, .. }
+                    | Op::GetLexVar { env, .. }
+                        if env.as_value() == Some(cur) =>
+                    {
+                        env_consumers.insert(cur);
+                    }
+                    Op::PutLexVar { env, value, .. }
+                        if *value != cur && env.as_value() == Some(cur) =>
+                    {
+                        env_consumers.insert(cur);
+                    }
+                    Op::DefineFunc { env, captures, .. }
+                        if env.as_value() == Some(cur)
+                            && !captures.iter().any(|&(_, cv)| cv == cur) =>
+                    {
+                        env_consumers.insert(cur);
+                    }
+                    _ => {
+                        poisoned.insert(cur);
+                    }
+                }
+            }
+        }
+
+        let mut visited: HashSet<ValueId> = HashSet::with_capacity(cand_list.len());
+        let mut stack: Vec<ValueId> = Vec::new();
+        let mut comp: Vec<ValueId> = Vec::new();
+        for start in cand_list {
+            if !visited.insert(start) {
+                continue;
+            }
+            comp.clear();
+            stack.push(start);
+            let mut any_poisoned = false;
+            let mut any_env_def = false;
+            let mut any_env_consumer = false;
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                any_poisoned |= poisoned.contains(&u);
+                any_env_def |= env_defs.contains(&u);
+                any_env_consumer |= env_consumers.contains(&u);
+                if let Some(nbrs) = adj.get(&u) {
+                    for &w in nbrs {
+                        if visited.insert(w) {
+                            stack.push(w);
+                        }
+                    }
+                }
+            }
+            if !any_poisoned && any_env_def && any_env_consumer {
+                self.env_only_values.extend(comp.iter().copied());
+            }
+        }
+    }
+
+    /// `O(1)` lookup in [`Self::env_only_values`]: whether `root` belongs to an
+    /// SSA lexical-environment handle closure consumed exclusively via
+    /// [`erek_ir::EnvBase::Value`].
+    #[inline]
+    pub(super) fn is_env_only_value(&self, root: ValueId) -> bool {
+        self.env_only_values.contains(&root)
     }
 
     /// The expression for an SSA value: alias/inline/temp resolution.
@@ -659,20 +857,22 @@ impl<'a> Recover<'a> {
                     }
                 }
                 RecStep::Inst(iid, op) => match &op {
-                    Op::BinaryOp { op, left, right } => {
-                        // Operand order (N36): semantic expression is `right OP left`.
+                    Op::BinaryOp { op, lhs, rhs } => {
+                        // Left-to-right JS evaluation: push `rhs` first, `lhs` last (LIFO),
+                        // so `lhs` evaluates first into `vals[0]` and `rhs` into `vals[1]`,
+                        // then `BuildBinary` pops `right` (`vals[1]`) then `left` (`vals[0]`).
                         steps.push(RecStep::BuildBinary(*op));
-                        steps.push(RecStep::Val(*left));
-                        steps.push(RecStep::Val(*right));
+                        steps.push(RecStep::Val(*rhs));
+                        steps.push(RecStep::Val(*lhs));
                     }
                     Op::UnaryOp { op, operand } => {
                         steps.push(RecStep::BuildUnary(*op));
                         steps.push(RecStep::Val(*operand));
                     }
-                    Op::Compare { op, left, right } => {
+                    Op::Compare { op, lhs, rhs } => {
                         steps.push(RecStep::BuildCompare(*op));
-                        steps.push(RecStep::Val(*left));
-                        steps.push(RecStep::Val(*right));
+                        steps.push(RecStep::Val(*rhs));
+                        steps.push(RecStep::Val(*lhs));
                     }
                     Op::Mov { src } => steps.push(RecStep::Val(*src)),
                     Op::LoadConst(cid) => vals.push(match lit_of(self.module, *cid) {
@@ -804,6 +1004,17 @@ impl<'a> Recover<'a> {
                     Op::NextPropName { iterator } => {
                         self.push_iter_step(IterOp::NextPropName, *iterator, &mut steps)
                     }
+                    Op::GetEnv { env, .. } => {
+                        let parent_val = env.as_value().filter(|&v| !self.is_env_only_value(v));
+                        steps.push(RecStep::BuildFallback {
+                            op: "GetEnv",
+                            note: "escaped lexical environment handle has no JS source value",
+                            count: usize::from(parent_val.is_some()),
+                        });
+                        if let Some(v) = parent_val {
+                            steps.push(RecStep::Val(v));
+                        }
+                    }
                     Op::GetLexVar { .. } => {
                         let name = self
                             .scopes
@@ -846,6 +1057,10 @@ impl<'a> Recover<'a> {
                     }
                     Op::DynamicImport { specifier } => {
                         steps.push(RecStep::BuildDynamicImport);
+                        steps.push(RecStep::Val(*specifier));
+                    }
+                    Op::RequireModule { specifier } => {
+                        steps.push(RecStep::BuildRequireModule);
                         steps.push(RecStep::Val(*specifier));
                     }
                     Op::Call {
@@ -1077,6 +1292,15 @@ impl<'a> Recover<'a> {
                 RecStep::BuildDynamicImport => {
                     let specifier = Box::new(pop_expr(&mut vals));
                     vals.push(Expr::DynamicImport { specifier });
+                }
+                RecStep::BuildRequireModule => {
+                    let specifier = pop_expr(&mut vals);
+                    vals.push(Expr::Call {
+                        callee: Box::new(Expr::Ident("require".to_string())),
+                        this: None,
+                        args: vec![specifier],
+                        kind: CallKind::Dynamic,
+                    });
                 }
                 RecStep::BuildCall {
                     has_this,
@@ -1618,6 +1842,7 @@ enum RecStep {
         status: NodeStatus,
     },
     BuildDynamicImport,
+    BuildRequireModule,
     BuildCall {
         has_this: bool,
         arg_count: usize,

@@ -333,6 +333,7 @@ fn check_clean_dynamic_import(
                 | Op::UnaryOp { .. }
                 | Op::CondBranch { .. }
                 | Op::Branch { .. }
+                | Op::Switch(_)
                 | Op::ThrowIfNotObject { .. } => {}
                 Op::LoadProp { object, name }
                     if *object == cur_ns && module.sym.resolve(*name) != Some("__proto__") =>

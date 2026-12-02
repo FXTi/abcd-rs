@@ -17,58 +17,62 @@ fn probe_ohos_06_async_promise_then_await_and_err_data_callbacks() {
     let s_cnt = m.sym.intern("@ohos.contact");
     let s_hl = m.sym.intern("@ohos.hilog");
     let s_def = m.sym.intern("default");
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_loc,
-                import_name: s_def,
-                module_request: s_loc,
-            },
-            ImportDecl::Regular {
-                local_name: s_sock,
-                import_name: s_def,
-                module_request: s_sock,
-            },
-            ImportDecl::Regular {
-                local_name: s_rdb,
-                import_name: s_def,
-                module_request: s_rdb,
-            },
-            ImportDecl::Regular {
-                local_name: s_cnt,
-                import_name: s_def,
-                module_request: s_cnt,
-            },
-            ImportDecl::Regular {
-                local_name: s_hl,
-                import_name: s_def,
-                module_request: s_hl,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_loc,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_sock,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_rdb,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_cnt,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_hl,
-                lazy: false,
-            },
-        ],
-    });
+    set_record_esm(
+        &mut m,
+        cid,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_loc,
+                    import_name: s_def,
+                    module_request: s_loc,
+                },
+                ImportDecl::Regular {
+                    local_name: s_sock,
+                    import_name: s_def,
+                    module_request: s_sock,
+                },
+                ImportDecl::Regular {
+                    local_name: s_rdb,
+                    import_name: s_def,
+                    module_request: s_rdb,
+                },
+                ImportDecl::Regular {
+                    local_name: s_cnt,
+                    import_name: s_def,
+                    module_request: s_cnt,
+                },
+                ImportDecl::Regular {
+                    local_name: s_hl,
+                    import_name: s_def,
+                    module_request: s_hl,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_loc,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_sock,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_rdb,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_cnt,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_hl,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // 1. `then` callback `(loc) => { tcp.send(loc); tcp.send("ping"); }`.
     let (f_then, b_then, p_then) = add_fn(&mut m, cid, "onLoc", FunctionKind::Arrow, 4);
@@ -326,18 +330,22 @@ fn probe_ohos_07_webview_jsbridge_proxy_whitelist() {
     let cid = add_record(&mut m, "L@bundle:com.demo/entry/ets/bridge;");
     let s_wv = m.sym.intern("@ohos.web.webview");
     let s_def = m.sym.intern("default");
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_wv,
-            import_name: s_def,
-            module_request: s_wv,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: s_wv,
-            lazy: false,
-        }],
-    });
+    set_record_esm(
+        &mut m,
+        cid,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_wv,
+                import_name: s_def,
+                module_request: s_wv,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: s_wv,
+                lazy: false,
+            }],
+        },
+    );
 
     let (f_exposed, b_exp, p_exp) = add_fn(&mut m, cid, "onWebCmd", FunctionKind::Function, 4);
     let wv_e = emit_val(
@@ -613,56 +621,64 @@ fn probe_ohos_09_oop_inheritance_singleton_field_dispatch_and_normalized_har() {
         .sym
         .intern("@normalized:N&har_net&com.demo.app/har_net/src/main/ets/NetRepo&1.0.0");
 
-    m.classes[c_har.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_http,
-            import_name: s_default,
-            module_request: s_http_mod,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: s_oauth_repo,
-            export_name: s_oauth_repo,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_http_mod,
-            lazy: false,
-        }],
-    });
-
-    m.classes[c_app.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
-                local_name: s_oauth_repo,
-                import_name: s_oauth_repo,
-                module_request: s_har_spec,
-            },
-            ImportDecl::Regular {
-                local_name: s_get_oaid,
-                import_name: s_get_oaid,
-                module_request: s_oaid_mod,
-            },
-            ImportDecl::Regular {
-                local_name: s_hilog,
+    set_record_esm(
+        &mut m,
+        c_har,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_http,
                 import_name: s_default,
-                module_request: s_hilog_mod,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_har_spec,
+                module_request: s_http_mod,
+            }],
+            exports: vec![ExportDecl::Local {
+                local_name: s_oauth_repo,
+                export_name: s_oauth_repo,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_http_mod,
                 lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_oaid_mod,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_hilog_mod,
-                lazy: false,
-            },
-        ],
-    });
+            }],
+        },
+    );
+
+    set_record_esm(
+        &mut m,
+        c_app,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_oauth_repo,
+                    import_name: s_oauth_repo,
+                    module_request: s_har_spec,
+                },
+                ImportDecl::Regular {
+                    local_name: s_get_oaid,
+                    import_name: s_get_oaid,
+                    module_request: s_oaid_mod,
+                },
+                ImportDecl::Regular {
+                    local_name: s_hilog,
+                    import_name: s_default,
+                    module_request: s_hilog_mod,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_har_spec,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_oaid_mod,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_hilog_mod,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     // BaseRepo: `noop(x)` + `send(payload)` -> `http.createHttp().request(payload)` (line 901 TP).
     let (base_ctor, b_bc, _) = add_fn(&mut m, c_har, "BaseRepo", FunctionKind::Constructor, 3);
@@ -1064,46 +1080,54 @@ fn probe_ohos_10_large_bundle_demand_driven_pta_and_ifds_scalability() {
     let s_default = m.sym.intern("default");
     let s_hilog = m.sym.intern("hilog");
 
-    m.classes[c_src.index()].es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: s_get_oaid,
-            import_name: s_get_oaid,
-            module_request: s_oaid_mod,
-        }],
-        exports: vec![ExportDecl::Local {
-            local_name: s_secret,
-            export_name: s_secret,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: s_oaid_mod,
-            lazy: false,
-        }],
-    });
-    m.classes[c_snk.index()].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
+    set_record_esm(
+        &mut m,
+        c_src,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: s_get_oaid,
+                import_name: s_get_oaid,
+                module_request: s_oaid_mod,
+            }],
+            exports: vec![ExportDecl::Local {
                 local_name: s_secret,
-                import_name: s_secret,
-                module_request: s_norm_src,
-            },
-            ImportDecl::Regular {
-                local_name: s_hilog,
-                import_name: s_default,
-                module_request: s_hilog_mod,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: s_norm_src,
+                export_name: s_secret,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: s_oaid_mod,
                 lazy: false,
-            },
-            ModuleRequest {
-                specifier: s_hilog_mod,
-                lazy: false,
-            },
-        ],
-    });
+            }],
+        },
+    );
+    set_record_esm(
+        &mut m,
+        c_snk,
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_secret,
+                    import_name: s_secret,
+                    module_request: s_norm_src,
+                },
+                ImportDecl::Regular {
+                    local_name: s_hilog,
+                    import_name: s_default,
+                    module_request: s_hilog_mod,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_norm_src,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_hilog_mod,
+                    lazy: false,
+                },
+            ],
+        },
+    );
 
     let (_, b_src, _) = add_fn(&mut m, c_src, "func_main_0", FunctionKind::Function, 3);
     let oaid_fn = emit_val(

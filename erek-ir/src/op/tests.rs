@@ -14,8 +14,8 @@ fn operands_and_operands_mut_agree() {
     let mut ops = vec![
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v(),
-            right: v(),
+            lhs: v(),
+            rhs: v(),
         },
         Op::UnaryOp {
             op: UnOp::Minus,
@@ -59,6 +59,7 @@ fn operands_and_operands_mut_agree() {
         },
         Op::DefineFunc {
             body: FuncId::new(0),
+            env: EnvBase::Current,
             captures: vec![(s, v())],
             length: 2,
         },
@@ -70,13 +71,25 @@ fn operands_and_operands_mut_agree() {
         Op::Unreachable,
         // ── Full ISA coverage ops ──
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 3,
             kind: LexEnvKind::Plain,
         },
         Op::NewLexEnvWithName {
+            parent: EnvBase::Value(v()),
             num_vars: 3,
             scope_names: ConstId::new(0),
         },
+        Op::GetEnv {
+            env: EnvBase::Value(v()),
+            level: 1,
+        },
+        Op::RequireModule { specifier: v() },
+        Op::Switch(Box::new(SwitchData {
+            discriminant: v(),
+            cases: vec![(ConstId::new(0), BlockId::new(1))],
+            default_dest: BlockId::new(2),
+        })),
         Op::PopLexEnv,
         Op::SetObjectWithProto {
             proto: v(),
@@ -155,12 +168,18 @@ fn operands_and_operands_mut_agree() {
     }
 }
 
-/// All 94 variants' operand accessors (`operands`, `for_each_operand`,
+/// All 97 variants' operand accessors (`operands`, `for_each_operand`,
 /// `has_operand`, `operands_mut`), entity visitors, and fixed `arity()` agree
 /// in exact order on distinct `ValueId`s.
 #[test]
-fn all_88_variants_operand_visitors_agree_in_order() {
+fn all_97_variants_operand_visitors_agree_in_order() {
     use crate::function::EdgeKind;
+
+    assert!(
+        std::mem::size_of::<Op>() <= 40,
+        "Op size {} exceeded 40B",
+        std::mem::size_of::<Op>()
+    );
 
     let mut next_id = 1u32;
     let mut v = || {
@@ -181,8 +200,8 @@ fn all_88_variants_operand_visitors_agree_in_order() {
         // Compute (5)
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v(),
-            right: v(),
+            lhs: v(),
+            rhs: v(),
         },
         Op::UnaryOp {
             op: UnOp::Minus,
@@ -190,8 +209,8 @@ fn all_88_variants_operand_visitors_agree_in_order() {
         },
         Op::Compare {
             op: CmpOp::Eq,
-            left: v(),
-            right: v(),
+            lhs: v(),
+            rhs: v(),
         },
         Op::Mov { src: v() },
         Op::LoadConst(c),
@@ -304,22 +323,57 @@ fn all_88_variants_operand_visitors_agree_in_order() {
         Op::IteratorThrow { iterator: v() },
         Op::GetPropIterator { obj: v() },
         Op::NextPropName { iterator: v() },
-        // Lexical / global / module (13)
+        // Lexical / global / module (15)
         Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+        Op::NewLexEnv {
+            parent: EnvBase::Value(v()),
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
         Op::NewLexEnvWithName {
+            parent: EnvBase::Current,
+            num_vars: 2,
+            scope_names: c,
+        },
+        Op::NewLexEnvWithName {
+            parent: EnvBase::Value(v()),
             num_vars: 2,
             scope_names: c,
         },
         Op::PopLexEnv,
+        Op::GetEnv {
+            env: EnvBase::Current,
+            level: 1,
+        },
+        Op::GetEnv {
+            env: EnvBase::Value(v()),
+            level: 1,
+        },
         Op::GetLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 1,
+            kind: LexEnvKind::Plain,
+        },
+        Op::GetLexVar {
+            env: EnvBase::Value(v()),
             level: 0,
             slot: 1,
             kind: LexEnvKind::Plain,
         },
         Op::PutLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 1,
+            value: v(),
+            kind: LexEnvKind::Plain,
+        },
+        Op::PutLexVar {
+            env: EnvBase::Value(v()),
             level: 0,
             slot: 1,
             value: v(),
@@ -356,6 +410,7 @@ fn all_88_variants_operand_visitors_agree_in_order() {
         },
         Op::GetModuleNamespace { index: 0 },
         Op::DynamicImport { specifier: v() },
+        Op::RequireModule { specifier: v() },
         // Calls / definitions (4)
         Op::Call {
             callee: v(),
@@ -371,6 +426,13 @@ fn all_88_variants_operand_visitors_agree_in_order() {
         },
         Op::DefineFunc {
             body: f,
+            env: EnvBase::Current,
+            captures: vec![(s, v()), (s, v())],
+            length: 2,
+        },
+        Op::DefineFunc {
+            body: f,
+            env: EnvBase::Value(v()),
             captures: vec![(s, v()), (s, v())],
             length: 2,
         },
@@ -501,13 +563,18 @@ fn all_88_variants_operand_visitors_agree_in_order() {
             this_value: v(),
             value: v(),
         },
-        // Control (5)
+        // Control (6)
         Op::Branch { dest: b },
         Op::CondBranch {
             cond: v(),
             true_dest: b,
-            false_dest: b,
+            false_dest: BlockId::new(1),
         },
+        Op::Switch(Box::new(SwitchData {
+            discriminant: v(),
+            cases: vec![(c, b), (ConstId::new(1), BlockId::new(2))],
+            default_dest: BlockId::new(3),
+        })),
         Op::Return { value: None },
         Op::Return { value: Some(v()) },
         Op::Phi {
@@ -542,7 +609,17 @@ fn all_88_variants_operand_visitors_agree_in_order() {
             assert_eq!(vec_ops.len(), n, "arity mismatch: {op:?}");
         }
 
-        // Entity visitor & mut-visitor parity across all 94 variants.
+        // Terminator jump-target visitor parity (`Phi` must NOT yield block targets).
+        let mut t_imm = Vec::new();
+        let mut t_mut = Vec::new();
+        op.for_each_block_target(|id| t_imm.push(id));
+        op.for_each_block_target_mut(|id| t_mut.push(*id));
+        assert_eq!(t_imm, t_mut, "block_target visitor mismatch: {op:?}");
+        if op.is_phi() {
+            assert!(t_imm.is_empty(), "Phi must not emit block targets: {op:?}");
+        }
+
+        // Entity visitor & mut-visitor parity across all 97 variants.
         let mut b_imm = Vec::new();
         let mut b_mut = Vec::new();
         op.for_each_block_id(|id| b_imm.push(id));
@@ -599,8 +676,88 @@ fn all_88_variants_operand_visitors_agree_in_order() {
     }
     assert_eq!(
         distinct_discriminants.len(),
-        94,
-        "test must cover all 94 Op variants"
+        97,
+        "test must cover all 97 Op variants"
+    );
+}
+
+#[test]
+fn env_base_first_operand_order_and_switch_predicates() {
+    assert_eq!(EnvBase::default(), EnvBase::Current);
+    assert_eq!(EnvBase::Current.as_value(), None);
+    let env_val = ValueId::new(10);
+    let val_a = ValueId::new(20);
+    let val_b = ValueId::new(30);
+    assert_eq!(EnvBase::Value(env_val).as_value(), Some(env_val));
+
+    let mut visited_env = Vec::new();
+    EnvBase::Current.for_each_operand(|v| visited_env.push(v));
+    assert!(visited_env.is_empty());
+    EnvBase::Value(env_val).for_each_operand(|v| visited_env.push(v));
+    assert_eq!(visited_env, vec![env_val]);
+
+    // `EnvBase::Value(env_val)` MUST be visited FIRST before `PutLexVar.value` and `DefineFunc.captures`!
+    let mut put = Op::PutLexVar {
+        env: EnvBase::Value(env_val),
+        level: 2,
+        slot: 3,
+        value: val_a,
+        kind: LexEnvKind::Plain,
+    };
+    assert_eq!(put.arity(), Arity::Variadic);
+    assert_eq!(put.operands(), vec![env_val, val_a]);
+    put.for_each_operand_mut(|v| *v = ValueId::new(v.raw() + 1));
+    assert_eq!(put.operands(), vec![ValueId::new(11), ValueId::new(21)]);
+
+    let def_fn = Op::DefineFunc {
+        body: FuncId::new(0),
+        env: EnvBase::Value(env_val),
+        captures: vec![(Sym::new(0), val_a), (Sym::new(1), val_b)],
+        length: 1,
+    };
+    assert_eq!(def_fn.arity(), Arity::Variadic);
+    assert_eq!(def_fn.operands(), vec![env_val, val_a, val_b]);
+
+    let get_env = Op::GetEnv {
+        env: EnvBase::Current,
+        level: 0,
+    };
+    assert!(get_env.has_result());
+    assert!(!get_env.is_terminator());
+    assert_eq!(get_env.arity(), Arity::Variadic);
+    assert!(get_env.operands().is_empty());
+
+    let req = Op::RequireModule { specifier: val_a };
+    assert!(req.has_result());
+    assert!(!req.is_terminator());
+    assert_eq!(req.arity(), Arity::Exact(1));
+    assert_eq!(req.operands(), vec![val_a]);
+
+    let mut sw = Op::Switch(Box::new(SwitchData {
+        discriminant: val_a,
+        cases: vec![
+            (ConstId::new(1), BlockId::new(5)),
+            (ConstId::new(2), BlockId::new(6)),
+        ],
+        default_dest: BlockId::new(7),
+    }));
+    assert!(!sw.has_result());
+    assert!(sw.is_terminator());
+    assert_eq!(sw.arity(), Arity::Exact(1));
+    assert_eq!(sw.operands(), vec![val_a]);
+
+    let mut targets = Vec::new();
+    sw.for_each_block_target(|b| targets.push(b));
+    assert_eq!(
+        targets,
+        vec![BlockId::new(5), BlockId::new(6), BlockId::new(7)]
+    );
+    sw.for_each_block_target_mut(|b| *b = BlockId::new(b.raw() + 100));
+    let mut after_targets = Vec::new();
+    sw.for_each_block_target(|b| after_targets.push(b));
+    assert_eq!(
+        after_targets,
+        vec![BlockId::new(105), BlockId::new(106), BlockId::new(107)]
     );
 }
 
@@ -649,8 +806,8 @@ fn produces_bool_and_produces_bool_in_cover_constants_movs_and_phis() {
     assert!(
         Op::Compare {
             op: CmpOp::Eq,
-            left: v_num,
-            right: v_num,
+            lhs: v_num,
+            rhs: v_num,
         }
         .produces_bool()
     );

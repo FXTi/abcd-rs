@@ -6,10 +6,11 @@ use std::hash::{Hash, Hasher};
 
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, CmpOp, Const, ConstId,
-    DefineClassData, DomTree, DynPrim, Edge, EdgeKind, ExceptionHandlerMap, FuncId, FunctionData,
-    FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Module, Op, OwnStoreKind, StaticTy, Sym,
-    SymbolTable, TryRegion, Ty, TypedArrayTag, UnOp, Value, ValueDef, ValueId, VerifyErrorKind,
-    verify_func, verify_module,
+    DefineClassData, DomTree, DynPrim, Edge, EdgeKind, EnvBase, ExceptionHandlerMap,
+    FragmentRemapper, FuncId, FunctionData, FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind,
+    Module, NormalSuccs, Op, OwnStoreKind, StaticTy, SwitchData, Sym, SymbolTable, TryRegion, Ty,
+    TypedArrayTag, UnOp, Value, ValueDef, ValueId, VerifyErrorKind, modules_structurally_eq,
+    normal_succs, remap_module_body, verify_func, verify_module,
 };
 
 fn mk_module() -> Module {
@@ -305,8 +306,8 @@ fn r2_d2_effects_in_refinement_and_symbol_m9() {
     assert!(
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_any,
-            right: v_num
+            lhs: v_any,
+            rhs: v_num
         }
         .effects_in(&m)
         .may_throw
@@ -314,8 +315,8 @@ fn r2_d2_effects_in_refinement_and_symbol_m9() {
     assert!(
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_num,
-            right: v_str
+            lhs: v_num,
+            rhs: v_str
         }
         .effects_in(&m)
         .is_pure()
@@ -323,8 +324,8 @@ fn r2_d2_effects_in_refinement_and_symbol_m9() {
     assert!(
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_num,
-            right: v_big
+            lhs: v_num,
+            rhs: v_big
         }
         .effects_in(&m)
         .may_throw
@@ -333,19 +334,19 @@ fn r2_d2_effects_in_refinement_and_symbol_m9() {
     assert!(
         Op::Compare {
             op: CmpOp::Less,
-            left: v_big,
-            right: v_num
+            lhs: v_big,
+            rhs: v_num
         }
         .effects_in(&m)
         .is_pure()
     );
-    // Static integer Div (`N36`: `left` = divisor, `right` = dividend):
+    // Static integer Div (`lhs OP rhs`: `lhs` = dividend, `rhs` = divisor):
     // unknown divisor `may_throw`, proven non-zero non-(-1) const divisor is PURE.
     assert!(
         Op::BinaryOp {
             op: BinOp::Div,
-            left: v_i32,
-            right: v_nz
+            lhs: v_nz,
+            rhs: v_i32
         }
         .effects_in(&m)
         .may_throw
@@ -353,8 +354,8 @@ fn r2_d2_effects_in_refinement_and_symbol_m9() {
     assert!(
         Op::BinaryOp {
             op: BinOp::Div,
-            left: v_nz,
-            right: v_i32
+            lhs: v_i32,
+            rhs: v_nz
         }
         .effects_in(&m)
         .is_pure()
@@ -470,11 +471,12 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
         Ty::Any,
     );
 
-    // InvalidOpModifier for NewLexEnv(Patch), GetLexVar(Patch, level=1), StoreOwnPropDyn(DefineProperty), StoreOwnPropIdx(OwnPropWithNameSet).
+    // InvalidOpModifier for NewLexEnv(Patch), GetLexVar(Patch, level=1), GetLexVar(Patch, env=Value), StoreOwnPropDyn(DefineProperty), StoreOwnPropIdx(OwnPropWithNameSet).
     let _ = emit(
         &mut m,
         b,
         Op::NewLexEnv {
+            parent: EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Patch,
         },
@@ -484,7 +486,19 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: EnvBase::Current,
             level: 1,
+            slot: 0,
+            kind: LexEnvKind::Patch,
+        },
+        Ty::Any,
+    );
+    let _ = emit(
+        &mut m,
+        b,
+        Op::GetLexVar {
+            env: EnvBase::Value(p0),
+            level: 0,
             slot: 0,
             kind: LexEnvKind::Patch,
         },
@@ -552,8 +566,8 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
         .filter(|e| matches!(e.kind, VerifyErrorKind::InvalidOpModifier { .. }))
         .count();
     assert_eq!(
-        mod_errs, 4,
-        "expected 4 InvalidOpModifier errors, got: {:?}",
+        mod_errs, 5,
+        "expected 5 InvalidOpModifier errors, got: {:?}",
         r.errors
     );
     assert!(
@@ -853,6 +867,94 @@ fn scale_256kib_stack_cfg_const_and_ty_chains() {
             assert!(dbg.starts_with("Union([Union(["));
             assert_eq!(Ty::union([cloned_ty]), Ty::DynPrim(DynPrim::Number));
             drop(deep_ty);
+
+            // 5. 1,024-case `Op::Switch` + 1,000-step `EnvBase::Value` chain through
+            //    `normal_succs`, `DomTree`, `verify_module`, `remap_module_body`, and
+            //    `modules_structurally_eq` on a 256 KiB stack.
+            let mut ms = mk_module();
+            let fs = add_func(&mut ms);
+            let es = ms.func(fs).unwrap().blocks[0];
+            let disc = add_param(&mut ms, fs, 0, Ty::Any);
+            let mut env_chain = emit(
+                &mut ms,
+                es,
+                Op::GetEnv {
+                    env: EnvBase::Current,
+                    level: 0,
+                },
+                Ty::Any,
+            );
+            for _ in 0..1_000 {
+                env_chain = emit(
+                    &mut ms,
+                    es,
+                    Op::NewLexEnv {
+                        parent: EnvBase::Value(env_chain),
+                        num_vars: 1,
+                        kind: LexEnvKind::Plain,
+                    },
+                    Ty::Any,
+                );
+            }
+            let case_count = 1_024usize;
+            let mut cases = Vec::with_capacity(case_count);
+            for idx in 0..case_count {
+                let cid = ms.consts.intern(Const::Int64(idx as i64));
+                let target = add_block(&mut ms, fs);
+                link(&mut ms, es, target, EdgeKind::Normal);
+                let loaded = emit(
+                    &mut ms,
+                    target,
+                    Op::GetLexVar {
+                        env: EnvBase::Value(env_chain),
+                        level: 0,
+                        slot: 0,
+                        kind: LexEnvKind::Plain,
+                    },
+                    Ty::Any,
+                );
+                emit_void(
+                    &mut ms,
+                    target,
+                    Op::Return {
+                        value: Some(loaded),
+                    },
+                );
+                cases.push((cid, target));
+            }
+            let default_dest = add_block(&mut ms, fs);
+            link(&mut ms, es, default_dest, EdgeKind::Normal);
+            emit_void(
+                &mut ms,
+                default_dest,
+                Op::Return {
+                    value: Some(env_chain),
+                },
+            );
+            let sw_iid = emit_void(
+                &mut ms,
+                es,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: disc,
+                    cases,
+                    default_dest,
+                })),
+            );
+            let succs = normal_succs(&ms.inst(sw_iid).unwrap().op);
+            assert!(matches!(succs, NormalSuccs::Spill(_)));
+            assert_eq!(succs.len(), case_count + 1);
+            let dts = DomTree::compute_normal(&ms, fs).unwrap();
+            assert_eq!(dts.idom(default_dest), Some(es));
+            let rs = verify_module(&ms);
+            assert!(
+                rs.is_ok(),
+                "switch+env scale verify errors: {:?}",
+                rs.errors
+            );
+            let mut ms_copy = ms.clone();
+            let mut id_remapper = FragmentRemapper::default();
+            remap_module_body(&mut ms_copy, &mut id_remapper);
+            assert_eq!(modules_structurally_eq(&ms, &ms_copy), Ok(()));
         })
         .unwrap();
     handle.join().unwrap();

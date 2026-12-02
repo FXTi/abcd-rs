@@ -56,6 +56,9 @@ fn leaf_blocks(tree: &RegionTree) -> Vec<BlockId> {
                 stack.extend(then.iter().copied());
                 stack.extend(otherwise.iter().copied());
             }
+            RegionNode::Switch { arms, .. } => {
+                stack.extend(arms.iter().map(|&(_, r)| r));
+            }
             RegionNode::Irreducible { blocks, .. } => out.extend(blocks.iter().copied()),
         }
     }
@@ -195,6 +198,9 @@ fn leaf_blocks_from(tree: &RegionTree, node: &RegionNode) -> Vec<BlockId> {
                 out.push(*head);
                 stack.extend(then.iter().map(|&c| tree.node(c).clone()));
                 stack.extend(otherwise.iter().map(|&c| tree.node(c).clone()));
+            }
+            RegionNode::Switch { arms, .. } => {
+                stack.extend(arms.iter().map(|&(_, c)| tree.node(c).clone()));
             }
             RegionNode::Irreducible { blocks, .. } => out.extend(blocks.iter().copied()),
         }

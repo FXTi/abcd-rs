@@ -192,9 +192,9 @@ fn ctor_has_no_custom_return(
                                         .unwrap_or(own_this);
                                     peel_movs(module, eff_this) == own_this
                                 }) => {}
-                            Op::GetLexVar { level, slot, kind }
-                                if block_set.contains(&leaf_inst.block) =>
-                            {
+                            Op::GetLexVar {
+                                level, slot, kind, ..
+                            } if block_set.contains(&leaf_inst.block) => {
                                 let Some(entry) = env_stack_at
                                     .get(leaf_iid.index())
                                     .and_then(|es| es.chain(*kind))
@@ -223,6 +223,7 @@ fn ctor_has_no_custom_return(
                                                 slot: ps,
                                                 value: pv,
                                                 kind: pk,
+                                                ..
                                             } = &pinst.op
                                             && *pk == *kind
                                             && *ps == *slot
@@ -420,6 +421,7 @@ impl ThisFilterIndex {
                         slot,
                         value,
                         kind,
+                        ..
                     } => {
                         if is_nullish_const(module, *value) {
                             continue;
@@ -445,7 +447,9 @@ impl ThisFilterIndex {
                             }
                         }
                     }
-                    Op::GetLexVar { level, slot, kind } => {
+                    Op::GetLexVar {
+                        level, slot, kind, ..
+                    } => {
                         if let Some(r) = inst.result
                             && !base_cls_vals.contains(&r)
                         {
@@ -1047,12 +1051,14 @@ impl ThisFilterIndex {
                                         && *setter != ov
                                 }
                                 Op::PutLexVar {
+                                    env,
                                     level,
                                     slot,
                                     value,
                                     kind,
                                 } => {
                                     *value == ov
+                                        && env.as_value() != Some(ov)
                                         && env_stack_at
                                             .get(iid.index())
                                             .and_then(|es| es.chain(*kind))

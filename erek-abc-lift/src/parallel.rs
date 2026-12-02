@@ -25,8 +25,8 @@ use rayon::prelude::*;
 use erek_abc_file::{Class, File, Method};
 use erek_ir::{
     Block, BlockId, ClassData, ClassId, Const, ConstId, Dialect, ExportDecl, FieldId, FuncId,
-    FunctionData, IdRemapper, ImportDecl, Inst, InstId, ModuleRequest, Sym, SymbolTable, Value,
-    ValueId,
+    FunctionData, IdRemapper, ImportDecl, Inst, InstId, ModuleRecord, ModuleRequest, Sym,
+    SymbolTable, Value, ValueId,
 };
 
 use crate::metadata::{self, LegacyModuleSlotIndex};
@@ -110,6 +110,7 @@ pub(crate) struct SharedLiftState<'a, 'f> {
     pub(crate) base_sym: &'a SymbolTable,
     pub(crate) base_consts: &'a erek_ir::ConstPool,
     pub(crate) base_classes: &'a [ClassData],
+    pub(crate) base_module_records: &'a [ModuleRecord],
     pub(crate) base_class_to_id: &'a HashMap<erek_abc_file::StringId, ClassId>,
     pub(crate) method_names: &'a [Sym],
     pub(crate) field_ids: &'a [(ClassId, FieldId)],
@@ -132,10 +133,10 @@ pub(crate) struct MethodLiftCtx<'a, 'f> {
     shared: &'a SharedLiftState<'a, 'f>,
     arenas: LocalArenas,
     events: Vec<MethodEvent>,
-    local_syms: Vec<LocalSymKind>,
+    local_sym_count: usize,
     local_sid_to_sym: HashMap<erek_abc_file::StringId, Sym>,
     local_str_to_sym: HashMap<&'static str, Sym>,
-    local_classes: Vec<erek_abc_file::StringId>,
+    local_class_count: usize,
     local_class_to_id: HashMap<erek_abc_file::StringId, ClassId>,
     /// Maps `local_const_rel -> index in self.events`.
     local_const_events: Vec<u32>,
@@ -151,12 +152,6 @@ pub(crate) struct MethodLiftCtx<'a, 'f> {
     debug_source_code_sid: Option<erek_abc_file::StringId>,
 }
 
-#[derive(Clone, Copy)]
-enum LocalSymKind {
-    FileSid(erek_abc_file::StringId),
-    StaticStr(&'static str),
-}
-
 impl<'a, 'f> MethodLiftCtx<'a, 'f> {
     fn new(shared: &'a SharedLiftState<'a, 'f>, insn_hint: usize) -> Self {
         Self {
@@ -167,10 +162,10 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
                 values: Vec::with_capacity(insn_hint),
             },
             events: Vec::new(),
-            local_syms: Vec::new(),
+            local_sym_count: 0,
             local_sid_to_sym: HashMap::new(),
             local_str_to_sym: HashMap::new(),
-            local_classes: Vec::new(),
+            local_class_count: 0,
             local_class_to_id: HashMap::new(),
             local_const_events: Vec::new(),
             local_scalar_consts: HashMap::new(),
@@ -201,16 +196,16 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
         self.shared.base_consts.len()
     }
 
-    fn alloc_local_sym(&mut self, kind: LocalSymKind, ev: MethodEvent) -> Sym {
-        let id = Sym::new((self.base_sym_len() + self.local_syms.len()) as u32);
-        self.local_syms.push(kind);
+    fn alloc_local_sym(&mut self, ev: MethodEvent) -> Sym {
+        let id = Sym::new((self.base_sym_len() + self.local_sym_count) as u32);
+        self.local_sym_count += 1;
         self.events.push(ev);
         id
     }
 
     fn alloc_local_class(&mut self, sid: erek_abc_file::StringId) -> ClassId {
-        let id = ClassId::new((self.base_class_len() + self.local_classes.len()) as u32);
-        self.local_classes.push(sid);
+        let id = ClassId::new((self.base_class_len() + self.local_class_count) as u32);
+        self.local_class_count += 1;
         self.events.push(MethodEvent::ForeignClass(sid));
         id
     }
@@ -352,27 +347,6 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
         }
     }
 
-    fn resolve_sym_str(&self, sym: Sym) -> Option<&str> {
-        if let Some(rel) = sym.index().checked_sub(self.base_sym_len()) {
-            match *self.local_syms.get(rel)? {
-                LocalSymKind::FileSid(sid) => self.shared.file.strings.resolve(sid),
-                LocalSymKind::StaticStr(s) => Some(s),
-            }
-        } else {
-            self.shared.base_sym.resolve(sym)
-        }
-    }
-
-    fn resolve_class_descriptor_str(&self, cid: ClassId) -> Option<&str> {
-        if let Some(rel) = cid.index().checked_sub(self.base_class_len()) {
-            let sid = *self.local_classes.get(rel)?;
-            self.shared.file.strings.resolve(sid)
-        } else {
-            let desc_sym = self.shared.base_classes.get(cid.index())?.descriptor;
-            self.shared.base_sym.resolve(desc_sym)
-        }
-    }
-
     fn get_const(&self, cid: ConstId) -> Option<&Const> {
         if let Some(rel) = cid.index().checked_sub(self.base_const_len()) {
             let ev_idx = *self.local_const_events.get(rel)? as usize;
@@ -384,52 +358,6 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
             self.shared.base_consts.get(cid)
         }
     }
-
-    fn call_type_frame_slots(&self, fd: &FunctionData) -> Option<erek_ir::FrameSlots> {
-        for ann in &fd.annotations {
-            if self.resolve_class_descriptor_str(ann.class) != Some("L_ESCallTypeAnnotation;") {
-                continue;
-            }
-            for (name, value) in &ann.elements {
-                if self.resolve_sym_str(*name) != Some("callType") {
-                    continue;
-                }
-                let erek_ir::AnnValue::Const(cid) = value else {
-                    continue;
-                };
-                let Some(konst) = self.get_const(*cid) else {
-                    continue;
-                };
-                let bits = match konst {
-                    Const::Int8(v) => u32::from(*v),
-                    Const::Int32(v) => *v,
-                    Const::Int64(v) => *v as u32,
-                    Const::UInt64(v) => *v as u32,
-                    Const::Float32(raw) => {
-                        let f = f32::from_bits(*raw);
-                        if !f.is_finite() {
-                            continue;
-                        }
-                        (f as i64) as u32
-                    }
-                    Const::Number(raw) => {
-                        let f = f64::from_bits(*raw);
-                        if !f.is_finite() {
-                            continue;
-                        }
-                        (f as i64) as u32
-                    }
-                    _ => continue,
-                };
-                return Some(erek_ir::FrameSlots {
-                    func: bits & 0b1000 != 0,
-                    new_target: bits & 0b0010 != 0,
-                    this: bits & 0b0001 != 0,
-                });
-            }
-        }
-        None
-    }
 }
 
 impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
@@ -438,6 +366,11 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
     #[inline]
     fn file(&self) -> &'f File {
         self.shared.file
+    }
+
+    #[inline]
+    fn backend_dialect(&self) -> Dialect {
+        self.shared.dialect
     }
 
     #[inline]
@@ -495,7 +428,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
                 return Some(existing);
             }
         }
-        let sym = self.alloc_local_sym(LocalSymKind::FileSid(sid), MethodEvent::SymFile(sid));
+        let sym = self.alloc_local_sym(MethodEvent::SymFile(sid));
         self.local_sid_to_sym.insert(sid, sym);
         Some(sym)
     }
@@ -507,7 +440,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         if let Some(&local) = self.local_str_to_sym.get(s) {
             return local;
         }
-        let sym = self.alloc_local_sym(LocalSymKind::StaticStr(s), MethodEvent::SymStr(s));
+        let sym = self.alloc_local_sym(MethodEvent::SymStr(s));
         self.local_str_to_sym.insert(s, sym);
         sym
     }
@@ -578,14 +511,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
     }
 
     fn backend_this_param_index(&self, fd: &FunctionData) -> Option<usize> {
-        let slots = self
-            .call_type_frame_slots(fd)
-            .unwrap_or_else(|| match self.shared.dialect {
-                Dialect::DynamicEcma => erek_ir::FrameSlots::DEFAULT,
-                Dialect::StaticArkTS => erek_ir::FrameSlots::for_static_arkts(
-                    fd.modifiers.contains(erek_ir::Modifiers::STATIC),
-                ),
-            });
+        let slots = fd.frame_abi.slots;
         let idx = slots.this_index()?;
         if fd.params.len() < slots.implicit_count() {
             return None;
@@ -602,6 +528,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         metadata::resolve_legacy_module_slots(
             class_id,
             self.shared.base_classes,
+            self.shared.base_module_records,
             self.shared.class_module_slots,
             self.shared.base_imports,
             self.shared.base_exports,
@@ -844,6 +771,7 @@ pub(crate) fn lift_methods_parallel<'f>(
             base_sym: &lf.module.sym,
             base_consts: &lf.module.consts,
             base_classes: &lf.module.classes,
+            base_module_records: &lf.module.module_records,
             base_class_to_id: &lf.class_to_id,
             method_names: &lf.method_names,
             field_ids: &lf.field_ids,

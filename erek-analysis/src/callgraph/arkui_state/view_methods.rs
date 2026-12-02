@@ -854,8 +854,7 @@ pub(super) fn resolve_clean_sdk_ident(
                         return Some(prop_s.to_owned());
                     }
                     let spec_s = module
-                        .class(f_cid)
-                        .and_then(|cd| cd.es_module.as_ref())
+                        .class_es_module(f_cid)
                         .and_then(|em| em.module_requests.get(*index as usize))
                         .and_then(|mr| module.sym.resolve(mr.specifier))?;
                     let tail = spec_s.rsplit(['.', ':', '/']).next()?;
@@ -1040,6 +1039,8 @@ pub(super) fn recognize_reactive_getter_body(
                 | Op::Return { .. }
                 | Op::Branch { .. }
                 | Op::CondBranch { .. }
+                | Op::Switch(_)
+                | Op::GetEnv { .. }
                 | Op::Unreachable => {}
                 Op::Call { .. } if allowed_calls.contains(&iid) => {}
                 _ => return None,
@@ -1094,6 +1095,8 @@ pub(super) fn recognize_reactive_setter_body(
                 | Op::UnaryOp { .. }
                 | Op::CondBranch { .. }
                 | Op::Branch { .. }
+                | Op::Switch(_)
+                | Op::GetEnv { .. }
                 | Op::Unreachable => {}
                 Op::Return { value } => {
                     if value.is_some_and(|rv| !is_nullish_val(module, rv)) {

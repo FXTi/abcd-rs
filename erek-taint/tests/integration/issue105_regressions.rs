@@ -61,8 +61,18 @@ fn add_esm_record(m: &mut Module, desc: &str, esm: EsModule) -> ClassId {
     let cid = ClassId::new(m.classes.len() as u32);
     let dsym = m.sym.intern(desc);
     let mut cls = ClassData::new(dsym, dsym);
-    cls.es_module = Some(esm);
+    cls.role = if desc == "L_GLOBAL;" {
+        erek_ir::ClassRole::Global
+    } else {
+        erek_ir::ClassRole::ModuleRecord
+    };
     m.classes.push(cls);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: dsym,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(esm),
+    });
     cid
 }
 
@@ -71,6 +81,9 @@ fn add_static_fn_in(m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, nsym, kind);
     fd.modifiers = Modifiers::STATIC;
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    }
     m.functions.push(fd);
     m.classes[cid.index()].methods.push(fid);
     add_block(m, fid);
@@ -124,6 +137,7 @@ fn p3_taint_1_rung2_closed_dispatch_rejects_incomplete_callees_subset_of_prov() 
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -133,6 +147,7 @@ fn p3_taint_1_rung2_closed_dispatch_rejects_incomplete_callees_subset_of_prov() 
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 0,
                 value: id_clo,
@@ -156,6 +171,7 @@ fn p3_taint_1_rung2_closed_dispatch_rejects_incomplete_callees_subset_of_prov() 
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -165,6 +181,7 @@ fn p3_taint_1_rung2_closed_dispatch_rejects_incomplete_callees_subset_of_prov() 
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: safe_clo,
@@ -187,6 +204,7 @@ fn p3_taint_1_rung2_closed_dispatch_rejects_incomplete_callees_subset_of_prov() 
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -258,6 +276,7 @@ fn p3_taint_2_multi_symbol_store_private_weak_update_propagates_and_preserves() 
         &mut m,
         b_cls_a,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -287,6 +306,7 @@ fn p3_taint_2_multi_symbol_store_private_weak_update_propagates_and_preserves() 
             &mut m,
             rb,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -322,6 +342,7 @@ fn p3_taint_2_multi_symbol_store_private_weak_update_propagates_and_preserves() 
         &mut m,
         b_cls_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -2201,6 +2222,7 @@ fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -2209,6 +2231,7 @@ fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 0,
                 kind: LexEnvKind::Plain,
@@ -2242,6 +2265,7 @@ fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: LexEnvKind::Plain,
             },
@@ -2284,6 +2308,7 @@ fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: base_cls,

@@ -1059,8 +1059,8 @@ mod tests {
             h1,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: p1,
-                right: p1,
+                lhs: p1,
+                rhs: p1,
             },
             None,
         );
@@ -1169,10 +1169,10 @@ mod tests {
         assert!(matches!(
             module.insts[add_iid.index()].op,
             Op::BinaryOp {
-                left,
-                right,
+                lhs,
+                rhs,
                 ..
-            } if left == param0 && right == param0
+            } if lhs == param0 && rhs == param0
         ));
         // Debug entries referencing `p1_iid` were pruned/adjusted cleanly.
         let dbg = module.functions[func_id.index()].debug.as_ref().unwrap();

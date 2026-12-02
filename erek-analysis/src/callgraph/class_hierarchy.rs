@@ -203,7 +203,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         let referenced_static = collect_referenced_static_classes(module);
         for (ci, cls_data) in module.classes.iter().enumerate() {
             let rcid = ClassId::new(ci as u32);
-            if should_index_static_class(module, cls_data, referenced_static[ci]) {
+            if should_index_static_class(module, rcid, cls_data, referenced_static[ci]) {
                 let cdef_id = index_static_class_data(
                     module,
                     rcid,
@@ -224,6 +224,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         let mut capture_sites: Vec<(InstId, FuncId)> = Vec::new();
         let mut child_funcs_of: Vec<Vec<FuncId>> = vec![Vec::new(); num_funcs];
         let mut has_env_mut_ops = vec![false; num_funcs];
+        let mut any_ssa_env = false;
         let mut is_lex_or_cap = vec![false; num_insts];
         let mut func_lex_or_cap_insts: Vec<Vec<InstId>> = vec![Vec::new(); num_funcs];
         let mut lex_accesses: Vec<(InstId, LexAccessKind)> = Vec::new();
@@ -338,7 +339,10 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 }
                             }
                         }
-                        Op::DefineFunc { body, .. } => {
+                        Op::DefineFunc { body, env, .. } => {
+                            if matches!(env, erek_ir::EnvBase::Value(_)) {
+                                any_ssa_env = true;
+                            }
                             mark_lex_or_cap = true;
                             capture_sites.push((iid, *body));
                             push_unique_func(&mut child_funcs_of[fi], *body);
@@ -352,15 +356,28 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 push_unique_func(&mut child_funcs_of[fi], body);
                             }
                         }
-                        Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } | Op::PopLexEnv => {
+                        Op::NewLexEnv { parent, .. } | Op::NewLexEnvWithName { parent, .. } => {
+                            has_env_mut_ops[fi] = true;
+                            if matches!(parent, erek_ir::EnvBase::Value(_)) {
+                                any_ssa_env = true;
+                            }
+                        }
+                        Op::PopLexEnv => {
                             has_env_mut_ops[fi] = true;
                         }
+                        Op::GetEnv { .. } => {
+                            any_ssa_env = true;
+                        }
                         Op::PutLexVar {
+                            env,
                             level,
                             slot,
                             value,
                             kind,
                         } if *kind != LexEnvKind::Patch => {
+                            if matches!(env, erek_ir::EnvBase::Value(_)) {
+                                any_ssa_env = true;
+                            }
                             mark_lex_or_cap = true;
                             lex_accesses.push((
                                 iid,
@@ -373,7 +390,12 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 },
                             ));
                         }
-                        Op::GetLexVar { level, kind, .. } if *kind != LexEnvKind::Patch => {
+                        Op::GetLexVar {
+                            env, level, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            if matches!(env, erek_ir::EnvBase::Value(_)) {
+                                any_ssa_env = true;
+                            }
                             mark_lex_or_cap = true;
                             lex_accesses.push((
                                 iid,
@@ -640,7 +662,30 @@ impl<'m> ClassHierarchyIndex<'m> {
 
         let mut get_lex_sites: HashMap<InstId, Vec<InstId>> = HashMap::new();
         let mut lex_stores: HashMap<(InstId, u16), Vec<(FuncId, ValueId)>> = HashMap::new();
+        let ssa_lex =
+            any_ssa_env.then(|| crate::dataflow::lex_env::StaticLexEnvIndex::build(module, links));
         for (iid, access) in lex_accesses {
+            if let Some(ref ssa) = ssa_lex {
+                let sites = ssa.explicit_sites_at(iid);
+                match access {
+                    LexAccessKind::Put {
+                        func, slot, value, ..
+                    } => {
+                        for &env_site in sites {
+                            lex_stores
+                                .entry((env_site, slot))
+                                .or_default()
+                                .push((func, value));
+                        }
+                    }
+                    LexAccessKind::Get { .. } => {
+                        if !sites.is_empty() {
+                            get_lex_sites.insert(iid, sites.to_vec());
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(dual) = stack_at.get(&iid) else {
                 continue;
             };
@@ -1651,33 +1696,31 @@ fn collect_referenced_static_classes(module: &Module) -> Vec<bool> {
 
 fn should_index_static_class(
     module: &Module,
+    rcid: ClassId,
     cls_data: &erek_ir::ClassData,
     is_referenced: bool,
 ) -> bool {
-    if cls_data.modifiers.contains(Modifiers::ANNOTATION) {
+    if cls_data.modifiers.contains(Modifiers::ANNOTATION)
+        || crate::module_link::is_metadata_class(module, cls_data)
+    {
         return false;
     }
     let desc = module.sym.resolve(cls_data.descriptor).unwrap_or("");
-    if matches!(
-        desc,
-        "L_ESModuleRecord;"
-            | "L_ESScopeNamesRecord;"
-            | "L_ModuleRequestPhaseRecord;"
-            | "L_ESSlotNumberAnnotation;"
-            | "L_ESConcurrentModuleRequestsAnnotation;"
-            | "L_ESCallTypeAnnotation;"
-    ) {
-        return false;
-    }
     if cls_data.super_class.is_some() || !cls_data.interfaces.is_empty() || is_referenced {
         return true;
     }
-    cls_data.es_module.is_none()
-        && desc != "L_GLOBAL;"
+    module.class_module_record(rcid).is_none()
+        && !cls_data.role.is_module_record()
+        && !crate::module_link::is_global_class(module, cls_data)
         && desc != "LETSGLOBAL;"
         && !desc.ends_with("/ETSGLOBAL;")
         && (cls_data.source_lang == SourceLang::ArkTS
-            || cls_data.modifiers.contains(Modifiers::INTERFACE))
+            || cls_data.modifiers.contains(Modifiers::INTERFACE)
+            || cls_data.methods.iter().any(|&fid| {
+                module
+                    .func(fid)
+                    .is_some_and(|f| module.func_dialect(f) == erek_ir::Dialect::StaticArkTS)
+            }))
 }
 
 fn index_static_class_data(
@@ -1716,7 +1759,7 @@ fn index_static_class_data(
             }
             continue;
         }
-        if mname == "func_main_0" || mname == "<cctor>" {
+        if crate::module_link::is_singleton_init_func(module, fd) {
             continue;
         }
         let is_static = fd.modifiers.contains(Modifiers::STATIC);

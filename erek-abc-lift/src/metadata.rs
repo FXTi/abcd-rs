@@ -25,13 +25,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use erek_abc_file::{
-    self, AccessFlags, AnnotationValue, Class, Field, Method, ModuleData, ModuleRecord,
-    ModuleRequestPhase, Type,
+    self, AccessFlags, AnnotationValue, Class, Field, Method, ModuleData,
+    ModuleRecord as FileModuleRecord, ModuleRequestPhase, Type,
 };
 use erek_ir::{
-    AnnValue, Annotation, ClassData, ClassId, Const, ConstId, EsModule, ExportDecl, FieldData,
-    FunctionData, FunctionKind, ImportDecl, LineEntry, LocalName, LocalScope, Modifiers,
-    ModuleRequest, Signature, SourceLang, StaticTy, Sym, Ty, ValueId,
+    AnnValue, Annotation, ClassData, ClassId, ClassRole, Const, ConstId, Dialect, EsModule,
+    ExportDecl, FieldData, FrameAbi, FuncRole, FunctionData, FunctionKind, ImportDecl, LineEntry,
+    LocalName, LocalScope, Modifiers, ModuleRecord, ModuleRecordKind, ModuleRequest, Signature,
+    SourceLang, StaticTy, Sym, Ty, ValueId,
 };
 
 use crate::resolve;
@@ -162,13 +163,19 @@ impl LegacyModuleSlotIndex {
 }
 
 /// Resolve or lazily initialize the active [`LegacyModuleSlotIndex`] for `class_id`
-/// (enclosing `ClassData::es_module` first, falling back to non-empty standalone
-/// module tables; `OnceLock` builds each class index at most once in `O(E + I + R)`
-/// across sequential and parallel lifting while incurring zero allocation on
-/// modern `.abc` files with no legacy module-var opcodes).
+/// (enclosing `ClassData::module_record` ESM tables first, falling back to
+/// non-empty standalone module tables; `OnceLock` builds each class index at
+/// most once in `O(E + I + R)` across sequential and parallel lifting while
+/// incurring zero allocation on modern `.abc` files with no legacy module-var
+/// opcodes).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "borrows disjoint Module and SharedLiftState slices directly across sequential and parallel lifting"
+)]
 pub(crate) fn resolve_legacy_module_slots<'a>(
     class_id: ClassId,
     classes: &'a [ClassData],
+    module_records: &'a [ModuleRecord],
     class_slots: &'a [OnceLock<Box<LegacyModuleSlotIndex>>],
     standalone_imports: &'a [ImportDecl],
     standalone_exports: &'a [ExportDecl],
@@ -177,7 +184,9 @@ pub(crate) fn resolve_legacy_module_slots<'a>(
 ) -> Option<&'a LegacyModuleSlotIndex> {
     if let Some(esm) = classes
         .get(class_id.index())
-        .and_then(|c| c.es_module.as_ref())
+        .and_then(|c| c.module_record)
+        .and_then(|mrid| module_records.get(mrid.index()))
+        .and_then(ModuleRecord::as_esm)
         && let Some(cell) = class_slots.get(class_id.index())
     {
         return Some(
@@ -242,6 +251,124 @@ pub fn modifiers(flags: AccessFlags) -> Modifiers {
         m |= Modifiers::ANNOTATION;
     }
     m
+}
+
+/// Classify a class record's semantic [`ClassRole`] (`#107`, `ADR-26`).
+pub(crate) fn classify_class_role(
+    desc: &str,
+    cls_modifiers: Modifiers,
+    has_module_data: bool,
+) -> ClassRole {
+    if desc == "L_GLOBAL;" {
+        ClassRole::Global
+    } else if has_module_data {
+        ClassRole::ModuleRecord
+    } else if cls_modifiers.contains(Modifiers::ANNOTATION)
+        || matches!(
+            desc,
+            "L_ESModuleRecord;"
+                | "L_ESScopeNamesRecord;"
+                | "L_ModuleRequestPhaseRecord;"
+                | "L_JsonFileContentRecord;"
+        )
+        || (desc.starts_with("L_ES") && desc.ends_with("Annotation;"))
+    {
+        ClassRole::Metadata
+    } else {
+        ClassRole::Normal
+    }
+}
+
+/// Iterate all four retention buckets of an [`erek_abc_file::Annotations`] set
+/// in canonical fold order (`compile_time`, `runtime`, `compile_time_type`,
+/// `runtime_type`).
+fn iter_file_annotations(
+    anns: &erek_abc_file::Annotations,
+) -> impl Iterator<Item = &erek_abc_file::Annotation> {
+    anns.compile_time
+        .iter()
+        .chain(anns.runtime.iter())
+        .chain(anns.compile_time_type.iter())
+        .chain(anns.runtime_type.iter())
+}
+
+/// Classify a method's semantic [`FuncRole`] directly from `file.strings` (`#107`).
+pub(crate) fn func_role(file: &erek_abc_file::File, method: &Method) -> FuncRole {
+    match file.strings.as_str(method.name) {
+        Some("func_main_0") => FuncRole::ModuleInit,
+        Some("<cctor>") => FuncRole::ClassStaticInit,
+        _ => FuncRole::Normal,
+    }
+}
+
+/// Translate method-level [`Modifiers`], combining `access_flags` (`ACC_NATIVE`
+/// -> [`Modifiers::NATIVE`]), `method.function_kind`
+/// ([`erek_abc_file::FunctionKind::ConcurrentFunction`] -> [`Modifiers::CONCURRENT`],
+/// [`erek_abc_file::FunctionKind::SendableFunction`] -> [`Modifiers::SENDABLE`]),
+/// and `O(1)` `file.strings` annotation checks (`L_ESConcurrentModuleRequestsAnnotation;`
+/// / `L_ESSendableAnnotation;`, `#107`).
+pub(crate) fn translate_method_modifiers(file: &erek_abc_file::File, method: &Method) -> Modifiers {
+    let mut m = modifiers(method.access_flags);
+    if method.access_flags.contains(AccessFlags::NATIVE) {
+        m |= Modifiers::NATIVE;
+    }
+    match method.function_kind {
+        erek_abc_file::FunctionKind::ConcurrentFunction => m |= Modifiers::CONCURRENT,
+        erek_abc_file::FunctionKind::SendableFunction => m |= Modifiers::SENDABLE,
+        _ => {}
+    }
+    for ann in iter_file_annotations(&method.annotations) {
+        match file.strings.as_str(ann.class_descriptor) {
+            Some("L_ESConcurrentModuleRequestsAnnotation;") => m |= Modifiers::CONCURRENT,
+            Some("L_ESSendableAnnotation;") => m |= Modifiers::SENDABLE,
+            _ => {}
+        }
+    }
+    m
+}
+
+/// Decode a method's explicit or default [`FrameAbi`] directly from `(dialect,
+/// method_modifiers)` and `method.annotations` (`L_ESCallTypeAnnotation;`
+/// `callType`, `#107`) with zero stateful table dependencies so sequential and
+/// parallel lifting agree 100%.
+pub(crate) fn method_frame_abi(
+    file: &erek_abc_file::File,
+    method: &Method,
+    dialect: Dialect,
+    method_modifiers: Modifiers,
+) -> FrameAbi {
+    match dialect {
+        Dialect::StaticArkTS => {
+            FrameAbi::for_static_arkts(method_modifiers.contains(Modifiers::STATIC))
+        }
+        Dialect::DynamicEcma => {
+            for ann in iter_file_annotations(&method.annotations) {
+                if file.strings.as_str(ann.class_descriptor) != Some("L_ESCallTypeAnnotation;") {
+                    continue;
+                }
+                for elem in &ann.elements {
+                    if file.strings.as_str(elem.name) != Some("callType") {
+                        continue;
+                    }
+                    let bits = match &elem.value {
+                        AnnotationValue::U32(v) => *v,
+                        AnnotationValue::I32(v) => *v as u32,
+                        AnnotationValue::U16(v) => u32::from(*v),
+                        AnnotationValue::I16(v) => (*v as i32) as u32,
+                        AnnotationValue::U8(v) => u32::from(*v),
+                        AnnotationValue::I8(v) => (*v as i32) as u32,
+                        AnnotationValue::U64(v) => *v as u32,
+                        AnnotationValue::I64(v) => *v as u32,
+                        AnnotationValue::F32(v) if v.is_finite() => (*v as i64) as u32,
+                        AnnotationValue::F64(v) if v.is_finite() => (*v as i64) as u32,
+                        _ => continue,
+                    };
+                    return FrameAbi::from_call_type_bits(bits);
+                }
+            }
+            FrameAbi::DYNAMIC_DEFAULT
+        }
+    }
 }
 
 /// Map the file's source language (JavaScript folds into EcmaScript;
@@ -338,9 +465,10 @@ pub(crate) fn external_params<'f, B: LiftBackend<'f>>(lf: &mut B, method: &Metho
     params
 }
 
-/// Lift a class header (`ClassData`, including `fields`, `annotations`,
-/// `es_module`, `scope_names`, and reserved `methods` list) into its reserved
-/// class-table slot **before** lifting any method body (`D3`).
+/// Lift a class header (`ClassData`, including `role`, `fields`, `annotations`,
+/// `module_record` + `Module::module_records`, `scope_names`, and reserved
+/// `methods` list) into its reserved class-table slot **before** lifting any
+/// method body (`D3`, `#107`).
 pub fn lift_class_header<'f>(
     lf: &mut Lifter<'f>,
     class_key: erek_abc_file::StringId,
@@ -365,11 +493,13 @@ pub fn lift_class_header<'f>(
         .filter_map(|&s| lf.class_of_descriptor(s))
         .collect();
 
-    let class_desc_str = lf.file.strings.resolve(class.descriptor).unwrap_or("");
-    let is_standalone_module_record = class_desc_str == erek_abc_file::ES_MODULE_RECORD_DESCRIPTOR
-        || class_desc_str == "L_ModuleRequestPhaseRecord;";
+    let class_desc_exact = lf.file.strings.as_str(class.descriptor);
+    let is_standalone_module_record = matches!(
+        class_desc_exact,
+        Some(erek_abc_file::ES_MODULE_RECORD_DESCRIPTOR | "L_ModuleRequestPhaseRecord;")
+    );
     let is_standalone_scope_record =
-        class_desc_str == erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR;
+        class_desc_exact == Some(erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
 
     let mut class_module_data: Option<&'f ModuleData> = None;
     let mut class_module_phase: Option<&'f ModuleRequestPhase> = None;
@@ -393,27 +523,48 @@ pub fn lift_class_header<'f>(
         .map(|mi| erek_ir::FuncId::new(func_base + mi as u32))
         .collect();
 
+    let cls_modifiers = modifiers(class.access_flags);
+    let role = classify_class_role(
+        class_desc_exact.unwrap_or(""),
+        cls_modifiers,
+        class_module_data.is_some(),
+    );
     let es_module = match class_module_data {
         Some(md) => Some(build_es_module(lf, md, class_module_phase)?),
         None => None,
     };
 
     // Publish complete `ClassData` into the reserved slot before any method
-    // body is lifted (`D3`).
+    // body is lifted (`D3`); `add_module_record` then links `cls.module_record`
+    // in place when `es_module` is present (`#107`).
     lf.module.classes[class_id.index()] = ClassData {
         descriptor,
         name,
-        modifiers: modifiers(class.access_flags),
+        modifiers: cls_modifiers,
         source_lang: source_lang(class.source_lang),
+        role,
         super_class,
         interfaces,
         fields,
         methods: method_ids,
         annotations,
         source_file,
-        es_module,
+        module_record: None,
         scope_names: class_scope_names,
     };
+    if let Some(esm) = es_module {
+        let entry_func = class
+            .methods
+            .iter()
+            .position(|m| lf.file.strings.as_str(m.name) == Some("func_main_0"))
+            .map(|mi| erek_ir::FuncId::new(func_base + mi as u32));
+        lf.module.add_module_record(ModuleRecord {
+            name,
+            owner_class: Some(class_id),
+            entry_func,
+            kind: ModuleRecordKind::Esm(esm),
+        });
+    }
     Ok(class_id)
 }
 
@@ -930,7 +1081,7 @@ pub fn emit_module_records(lf: &mut Lifter) -> Result<(), LiftError> {
 fn emit_module_record(
     lf: &mut Lifter,
     md: &ModuleData,
-    record: &ModuleRecord,
+    record: &FileModuleRecord,
     imports: &mut Vec<ImportDecl>,
     exports: &mut Vec<ExportDecl>,
 ) -> Result<(), LiftError> {
@@ -945,7 +1096,7 @@ fn emit_module_record(
         lf.sym_of_file_sid(sid).ok_or_else(|| sid_err(sid))
     };
     match record {
-        ModuleRecord::RegularImport {
+        FileModuleRecord::RegularImport {
             local_name,
             import_name,
             module_request_idx,
@@ -963,7 +1114,7 @@ fn emit_module_record(
                 module_request,
             });
         }
-        ModuleRecord::NamespaceImport {
+        FileModuleRecord::NamespaceImport {
             local_name,
             module_request_idx,
         } => {
@@ -976,7 +1127,7 @@ fn emit_module_record(
                 module_request,
             });
         }
-        ModuleRecord::LocalExport {
+        FileModuleRecord::LocalExport {
             local_name,
             export_name,
         } => {
@@ -991,7 +1142,7 @@ fn emit_module_record(
                 export_name,
             });
         }
-        ModuleRecord::IndirectExport {
+        FileModuleRecord::IndirectExport {
             export_name,
             import_name,
             module_request_idx,
@@ -1009,7 +1160,7 @@ fn emit_module_record(
                 module_request,
             });
         }
-        ModuleRecord::StarExport { module_request_idx } => {
+        FileModuleRecord::StarExport { module_request_idx } => {
             let module_request = request_sym(lf, *module_request_idx)?;
             exports.push(ExportDecl::Star { module_request });
         }

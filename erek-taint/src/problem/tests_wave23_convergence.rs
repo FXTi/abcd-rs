@@ -17,8 +17,8 @@ use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::{CmpOp, DefineClassData};
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{CmpOp, DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     Block, BlockId, CallKind, ClassId, Const, Edge, EdgeKind, FuncId, FunctionData, FunctionKind,
@@ -40,8 +40,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -56,6 +62,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -704,6 +722,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
             b_cm,
             Op::DefineFunc {
                 body: f_make,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 2,
             },
@@ -1378,8 +1397,8 @@ fn get_resume_mode_stays_untainted_with_tainted_genobj_and_matches_dense() {
         b_main,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: v_mode,
-            right: v_one,
+            lhs: v_mode,
+            rhs: v_one,
         },
         true,
     );

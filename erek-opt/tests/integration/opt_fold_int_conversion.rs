@@ -25,18 +25,16 @@ use erek_opt::sccp::Sccp;
 
 use common::V2Builder;
 
-/// Build `f() { return <acc_lit> OP <reg_lit> }` — left = acc operand,
-/// right = register operand, the field order lift's `binary_op` emits —
-/// so the vendored semantics is `reg_lit OP acc_lit` (N36).
-fn build_binop_module(op: BinOp, acc_lit: f64, reg_lit: f64) -> (Module, FuncId, InstId) {
+/// Build `f() { return <lhs_lit> OP <rhs_lit> }` (`#107`).
+fn build_binop_module(op: BinOp, lhs_lit: f64, rhs_lit: f64) -> (Module, FuncId, InstId) {
     let mut module = Module::new();
     let func = V2Builder::create_function(&mut module, "f", FunctionKind::Function);
     let inst;
     {
         let mut b = V2Builder::new(&mut module, func);
-        let left = b.emit_number(acc_lit);
-        let right = b.emit_number(reg_lit);
-        let (binop_inst, result) = b.emit(Op::BinaryOp { op, left, right });
+        let lhs = b.emit_number(lhs_lit);
+        let rhs = b.emit_number(rhs_lit);
+        let (binop_inst, result) = b.emit(Op::BinaryOp { op, lhs, rhs });
         inst = binop_inst;
         b.emit_void(Op::Return { value: result });
     }
@@ -61,8 +59,8 @@ fn build_bitnot_module(lit: f64) -> (Module, FuncId, InstId) {
     (module, func, inst)
 }
 
-fn fold_binop<P: FuncPass>(pass: P, op: BinOp, acc_lit: f64, reg_lit: f64) -> f64 {
-    let (mut module, func, inst) = build_binop_module(op, acc_lit, reg_lit);
+fn fold_binop<P: FuncPass>(pass: P, op: BinOp, lhs_lit: f64, rhs_lit: f64) -> f64 {
+    let (mut module, func, inst) = build_binop_module(op, lhs_lit, rhs_lit);
     pass.run(&mut module, func);
     match &module.insts[inst.index()].op {
         Op::LoadConst(cid) => match module.consts.get(*cid) {
@@ -105,16 +103,14 @@ fn ref_to_uint32(n: f64) -> u32 {
 #[test]
 fn js_int_conversion_probes_peephole() {
     // 2147483648 | 0 → -2147483648 (wrap), NOT 2147483647 (saturate).
-    // vreg = 2147483648, acc = 0 (order immaterial for |, kept uniform).
     assert_eq!(
-        fold_binop(Peephole, BinOp::BitOr, 0.0, 2147483648.0),
+        fold_binop(Peephole, BinOp::BitOr, 2147483648.0, 0.0),
         -2147483648.0
     );
     // 1 << -1 → 1 << (0xFFFFFFFF & 31) = 1 << 31 = -2147483648.
-    // vreg = 1 (value), acc = -1 (shift count).
-    assert_eq!(fold_binop(Peephole, BinOp::Shl, -1.0, 1.0), -2147483648.0);
+    assert_eq!(fold_binop(Peephole, BinOp::Shl, 1.0, -1.0), -2147483648.0);
     // Infinity | 0 → ToInt32(Inf) = 0.
-    assert_eq!(fold_binop(Peephole, BinOp::BitOr, 0.0, f64::INFINITY), 0.0);
+    assert_eq!(fold_binop(Peephole, BinOp::BitOr, f64::INFINITY, 0.0), 0.0);
     // ~4294967296 → ~ToInt32(2^32) = ~0 = -1.
     assert_eq!(fold_bitnot(Peephole, 4294967296.0), -1.0);
 }
@@ -122,11 +118,11 @@ fn js_int_conversion_probes_peephole() {
 #[test]
 fn js_int_conversion_probes_sccp() {
     assert_eq!(
-        fold_binop(Sccp, BinOp::BitOr, 0.0, 2147483648.0),
+        fold_binop(Sccp, BinOp::BitOr, 2147483648.0, 0.0),
         -2147483648.0
     );
-    assert_eq!(fold_binop(Sccp, BinOp::Shl, -1.0, 1.0), -2147483648.0);
-    assert_eq!(fold_binop(Sccp, BinOp::BitOr, 0.0, f64::INFINITY), 0.0);
+    assert_eq!(fold_binop(Sccp, BinOp::Shl, 1.0, -1.0), -2147483648.0);
+    assert_eq!(fold_binop(Sccp, BinOp::BitOr, f64::INFINITY, 0.0), 0.0);
     assert_eq!(fold_bitnot(Sccp, 4294967296.0), -1.0);
 }
 
@@ -135,43 +131,43 @@ fn js_int_conversion_probes_sccp() {
 /// bitwise/shift arm.
 #[test]
 fn js_int_conversion_table() {
-    // (op, acc_lit, reg_lit): vendored semantics is reg_lit OP acc_lit.
+    // (op, lhs_lit, rhs_lit): canonical left-to-right `lhs_lit OP rhs_lit`.
     let binop_cases: &[(BinOp, f64, f64)] = &[
-        (BinOp::BitOr, 0.0, f64::NAN),          // NaN|0 → 0
-        (BinOp::BitOr, 0.0, f64::NEG_INFINITY), // -Inf|0 → 0
-        (BinOp::BitAnd, -1.0, 4294967296.0),    // ToInt32(2^32)=0 → 0 & -1 = 0
-        (BinOp::BitXor, 0.0, -2147483649.0),    // wraps to 2147483647
-        (BinOp::BitOr, 0.0, 4294967297.0),      // wraps to 1 (saturate: 2147483647)
-        (BinOp::Shl, 32.0, 1.0),                // 1 << (32&31)=1<<0 → 1
-        (BinOp::Shl, 33.0, 1.0),                // 1 << 1 → 2
-        (BinOp::Shl, -2.0, 1.0),                // 1 << 30 → 1073741824
-        (BinOp::Ashr, -1.0, -8.0),              // -8 >> 31 → -1
-        (BinOp::Shr, -1.0, -8.0),               // (-8 as u32) >>> 31 → 1
-        (BinOp::Shr, 0.0, 4294967297.0),        // ToInt32 → 1 >>> 0 → 1
+        (BinOp::BitOr, f64::NAN, 0.0),          // NaN|0 → 0
+        (BinOp::BitOr, f64::NEG_INFINITY, 0.0), // -Inf|0 → 0
+        (BinOp::BitAnd, 4294967296.0, -1.0),    // ToInt32(2^32)=0 → 0 & -1 = 0
+        (BinOp::BitXor, -2147483649.0, 0.0),    // wraps to 2147483647
+        (BinOp::BitOr, 4294967297.0, 0.0),      // wraps to 1 (saturate: 2147483647)
+        (BinOp::Shl, 1.0, 32.0),                // 1 << (32&31)=1<<0 → 1
+        (BinOp::Shl, 1.0, 33.0),                // 1 << 1 → 2
+        (BinOp::Shl, 1.0, -2.0),                // 1 << 30 → 1073741824
+        (BinOp::Ashr, -8.0, -1.0),              // -8 >> 31 → -1
+        (BinOp::Shr, -8.0, -1.0),               // (-8 as u32) >>> 31 → 1
+        (BinOp::Shr, 4294967297.0, 0.0),        // ToInt32 → 1 >>> 0 → 1
     ];
-    for &(op, acc_lit, reg_lit) in binop_cases {
-        let a = ref_to_int32(reg_lit); // vendored left = vreg
-        let b = ref_to_uint32(acc_lit); // vendored right = acc, masked below
+    for &(op, lhs_lit, rhs_lit) in binop_cases {
+        let a = ref_to_int32(lhs_lit);
+        let b = ref_to_uint32(rhs_lit);
         let want = match op {
-            BinOp::BitAnd => (a & ref_to_int32(acc_lit)) as f64,
-            BinOp::BitOr => (a | ref_to_int32(acc_lit)) as f64,
-            BinOp::BitXor => (a ^ ref_to_int32(acc_lit)) as f64,
+            BinOp::BitAnd => (a & ref_to_int32(rhs_lit)) as f64,
+            BinOp::BitOr => (a | ref_to_int32(rhs_lit)) as f64,
+            BinOp::BitXor => (a ^ ref_to_int32(rhs_lit)) as f64,
             BinOp::Shl => (a << (b & 0x1f)) as f64,
             BinOp::Shr => ((a as u32) >> (b & 0x1f)) as f64,
             BinOp::Ashr => (a >> (b & 0x1f)) as f64,
             other => panic!("not a bitwise/shift op: {other:?}"),
         };
-        let got = fold_binop(Peephole, op, acc_lit, reg_lit);
+        let got = fold_binop(Peephole, op, lhs_lit, rhs_lit);
         assert_eq!(
             got.to_bits(),
             want.to_bits(),
-            "peephole {op:?} vreg({reg_lit}) OP acc({acc_lit}): want {want}, got {got}"
+            "peephole {op:?} lhs({lhs_lit}) OP rhs({rhs_lit}): want {want}, got {got}"
         );
-        let got = fold_binop(Sccp, op, acc_lit, reg_lit);
+        let got = fold_binop(Sccp, op, lhs_lit, rhs_lit);
         assert_eq!(
             got.to_bits(),
             want.to_bits(),
-            "sccp {op:?} vreg({reg_lit}) OP acc({acc_lit}): want {want}, got {got}"
+            "sccp {op:?} lhs({lhs_lit}) OP rhs({rhs_lit}): want {want}, got {got}"
         );
     }
 

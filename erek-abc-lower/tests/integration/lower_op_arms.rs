@@ -923,6 +923,7 @@ fn define_method_of_directly_fused_definefunc() {
         obj = b.create_param();
         name = b.sym("m");
         let (iid, val) = b.emit(Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: Vec::new(),
             length: 1,
@@ -993,4 +994,189 @@ fn fused_index_imm_recovers_integral_const() {
             .any(|bc| matches!(bc, Bytecode::Ldobjbyindex(_, imm) if *imm == Imm(9))),
         "a suppressed integral const index recovers the imm 9: {codes:?}"
     );
+}
+
+#[test]
+fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roundtrips() {
+    use erek_ir::{BinOp, Edge, EdgeKind, SwitchData, verify_module};
+    let normal_edge = |from: erek_ir::BlockId| Edge {
+        from,
+        kind: EdgeKind::Normal,
+    };
+
+    // 1. Multi-case Switch where TWO cases (`1` and `3`) share the critical edge
+    //    `(entry -> b_merge)` carrying a slot-swapping parallel Phi copy (`(y, x)`),
+    //    `case 2` goes through `b_case2`, and `default_dest` goes through `b_default`.
+    let mut module = Module::new();
+    let func = V2Builder::create_function(&mut module, "switch_phi", FunctionKind::Function);
+    {
+        let mut b = V2Builder::new(&mut module, func);
+        let entry = b.entry();
+        let disc = b.create_param();
+        let x = b.create_param();
+        let y = b.create_param();
+
+        let b_case2 = b.create_block();
+        let b_default = b.create_block();
+        let b_merge = b.create_block();
+        // `b.add_predecessor(b_merge, entry)` once (unique normal CFG edge!).
+        b.add_predecessor(b_merge, entry);
+        b.add_predecessor(b_case2, entry);
+        b.add_predecessor(b_default, entry);
+        b.add_predecessor(b_merge, b_case2);
+        b.add_predecessor(b_merge, b_default);
+
+        let c1 = b.konst(Const::Int32(1));
+        let c2 = b.konst(Const::Int32(2));
+        let c3 = b.konst(Const::Int32(3));
+        b.emit_void(Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases: vec![(c1, b_merge), (c2, b_case2), (c3, b_merge)],
+            default_dest: b_default,
+        })));
+
+        b.set_insert_block(b_case2);
+        let c100 = b.konst(Const::Int32(100));
+        let v100 = b.emit_val(Op::LoadConst(c100));
+        let x_plus = b.emit_val(Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: x,
+            rhs: v100,
+        });
+        b.emit_void(Op::Branch { dest: b_merge });
+
+        b.set_insert_block(b_default);
+        let c5 = b.konst(Const::Int32(5));
+        let v5 = b.emit_val(Op::LoadConst(c5));
+        let y_plus = b.emit_val(Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: y,
+            rhs: v5,
+        });
+        b.emit_void(Op::Branch { dest: b_merge });
+
+        b.set_insert_block(b_merge);
+        let (phi_l_iid, phi_l_opt) = b.emit(Op::Phi {
+            entries: Vec::new(),
+        });
+        let (phi_r_iid, phi_r_opt) = b.emit(Op::Phi {
+            entries: Vec::new(),
+        });
+        let phi_lhs = phi_l_opt.unwrap();
+        let phi_rhs = phi_r_opt.unwrap();
+        // Non-commutative `phi_lhs - phi_rhs` pins `lhs` in vreg and `rhs` in `acc`!
+        let diff = b.emit_val(Op::BinaryOp {
+            op: BinOp::Sub,
+            lhs: phi_lhs,
+            rhs: phi_rhs,
+        });
+        b.emit_void(Op::Return { value: Some(diff) });
+
+        module.insts[phi_l_iid.index()].op = Op::Phi {
+            entries: vec![
+                (normal_edge(entry), y),
+                (normal_edge(b_case2), x_plus),
+                (normal_edge(b_default), x),
+            ],
+        };
+        module.insts[phi_r_iid.index()].op = Op::Phi {
+            entries: vec![
+                (normal_edge(entry), x),
+                (normal_edge(b_case2), y),
+                (normal_edge(b_default), y_plus),
+            ],
+        };
+    }
+    assert!(verify_module(&module).is_ok());
+
+    let lowered = lower_function(&module, func).expect("Switch with critical-edge Phis must lower");
+    let jnez_targets: Vec<u32> = lowered
+        .bytecodes
+        .iter()
+        .filter_map(|bc| match bc {
+            Bytecode::Jnez(lbl) => Some(lbl.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jnez_targets.len(), 3, "3 Switch cases -> 3 Jnez branches");
+    assert_eq!(
+        jnez_targets[0], jnez_targets[2],
+        "duplicate Switch arms targeting the same critical edge must share ONE trampoline"
+    );
+    assert_ne!(jnez_targets[0], jnez_targets[1]);
+
+    let base = lowered.num_regs;
+    let run_case = |d_val: i64| -> Halt {
+        Machine::new()
+            .with_reg(base, d_val)
+            .with_reg(base + 1, 30) // x = 30
+            .with_reg(base + 2, 7) // y = 7
+            .run(&lowered.bytecodes)
+    };
+    // case 1 & case 3 -> `y - x = 7 - 30 = -23`
+    assert_eq!(run_case(1), Halt::Return(-23));
+    assert_eq!(run_case(3), Halt::Return(-23));
+    // case 2 -> `(30 + 100) - 7 = 123`
+    assert_eq!(run_case(2), Halt::Return(123));
+    // default -> `30 - (7 + 5) = 18`
+    assert_eq!(run_case(99), Halt::Return(18));
+
+    // Full `.abc` container encode -> decode -> lift_file -> verify_module round-trip!
+    let file = erek_abc_lower::lower_module(&module, erek_abc_file::Version::new(12, 0, 6, 0))
+        .expect("lower_module for Switch");
+    let bytes = erek_abc_file::encode(&file).expect("encode Switch .abc");
+    let decoded = erek_abc_file::decode(&bytes).expect("decode Switch .abc");
+    let relifted = erek_abc_lift::lift_file(&decoded).expect("lift Switch .abc");
+    assert!(verify_module(&relifted).is_ok());
+
+    // 2. Also verify a `Switch` where `case 1` AND `default_dest` share `(entry -> b_merge)`!
+    let mut m2 = Module::new();
+    let f2 = V2Builder::create_function(&mut m2, "switch_def_shared", FunctionKind::Function);
+    {
+        let mut b = V2Builder::new(&mut m2, f2);
+        let entry = b.entry();
+        let disc = b.create_param();
+        let x = b.create_param();
+        let y = b.create_param();
+        let b_other = b.create_block();
+        let b_merge = b.create_block();
+        b.add_predecessor(b_merge, entry);
+        b.add_predecessor(b_other, entry);
+        b.add_predecessor(b_merge, b_other);
+
+        let c1 = b.konst(Const::Int32(1));
+        let c2 = b.konst(Const::Int32(2));
+        b.emit_void(Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases: vec![(c1, b_merge), (c2, b_other)],
+            default_dest: b_merge,
+        })));
+
+        b.set_insert_block(b_other);
+        b.emit_void(Op::Branch { dest: b_merge });
+
+        b.set_insert_block(b_merge);
+        let phi = b.emit_val(Op::Phi {
+            entries: vec![(normal_edge(entry), x), (normal_edge(b_other), y)],
+        });
+        let diff = b.emit_val(Op::BinaryOp {
+            op: BinOp::Sub,
+            lhs: phi,
+            rhs: y,
+        });
+        b.emit_void(Op::Return { value: Some(diff) });
+    }
+    assert!(verify_module(&m2).is_ok());
+    let low2 = lower_function(&m2, f2).expect("Switch sharing default_dest critical edge");
+    let b2 = low2.num_regs;
+    let exec2 = |d: i64| {
+        Machine::new()
+            .with_reg(b2, d)
+            .with_reg(b2 + 1, 50)
+            .with_reg(b2 + 2, 12)
+            .run(&low2.bytecodes)
+    };
+    assert_eq!(exec2(1), Halt::Return(38)); // 50 - 12
+    assert_eq!(exec2(9), Halt::Return(38)); // default shares trampoline -> 50 - 12
+    assert_eq!(exec2(2), Halt::Return(0)); // 12 - 12
 }

@@ -17,9 +17,8 @@ fn add_esm_record(m: &mut Module, desc: &str, name: &str, esm: EsModule) -> Clas
     let cid = ClassId::new(m.classes.len() as u32);
     let d = m.sym.intern(desc);
     let n = m.sym.intern(name);
-    let mut cd = ClassData::new(d, n);
-    cd.es_module = Some(esm);
-    m.classes.push(cd);
+    m.classes.push(ClassData::new(d, n));
+    set_class_es_module(m, cid, esm);
     cid
 }
 
@@ -30,10 +29,16 @@ fn add_cls_fn(
     kind: FunctionKind,
     formals: u16,
 ) -> (FuncId, BlockId, Vec<ValueId>) {
+    let role = match name {
+        "func_main_0" => erek_ir::FuncRole::ModuleInit,
+        "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+        _ => erek_ir::FuncRole::Normal,
+    };
     let sym = m.sym.intern(name);
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = role;
     let bid = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(erek_ir::function::Block::default());
     fd.blocks.push(bid);
@@ -173,6 +178,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_gws,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -276,6 +282,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_cu,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -294,6 +301,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_cu,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -335,6 +343,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_cu,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -364,6 +373,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_cu,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -397,6 +407,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_cu,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -440,6 +451,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_paf_main,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: LexEnvKind::Plain,
         },
@@ -459,6 +471,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_paf_main,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: static_init_fn,
             captures: Vec::new(),
             length: 0,
@@ -489,6 +502,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_paf_main,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: r_paf_cls,
@@ -552,8 +566,8 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         b_lazy_entry,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: rmode,
-            right: one,
+            lhs: rmode,
+            rhs: one,
         },
     );
     emit_void(
@@ -577,8 +591,8 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         b_cont,
         Op::Compare {
             op: CmpOp::StrictNotEq,
-            left: v_ns,
-            right: v_null,
+            lhs: v_ns,
+            rhs: v_null,
         },
     );
     emit_void(
@@ -695,6 +709,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
         &mut m,
         b_lm,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: lazy_fn,
             captures: Vec::new(),
             length: 0,
@@ -1005,8 +1020,8 @@ fn untracked_dynamic_import_escape_or_user_throw_or_ns_mutation_disqualifies_car
                     b_ce,
                     Op::Compare {
                         op: CmpOp::StrictEq,
-                        left: mode,
-                        right: one,
+                        lhs: mode,
+                        rhs: one,
                     },
                 );
                 emit_void(

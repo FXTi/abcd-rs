@@ -259,19 +259,41 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     }
 
     let slot_names = &index.slot_names;
-    let record_env = index
-        .per_class_env
-        .as_ref()
-        .and_then(|m| m.get(&erek_ir::ClassId::new(0)));
+    let primary_cid = (0..module.classes.len())
+        .map(|i| erek_ir::ClassId::new(i as u32))
+        .find(|&cid| {
+            module
+                .class(cid)
+                .is_some_and(|c| c.role.is_global() || sym_str(module, c.descriptor) == "L_GLOBAL;")
+        })
+        .unwrap_or_else(|| erek_ir::ClassId::new(0));
+    let record_env = index.per_class_env.as_ref().and_then(|m| {
+        m.get(&primary_cid)
+            .or_else(|| m.get(&erek_ir::ClassId::new(0)))
+    });
+    let fallback_cls_esm = (module.imports.is_empty()
+        && module.exports.is_empty()
+        && module.module_requests.is_empty())
+    .then(|| module.class_es_module(primary_cid))
+    .flatten();
+    let eff_imports = fallback_cls_esm
+        .map(|e| e.imports.as_slice())
+        .unwrap_or(&module.imports);
+    let eff_exports = fallback_cls_esm
+        .map(|e| e.exports.as_slice())
+        .unwrap_or(&module.exports);
+    let eff_requests = fallback_cls_esm
+        .map(|e| e.module_requests.as_slice())
+        .unwrap_or(&module.module_requests);
 
     // Imports (1:1 enum mapping, plus side-effect-only module requests in exact
     // `[[RequestedModules]]` index order).
     let mut import_buf = String::new();
     emit_esm_imports(
         module,
-        &module.imports,
-        &module.exports,
-        &module.module_requests,
+        eff_imports,
+        eff_exports,
+        eff_requests,
         record_env.map(|env| env.import_locals.as_slice()),
         &mut em.fn_names,
         &|spec| render_sym_string(module, spec),
@@ -421,11 +443,12 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             if opts.arkui {
                 crate::arkui::precompute_arkui_components(&mut em, f);
             }
+            let is_module_init = module.func(f).is_some_and(|fd| {
+                fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+            });
             if opts.arkui
                 && !opts.call_entry
-                && module
-                    .func(f)
-                    .is_some_and(|fd| sym_str(module, fd.name) == "func_main_0")
+                && is_module_init
                 && crate::arkui::try_emit_arkui_main(&mut em, f, &mut fn_buf)
             {
                 em.arkui_components.clear();
@@ -436,7 +459,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut fn_buf);
-            if opts.call_entry && emitted.1 == "func_main_0" {
+            if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
             if opts.arkui {
@@ -469,8 +492,8 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     // Exports (1:1 enum mapping). The local side is a module-scope
     // binding (resolved G2 slot names included); the `as` side is a
     // ModuleExportName — an IdentifierName, reserved words legal.
-    let export_index = ExportLocalIndex::build(module, &module.exports, record_env);
-    for exp in &module.exports {
+    let export_index = ExportLocalIndex::build(module, eff_exports, record_env);
+    for exp in eff_exports {
         match exp {
             ExportDecl::Local {
                 local_name,
@@ -1419,6 +1442,7 @@ pub(crate) fn accumulate_decompile_stats(dst: &mut DecompileStats, src: &Decompi
 
 pub(crate) fn merge_struct_stats(mut a: StructStats, b: &StructStats) -> StructStats {
     a.ifs += b.ifs;
+    a.switches += b.switches;
     a.loops_while += b.loops_while;
     a.loops_do_while += b.loops_do_while;
     a.loops_while_true += b.loops_while_true;

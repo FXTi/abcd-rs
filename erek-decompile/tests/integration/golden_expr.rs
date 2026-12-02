@@ -33,8 +33,8 @@ fn t01_compute_chain() {
         b,
         Op::BinaryOp {
             op: BinOp::Mul,
-            left: s,
-            right: s,
+            lhs: s,
+            rhs: s,
         },
     );
     let neg = emit(
@@ -480,6 +480,7 @@ fn t07_closures_and_classes() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: inner,
             captures: vec![(cap, p1)],
             length: 0,
@@ -880,6 +881,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             scope_names: names,
         },
@@ -889,6 +891,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c1,
@@ -899,6 +902,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -908,6 +912,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: c2,
@@ -918,6 +923,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -927,6 +933,7 @@ fn t13_lexenv() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1046,6 +1053,7 @@ fn t15_private_names() {
         &mut m,
         b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1295,9 +1303,8 @@ fn t19_unary_forms() {
         b,
         Op::Compare {
             op: CmpOp::StrictEq,
-            // N36: semantic `n === null` is stored acc=null/vreg=n.
-            left: null,
-            right: n,
+            lhs: n,
+            rhs: null,
         },
     );
     let num = emit(
@@ -1341,6 +1348,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1350,6 +1358,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: c7,
@@ -1360,6 +1369,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 2,
                 slot: 1,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -1369,6 +1379,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -1387,6 +1398,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1396,6 +1408,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: c20,
@@ -1406,6 +1419,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: child,
                 captures: vec![],
                 length: 0,
@@ -1423,6 +1437,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -1432,6 +1447,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: c10,
@@ -1443,6 +1459,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: c21,
@@ -1453,6 +1470,7 @@ fn t20_capture_consistent_fallback() {
             &mut m,
             b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: parent,
                 captures: vec![],
                 length: 0,

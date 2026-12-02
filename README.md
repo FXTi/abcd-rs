@@ -12,7 +12,7 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 - **Container & `.abc` Codec (`erek-pkg`, `erek-abc-file`, `erek-abc-isa`)**:
   - 100% pure Safe Rust readers **and** writers (`#![forbid(unsafe_code)]`, zero C/C++ dependencies) for `.hap`/`.hsp`/`.app`/`.hqf` packages and `.abc` containers (`60B` dynamic `0.0.0.2`/`0.0.0.3`/`9.0.0.0`–`24.0.0.0` + `64B`/`72B` static `0.0.0.5`/`0.0.0.6`/`0.1.0.7`), with zero-copy `Arc<[u8]>` `MethodCode::Span`, `DecodeMode::{Strict, Forensic}`, deterministic pure-Rust `Builder` / `encode` (byte-identical to upstream `ItemContainer`), and isolated C++17 differential oracles (`oracles/abc-cpp/`).
   - Byte-identical `.pa` disassembler (`erek dis`, `5,517/5,517` vs. upstream `ark_disasm`) and semantic `.pa` assembler (`erek asm`).
-- **Format-Independent `94`-Op SSA IR & Rewriter (`erek-ir`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`)**:
+- **Frontend-Neutral `97`-Op SSA IR & Rewriter (`erek-ir`, `erek-abc-lift`, `erek-opt`, `erek-abc-lower`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool`, bit-identical parallel Braun SSA lifting, `Effects`-driven optimization (`Peephole`, `SCCP`, `ADCE` + `CfgSimplify`, `CopyProp`, intra-module `inline`), Hack–Grund–Goos dominance-tree SSA coloring + Boissinot CSSA coalescing, streaming batched `rewrite_file_owned`, and per-method `u16` entity compaction.
 - **Interprocedural Static & Taint Analysis (`erek-analysis`, `erek-taint`)**:
   - Iterative Semi-NCA dominators, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`) with sparse `Rung2Tables` and on-the-fly call-graph co-evolution, zero-clone `PreparedModule` + steady-state `while (*)` Stage/FA/ArkUI lifecycle synthesis, and curated `@ohos.*` / `@kit.*` security rules.
@@ -29,7 +29,7 @@ A high-performance Rust toolkit for inspecting, disassembling, assembling, optim
 | [`erek-abc-isa`](erek-abc-isa/README.md) | Pure-Rust `Bytecode` enum, modern & legacy `0.0.0.2` decoders, Fenwick encoder, relocation, and `Version` |
 | [`erek-abc-file`](erek-abc-file/README.md) | Pure-Rust zero-copy `.abc` reader (`Strict`/`Forensic`), deterministic `Builder` / `encode` writer, flat-arena `StringPool`, and `pandasm` `.pa` layer |
 | [`erek-pkg`](erek-pkg/README.md) | Pure-Rust `.hap` / `.hsp` / `.app` / `.hqf` container & manifest reader |
-| [`erek-ir`](erek-ir/README.md) | Format-independent `94`-op SSA IR, Semi-NCA `DomTree`, `Effects`, `Ty`, `FrameSlots`, and verifier |
+| [`erek-ir`](erek-ir/README.md) | Frontend-neutral `97`-op SSA IR, Semi-NCA `DomTree`, `Effects`, `Ty`, `FrameAbi`, and verifier |
 | [`erek-abc-lift`](erek-abc-lift/README.md) | `erek_abc_file::File` → `erek_ir::Module` lifter |
 | [`erek-opt`](erek-opt/README.md) | SSA optimization passes (`Peephole`, `SCCP`, `ADCE`, `CopyProp`, `inline`) |
 | [`erek-abc-lower`](erek-abc-lower/README.md) | `erek_ir::Module` → `erek_abc_file::File` dominance-tree CSSA register allocator & bytecode lowerer |
@@ -74,7 +74,7 @@ Local verification runs natively with **zero Docker / OrbStack dependency**:
 ./scripts/test-local.sh all      # Full L1 + local corpus suites when exports/ is present
 ```
 
-Cross-OS builds (`6` 64-bit + `3` 32-bit targets), nightly Rust/C++ `ASan+UBSan` and `TSan` sanitizer gates, `llvm-cov` coverage, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run across the **`27`-job CI pipeline** (`.github/workflows/ci.yml`).
+Cross-OS builds (`6` 64-bit + `3` 32-bit targets), nightly Rust/C++ `ASan+UBSan` and `TSan` sanitizer gates, `llvm-cov` coverage, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run across the **`22`-job CI pipeline** (`.github/workflows/ci.yml`).
 
 - [**Architecture & Design Index (`design/README.md`)**](design/README.md)
 - [**Engineering Standards (`design/standards.md`)**](design/standards.md) & [**Design Decisions (`design/decisions.md`)**](design/decisions.md)

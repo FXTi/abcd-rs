@@ -866,16 +866,26 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     assert!(m.exports.is_empty());
     assert!(m.module_requests.is_empty());
 
-    fn find_class<'a>(m: &'a erek_ir::Module, desc: &str) -> &'a erek_ir::ClassData {
+    fn find_class_with_id<'a>(
+        m: &'a erek_ir::Module,
+        desc: &str,
+    ) -> (erek_ir::ClassId, &'a erek_ir::ClassData) {
         m.classes
             .iter()
-            .find(|c| resolve(m, c.descriptor) == desc)
+            .enumerate()
+            .find(|(_, c)| resolve(m, c.descriptor) == desc)
+            .map(|(idx, c)| (erek_ir::ClassId::new(idx as u32), c))
             .unwrap_or_else(|| panic!("missing class {desc}"))
     }
 
     // La; has NO phase field -> its request must stay eager (not steal Lb;'s phase!).
-    let la = find_class(&m, "La;").clone();
-    let es_a = la.es_module.expect("La.es_module");
+    let (la_cid, la_ref) = find_class_with_id(&m, "La;");
+    let la = la_ref.clone();
+    assert_eq!(la.role, erek_ir::ClassRole::ModuleRecord);
+    let rec_a = m.class_module_record(la_cid).expect("La.module_record");
+    assert_eq!(rec_a.owner_class, Some(la_cid));
+    assert_eq!(rec_a.entry_func, Some(la.methods[0]));
+    let es_a = m.class_es_module(la_cid).expect("La es_module").clone();
     assert_eq!(es_a.module_requests.len(), 1);
     assert_eq!(resolve(&m, es_a.module_requests[0].specifier), "./b");
     assert!(!es_a.module_requests[0].lazy);
@@ -888,6 +898,7 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
         Some(&Const::ArrayLiteral(vec![alpha_cid]))
     );
     let fn_a = &m.functions[la.methods[0].index()];
+    assert_eq!(fn_a.role, erek_ir::FuncRole::ModuleInit);
     assert_eq!(
         fn_a.debug.as_ref().and_then(|d| d.scope_names),
         Some(scope_a_cid),
@@ -895,8 +906,13 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     );
 
     // Lb; owns its [0, 1] phase blob.
-    let lb = find_class(&m, "Lb;").clone();
-    let es_b = lb.es_module.expect("Lb.es_module");
+    let (lb_cid, lb_ref) = find_class_with_id(&m, "Lb;");
+    let lb = lb_ref.clone();
+    assert_eq!(lb.role, erek_ir::ClassRole::ModuleRecord);
+    let rec_b = m.class_module_record(lb_cid).expect("Lb.module_record");
+    assert_eq!(rec_b.owner_class, Some(lb_cid));
+    assert_eq!(rec_b.entry_func, Some(lb.methods[0]));
+    let es_b = m.class_es_module(lb_cid).expect("Lb es_module").clone();
     let reqs_b: Vec<(&str, bool)> = es_b
         .module_requests
         .iter()
@@ -913,7 +929,8 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     );
 
     // Lcfg; jsonFileContent lifts to Const::String.
-    let lcfg = find_class(&m, "Lcfg;").clone();
+    let (_, lcfg_ref) = find_class_with_id(&m, "Lcfg;");
+    let lcfg = lcfg_ref.clone();
     let json_sym = m.sym.intern("{\"v\":1}");
     let init_cid = lcfg.fields[0].initial_value.expect("json initial_value");
     assert_eq!(m.consts.get(init_cid), Some(&Const::String(json_sym)));
@@ -2294,4 +2311,306 @@ fn issue_100b_pruning_all_non_throwing_exceptional_edges_eliminates_empty_phi() 
         panic!("expected LoadConst(7)");
     };
     assert_eq!(ir.consts.get(cid), Some(&Const::number(7.0)));
+}
+
+// ─── Stage 0 (`#107`): `lhs OP rhs` normalization, `EnvBase::Current`, roles & `FrameAbi` ───
+
+#[test]
+fn stage0_sub2_and_less_normalize_vreg_op_acc_to_lhs_op_rhs_preserving_unsealed_value_ids() {
+    // 1. Straight-line `a - b` and `a < b`:
+    //    `num_vregs = 1` => `params[2] = a` (`Reg(3)`), `params[3] = b` (`Reg(4)`):
+    //    `lda v4` (`acc = b`); `sub2 0, v3` (`v3 - acc = a - b`) -> `lhs = a`, `rhs = b`.
+    //    `lda v4` (`acc = b`); `less 0, v3` (`v3 < acc = a < b`) -> `lhs = a`, `rhs = b`.
+    let file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+        let (code, _) = encode_bytecodes(&[
+            Bytecode::Lda(Reg(4)),
+            Bytecode::Sub2(Imm(0), Reg(3)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(4)),
+            Bytecode::Less(Imm(0), Reg(3)),
+            Bytecode::Add2(Imm(0), Reg(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        b.class_add_method(cls, "sub_and_cmp", proto, AccessFlags::STATIC, &code, 1, 5);
+    });
+    let m = lift_file(&file).expect("lift sub_and_cmp");
+    verify_clean(&m);
+    let f = &m.functions[0];
+    let param_a = f.params[2];
+    let param_b = f.params[3];
+    let ops: Vec<&Op> = m.blocks[f.blocks[0].index()]
+        .insts
+        .iter()
+        .map(|&iid| &m.insts[iid.index()].op)
+        .collect();
+    assert!(
+        ops.contains(&&Op::BinaryOp {
+            op: erek_ir::BinOp::Sub,
+            lhs: param_a,
+            rhs: param_b,
+        }),
+        "Sub2(v3) with acc=v4 must lift to BinaryOp::Sub {{ lhs: a, rhs: b }}, got {ops:?}"
+    );
+    assert!(
+        ops.contains(&&Op::Compare {
+            op: erek_ir::CmpOp::Less,
+            lhs: param_a,
+            rhs: param_b,
+        }),
+        "Less(v3) with acc=v4 must lift to Compare::Less {{ lhs: a, rhs: b }}, got {ops:?}"
+    );
+
+    // 2. Unsealed loop header: `acc` is read BEFORE `vreg` so `rhs` (`acc` phi)
+    //    receives the lower `ValueId` and `lhs` (`vreg` phi) receives `rhs + 1`.
+    //    [0] lda v3          // acc = params[2]
+    //    [1] sta v0          // v0 = params[2]
+    //    [2] lda v4          // acc = params[3] (before loop header)
+    //    [3] sub2 0, v0      // loop header (target of jnez Label(3)):
+    //                        //   unsealed header reads `acc` FIRST (phi_acc), then `v0` (phi_v0)!
+    //    [4] sta v0          // v0 = v0 - acc (both v0 and acc join with sub_res across back-edge)
+    //    [5] jnez 3          // back-edge to instruction [3]
+    //    [6] return
+    let loop_file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+        let (code, _) = encode_bytecodes(&[
+            Bytecode::Lda(Reg(3)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Lda(Reg(4)),
+            Bytecode::Sub2(Imm(0), Reg(0)),
+            Bytecode::Sta(Reg(0)),
+            Bytecode::Jnez(erek_abc_isa::Label(3)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        b.class_add_method(cls, "loop_sub", proto, AccessFlags::STATIC, &code, 1, 5);
+    });
+    let lm = lift_file(&loop_file).expect("lift loop_sub");
+    verify_clean(&lm);
+    let lf = &lm.functions[0];
+    let hdr_bb = lf.blocks[1];
+    let sub_op = lm.blocks[hdr_bb.index()]
+        .insts
+        .iter()
+        .map(|&iid| &lm.insts[iid.index()].op)
+        .find(|op| {
+            matches!(
+                op,
+                Op::BinaryOp {
+                    op: erek_ir::BinOp::Sub,
+                    ..
+                }
+            )
+        })
+        .expect("loop Sub2");
+    let Op::BinaryOp {
+        lhs: phi_v0,
+        rhs: phi_acc,
+        ..
+    } = *sub_op
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        phi_acc.raw() + 1,
+        phi_v0.raw(),
+        "unsealed loop header must allocate acc phi ({phi_acc:?}) immediately before vreg phi ({phi_v0:?})"
+    );
+}
+
+#[test]
+fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
+    // 1. Static ArkTS (`0.1.0.7`, `FileType::Static`) static vs instance `FrameAbi`.
+    let mut s_static = erek_abc_file::StringPool::new();
+    let ark_cls_desc = s_static.get_or_intern("LPkg/ArkWidget;");
+    let m_static_name = s_static.get_or_intern("staticCompute");
+    let m_inst_name = s_static.get_or_intern("render");
+    let ark_cls = erek_abc_file::Class {
+        descriptor: ark_cls_desc,
+        name: ark_cls_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: SourceLang::ArkTs,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![
+            erek_abc_file::Method {
+                name: m_static_name,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: erek_abc_file::FunctionKind::None,
+                source_lang: SourceLang::ArkTs,
+                is_external: false,
+                return_type: None,
+                arg_types: vec![Type::I32],
+                body: Some(erek_abc_file::MethodBody {
+                    num_vregs: 0,
+                    num_args: 1,
+                    code: erek_abc_file::MethodCode::Decoded(vec![
+                        Bytecode::Ldthis,
+                        Bytecode::Return,
+                    ]),
+                    entities: erek_abc_file::MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            },
+            erek_abc_file::Method {
+                name: m_inst_name,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC,
+                function_kind: erek_abc_file::FunctionKind::None,
+                source_lang: SourceLang::ArkTs,
+                is_external: false,
+                return_type: None,
+                arg_types: vec![Type::Reference(ark_cls_desc), Type::I32],
+                body: Some(erek_abc_file::MethodBody {
+                    num_vregs: 0,
+                    num_args: 2,
+                    code: erek_abc_file::MethodCode::Decoded(vec![
+                        Bytecode::Ldthis,
+                        Bytecode::Return,
+                    ]),
+                    entities: erek_abc_file::MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            },
+        ],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+    let static_file = erek_abc_file::File {
+        version: erek_abc_file::Version::new(0, 1, 0, 7),
+        checksum: 0,
+        size: 0,
+        file_type: erek_abc_file::FileType::Static,
+        strings: s_static,
+        classes: [(ark_cls_desc, ark_cls)].into_iter().collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+    let sm = lift_file(&static_file).expect("lift StaticArkTS model");
+    verify_clean(&sm);
+    assert_eq!(sm.dialect, erek_ir::Dialect::StaticArkTS);
+    assert_eq!(sm.classes[0].role, erek_ir::ClassRole::Normal);
+    let f_static = &sm.functions[0];
+    assert_eq!(f_static.dialect, erek_ir::Dialect::StaticArkTS);
+    assert_eq!(
+        f_static.frame_abi,
+        erek_ir::FrameAbi::for_static_arkts(true)
+    );
+    assert_eq!(erek_ir::this_param_index(&sm, f_static), None);
+
+    let f_inst = &sm.functions[1];
+    assert_eq!(f_inst.dialect, erek_ir::Dialect::StaticArkTS);
+    assert_eq!(f_inst.frame_abi, erek_ir::FrameAbi::for_static_arkts(false));
+    assert_eq!(erek_ir::this_param_index(&sm, f_inst), Some(0));
+
+    // 2. Dynamic EcmaScript: `NewLexEnvWithName` + `DefineFunc` `EnvBase::Current` + `I32`/`U8` `callType`.
+    let dyn_file = build(|b| {
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+        let (inner_code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let inner_m =
+            b.class_add_method(cls, "inner", proto, AccessFlags::STATIC, &inner_code, 0, 3);
+
+        let ann_cls = b.add_class("L_ESCallTypeAnnotation;");
+        b.class_set_access_flags(ann_cls, AccessFlags::PUBLIC | AccessFlags::ANNOTATION);
+        let ct_elem = b.add_string("callType");
+        let ann_i32 = b.create_annotation(
+            ann_cls,
+            &[erek_abc_file::AnnotationElemDef {
+                name: ct_elem,
+                tag: b'6', // I32 scalar element (-1 -> all bits 1)
+                value: (-1i32) as u32,
+            }],
+        );
+        b.method_add_annotation(inner_m, ann_i32);
+
+        let scope_la = b.add_literal_array("scope_names_la");
+        let vname = b.add_string("captured");
+        b.literal_array_add_string(scope_la, vname);
+
+        let (outer_code, offsets) = encode_bytecodes(&[
+            Bytecode::Newlexenvwithname(Imm(1), PLACEHOLDER),
+            Bytecode::Definefunc(Imm(0), PLACEHOLDER, Imm(0)),
+            Bytecode::Return,
+        ])
+        .unwrap();
+        let outer_m = b.class_add_method(
+            cls,
+            "func_main_0",
+            proto,
+            AccessFlags::STATIC,
+            &outer_code,
+            0,
+            3,
+        );
+        b.relocate_code_id(
+            outer_m,
+            offsets[0],
+            0,
+            erek_abc_file::CodeEntity::LiteralArray(scope_la),
+        )
+        .unwrap();
+        b.relocate_code_id(
+            outer_m,
+            offsets[1],
+            0,
+            erek_abc_file::CodeEntity::Method(inner_m),
+        )
+        .unwrap();
+    });
+    let dm = lift_file(&dyn_file).expect("lift dynamic env_base + callType I32");
+    verify_clean(&dm);
+    let inner_fn = dm
+        .functions
+        .iter()
+        .find(|f| resolve(&dm, f.name) == "inner")
+        .unwrap();
+    assert_eq!(
+        inner_fn.frame_abi,
+        erek_ir::FrameAbi::from_call_type_bits(u32::MAX)
+    );
+    let outer_fn = dm
+        .functions
+        .iter()
+        .find(|f| resolve(&dm, f.name) == "func_main_0")
+        .unwrap();
+    assert_eq!(outer_fn.role, erek_ir::FuncRole::ModuleInit);
+    let outer_ops: Vec<&Op> = dm.blocks[outer_fn.blocks[0].index()]
+        .insts
+        .iter()
+        .map(|&iid| &dm.insts[iid.index()].op)
+        .collect();
+    assert!(outer_ops.iter().any(|op| matches!(
+        op,
+        Op::NewLexEnvWithName {
+            parent: erek_ir::EnvBase::Current,
+            num_vars: 1,
+            ..
+        }
+    )));
+    assert!(outer_ops.iter().any(|op| matches!(
+        op,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            length: 0,
+            ..
+        }
+    )));
 }

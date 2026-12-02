@@ -234,6 +234,7 @@ fn b03_instance_initializer_class_field_fold() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -260,6 +261,7 @@ fn b03_instance_initializer_class_field_fold() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: init,
             captures: vec![],
             length: 0,
@@ -270,6 +272,7 @@ fn b03_instance_initializer_class_field_fold() {
         &mut m,
         b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: closure,

@@ -336,6 +336,7 @@ fn lexvar_legacy_channel_rungs_0_and_1() {
             &mut m,
             entry,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 2,
                 value: p,
@@ -346,6 +347,7 @@ fn lexvar_legacy_channel_rungs_0_and_1() {
             &mut m,
             entry,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 2,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -393,6 +395,7 @@ fn lexvar_precise_env_channel_rung2() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -410,6 +413,7 @@ fn lexvar_precise_env_channel_rung2() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: a1,
@@ -420,6 +424,7 @@ fn lexvar_precise_env_channel_rung2() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -486,6 +491,7 @@ fn lexvar_imprecise_reader_fallback_rung2() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -507,6 +513,7 @@ fn lexvar_imprecise_reader_fallback_rung2() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -515,6 +522,7 @@ fn lexvar_imprecise_reader_fallback_rung2() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: t,

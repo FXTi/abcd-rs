@@ -142,9 +142,11 @@ fn register_operands_read_homes_and_the_acc_operand_loads_last() {
 fn mk_fn_module() -> (erek_ir::Module, FuncId, erek_ir::BlockId) {
     let mut m = erek_ir::Module::new();
     let desc = m.sym.intern("Ltest;");
-    m.classes.push(erek_ir::ClassData::new(desc, desc));
-    let fname = m.sym.intern("f");
     let fid = FuncId::new(0);
+    let mut cls = erek_ir::ClassData::new(desc, desc);
+    cls.methods.push(fid);
+    m.classes.push(cls);
+    let fname = m.sym.intern("f");
     let bb = erek_ir::BlockId::new(0);
     m.blocks.push(erek_ir::Block::default());
     let mut f = erek_ir::FunctionData::new(
@@ -205,6 +207,7 @@ fn empty_excluded_keys_and_unused_sendable_env_invalidate_acc_tracker() {
         &mut m,
         bb,
         erek_ir::Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: erek_ir::LexEnvKind::Sendable,
         },
@@ -312,6 +315,7 @@ fn narrow_u8_immediate_overflows_and_invalid_superspread_return_errors() {
             &mut m,
             bb,
             erek_ir::Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: fid,
                 captures: Vec::new(),
                 length: 300,
@@ -340,6 +344,7 @@ fn narrow_u8_immediate_overflows_and_invalid_superspread_return_errors() {
             &mut m,
             bb,
             erek_ir::Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: fid,
                 captures: Vec::new(),
                 length: 1,
@@ -391,6 +396,402 @@ fn narrow_u8_immediate_overflows_and_invalid_superspread_return_errors() {
         assert!(matches!(
             crate::lower_function(&m, fid),
             Err(LowerError::UnsupportedInstruction { .. })
+        ));
+    }
+}
+
+#[test]
+fn binary_and_compare_ops_materialize_lhs_in_reg_and_rhs_in_acc() {
+    let (mut m, fid, bb) = mk_fn_module();
+    let lhs = ValueId::new(0);
+    let rhs = ValueId::new(1);
+    m.values.push(erek_ir::Value {
+        def: erek_ir::ValueDef::Param(0),
+        ty: erek_ir::Ty::Any,
+    });
+    m.values.push(erek_ir::Value {
+        def: erek_ir::ValueDef::Param(1),
+        ty: erek_ir::Ty::Any,
+    });
+    m.functions[0].params.extend([lhs, rhs]);
+
+    let diff = push_inst(
+        &mut m,
+        bb,
+        erek_ir::Op::BinaryOp {
+            op: erek_ir::BinOp::Sub,
+            lhs,
+            rhs,
+        },
+        true,
+    )
+    .unwrap();
+    let cmp = push_inst(
+        &mut m,
+        bb,
+        erek_ir::Op::Compare {
+            op: erek_ir::CmpOp::Less,
+            lhs: diff,
+            rhs,
+        },
+        true,
+    )
+    .unwrap();
+    let is_in = push_inst(
+        &mut m,
+        bb,
+        erek_ir::Op::Compare {
+            op: erek_ir::CmpOp::In,
+            lhs,
+            rhs: cmp,
+        },
+        true,
+    )
+    .unwrap();
+    let _ = push_inst(
+        &mut m,
+        bb,
+        erek_ir::Op::Return { value: Some(is_in) },
+        false,
+    );
+
+    let sup = crate::fusion::analyze(&m, &m.functions[0].blocks);
+    let alloc = crate::regalloc::allocate(&m, fid, &sup).unwrap();
+    let RegSlot::Reg(lhs_r) = alloc.allocation[&lhs];
+    let RegSlot::Reg(rhs_r) = alloc.allocation[&rhs];
+    let RegSlot::Reg(diff_r) = alloc.allocation[&diff];
+    assert_ne!(lhs_r, rhs_r);
+
+    let lowered = crate::lower_function(&m, fid).expect("must lower");
+    let bcs = &lowered.bytecodes;
+    // First op (`lhs - rhs`): `Lda(Reg(rhs_r))` followed by `Sub2(_, Reg(lhs_r))`.
+    let sub_pos = bcs
+        .iter()
+        .position(|bc| matches!(bc, Bytecode::Sub2(_, r) if r.0 == lhs_r))
+        .expect("Sub2 must read lhs from register operand");
+    assert!(
+        sub_pos > 0 && matches!(bcs[sub_pos - 1], Bytecode::Lda(r) if r.0 == rhs_r),
+        "rhs must be loaded into acc right before Sub2: {bcs:?}"
+    );
+    // Second op (`diff < rhs`): `Less(_, Reg(diff_r))` with `rhs` reloaded into `acc`.
+    assert!(
+        bcs.iter()
+            .any(|bc| matches!(bc, Bytecode::Less(_, r) if r.0 == diff_r)),
+        "Less must read lhs (diff) from register operand: {bcs:?}"
+    );
+    // Third op (`lhs in cmp`): `cmp` is already in `acc` (cache hit!), `Isin(_, Reg(lhs_r))`.
+    let isin_pos = bcs
+        .iter()
+        .position(|bc| matches!(bc, Bytecode::Isin(_, r) if r.0 == lhs_r))
+        .expect("Isin must read lhs from register operand");
+    assert!(
+        !matches!(bcs[isin_pos - 1], Bytecode::Lda(_)),
+        "rhs (cmp) already held in acc must hit cache with zero Lda: {bcs:?}"
+    );
+}
+
+#[test]
+fn explicit_lex_env_value_getenv_and_require_module_return_typed_errors() {
+    let mk_with_param = || {
+        let (mut m, fid, bb) = mk_fn_module();
+        let p0 = ValueId::new(0);
+        m.values.push(erek_ir::Value {
+            def: erek_ir::ValueDef::Param(0),
+            ty: erek_ir::Ty::Any,
+        });
+        m.functions[0].params.push(p0);
+        (m, fid, bb, p0)
+    };
+
+    // 1. `Op::GetEnv` (both `Current` and `Value`) -> `ExplicitLexEnvValue`
+    for base in [
+        erek_ir::EnvBase::Current,
+        erek_ir::EnvBase::Value(ValueId::new(0)),
+    ] {
+        let (mut m, fid, bb, _) = mk_with_param();
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::GetEnv {
+                env: base,
+                level: 0,
+            },
+            true,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+
+    // 2. `NewLexEnv`, `NewLexEnvWithName`, `GetLexVar`, `PutLexVar` with `EnvBase::Value`
+    {
+        let (mut m, fid, bb, env_v) = mk_with_param();
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Value(env_v),
+                num_vars: 1,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+            true,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+    {
+        let (mut m, fid, bb, env_v) = mk_with_param();
+        let shape = m.consts.push_array(Vec::new());
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::NewLexEnvWithName {
+                parent: erek_ir::EnvBase::Value(env_v),
+                num_vars: 1,
+                scope_names: shape,
+            },
+            true,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+    {
+        let (mut m, fid, bb, env_v) = mk_with_param();
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::GetLexVar {
+                env: erek_ir::EnvBase::Value(env_v),
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+            true,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+    {
+        let (mut m, fid, bb, env_v) = mk_with_param();
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::PutLexVar {
+                env: erek_ir::EnvBase::Value(env_v),
+                level: 0,
+                slot: 0,
+                value: env_v,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+            false,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+
+    // 3. `DefineFunc { env: EnvBase::Value(..), .. } + AllocClosure` must NOT fuse
+    //    away the explicit environment error!
+    {
+        let (mut m, fid, bb, env_v) = mk_with_param();
+        let df = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::DefineFunc {
+                env: erek_ir::EnvBase::Value(env_v),
+                body: fid,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let clos = push_inst(&mut m, bb, erek_ir::Op::AllocClosure { func: df }, true).unwrap();
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: Some(clos) }, false);
+        let sup = crate::fusion::analyze(&m, &m.functions[0].blocks);
+        assert!(
+            !sup.values.contains(&df),
+            "fusion must not suppress DefineFunc carrying explicit EnvBase::Value"
+        );
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::ExplicitLexEnvValue { func }) if func == fid
+        ));
+    }
+
+    // 4. `Op::RequireModule` -> `LowerError::RequireModule`
+    {
+        let (mut m, fid, bb, spec) = mk_with_param();
+        let _ = push_inst(
+            &mut m,
+            bb,
+            erek_ir::Op::RequireModule { specifier: spec },
+            true,
+        );
+        let _ = push_inst(&mut m, bb, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::RequireModule { func }) if func == fid
+        ));
+    }
+}
+
+#[test]
+fn switch_lowering_empty_multi_case_and_non_scalar_error() {
+    // 1. Empty `Switch` whose `default_dest` immediately follows in RPO elides fallthrough `Jmp`.
+    {
+        let (mut m, fid, b0) = mk_fn_module();
+        let b1 = erek_ir::BlockId::new(1);
+        m.blocks.push(erek_ir::Block {
+            preds: vec![erek_ir::Edge {
+                from: b0,
+                kind: erek_ir::EdgeKind::Normal,
+            }],
+            insts: Vec::new(),
+        });
+        m.functions[0].blocks.push(b1);
+        let c7 = m.consts.intern(erek_ir::Const::Int32(7));
+        let disc = push_inst(&mut m, b0, erek_ir::Op::LoadConst(c7), true).unwrap();
+        let _ = push_inst(
+            &mut m,
+            b0,
+            erek_ir::Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: disc,
+                cases: Vec::new(),
+                default_dest: b1,
+            })),
+            false,
+        );
+        let _ = push_inst(&mut m, b1, erek_ir::Op::Return { value: Some(disc) }, false);
+        assert!(erek_ir::verify_module(&m).is_ok());
+        let lowered = crate::lower_function(&m, fid).expect("empty switch must lower");
+        assert_eq!(lowered.ic_size, 0);
+        assert!(
+            !lowered
+                .bytecodes
+                .iter()
+                .any(|bc| matches!(bc, Bytecode::Jmp(_))),
+            "empty Switch falling through to next RPO block must elide Jmp: {:?}",
+            lowered.bytecodes
+        );
+    }
+
+    // 2. Multi-case `Switch` emits one `Stricteq(ic, disc_reg) + Jnez` per case.
+    {
+        let (mut m, fid, b0) = mk_fn_module();
+        let b1 = erek_ir::BlockId::new(1);
+        let b2 = erek_ir::BlockId::new(2);
+        let b_def = erek_ir::BlockId::new(3);
+        for _ in 0..3 {
+            m.blocks.push(erek_ir::Block {
+                preds: vec![erek_ir::Edge {
+                    from: b0,
+                    kind: erek_ir::EdgeKind::Normal,
+                }],
+                insts: Vec::new(),
+            });
+        }
+        m.functions[0].blocks.extend([b1, b2, b_def]);
+        let p0 = ValueId::new(0);
+        m.values.push(erek_ir::Value {
+            def: erek_ir::ValueDef::Param(0),
+            ty: erek_ir::Ty::Any,
+        });
+        m.functions[0].params.push(p0);
+
+        let c10 = m.consts.intern(erek_ir::Const::Int32(10));
+        let s_hi = m.sym.intern("hi");
+        let c_hi = m.consts.intern(erek_ir::Const::String(s_hi));
+        let c100 = m.consts.intern(erek_ir::Const::Int32(100));
+        let c200 = m.consts.intern(erek_ir::Const::Int32(200));
+        let c999 = m.consts.intern(erek_ir::Const::Int32(999));
+
+        let _ = push_inst(
+            &mut m,
+            b0,
+            erek_ir::Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: p0,
+                cases: vec![(c10, b1), (c_hi, b2)],
+                default_dest: b_def,
+            })),
+            false,
+        );
+        let v1 = push_inst(&mut m, b1, erek_ir::Op::LoadConst(c100), true).unwrap();
+        let _ = push_inst(&mut m, b1, erek_ir::Op::Return { value: Some(v1) }, false);
+        let v2 = push_inst(&mut m, b2, erek_ir::Op::LoadConst(c200), true).unwrap();
+        let _ = push_inst(&mut m, b2, erek_ir::Op::Return { value: Some(v2) }, false);
+        let vd = push_inst(&mut m, b_def, erek_ir::Op::LoadConst(c999), true).unwrap();
+        let _ = push_inst(
+            &mut m,
+            b_def,
+            erek_ir::Op::Return { value: Some(vd) },
+            false,
+        );
+
+        assert!(erek_ir::verify_module(&m).is_ok());
+        let lowered = crate::lower_function(&m, fid).expect("multi-case switch must lower");
+        assert_eq!(lowered.ic_size, 2);
+        let stricteq_regs: Vec<u16> = lowered
+            .bytecodes
+            .iter()
+            .filter_map(|bc| match bc {
+                Bytecode::Stricteq(_, r) => Some(r.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stricteq_regs.len(), 2);
+        assert_eq!(
+            stricteq_regs[0], stricteq_regs[1],
+            "disc_reg must stay fixed across the entire Switch comparison chain"
+        );
+    }
+
+    // 3. Non-scalar case constant fails honestly with `LowerError::UnsupportedInstruction`.
+    {
+        let (mut m, fid, b0) = mk_fn_module();
+        let b1 = erek_ir::BlockId::new(1);
+        m.blocks.push(erek_ir::Block {
+            preds: vec![erek_ir::Edge {
+                from: b0,
+                kind: erek_ir::EdgeKind::Normal,
+            }],
+            insts: Vec::new(),
+        });
+        m.functions[0].blocks.push(b1);
+        let p0 = ValueId::new(0);
+        m.values.push(erek_ir::Value {
+            def: erek_ir::ValueDef::Param(0),
+            ty: erek_ir::Ty::Any,
+        });
+        m.functions[0].params.push(p0);
+        let bad_shape = m.consts.push_array(Vec::new());
+        let _ = push_inst(
+            &mut m,
+            b0,
+            erek_ir::Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: p0,
+                cases: vec![(bad_shape, b1)],
+                default_dest: b1,
+            })),
+            false,
+        );
+        let _ = push_inst(&mut m, b1, erek_ir::Op::Return { value: None }, false);
+        assert!(matches!(
+            crate::lower_function(&m, fid),
+            Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
         ));
     }
 }

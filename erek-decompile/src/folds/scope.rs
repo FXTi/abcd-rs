@@ -1166,6 +1166,9 @@ pub(in crate::folds) fn stmt_exprs_of(s: &Stmt) -> Vec<&Expr> {
         Stmt::Throw(e) => vec![e],
         Stmt::Return(Some(e)) => vec![e],
         Stmt::CondBranch { cond, .. } => vec![cond],
+        Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
+            .chain(cases.iter().map(|(e, _)| e))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1531,6 +1534,12 @@ pub(in crate::folds) fn map_exprs_mut(nodes: &mut [SNode], f: &mut impl FnMut(&m
                 | Stmt::GlobalStore { value, .. }
                 | Stmt::ModuleStore { value, .. } => one_expr(value, f),
                 Stmt::CondBranch { cond, .. } => one_expr(cond, f),
+                Stmt::Switch { disc, cases, .. } => {
+                    one_expr(disc, f);
+                    for (ce, _) in cases {
+                        one_expr(ce, f);
+                    }
+                }
                 _ => {}
             },
             Leaf::Destructure { obj, .. } => one_expr(obj, f),

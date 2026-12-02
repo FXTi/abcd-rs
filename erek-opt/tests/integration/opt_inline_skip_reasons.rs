@@ -10,8 +10,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    AnnValue, BlockId, CallKind, ClassId, Const, DefineClassData, Edge, EdgeKind, FuncId,
-    FunctionKind, Module, Op, ValueId,
+    AnnValue, BlockId, CallKind, ClassId, Const, DefineClassData, Edge, EdgeKind, EnvBase,
+    FrameAbi, FuncId, FunctionKind, Module, Op, ValueId,
 };
 use erek_opt::inline::{InlineReport, SkipReason, inline_module};
 
@@ -24,27 +24,9 @@ fn create_static(module: &mut Module, name: &str) -> FuncId {
     f
 }
 
-/// Attach an `L_ESCallTypeAnnotation;` with `callType = bits` to `f`.
+/// Configure an explicit [`FrameAbi`] from a 4-bit call-type mask on `f`.
 fn set_call_type(module: &mut Module, f: FuncId, bits: u32) {
-    let descriptor = module.sym.intern("L_ESCallTypeAnnotation;");
-    let class_id = match module
-        .classes
-        .iter()
-        .position(|c| c.descriptor == descriptor)
-    {
-        Some(i) => ClassId::new(i as u32),
-        None => {
-            module
-                .classes
-                .push(erek_ir::ClassData::new(descriptor, descriptor));
-            ClassId::new((module.classes.len() - 1) as u32)
-        }
-    };
-    let name = module.sym.intern("callType");
-    let value = module.consts.push(Const::number(bits as f64));
-    module.functions[f.index()]
-        .annotations
-        .push(abc_ir_annotation(class_id, name, value));
+    module.functions[f.index()].frame_abi = FrameAbi::from_call_type_bits(bits);
 }
 
 /// Shorthand for the annotation record.
@@ -74,6 +56,7 @@ fn build_identity_callee(module: &mut Module, name: &str) -> FuncId {
 fn emit_identity_call(b: &mut V2Builder, g: FuncId) -> ValueId {
     let df = b.emit_val(Op::DefineFunc {
         body: g,
+        env: EnvBase::Current,
         captures: vec![],
         length: 1,
     });
@@ -278,16 +261,13 @@ fn call_type_unknown_via_slot_roles() {
     );
 }
 
-/// The annotation-element arms: an `L_ESCallTypeAnnotation;` whose
-/// elements name something else, and a `callType` element whose value
-/// is not a pooled const — both read as "no usable annotation", so the
-/// STATIC callees (4 params = the 0xF default's 3 implicit slots + 1
-/// formal) take the vendored default and inline.
+/// `FrameAbi` is independent of arbitrary metadata annotations on `func`:
+/// `STATIC` callees carrying metadata annotations keep [`FrameAbi::DYNAMIC_DEFAULT`]
+/// (4 params = 3 implicit slots + 1 formal) and inline cleanly.
 #[test]
 fn annotation_element_arms_fall_through_to_default() {
     let mut module = Module::new();
-    // (a) callType annotation whose only element is named "other".
-    let descriptor = module.sym.intern("L_ESCallTypeAnnotation;");
+    let descriptor = module.sym.intern("LMeta;");
     module
         .classes
         .push(erek_ir::ClassData::new(descriptor, descriptor));
@@ -313,9 +293,7 @@ fn annotation_element_arms_fall_through_to_default() {
             });
         g
     };
-    // (a) the element name is not `callType`: skipped, no annotation.
     let g1 = build_callee(&mut module, "g1", vec![(other, AnnValue::Const(zero_cid))]);
-    // (b) a `callType` element with a non-Const value: skipped too.
     let g2 = build_callee(&mut module, "g2", vec![(call_type, AnnValue::Name(other))]);
     let f = create_static(&mut module, "f");
     {
@@ -324,6 +302,7 @@ fn annotation_element_arms_fall_through_to_default() {
         for g in [g1, g2] {
             let df = b.emit_val(Op::DefineFunc {
                 body: g,
+                env: EnvBase::Current,
                 captures: vec![],
                 length: 1,
             });
@@ -341,7 +320,7 @@ fn annotation_element_arms_fall_through_to_default() {
     let report = inline_module(&mut module, &Default::default());
     assert_eq!(
         report.sites_inlined, 2,
-        "unusable annotations fall through to the vendored default: {:?}",
+        "arbitrary metadata annotations do not perturb FrameAbi: {:?}",
         report.skips
     );
 }
@@ -360,6 +339,7 @@ fn resolve_callee_mov_chain_and_guards() {
         // (a) A Mov-chained closure: resolves, inlines.
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 1,
         });
@@ -393,6 +373,7 @@ fn resolve_callee_mov_chain_and_guards() {
         // (d) A 17-long Mov chain: the 16-iteration bound cuts it.
         let df = b.emit_val(Op::DefineFunc {
             body: g,
+            env: EnvBase::Current,
             captures: vec![],
             length: 1,
         });
@@ -447,11 +428,13 @@ fn nested_class_roots_walk() {
         let _p = b.create_param();
         b.emit_val(Op::DefineFunc {
             body: deep,
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
         b.emit_val(Op::DefineFunc {
             body: FuncId::new(999), // dangling: skipped by the walk
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -461,6 +444,7 @@ fn nested_class_roots_walk() {
         let mut b = V2Builder::new(&mut module, deep);
         b.emit_val(Op::DefineFunc {
             body: ctor_ok, // the cycle back edge: the visited cut
+            env: EnvBase::Current,
             captures: vec![],
             length: 0,
         });
@@ -478,6 +462,7 @@ fn nested_class_roots_walk() {
     {
         let mut b = V2Builder::new(&mut module, ctor_bad);
         b.emit_val(Op::GetLexVar {
+            env: EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -627,8 +612,8 @@ fn multi_block_callee_phi_and_multi_return() {
         let r2 = emit_identity_call(&mut b, g_two);
         let s = b.emit_val(Op::BinaryOp {
             op: erek_ir::BinOp::Add,
-            left: r1,
-            right: r2,
+            lhs: r1,
+            rhs: r2,
         });
         b.emit_void(Op::Return { value: Some(s) });
     }
@@ -760,8 +745,8 @@ fn newtarget_and_loadfunction_are_bound() {
         let lf = b.emit_val(Op::LoadFunction);
         let s = b.emit_val(Op::BinaryOp {
             op: erek_ir::BinOp::Add,
-            left: nt,
-            right: lf,
+            lhs: nt,
+            rhs: lf,
         });
         b.emit_void(Op::Return { value: Some(s) });
     }
@@ -957,9 +942,8 @@ fn resolve_callee_non_closure_leaf_is_unresolved() {
     );
 }
 
-/// A callee carrying an UNRELATED annotation (not
-/// `L_ESCallTypeAnnotation;`) reads as "no annotation" — the static
-/// default applies and the site inlines.
+/// A callee carrying an unrelated annotation class keeps its [`FrameAbi`]
+/// (`STATIC` 3-slot default) and the site inlines cleanly.
 #[test]
 fn unrelated_annotation_class_falls_through() {
     let mut module = Module::new();

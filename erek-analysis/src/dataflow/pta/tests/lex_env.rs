@@ -4,6 +4,13 @@
 use super::*;
 use std::collections::BTreeSet;
 
+fn inst_of(m: &Module, v: ValueId) -> InstId {
+    match m.value(v).expect("value").def {
+        ValueDef::Inst(i) => i,
+        other => panic!("expected Inst, got {other:?}"),
+    }
+}
+
 // ── Lexical-environment identity (the b2 shape) ─────────────────────
 
 /// The b2 module shape at IR level: two functions each with a
@@ -21,6 +28,7 @@ fn env_identity_separates_colliding_slots() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -41,6 +49,7 @@ fn env_identity_separates_colliding_slots() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -63,6 +72,7 @@ fn env_identity_separates_colliding_slots() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: taint,
@@ -93,6 +103,7 @@ fn env_identity_separates_colliding_slots() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: clean,
@@ -145,6 +156,7 @@ fn env_depth_cap_drops_outer_environments() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -154,6 +166,7 @@ fn env_depth_cap_drops_outer_environments() {
         &mut m,
         b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 1,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -199,6 +212,7 @@ fn nested_closure_capture_propagates_through_lex_free_middle_function() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -245,6 +259,7 @@ fn nested_closure_capture_propagates_through_lex_free_middle_function() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: stored_obj,
@@ -284,6 +299,7 @@ fn define_class_methods_capture_enclosing_lexical_env() {
         &mut m,
         ctor_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -296,6 +312,7 @@ fn define_class_methods_capture_enclosing_lexical_env() {
         &mut m,
         method_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -320,6 +337,7 @@ fn define_class_methods_capture_enclosing_lexical_env() {
         &mut m,
         main_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: captured_obj,
@@ -415,6 +433,7 @@ fn patch_lex_vars_stay_isolated_and_new_spread_constructs_opaque_formals() {
         &mut m,
         eb,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: plain_obj,
@@ -425,6 +444,7 @@ fn patch_lex_vars_stay_isolated_and_new_spread_constructs_opaque_formals() {
         &mut m,
         eb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Patch,
@@ -499,6 +519,7 @@ fn r4_p1_self_referencing_closure_with_pop_lex_env_terminates() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -520,6 +541,7 @@ fn r4_p1_self_referencing_closure_with_pop_lex_env_terminates() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: obj,
@@ -577,6 +599,7 @@ fn r4_p1_self_referencing_closure_with_pop_lex_env_terminates() {
             &mut big,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -641,6 +664,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Sendable,
@@ -657,6 +681,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Sendable,
             },
@@ -667,6 +692,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: s_obj,
@@ -680,6 +706,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: p_obj,
@@ -694,6 +721,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Sendable,
@@ -703,6 +731,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -748,6 +777,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bt,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: ot,
@@ -762,6 +792,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bf,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: of_,
@@ -779,6 +810,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bjoin,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -788,6 +820,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bjoin,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -813,6 +846,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             entry,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: outer_o,
@@ -836,6 +870,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             btry,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: inner_o,
@@ -860,6 +895,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bcatch,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -869,6 +905,7 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
             &mut m,
             bcatch,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 1,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -958,4 +995,413 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
     let c_env1 = oracle.lex_env_at(cg1_iid, 1);
     assert!(c_env1.has_unknown);
     assert_eq!(c_env1.sites, AllocSiteSet::one(try_outer_env));
+}
+
+#[test]
+fn ssa_env_base_value_and_get_env_resolve_in_rung2_pta_and_degrade_unknown_env_param() {
+    use erek_ir::EnvBase;
+
+    let mut m = mk_module();
+    let (main, _) = add_static_func(&mut m, "func_main_0", 0);
+    let (inner, _) = add_static_func(&mut m, "inner_closure", 0);
+    let (unk_fn, unk_params) = add_static_func(&mut m, "unk_env_reader", 1);
+
+    let b_main = entry_of(&m, main);
+    let env0_val = emit(
+        &mut m,
+        b_main,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 1,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let env0_iid = inst_of(&m, env0_val);
+    let obj0 = alloc_object(&mut m, b_main);
+    emit_void(
+        &mut m,
+        b_main,
+        Op::PutLexVar {
+            env: EnvBase::Value(env0_val),
+            level: 0,
+            slot: 0,
+            value: obj0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+
+    let env1_val = emit(
+        &mut m,
+        b_main,
+        Op::NewLexEnv {
+            parent: EnvBase::Value(env0_val),
+            num_vars: 1,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let env1_iid = inst_of(&m, env1_val);
+    let obj1 = alloc_object(&mut m, b_main);
+    emit_void(
+        &mut m,
+        b_main,
+        Op::PutLexVar {
+            env: EnvBase::Value(env1_val),
+            level: 0,
+            slot: 0,
+            value: obj1,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+
+    let def_inner = emit(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            env: EnvBase::Value(env1_val),
+            body: inner,
+            captures: vec![],
+            length: 0,
+        },
+    );
+    let clo_inner = emit(&mut m, b_main, Op::AllocClosure { func: def_inner });
+    let _ = emit(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: clo_inner,
+            this: None,
+            args: vec![],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let b_inner = entry_of(&m, inner);
+    let e_cur = emit(
+        &mut m,
+        b_inner,
+        Op::GetEnv {
+            env: EnvBase::Current,
+            level: 0,
+        },
+    );
+    let read_inner = emit(
+        &mut m,
+        b_inner,
+        Op::GetLexVar {
+            env: EnvBase::Value(e_cur),
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let e_outer = emit(
+        &mut m,
+        b_inner,
+        Op::GetEnv {
+            env: EnvBase::Value(e_cur),
+            level: 1,
+        },
+    );
+    let read_outer = emit(
+        &mut m,
+        b_inner,
+        Op::GetLexVar {
+            env: EnvBase::Value(e_outer),
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b_inner, Op::Return { value: None });
+
+    let b_unk = entry_of(&m, unk_fn);
+    let read_unk = emit(
+        &mut m,
+        b_unk,
+        Op::GetLexVar {
+            env: EnvBase::Value(unk_params[3]),
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b_unk, Op::Return { value: None });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let out = run(&m);
+    let (_, tables, stats) = out.into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let ri_iid = inst_of(&m, read_inner);
+    let ro_iid = inst_of(&m, read_outer);
+    let ru_iid = inst_of(&m, read_unk);
+
+    assert_eq!(
+        oracle.lex_env_at(ri_iid, 0).sites,
+        AllocSiteSet::one(env1_iid)
+    );
+    assert!(!oracle.lex_env_at(ri_iid, 0).has_unknown);
+    assert_eq!(
+        oracle.lex_env_at(ro_iid, 0).sites,
+        AllocSiteSet::one(env0_iid)
+    );
+    assert!(!oracle.lex_env_at(ro_iid, 0).has_unknown);
+
+    let ans_inner = oracle.query(read_inner, ri_iid);
+    assert!(!ans_inner.has_unknown);
+    assert_eq!(ans_inner.sites, AllocSiteSet::one(inst_of(&m, obj1)));
+
+    let ans_outer = oracle.query(read_outer, ro_iid);
+    assert!(!ans_outer.has_unknown);
+    assert_eq!(ans_outer.sites, AllocSiteSet::one(inst_of(&m, obj0)));
+
+    let ans_unk = oracle.query(read_unk, ru_iid);
+    assert!(ans_unk.has_unknown);
+    assert!(oracle.lex_env_at(ru_iid, 0).has_unknown);
+}
+
+#[test]
+fn hermes_default_frame_abi_and_require_module_bind_precisely_in_rung2_pta() {
+    use erek_ir::module::{ModuleRecord, ModuleRecordKind};
+    use erek_ir::{FrameAbi, FuncRole};
+
+    let mut m = mk_module();
+    let (main, _) = add_static_func(&mut m, "func_main_0", 0);
+
+    // Non-static Hermes-convention function: `params = [this, x]`.
+    let hermes_fn = add_func_named(&mut m, "hermes_method");
+    {
+        let fd = m.func_mut(hermes_fn).unwrap();
+        fd.modifiers = Modifiers::PUBLIC;
+        fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+    }
+    let p_this = add_param(&mut m, hermes_fn, 0);
+    let p_arg0 = add_param(&mut m, hermes_fn, 1);
+
+    let tag_sym = intern(&mut m, "tag");
+    let b_hermes = entry_of(&m, hermes_fn);
+    emit_void(
+        &mut m,
+        b_hermes,
+        Op::StoreProp {
+            object: p_this,
+            name: tag_sym,
+            value: p_arg0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_hermes,
+        Op::Return {
+            value: Some(p_this),
+        },
+    );
+
+    // Metro module factory (`module_id = 5`) activated only through `Op::RequireModule(5)`.
+    let (metro_fn, _) = add_static_func(&mut m, "metro_mod_5", 0);
+    m.func_mut(metro_fn).unwrap().role = FuncRole::ModuleInit;
+    let b_metro = entry_of(&m, metro_fn);
+    let metro_alloc = alloc_object(&mut m, b_metro);
+    let g_sym = intern(&mut m, "metroInitialized");
+    emit_void(
+        &mut m,
+        b_metro,
+        Op::StoreGlobal {
+            name: g_sym,
+            value: metro_alloc,
+        },
+    );
+    emit_void(&mut m, b_metro, Op::Return { value: None });
+
+    let metro_name = m.sym.intern("metro/5");
+    let _ = m.add_module_record(ModuleRecord {
+        name: metro_name,
+        owner_class: None,
+        entry_func: Some(metro_fn),
+        kind: ModuleRecordKind::Metro { module_id: 5 },
+    });
+
+    let b_main = entry_of(&m, main);
+    let recv_obj = alloc_object(&mut m, b_main);
+    let arg_obj = alloc_object(&mut m, b_main);
+    let clo_hermes = closure_of(&mut m, b_main, hermes_fn);
+    let _ = emit(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: clo_hermes,
+            this: Some(recv_obj),
+            args: vec![arg_obj],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let loaded_tag = emit(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: recv_obj,
+            name: tag_sym,
+        },
+    );
+
+    let c5 = m.consts.intern(Const::Int32(5));
+    let v5 = emit(&mut m, b_main, Op::LoadConst(c5));
+    let req_res = emit(&mut m, b_main, Op::RequireModule { specifier: v5 });
+    let loaded_glob = emit(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: g_sym,
+            default: None,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let links = crate::module_link::ModuleLinkTable::build(&m);
+    let base = CallGraph::build_with_links(&m, &links);
+    let out = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[main]));
+    let (cg, tables, stats) = out.into_parts();
+    assert!(
+        stats.activations >= 3,
+        "root-sliced PTA must scan main, hermes_fn, and metro_fn via RequireModule"
+    );
+    let req_iid = inst_of(&m, req_res);
+    assert_eq!(cg.callees_of_call_at(req_iid), &[metro_fn]);
+
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+    let tag_ans = oracle.query(loaded_tag, inst_of(&m, loaded_tag));
+    assert!(!tag_ans.has_unknown);
+    assert_eq!(tag_ans.sites, AllocSiteSet::one(inst_of(&m, arg_obj)));
+
+    let req_ans = oracle.query(req_res, req_iid);
+    assert!(
+        req_ans.has_unknown,
+        "RequireModule return value must conservatively carry Obj::Unknown"
+    );
+
+    let glob_ans = oracle.query(loaded_glob, inst_of(&m, loaded_glob));
+    assert!(
+        glob_ans.sites.contains(inst_of(&m, metro_alloc)),
+        "activated Metro module initializer side effect must flow in PTA"
+    );
+}
+
+#[test]
+fn unknown_target_put_lex_var_marks_lex_captured_mutated_and_prevents_unsound_strong_update() {
+    use crate::dataflow::heap::UpdateKind;
+    use erek_ir::EnvBase;
+
+    let mut m = mk_module();
+    let (main, _) = add_static_func(&mut m, "func_main_0", 0);
+    let (mutate_env, mut_params) = add_static_func(&mut m, "mutate_env", 2);
+
+    // `mutate_env(p_env, p_val)`: writes `p_val` into `p_env` slot 0 (`EnvBase::Value(Param)` -> unknown target!).
+    let b_mut = entry_of(&m, mutate_env);
+    emit_void(
+        &mut m,
+        b_mut,
+        Op::PutLexVar {
+            env: EnvBase::Value(mut_params[3]),
+            level: 0,
+            slot: 0,
+            value: mut_params[4],
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b_mut, Op::Return { value: None });
+
+    // `main`: allocates `env0`, writes `obj_init` to slot 0, passes `env0` & `obj_mut` to `mutate_env`,
+    // and reads back slot 0 via `GetLexVar(Value(env0), 0, 0)`.
+    let b_main = entry_of(&m, main);
+    let env0_val = emit(
+        &mut m,
+        b_main,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 1,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let env0_iid = inst_of(&m, env0_val);
+    let obj_init = alloc_object(&mut m, b_main);
+    let obj_mut = alloc_object(&mut m, b_main);
+    emit_void(
+        &mut m,
+        b_main,
+        Op::PutLexVar {
+            env: EnvBase::Value(env0_val),
+            level: 0,
+            slot: 0,
+            value: obj_init,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let clo_mut = closure_of(&mut m, b_main, mutate_env);
+    let _ = emit(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: clo_mut,
+            this: None,
+            args: vec![env0_val, obj_mut],
+            kind: CallKind::Direct,
+        },
+    );
+    let read_after = emit(
+        &mut m,
+        b_main,
+        Op::GetLexVar {
+            env: EnvBase::Value(env0_val),
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let links = crate::module_link::ModuleLinkTable::build(&m);
+    let base = CallGraph::build_with_links(&m, &links);
+    let cfg = PtaConfig::default();
+    let mut env_steps = 0usize;
+    let env_out = env::env_analysis(&m, cfg.max_env_depth, cfg.step_budget, &mut env_steps);
+    let pta_state = solver::Pta::new(
+        &m,
+        &links,
+        &base,
+        cfg,
+        env_out.env_stack_at,
+        None,
+        env_out.const_method_refs,
+    );
+    assert!(
+        pta_state.lex_captured_mutated.contains(&(env0_iid, 0)),
+        "unknown-target PutLexVar on (Plain, slot 0) must conservatively mark (env0_iid, 0) in lex_captured_mutated"
+    );
+
+    let out = run(&m);
+    let (_, tables, stats) = out.into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let ra_iid = inst_of(&m, read_after);
+    let ans = oracle.query(read_after, ra_iid);
+    assert!(
+        ans.has_unknown,
+        "escaped SSA env slot mutated by unknown-target PutLexVar must set has_unknown"
+    );
+    assert!(ans.sites.contains(inst_of(&m, obj_init)));
+    assert!(ans.sites.contains(inst_of(&m, obj_mut)));
+
+    let site_info = oracle.site_info_at(read_after, ra_iid);
+    assert!(!site_info.is_single_precise());
+    assert_eq!(
+        crate::dataflow::heap::update_kind(&site_info),
+        UpdateKind::Weak,
+        "must never perform unsound strong update on captured/escaped lexical slot"
+    );
 }

@@ -71,8 +71,8 @@ fn ic_slot_consumption_beyond_u16_degrades_to_0xff_after_rearrangement() {
         for _ in 0..ONE_SLOT_IC {
             b.emit_val(Op::BinaryOp {
                 op: erek_ir::BinOp::Add,
-                left: p,
-                right: p,
+                lhs: p,
+                rhs: p,
             });
         }
         let name = b.sym("x");

@@ -5,8 +5,8 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, Block, BlockId, CallKind, ClassData, ClassId, Const, FuncId, FunctionData, FunctionKind,
-    LexEnvKind, Modifiers, Module, ModuleVarKind, Op, ValueId, verify_module,
+    BinOp, Block, BlockId, CallKind, ClassData, ClassId, Const, EnvBase, FuncId, FunctionData,
+    FunctionKind, LexEnvKind, Modifiers, Module, ModuleVarKind, Op, ValueId, verify_module,
 };
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
 use erek_opt::optimize_module;
@@ -47,6 +47,7 @@ fn create_static_in_class(
 fn emit_closure_call(b: &mut V2Builder<'_>, target: FuncId, args: Vec<ValueId>) -> ValueId {
     let df = b.emit_val(Op::DefineFunc {
         body: target,
+        env: EnvBase::Current,
         captures: Vec::new(),
         length: args.len() as u16,
     });
@@ -97,8 +98,8 @@ fn stale_callee_cache_evicted_when_f1_grows_past_max_callee_insts() {
             for _ in 0..4 {
                 acc = b.emit_val(Op::BinaryOp {
                     op: BinOp::Add,
-                    left: acc,
-                    right: x,
+                    lhs: acc,
+                    rhs: x,
                 });
             }
             b.emit_void(Op::Return { value: Some(acc) });
@@ -188,8 +189,8 @@ fn stale_callee_cache_evicted_when_f1_exceeds_caller_inst_budget() {
         for _ in 0..4 {
             acc = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: x,
+                lhs: acc,
+                rhs: x,
             });
         }
         b.emit_void(Op::Return { value: Some(acc) });
@@ -257,8 +258,8 @@ fn stale_callee_cache_evicted_when_f1_grows_past_caller_ic8_slot_limit() {
         for _ in 0..10 {
             acc = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: x,
+                lhs: acc,
+                rhs: x,
             });
         }
         b.emit_void(Op::Return { value: Some(acc) });
@@ -271,6 +272,7 @@ fn stale_callee_cache_evicted_when_f1_grows_past_caller_ic8_slot_limit() {
         let mut b = V2Builder::new(&mut module, f1);
         let df = b.emit_val(Op::DefineFunc {
             body: f2,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         });
@@ -305,8 +307,8 @@ fn stale_callee_cache_evicted_when_f1_grows_past_caller_ic8_slot_limit() {
         for _ in 0..220 {
             acc = b.emit_val(Op::BinaryOp {
                 op: BinOp::Add,
-                left: acc,
-                right: x,
+                lhs: acc,
+                rhs: x,
             });
         }
         let res = emit_closure_call(&mut b, f1, vec![acc]);
@@ -432,6 +434,7 @@ fn stale_env_reads_cache_evicted_after_f1_resolves_closure_operand() {
         let mut b = V2Builder::new(&mut module, f_make_clean);
         let df = b.emit_val(Op::DefineFunc {
             body: f_clean,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         });
@@ -458,6 +461,7 @@ fn stale_env_reads_cache_evicted_after_f1_resolves_closure_operand() {
         let mut b = V2Builder::new(&mut module, outer);
         let df = b.emit_val(Op::DefineFunc {
             body: f1,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         });
@@ -509,6 +513,7 @@ fn deep_diamond_const_method_ref_dag_memoizes_on_256kib_stack() {
             {
                 let mut b = V2Builder::new(&mut module, nested_lex);
                 let v = b.emit_val(Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: LexEnvKind::Plain,

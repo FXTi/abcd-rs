@@ -54,8 +54,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = erek_ir::ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -70,6 +76,11 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = erek_ir::FuncRole::ModuleInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = erek_ir::FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -306,6 +317,7 @@ fn wildcard_sticky_prefix_subsumption_collapses_copy_attr_to_variants_with_exact
         b_pub,
         Op::DefineFunc {
             body: f_copy,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 3,
         },
@@ -390,6 +402,7 @@ fn wildcard_sticky_prefix_subsumption_collapses_copy_attr_to_variants_with_exact
         b_main,
         Op::DefineFunc {
             body: f_pub,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -411,6 +424,7 @@ fn wildcard_sticky_prefix_subsumption_collapses_copy_attr_to_variants_with_exact
         b_main,
         Op::DefineFunc {
             body: f_read,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -707,6 +721,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
         &mut m,
         b_cb,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: LexEnvKind::Plain,
@@ -785,6 +800,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
         &mut m,
         b_run,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 2,
             kind: LexEnvKind::Plain,
         },
@@ -819,6 +835,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
         &mut m,
         b_run,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: v_taint,
@@ -831,6 +848,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
         b_run,
         Op::DefineFunc {
             body: f_cb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -904,6 +922,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
         b_main,
         Op::DefineFunc {
             body: f_run,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1109,6 +1128,7 @@ fn non_sticky_tail_any_dynamic_secret_preserves_sibling_field_precision() {
         b_main,
         Op::DefineFunc {
             body: f_pub,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1130,6 +1150,7 @@ fn non_sticky_tail_any_dynamic_secret_preserves_sibling_field_precision() {
         b_main,
         Op::DefineFunc {
             body: f_cons,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1268,6 +1289,7 @@ fn cand_uc_bits_memoizes_per_epoch_and_invalidates_on_user_call_root_activation(
         b_main,
         Op::DefineFunc {
             body: f_s1,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1289,6 +1311,7 @@ fn cand_uc_bits_memoizes_per_epoch_and_invalidates_on_user_call_root_activation(
         b_main,
         Op::DefineFunc {
             body: f_s2,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         },
@@ -1310,6 +1333,7 @@ fn cand_uc_bits_memoizes_per_epoch_and_invalidates_on_user_call_root_activation(
         b_main,
         Op::DefineFunc {
             body: f_s3,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -1632,6 +1656,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
         b_ren,
         Op::DefineFunc {
             body: f_rcb,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -1674,6 +1699,7 @@ fn call_sparse_info_arkui_mask_classifies_watch_foreach_storagelink_and_render_c
         b_ren,
         Op::DefineFunc {
             body: f_fe_gen,
+            env: erek_ir::EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },

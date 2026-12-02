@@ -49,41 +49,62 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
         let cid_mgr = ClassId::new(1);
         let cid_grs = ClassId::new(2);
 
-        m.classes[cid_index.index()].es_module = Some(EsModule {
-            imports: vec![ImportDecl::Regular {
-                local_name: m.sym.intern("getMgr"),
-                import_name: m.sym.intern("getMgr"),
-                module_request: m.sym.intern("@bundle:app/entry/ets/service/Mgr"),
-            }],
-            exports: Vec::new(),
-            module_requests: vec![ModuleRequest {
-                specifier: m.sym.intern("@bundle:app/entry/ets/service/Mgr"),
-                lazy: false,
-            }],
-        });
-        m.classes[cid_mgr.index()].es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: m.sym.intern("getMgr"),
-                export_name: m.sym.intern("getMgr"),
-            }],
-            module_requests: Vec::new(),
-        });
-        m.classes[cid_grs.index()].es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: m.sym.intern("grsBoot"),
-                export_name: m.sym.intern("grsBoot"),
-            }],
-            module_requests: Vec::new(),
-        });
+        let get_mgr_sym = m.sym.intern("getMgr");
+        let mgr_req_sym = m.sym.intern("@bundle:app/entry/ets/service/Mgr");
+        let grs_boot_sym = m.sym.intern("grsBoot");
+        set_class_es_module(
+            &mut m,
+            cid_index,
+            EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: get_mgr_sym,
+                    import_name: get_mgr_sym,
+                    module_request: mgr_req_sym,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: mgr_req_sym,
+                    lazy: false,
+                }],
+            },
+        );
+        set_class_es_module(
+            &mut m,
+            cid_mgr,
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: get_mgr_sym,
+                    export_name: get_mgr_sym,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        set_class_es_module(
+            &mut m,
+            cid_grs,
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: grs_boot_sym,
+                    export_name: grs_boot_sym,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
 
         let add_rec_fn =
             |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, formals: usize| {
+                let role = match name {
+                    "func_main_0" => erek_ir::FuncRole::ModuleInit,
+                    "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+                    _ => erek_ir::FuncRole::Normal,
+                };
                 let sym = m.sym.intern(name);
                 let fid = FuncId::new(m.functions.len() as u32);
                 let mut fd = FunctionData::new(cid, sym, kind);
                 fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+                fd.role = role;
                 let bb = BlockId::new(m.blocks.len() as u32);
                 m.blocks.push(Block::default());
                 fd.blocks.push(bb);
@@ -122,6 +143,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             gm_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -134,8 +156,8 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             gm_b,
             Op::Compare {
                 op: erek_ir::CmpOp::StrictEq,
-                left: cached,
-                right: undef_gm,
+                lhs: cached,
+                rhs: undef_gm,
             },
         );
         let gm_init_b = BlockId::new(m.blocks.len() as u32);
@@ -157,6 +179,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             gm_init_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -176,6 +199,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             gm_init_b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 value: fresh_mgr,
@@ -187,6 +211,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             gm_ret_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 1,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -246,6 +271,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             mm_b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 2,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -270,6 +296,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             mm_b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: mgr_cls_val,
@@ -280,6 +307,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             mm_b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: get_mgr_fn,
                 captures: Vec::new(),
                 length: 0,
@@ -306,6 +334,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             &mut m,
             gm2_b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: grs_boot_fn,
                 captures: Vec::new(),
                 length: 0,
@@ -638,33 +667,49 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
         let cid_index = ClassId::new(0);
         let cid_ls = ClassId::new(1);
 
-        m.classes[cid_index.index()].es_module = Some(EsModule {
-            imports: vec![ImportDecl::Regular {
-                local_name: m.sym.intern("lockedScreenMgr"),
-                import_name: m.sym.intern("lockedScreenMgr"),
-                module_request: m.sym.intern("@bundle:app/entry/ets/service/LockedScreen"),
-            }],
-            exports: Vec::new(),
-            module_requests: vec![ModuleRequest {
-                specifier: m.sym.intern("@bundle:app/entry/ets/service/LockedScreen"),
-                lazy: false,
-            }],
-        });
-        m.classes[cid_ls.index()].es_module = Some(EsModule {
-            imports: Vec::new(),
-            exports: vec![ExportDecl::Local {
-                local_name: m.sym.intern("lockedScreenMgr"),
-                export_name: m.sym.intern("lockedScreenMgr"),
-            }],
-            module_requests: Vec::new(),
-        });
+        let ls_mgr_sym = m.sym.intern("lockedScreenMgr");
+        let ls_req_sym = m.sym.intern("@bundle:app/entry/ets/service/LockedScreen");
+        set_class_es_module(
+            &mut m,
+            cid_index,
+            EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: ls_mgr_sym,
+                    import_name: ls_mgr_sym,
+                    module_request: ls_req_sym,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: ls_req_sym,
+                    lazy: false,
+                }],
+            },
+        );
+        set_class_es_module(
+            &mut m,
+            cid_ls,
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: ls_mgr_sym,
+                    export_name: ls_mgr_sym,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
 
         let add_rec_fn =
             |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, formals: usize| {
+                let role = match name {
+                    "func_main_0" => erek_ir::FuncRole::ModuleInit,
+                    "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+                    _ => erek_ir::FuncRole::Normal,
+                };
                 let sym = m.sym.intern(name);
                 let fid = FuncId::new(m.functions.len() as u32);
                 let mut fd = FunctionData::new(cid, sym, kind);
                 fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+                fd.role = role;
                 let bb = BlockId::new(m.blocks.len() as u32);
                 m.blocks.push(Block::default());
                 fd.blocks.push(bb);
@@ -720,6 +765,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             mgr_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -771,6 +817,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             mgr_init_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -802,6 +849,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             mgr_ret_b,
             Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
@@ -970,6 +1018,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             lsm_b,
             Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
                 num_vars: 1,
                 kind: erek_ir::LexEnvKind::Plain,
             },
@@ -994,6 +1043,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             lsm_b,
             Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
                 level: 0,
                 slot: 0,
                 value: ls_cls_val,
@@ -1007,6 +1057,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
                     &mut m,
                     lsm_b,
                     Op::DefineFunc {
+                        env: erek_ir::EnvBase::Current,
                         body: custom_hook_fn,
                         captures: Vec::new(),
                         length: 1,
@@ -1035,6 +1086,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
                     &mut m,
                     lsm_b,
                     Op::DefineFunc {
+                        env: erek_ir::EnvBase::Current,
                         body: custom_hook_fn,
                         captures: Vec::new(),
                         length: 1,
@@ -1057,6 +1109,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
             &mut m,
             lsm_b,
             Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
                 body: mgr_fn,
                 captures: Vec::new(),
                 length: 0,
@@ -1292,17 +1345,27 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
     let n_idx = m.sym.intern("@bundle:app/entry/ets/pages/Index");
     m.classes.push(ClassData::new(d_idx, n_idx));
     let cid = ClassId::new(0);
-    m.classes[cid.index()].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: Vec::new(),
-        module_requests: Vec::new(),
-    });
+    set_class_es_module(
+        &mut m,
+        cid,
+        EsModule {
+            imports: Vec::new(),
+            exports: Vec::new(),
+            module_requests: Vec::new(),
+        },
+    );
 
     let add_fn = |m: &mut Module, name: &str, kind: FunctionKind, formals: usize| {
+        let role = match name {
+            "func_main_0" => erek_ir::FuncRole::ModuleInit,
+            "<cctor>" => erek_ir::FuncRole::ClassStaticInit,
+            _ => erek_ir::FuncRole::Normal,
+        };
         let sym = m.sym.intern(name);
         let fid = FuncId::new(m.functions.len() as u32);
         let mut fd = FunctionData::new(cid, sym, kind);
         fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.role = role;
         let bb = BlockId::new(m.blocks.len() as u32);
         m.blocks.push(Block::default());
         fd.blocks.push(bb);
@@ -1530,6 +1593,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         wao_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1583,6 +1647,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         wbo_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1635,6 +1700,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         oc_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1660,6 +1726,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         oc_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1679,6 +1746,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         oc_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             value: svc_new,
@@ -1692,6 +1760,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         cs_b,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 1,
             kind: erek_ir::LexEnvKind::Plain,
@@ -1723,6 +1792,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 6,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -1748,6 +1818,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: svc_cls,
@@ -1759,6 +1830,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: ts_assign_fn,
             captures: Vec::new(),
             length: 0,
@@ -1768,6 +1840,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 2,
             value: tsa_clos,
@@ -1779,6 +1852,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: corrupt_helper_fn,
             captures: Vec::new(),
             length: 2,
@@ -1788,6 +1862,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         &mut m,
         mm_b,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 3,
             value: ch_clos,

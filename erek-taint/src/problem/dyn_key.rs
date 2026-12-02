@@ -378,17 +378,40 @@ impl<'m> TaintProblem<'m> {
                     }
                     match &inst.op {
                         Op::PutLexVar {
-                            slot, value, kind, ..
+                            env,
+                            level,
+                            slot,
+                            value,
+                            kind,
                         } => {
-                            let es_list = self.static_lex_env.explicit_sites_at(iid);
-                            if es_list.is_empty() {
-                                unmapped_lex_writes.insert((f_cid_opt, *slot, *kind));
+                            if self.explicit_lex_env.has_explicit_ssa() || env.as_value().is_some()
+                            {
+                                let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                                if resolved.has_unknown || resolved.sites.is_empty() {
+                                    unmapped_lex_writes.insert((f_cid_opt, *slot, *kind));
+                                } else {
+                                    for es in resolved.sites.iter() {
+                                        push_write_slot(
+                                            lex_writes_by_site
+                                                .entry((es, *slot, *kind))
+                                                .or_default(),
+                                            *value,
+                                        );
+                                    }
+                                }
                             } else {
-                                for &es in es_list {
-                                    push_write_slot(
-                                        lex_writes_by_site.entry((es, *slot, *kind)).or_default(),
-                                        *value,
-                                    );
+                                let es_list = self.static_lex_env.explicit_sites_at(iid);
+                                if es_list.is_empty() {
+                                    unmapped_lex_writes.insert((f_cid_opt, *slot, *kind));
+                                } else {
+                                    for &es in es_list {
+                                        push_write_slot(
+                                            lex_writes_by_site
+                                                .entry((es, *slot, *kind))
+                                                .or_default(),
+                                            *value,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -771,10 +794,12 @@ impl<'m> TaintProblem<'m> {
                     return true;
                 }
                 Op::Call { .. }
+                | Op::RequireModule { .. }
                 | Op::Return { .. }
                 | Op::Throw { .. }
                 | Op::Branch { .. }
                 | Op::CondBranch { .. }
+                | Op::Switch(_)
                 | Op::SuspendGenerator { .. } => return false,
                 _ => {}
             }
@@ -1142,6 +1167,7 @@ impl<'m> TaintProblem<'m> {
 
             let mut this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
             let mut non_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
+            let mut unknown_non_this_slots: HashSet<u16> = HashSet::new();
             for _ in 0..2 {
                 for &b in dom.rpo() {
                     let Some(bb) = module.block(b) else { continue };
@@ -1174,18 +1200,26 @@ impl<'m> TaintProblem<'m> {
                                 let pv = crate::names::peel_movs_fast(module, *value);
                                 let is_t =
                                     this_aliases.contains(value) || this_aliases.contains(&pv);
-                                for &eid in self.static_lex_env.env_ids_at(iid) {
-                                    if is_t {
-                                        this_lex_slots.insert((eid, *slot));
-                                    } else {
-                                        non_this_lex_slots.insert((eid, *slot));
+                                let eids = self.lex_env_ids_at(iid);
+                                if eids.is_empty() {
+                                    if !is_t {
+                                        unknown_non_this_slots.insert(*slot);
+                                    }
+                                } else {
+                                    for &eid in eids {
+                                        if is_t {
+                                            this_lex_slots.insert((eid, *slot));
+                                        } else {
+                                            non_this_lex_slots.insert((eid, *slot));
+                                        }
                                     }
                                 }
                             }
                             Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
                                 if let Some(r) = inst.result {
-                                    let eids = self.static_lex_env.env_ids_at(iid);
+                                    let eids = self.lex_env_ids_at(iid);
                                     if !eids.is_empty()
+                                        && !unknown_non_this_slots.contains(slot)
                                         && eids.iter().all(|&eid| {
                                             this_lex_slots.contains(&(eid, *slot))
                                                 && !non_this_lex_slots.contains(&(eid, *slot))
@@ -1386,10 +1420,10 @@ impl<'m> TaintProblem<'m> {
                                 | UnOp::ToNumeric,
                             ..
                         } => {}
-                        Op::BinaryOp { op, left, right } => match op {
+                        Op::BinaryOp { op, lhs, rhs } => match op {
                             BinOp::Add => {
-                                stack.push((*left, param_depth));
-                                stack.push((*right, param_depth));
+                                stack.push((*lhs, param_depth));
+                                stack.push((*rhs, param_depth));
                             }
                             BinOp::Sub
                             | BinOp::Mul
@@ -1421,14 +1455,31 @@ impl<'m> TaintProblem<'m> {
                                 break;
                             }
                         }
-                        Op::GetLexVar { slot, kind, .. } => {
+                        Op::GetLexVar {
+                            env,
+                            level,
+                            slot,
+                            kind,
+                        } => {
                             if *kind == LexEnvKind::Patch
                                 || !has_tdz_hole_guard_in_block(module, iid, v)
                             {
                                 all_numeric = false;
                                 break;
                             }
-                            let es_list = self.static_lex_env.explicit_sites_at(iid);
+                            let es_vec: Vec<InstId> = if self.explicit_lex_env.has_explicit_ssa()
+                                || env.as_value().is_some()
+                            {
+                                let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                                if resolved.has_unknown {
+                                    Vec::new()
+                                } else {
+                                    resolved.sites.iter().collect()
+                                }
+                            } else {
+                                self.static_lex_env.explicit_sites_at(iid).to_vec()
+                            };
+                            let es_list = es_vec.as_slice();
                             if es_list.is_empty() || es_list.len() > 4 {
                                 all_numeric = false;
                                 break;
@@ -1437,9 +1488,10 @@ impl<'m> TaintProblem<'m> {
                             self.ensure_dyn_key_writes();
                             let unsealed_env =
                                 self.closed_dispatch.borrow().as_ref().is_none_or(|cd| {
-                                    es_list
-                                        .iter()
-                                        .any(|es| cd.unsealed_lex_env_sites().contains(es))
+                                    es_list.iter().any(|es| {
+                                        cd.unsealed_lex_env_sites().contains(es)
+                                            || self.explicit_lex_env.is_site_non_lex_escaped(*es)
+                                    })
                                 });
                             if unsealed_env {
                                 all_numeric = false;

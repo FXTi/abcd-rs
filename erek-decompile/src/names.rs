@@ -26,7 +26,7 @@ use erek_ir::consts::Const;
 use erek_ir::function::DebugData;
 use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{EsModule, ExportDecl, ImportDecl, Module};
-use erek_ir::op::{ModuleVarKind, Op};
+use erek_ir::op::{EnvBase, ModuleVarKind, Op};
 
 use crate::consts::{ConstMethodRefCache, sym_str};
 use crate::legalize::sanitize;
@@ -132,6 +132,7 @@ impl DecompileIndex {
                     continue;
                 };
                 if let Op::PutLexVar {
+                    env,
                     level,
                     slot,
                     value,
@@ -139,8 +140,9 @@ impl DecompileIndex {
                 } = &inst.op
                     && let Some(body) = crate::classfold::peel_closure_body(module, *value)
                 {
+                    let eff_level = effective_env_level(module, *env, *level);
                     lex_closure_stores
-                        .entry((*level, *slot))
+                        .entry((eff_level, *slot))
                         .or_default()
                         .insert(body);
                 }
@@ -150,7 +152,8 @@ impl DecompileIndex {
         let has_esm = !module.imports.is_empty()
             || !module.exports.is_empty()
             || !module.module_requests.is_empty()
-            || module.classes.iter().any(|c| c.es_module.is_some());
+            || (0..module.classes.len())
+                .any(|i| module.class_es_module(ClassId::new(i as u32)).is_some());
 
         Self {
             parents,
@@ -282,9 +285,12 @@ pub struct NameScopes {
     /// `(inst, resolved raw name)` for every lexvar/private-name op.
     resolved: BTreeMap<InstId, String>,
     /// `PutLexVar` instructions whose target frame was pushed inside this
-    /// function (`level < stack.len() - seed_len`) rather than inherited from
-    /// an outer closure.
+    /// function (`total_level < chain.len() - seed_len`) rather than inherited
+    /// from an outer closure.
     own_lex: HashSet<InstId>,
+    /// Effective lexical hop count (`level + GetEnv hops`) for `GetLexVar` /
+    /// `PutLexVar` instructions.
+    effective_levels: HashMap<InstId, u16>,
     /// Child function → the env chain captured at its definition site
     /// (first site in augmented-RPO wins — deterministic). Populated only
     /// when `record_defines` is enabled, sharing a single [`Arc`] across
@@ -302,6 +308,12 @@ impl NameScopes {
     /// inside this function (`true`) vs inherited from an enclosing closure.
     pub fn is_own_lex(&self, inst: InstId) -> bool {
         self.own_lex.contains(&inst)
+    }
+
+    /// Effective lexical hop count (`level` accumulated across any SSA
+    /// [`EnvBase::Value`] / [`Op::GetEnv`] chain) for `inst`.
+    pub(crate) fn effective_level_of(&self, inst: InstId) -> Option<u16> {
+        self.effective_levels.get(&inst).copied()
     }
 
     /// Whether any resolved raw name in this scope table sanitizes to the
@@ -379,6 +391,7 @@ impl NameScopes {
         let mut scopes = NameScopes {
             resolved: BTreeMap::new(),
             own_lex: HashSet::new(),
+            effective_levels: HashMap::new(),
             defines: BTreeMap::new(),
         };
         let Some(func) = module.func(func_id) else {
@@ -401,6 +414,7 @@ impl NameScopes {
 
         let seed_arcs: Vec<Arc<EnvFrame>> = seed.iter().cloned().map(Arc::new).collect();
         let mut exit_of: BTreeMap<BlockId, Vec<Arc<EnvFrame>>> = BTreeMap::new();
+        let mut val_envs: HashMap<ValueId, EnvVal> = HashMap::new();
         for &b in &order {
             // Meet: longest common prefix of the processed preds' exits.
             // Blocks with no processed predecessor (the entry, loop
@@ -424,11 +438,14 @@ impl NameScopes {
                     };
                     step_inst(
                         module,
+                        &seed_arcs,
                         &mut stack,
                         &mut cached_arc,
+                        &mut val_envs,
                         seed_len,
                         record_defines,
                         &inst.op,
+                        inst.result,
                         iid,
                         &mut scopes,
                     );
@@ -438,6 +455,61 @@ impl NameScopes {
         }
         scopes
     }
+}
+
+/// SSA environment value state tracked across `GetEnv`, `NewLexEnv*`, `Mov`, and `Phi`.
+#[derive(Clone, Debug)]
+struct EnvVal {
+    /// Lexical frame stack before `hops` upward traversals.
+    chain: Vec<Arc<EnvFrame>>,
+    /// Number of caller-seeded frames at the bottom of `chain`.
+    seed_len: usize,
+    /// Accumulated upward lexical-parent hops (`GetEnv.level` sum) from top of `chain`.
+    hops: usize,
+}
+
+impl EnvVal {
+    fn realized_chain(&self) -> (Vec<Arc<EnvFrame>>, usize) {
+        if self.hops == 0 {
+            return (self.chain.clone(), self.seed_len.min(self.chain.len()));
+        }
+        if self.hops <= self.chain.len() {
+            let keep = self.chain.len() - self.hops;
+            (self.chain[..keep].to_vec(), self.seed_len.min(keep))
+        } else {
+            (Vec::new(), 0)
+        }
+    }
+}
+
+/// Compute `base_level` plus any upward `Op::GetEnv` hops along an SSA
+/// [`EnvBase::Value`] definition chain (iterative with cycle guard).
+pub(crate) fn effective_env_level(module: &Module, env: EnvBase, base_level: u16) -> u16 {
+    let Some(mut cur) = env.as_value() else {
+        return base_level;
+    };
+    let mut total: usize = base_level as usize;
+    let mut visited: HashSet<ValueId> = HashSet::new();
+    while visited.insert(cur) {
+        let Some(ValueDef::Inst(iid)) = module.value(cur).map(|v| v.def) else {
+            break;
+        };
+        let Some(inst) = module.inst(iid) else {
+            break;
+        };
+        match &inst.op {
+            Op::Mov { src } => cur = *src,
+            Op::GetEnv { env: next, level } => {
+                total = total.saturating_add(*level as usize);
+                match next.as_value() {
+                    Some(v) => cur = v,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    total.min(u16::MAX as usize) as u16
 }
 
 /// Longest common prefix of two chains (pointer-fast-path + frame equality).
@@ -515,15 +587,18 @@ fn parent_of(module: &Module, method_refs: &ConstMethodRefCache, func: FuncId) -
 /// ops record the captured chain for their children.
 #[allow(
     clippy::too_many_arguments,
-    reason = "env-chain step threads module, stack, cache, seed boundary, and output table"
+    reason = "env-chain step threads module, stack, SSA env map, cache, seed boundary, and output table"
 )]
 fn step_inst(
     module: &Module,
+    seed_arcs: &[Arc<EnvFrame>],
     stack: &mut Vec<Arc<EnvFrame>>,
     cached_arc: &mut Option<Arc<[EnvFrame]>>,
+    val_envs: &mut HashMap<ValueId, EnvVal>,
     seed_len: usize,
     record_defines: Option<&ConstMethodRefCache>,
     op: &Op,
+    inst_result: Option<ValueId>,
     iid: InstId,
     scopes: &mut NameScopes,
 ) {
@@ -538,42 +613,185 @@ fn step_inst(
                 | Op::AllocObject { .. }
         )
     {
-        for_each_defined_child(method_refs, op, |child| {
-            scopes.defines.entry(child).or_insert_with(|| {
-                if stack.is_empty() {
+        if let Op::DefineFunc {
+            body,
+            env: EnvBase::Value(v),
+            ..
+        } = op
+        {
+            scopes.defines.entry(*body).or_insert_with(|| {
+                let (cap_chain, _) = val_envs
+                    .get(v)
+                    .map(EnvVal::realized_chain)
+                    .unwrap_or_else(|| (stack.clone(), seed_len.min(stack.len())));
+                if cap_chain.is_empty() {
                     Arc::from([])
                 } else {
-                    cached_arc
-                        .get_or_insert_with(|| {
-                            let plain: Vec<EnvFrame> =
-                                stack.iter().map(|f| (**f).clone()).collect();
-                            Arc::from(plain)
-                        })
-                        .clone()
+                    let plain: Vec<EnvFrame> = cap_chain.iter().map(|f| (**f).clone()).collect();
+                    Arc::from(plain)
                 }
             });
-        });
+        } else {
+            for_each_defined_child(method_refs, op, |child| {
+                scopes.defines.entry(child).or_insert_with(|| {
+                    if stack.is_empty() {
+                        Arc::from([])
+                    } else {
+                        cached_arc
+                            .get_or_insert_with(|| {
+                                let plain: Vec<EnvFrame> =
+                                    stack.iter().map(|f| (**f).clone()).collect();
+                                Arc::from(plain)
+                            })
+                            .clone()
+                    }
+                });
+            });
+        }
     }
     match op {
-        Op::NewLexEnv { num_vars, .. } => {
-            *cached_arc = None;
-            stack.push(Arc::new(EnvFrame {
+        Op::Mov { src } => {
+            if let Some(res) = inst_result
+                && let Some(ev) = val_envs.get(src).cloned()
+            {
+                val_envs.insert(res, ev);
+            }
+        }
+        Op::Phi { entries } => {
+            if let Some(res) = inst_result {
+                let mut meet_chain: Option<(Vec<Arc<EnvFrame>>, usize)> = None;
+                for (_, incoming) in entries {
+                    if let Some(ev) = val_envs.get(incoming) {
+                        let (rc, rs) = ev.realized_chain();
+                        meet_chain = Some(match meet_chain {
+                            None => (rc, rs),
+                            Some((m, ms)) => {
+                                let cp = common_prefix(&m, &rc);
+                                let cp_len = cp.len();
+                                (cp, ms.min(rs).min(cp_len))
+                            }
+                        });
+                    }
+                }
+                if let Some((chain, s_len)) = meet_chain {
+                    val_envs.insert(
+                        res,
+                        EnvVal {
+                            chain,
+                            seed_len: s_len,
+                            hops: 0,
+                        },
+                    );
+                }
+            }
+        }
+        Op::GetEnv { env, level } => {
+            if let Some(res) = inst_result {
+                let ev = match env {
+                    EnvBase::Current => EnvVal {
+                        chain: stack.clone(),
+                        seed_len: seed_len.min(stack.len()),
+                        hops: *level as usize,
+                    },
+                    EnvBase::Value(v) => {
+                        let mut base = val_envs.get(v).cloned().unwrap_or_else(|| EnvVal {
+                            chain: seed_arcs.to_vec(),
+                            seed_len,
+                            hops: effective_env_level(module, EnvBase::Value(*v), 0) as usize,
+                        });
+                        base.hops = base.hops.saturating_add(*level as usize);
+                        base
+                    }
+                };
+                val_envs.insert(res, ev);
+            }
+        }
+        Op::NewLexEnv {
+            parent, num_vars, ..
+        } => {
+            let frame = Arc::new(EnvFrame {
                 slots: vec![None; *num_vars as usize],
                 priv_names: Vec::new(),
-            }));
+            });
+            match parent {
+                EnvBase::Current => {
+                    *cached_arc = None;
+                    stack.push(frame);
+                    if let Some(res) = inst_result {
+                        val_envs.insert(
+                            res,
+                            EnvVal {
+                                chain: stack.clone(),
+                                seed_len: seed_len.min(stack.len()),
+                                hops: 0,
+                            },
+                        );
+                    }
+                }
+                EnvBase::Value(v) => {
+                    let (mut pchain, pseed) = val_envs
+                        .get(v)
+                        .map(EnvVal::realized_chain)
+                        .unwrap_or_else(|| (seed_arcs.to_vec(), seed_len));
+                    pchain.push(frame);
+                    if let Some(res) = inst_result {
+                        val_envs.insert(
+                            res,
+                            EnvVal {
+                                chain: pchain,
+                                seed_len: pseed,
+                                hops: 0,
+                            },
+                        );
+                    }
+                }
+            }
         }
         Op::NewLexEnvWithName {
+            parent,
             num_vars,
             scope_names,
         } => {
-            *cached_arc = None;
             let names = string_array(module, *scope_names).unwrap_or_default();
             let mut slots: Vec<Option<String>> = names.into_iter().map(Some).collect();
             slots.resize(*num_vars as usize, None);
-            stack.push(Arc::new(EnvFrame {
+            let frame = Arc::new(EnvFrame {
                 slots,
                 priv_names: Vec::new(),
-            }));
+            });
+            match parent {
+                EnvBase::Current => {
+                    *cached_arc = None;
+                    stack.push(frame);
+                    if let Some(res) = inst_result {
+                        val_envs.insert(
+                            res,
+                            EnvVal {
+                                chain: stack.clone(),
+                                seed_len: seed_len.min(stack.len()),
+                                hops: 0,
+                            },
+                        );
+                    }
+                }
+                EnvBase::Value(v) => {
+                    let (mut pchain, pseed) = val_envs
+                        .get(v)
+                        .map(EnvVal::realized_chain)
+                        .unwrap_or_else(|| (seed_arcs.to_vec(), seed_len));
+                    pchain.push(frame);
+                    if let Some(res) = inst_result {
+                        val_envs.insert(
+                            res,
+                            EnvVal {
+                                chain: pchain,
+                                seed_len: pseed,
+                                hops: 0,
+                            },
+                        );
+                    }
+                }
+            }
         }
         Op::PopLexEnv => {
             *cached_arc = None;
@@ -588,25 +806,51 @@ fn step_inst(
                 }
             }
         }
-        Op::GetLexVar { level, slot, kind }
+        Op::GetLexVar {
+            env,
+            level,
+            slot,
+            kind,
+        }
         | Op::PutLexVar {
-            level, slot, kind, ..
+            env,
+            level,
+            slot,
+            kind,
+            ..
         } => {
+            let (chain_ref, eff_seed, total_level) = match env {
+                EnvBase::Current => (stack.as_slice(), seed_len, *level as usize),
+                EnvBase::Value(v) => match val_envs.get(v) {
+                    Some(ev) => (
+                        ev.chain.as_slice(),
+                        ev.seed_len,
+                        (*level as usize).saturating_add(ev.hops),
+                    ),
+                    None => (
+                        seed_arcs,
+                        seed_len,
+                        effective_env_level(module, *env, *level) as usize,
+                    ),
+                },
+            };
+            let eff_level_u16 = total_level.min(u16::MAX as usize) as u16;
+            scopes.effective_levels.insert(iid, eff_level_u16);
             if matches!(
                 op,
                 Op::PutLexVar {
                     kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
                     ..
                 }
-            ) && (*level as usize) < stack.len().saturating_sub(seed_len)
+            ) && total_level < chain_ref.len().saturating_sub(eff_seed)
             {
                 scopes.own_lex.insert(iid);
             }
             let name = match kind {
                 erek_ir::LexEnvKind::Patch => format!("v999999_{slot}"),
                 erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable => {
-                    resolve_slot(stack, *level, *slot)
-                        .unwrap_or_else(|| lex_fallback(stack.len(), *level, *slot))
+                    resolve_slot_usize(chain_ref, total_level, *slot)
+                        .unwrap_or_else(|| lex_fallback_usize(chain_ref.len(), total_level, *slot))
                 }
             };
             scopes.resolved.insert(iid, name);
@@ -637,8 +881,8 @@ fn step_inst(
 /// was meet-truncated above the target (frame unknown), the legacy
 /// relative form is kept — the module-top orphan predeclarations
 /// (`emit::orphan_lexenv_names`) cover those.
-fn lex_fallback(stack_len: usize, level: u16, slot: u16) -> String {
-    match stack_len.checked_sub(1 + level as usize) {
+fn lex_fallback_usize(stack_len: usize, level: usize, slot: u16) -> String {
+    match stack_len.checked_sub(1usize.saturating_add(level)) {
         Some(abs) => format!("v{abs}_{slot}"),
         None => format!("v{level}_{slot}"),
     }
@@ -653,8 +897,8 @@ fn priv_fallback(stack_len: usize, level: u16, slot: u16) -> String {
 
 /// Resolve `{level, slot}` against the chain: `level` envs up from the
 /// top, `slot` within that frame.
-fn resolve_slot(stack: &[Arc<EnvFrame>], level: u16, slot: u16) -> Option<String> {
-    let idx = stack.len().checked_sub(1 + level as usize)?;
+fn resolve_slot_usize(stack: &[Arc<EnvFrame>], level: usize, slot: u16) -> Option<String> {
+    let idx = stack.len().checked_sub(1usize.saturating_add(level))?;
     stack.get(idx)?.slots.get(slot as usize)?.clone()
 }
 
@@ -946,7 +1190,8 @@ fn build_per_class_module_envs(
     method_refs: &ConstMethodRefCache,
 ) -> HashMap<ClassId, RecordModuleEnv> {
     let mut out = HashMap::with_capacity(module.classes.len());
-    let any_class_has_esm = module.classes.iter().any(|c| c.es_module.is_some());
+    let any_class_has_esm =
+        (0..module.classes.len()).any(|i| module.class_es_module(ClassId::new(i as u32)).is_some());
     let standalone_esm = if !module.imports.is_empty()
         || !module.exports.is_empty()
         || !module.module_requests.is_empty()
@@ -963,8 +1208,9 @@ fn build_per_class_module_envs(
     for (ci, cls) in module.classes.iter().enumerate() {
         let cid = ClassId::new(ci as u32);
         let desc = sym_str(module, cls.descriptor);
-        let esm = cls.es_module.as_ref().or_else(|| {
-            (!any_class_has_esm || desc == "L_GLOBAL;")
+        let is_global_cls = cls.role.is_global() || desc == "L_GLOBAL;";
+        let esm = module.class_es_module(cid).or_else(|| {
+            (!any_class_has_esm || is_global_cls)
                 .then_some(standalone_esm.as_ref())
                 .flatten()
         });
@@ -1023,7 +1269,7 @@ fn build_per_class_module_envs(
             let Some(fd) = module.func(fid) else {
                 continue;
             };
-            let is_main_fn = sym_str(module, fd.name) == "func_main_0";
+            let is_main_fn = fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0";
             for &bid in &fd.blocks {
                 let Some(block) = module.block(bid) else {
                     continue;
@@ -1045,7 +1291,7 @@ fn build_per_class_module_envs(
             }
             if let Some(fd) = module.func(fid) {
                 let fname = sym_str(module, fd.name);
-                if fname != "func_main_0" {
+                if !fd.role.is_singleton_init() && fname != "func_main_0" {
                     module_top_bindings.insert(sanitize(&demangle_internal_name(fname)));
                 }
             }
@@ -1286,6 +1532,7 @@ mod tests {
         let inner = add_fn(&mut m, "inner");
         let define = Op::DefineFunc {
             body: inner,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 0,
         };
@@ -1363,6 +1610,7 @@ mod tests {
             b,
             Op::DefineFunc {
                 body: f2,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1382,6 +1630,7 @@ mod tests {
             b,
             Op::DefineFunc {
                 body: f3,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },
@@ -1422,6 +1671,7 @@ mod tests {
             &mut m,
             root_b,
             Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
                 num_vars: 1,
                 scope_names: scope_arr,
             },
@@ -1433,6 +1683,7 @@ mod tests {
                 b,
                 Op::DefineFunc {
                     body: fids[k - 1],
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: 0,
                 },
@@ -1440,15 +1691,19 @@ mod tests {
             push_inst(&mut m, b, Op::Return { value: None });
         }
         let leaf_b = entry_of(&m, fids[0]);
-        let leaf_get = push_inst(
+        let leaf_get_val = emit_val(
             &mut m,
             leaf_b,
             Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
             },
         );
+        let ValueDef::Inst(leaf_get) = m.value(leaf_get_val).unwrap().def else {
+            unreachable!()
+        };
         push_inst(&mut m, leaf_b, Op::Return { value: None });
 
         // Also add a mutual cycle (`cyc_a <-> cyc_b`) to verify cycle safety.
@@ -1461,6 +1716,7 @@ mod tests {
                 b,
                 Op::DefineFunc {
                     body: dst,
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: 0,
                 },
@@ -1508,6 +1764,7 @@ mod tests {
             &mut m,
             pb,
             Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
                 num_vars: 1,
                 scope_names: scope_arr,
             },
@@ -1542,24 +1799,32 @@ mod tests {
 
         for child in [child_a, child_b] {
             let cb = entry_of(&m, child);
-            let get_plain = push_inst(
+            let get_plain_val = emit_val(
                 &mut m,
                 cb,
                 Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: erek_ir::LexEnvKind::Plain,
                 },
             );
-            let get_patch = push_inst(
+            let ValueDef::Inst(get_plain) = m.value(get_plain_val).unwrap().def else {
+                unreachable!()
+            };
+            let get_patch_val = emit_val(
                 &mut m,
                 cb,
                 Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: 0,
                     kind: erek_ir::LexEnvKind::Patch,
                 },
             );
+            let ValueDef::Inst(get_patch) = m.value(get_patch_val).unwrap().def else {
+                unreachable!()
+            };
             push_inst(&mut m, cb, Op::Return { value: None });
             let index = DecompileIndex::build(&m);
             let scopes = NameScopes::build_with_index(&m, child, Some(&index));

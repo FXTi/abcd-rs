@@ -9,9 +9,9 @@
 //!
 //! 1:1 mappings (canonical-equal in the harness): lda/sta/mov (SSA
 //! aliases), all literals → `LoadConst` (Undefined/Null/Bool/Number/
-//! String/BigInt/Hole/NaN/Infinity), arithmetic `*2` → `BinaryOp`,
-//! comparisons (eq/noteq/less*/greater*/strict*/isin/instanceof) →
-//! `Compare`, unary → `UnaryOp` (`not` is BITWISE, N39), istrue/isfalse
+//! String/BigInt/Hole/NaN/Infinity), arithmetic `*2` → `BinaryOp{lhs: vreg,
+//! rhs: acc}`, comparisons (eq/noteq/less*/greater*/strict*/isin/instanceof) →
+//! `Compare{lhs: vreg, rhs: acc}` (`#107` left-to-right normalization), unary → `UnaryOp` (`not` is BITWISE, N39), istrue/isfalse
 //! → `UnaryOp::{IsTrue,IsFalse}`, createemptyobject → `AllocObject`
 //! (empty shape), createemptyarray → `AllocArray{shape: None}`,
 //! createobjectwithbuffer → `AllocObject{shape}`,
@@ -49,12 +49,14 @@
 //! trystglobalbyname → `TryStoreGlobal` (the tolerant form — no
 //! ReferenceError when the global is absent, N61; v0.1
 //! `InstData::TryStoreGlobalByName`), ld/stlexvar → `GetLexVar`/
-//! `PutLexVar`, newlexenv → `NewLexEnv{num_vars}`, newlexenvwithname →
-//! `NewLexEnvWithName{num_vars, scope_names}`, poplexenv → `PopLexEnv`,
+//! `PutLexVar` (`env: EnvBase::Current`), newlexenv →
+//! `NewLexEnv{parent: EnvBase::Current, num_vars}`, newlexenvwithname →
+//! `NewLexEnvWithName{parent: EnvBase::Current, num_vars, scope_names}`,
+//! poplexenv → `PopLexEnv`,
 //! module-var family → `LoadModuleVar`/`StoreModuleVar` (local vs
 //! external folds — documented) /`GetModuleNamespace`, dynamicimport →
-//! `DynamicImport`, definefunc → `DefineFunc{body, captures: [],
-//! length}` + `AllocClosure` (the closure allocation is explicit in
+//! `DynamicImport`, definefunc → `DefineFunc{body, env: EnvBase::Current,
+//! captures: [], length}` + `AllocClosure` (the closure allocation is explicit in
 //! v0.2 — captures are analysis-layer, deferred empty), definemethod →
 //! `DefineFunc` + `AllocClosure` + `DefineMethod{object, name, func,
 //! length}`, defineclasswithbuffer → `DefineClass{ctor, heritage,
@@ -146,8 +148,9 @@ use std::collections::HashMap;
 use erek_abc_file::{Method, MethodBody};
 use erek_abc_isa::{Bytecode, EntityId, EntityKind, Reg};
 use erek_ir::{
-    BinOp, BlockId, CallKind, ClassId, CmpOp, Const, ConstId, DynPrim, FuncId, InstId, LexEnvKind,
-    Loc, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, Sym, Ty, UnOp, ValueDef, ValueId,
+    BinOp, BlockId, CallKind, ClassId, CmpOp, Const, ConstId, DynPrim, EnvBase, FuncId, InstId,
+    LexEnvKind, Loc, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, Sym, Ty, UnOp, ValueDef,
+    ValueId,
 };
 
 use crate::cfg::RawCfg;
@@ -1092,6 +1095,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: level.0 as u16,
                     slot: slot.0 as u16,
                     kind: LexEnvKind::Plain,
@@ -1105,6 +1109,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.emit_void(
                 block,
                 Op::PutLexVar {
+                    env: EnvBase::Current,
                     level: level.0 as u16,
                     slot: slot.0 as u16,
                     value,
@@ -1117,6 +1122,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::NewLexEnv {
+                    parent: EnvBase::Current,
                     num_vars: num.0 as u16,
                     kind: LexEnvKind::Plain,
                 },
@@ -1129,6 +1135,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
                     num_vars: num.0 as u16,
                     scope_names,
                 },
@@ -1197,6 +1204,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                 block,
                 Op::DefineFunc {
                     body: body_id,
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: length.0 as u16,
                 },
@@ -1212,6 +1220,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                 block,
                 Op::DefineFunc {
                     body: body_id,
+                    env: EnvBase::Current,
                     captures: Vec::new(),
                     length: length.0 as u16,
                 },
@@ -2020,6 +2029,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::NewLexEnv {
+                    parent: EnvBase::Current,
                     num_vars: num.0 as u16,
                     kind: LexEnvKind::Sendable,
                 },
@@ -2033,6 +2043,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.emit_void(
                 block,
                 Op::PutLexVar {
+                    env: EnvBase::Current,
                     level: level.0 as u16,
                     slot: slot.0 as u16,
                     value,
@@ -2046,6 +2057,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: level.0 as u16,
                     slot: slot.0 as u16,
                     kind: LexEnvKind::Sendable,
@@ -2080,6 +2092,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             let v = fx.emit_val(
                 block,
                 Op::GetLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: index.0 as u16,
                     kind: LexEnvKind::Patch,
@@ -2093,6 +2106,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.emit_void(
                 block,
                 Op::PutLexVar {
+                    env: EnvBase::Current,
                     level: 0,
                     slot: index.0 as u16,
                     value,
@@ -2495,6 +2509,7 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.emit_void(
                 block,
                 Op::PutLexVar {
+                    env: EnvBase::Current,
                     level: level.0 as u16,
                     slot: slot.0 as u16,
                     value,
@@ -2615,7 +2630,10 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
 
 // ─── Helper functions ────────────────────────────────────────────────────────
 
-/// Emit a binary operation: acc = acc OP reg.
+/// Emit a binary operation: Panda `vreg OP acc` normalized to canonical
+/// left-to-right `lhs OP rhs` (`lhs = vreg`, `rhs = acc`, `#107`), reading
+/// `acc` before `vreg` so unsealed-block Braun SSA `ValueId` numbering stays
+/// 100% deterministic and historically identical.
 fn binary_op<'f, B: LiftBackend<'f>>(
     fx: &mut FnLift<'_, 'f, B>,
     op: BinOp,
@@ -2623,14 +2641,17 @@ fn binary_op<'f, B: LiftBackend<'f>>(
     block: BlockId,
     loc: Option<u32>,
 ) -> Result<(), LiftError> {
-    let left = fx.read_acc(block);
-    let right = fx.read_reg(*r, block)?;
-    let v = fx.emit_val(block, Op::BinaryOp { op, left, right }, loc);
+    let rhs = fx.read_acc(block);
+    let lhs = fx.read_reg(*r, block)?;
+    let v = fx.emit_val(block, Op::BinaryOp { op, lhs, rhs }, loc);
     fx.write_acc(block, v);
     Ok(())
 }
 
-/// Emit a comparison: acc = acc CMP reg.
+/// Emit a comparison: Panda `vreg CMP acc` normalized to canonical
+/// left-to-right `lhs CMP rhs` (`lhs = vreg`, `rhs = acc`, `#107`), reading
+/// `acc` before `vreg` so unsealed-block Braun SSA `ValueId` numbering stays
+/// 100% deterministic and historically identical.
 fn compare_op<'f, B: LiftBackend<'f>>(
     fx: &mut FnLift<'_, 'f, B>,
     op: CmpOp,
@@ -2638,11 +2659,11 @@ fn compare_op<'f, B: LiftBackend<'f>>(
     block: BlockId,
     loc: Option<u32>,
 ) -> Result<(), LiftError> {
-    let left = fx.read_acc(block);
-    let right = fx.read_reg(*r, block)?;
+    let rhs = fx.read_acc(block);
+    let lhs = fx.read_reg(*r, block)?;
     let v = fx.emit_val_typed(
         block,
-        Op::Compare { op, left, right },
+        Op::Compare { op, lhs, rhs },
         Ty::DynPrim(DynPrim::Bool),
         loc,
     );

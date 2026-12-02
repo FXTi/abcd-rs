@@ -16,8 +16,8 @@ use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
 use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::{ClassData, EsModule};
-use erek_ir::op::DefineClassData;
+use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
+use erek_ir::op::{DefineClassData, EnvBase};
 use erek_ir::ty::Ty;
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData,
@@ -37,8 +37,14 @@ fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
     let d_rec = m.sym.intern(record_desc);
     let cid = ClassId::new(0);
     let mut c0 = ClassData::new(d_rec, d_rec);
-    c0.es_module = Some(EsModule::default());
+    c0.role = ClassRole::ModuleRecord;
     m.classes.push(c0);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
     (m, cid)
 }
 
@@ -53,6 +59,18 @@ fn add_fn_in(
     let fid = FuncId::new(m.functions.len() as u32);
     let mut fd = FunctionData::new(cid, sym, kind);
     fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    if name == "func_main_0" {
+        fd.role = FuncRole::ModuleInit;
+        if let Some(mrid) = m.classes[cid.index()].module_record
+            && let Some(rec) = m.module_record_mut(mrid)
+        {
+            rec.entry_func = Some(fid);
+        }
+    } else if name == "<cctor>" {
+        fd.role = FuncRole::ClassStaticInit;
+    } else if name == "__erek_ohos_harness__" {
+        fd.role = FuncRole::SyntheticHarness;
+    }
     for i in 0..n_params {
         let pv = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
@@ -356,8 +374,8 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         b_pr,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v_dead,
-            right: v_one_pr,
+            lhs: v_dead,
+            rhs: v_one_pr,
         },
         true,
     );
@@ -367,6 +385,7 @@ fn arkui_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
         b_pr,
         Op::DefineFunc {
             body: obs_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 2,
         },
@@ -682,6 +701,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_pr0,
         Op::DefineFunc {
             body: f_id,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -714,6 +734,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_pr0,
         Op::DefineFunc {
             body: f_touch,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -754,6 +775,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_ld0,
         Op::DefineFunc {
             body: f_id,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -848,6 +870,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_cpc,
         Op::DefineFunc {
             body: f_id,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -881,6 +904,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_cpc,
         Op::DefineFunc {
             body: f_watch_cb,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -911,6 +935,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_cpr,
         Op::DefineFunc {
             body: f_id,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -944,6 +969,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
         b_cpr,
         Op::DefineFunc {
             body: f_fe_item,
+            env: EnvBase::Current,
             captures: Vec::new(),
             length: 1,
         },
@@ -966,6 +992,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
             b_main,
             Op::DefineFunc {
                 body: f,
+                env: EnvBase::Current,
                 captures: Vec::new(),
                 length: 0,
             },

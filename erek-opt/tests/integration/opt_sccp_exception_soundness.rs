@@ -264,8 +264,8 @@ fn build_non_branch_terminated_try_module(terminator: &str) -> (Module, FuncId, 
         let y = b.emit_number(2.0);
         let (inst, _result) = b.emit(Op::BinaryOp {
             op: BinOp::Add,
-            left: x,
-            right: y,
+            lhs: x,
+            rhs: y,
         });
         binop_inst = inst;
         b.emit_void(Op::Branch { dest: join });
@@ -319,9 +319,9 @@ fn sccp_fold_nullish(op: CmpOp, lhs: Const, rhs: Const) -> (Module, Op) {
         let mut b = V2Builder::new(&mut module, func);
         let lc = b.konst(lhs);
         let rc = b.konst(rhs);
-        let left = b.emit_val(Op::LoadConst(lc));
-        let right = b.emit_val(Op::LoadConst(rc));
-        let (inst, result) = b.emit(Op::Compare { op, left, right });
+        let lhs = b.emit_val(Op::LoadConst(lc));
+        let rhs = b.emit_val(Op::LoadConst(rc));
+        let (inst, result) = b.emit(Op::Compare { op, lhs, rhs });
         cmp_inst = inst;
         b.emit_void(Op::Return { value: result });
     }
@@ -412,9 +412,9 @@ fn peephole_fold_cmp(op: CmpOp, lhs: Const, rhs: Const) -> (Module, Op) {
         let mut b = V2Builder::new(&mut module, func);
         let lc = b.konst(lhs);
         let rc = b.konst(rhs);
-        let left = b.emit_val(Op::LoadConst(lc));
-        let right = b.emit_val(Op::LoadConst(rc));
-        let (inst, result) = b.emit(Op::Compare { op, left, right });
+        let lhs = b.emit_val(Op::LoadConst(lc));
+        let rhs = b.emit_val(Op::LoadConst(rc));
+        let (inst, result) = b.emit(Op::Compare { op, lhs, rhs });
         cmp_inst = inst;
         b.emit_void(Op::Return { value: result });
     }
@@ -432,9 +432,9 @@ fn peephole_fold_binop(op: BinOp, lhs: Const, rhs: Const) -> (Module, Op) {
         let mut b = V2Builder::new(&mut module, func);
         let lc = b.konst(lhs);
         let rc = b.konst(rhs);
-        let left = b.emit_val(Op::LoadConst(lc));
-        let right = b.emit_val(Op::LoadConst(rc));
-        let (inst, result) = b.emit(Op::BinaryOp { op, left, right });
+        let lhs = b.emit_val(Op::LoadConst(lc));
+        let rhs = b.emit_val(Op::LoadConst(rc));
+        let (inst, result) = b.emit(Op::BinaryOp { op, lhs, rhs });
         binop_inst = inst;
         b.emit_void(Op::Return { value: result });
     }
@@ -459,7 +459,7 @@ fn peephole_does_not_treat_null_as_zero() {
         matches!(&data, Op::Compare { .. }),
         "null != 0 must not fold (N41), got {data:?}"
     );
-    let (m_null, data_null) = peephole_fold_binop(BinOp::Add, Const::Null, Const::number(5.0));
+    let (m_null, data_null) = peephole_fold_binop(BinOp::Add, Const::number(5.0), Const::Null);
     assert!(
         matches!(
             &data_null,
@@ -468,7 +468,7 @@ fn peephole_does_not_treat_null_as_zero() {
         "5 + null folds to 5.0 via ECMA-262 ToNumber(null)=+0.0, got {data_null:?}"
     );
     let (m_undef, data_undef) =
-        peephole_fold_binop(BinOp::Add, Const::Undefined, Const::number(5.0));
+        peephole_fold_binop(BinOp::Add, Const::number(5.0), Const::Undefined);
     assert!(
         matches!(
             &data_undef,

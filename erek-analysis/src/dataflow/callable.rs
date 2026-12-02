@@ -195,10 +195,10 @@ pub fn classify_dyn_prop_key(module: &Module, key: ValueId) -> FieldKey {
                             | UnOp::ToNumeric,
                         ..
                     } => {}
-                    Op::BinaryOp { op, left, right } => match op {
+                    Op::BinaryOp { op, lhs, rhs } => match op {
                         BinOp::Add => {
-                            stack.push(*left);
-                            stack.push(*right);
+                            stack.push(*lhs);
+                            stack.push(*rhs);
                         }
                         BinOp::Sub
                         | BinOp::Mul
@@ -684,8 +684,8 @@ mod tests {
                 b_entry,
                 Op::BinaryOp {
                     op: num_op,
-                    left: p_start,
-                    right: p_other,
+                    lhs: p_start,
+                    rhs: p_other,
                 },
             );
             assert_eq!(classify_dyn_prop_key(&m, v), FieldKey::AnyIndex);
@@ -695,8 +695,8 @@ mod tests {
             b_entry,
             Op::BinaryOp {
                 op: BinOp::Add,
-                left: p_start,
-                right: p_other,
+                lhs: p_start,
+                rhs: p_other,
             },
         );
         assert_eq!(classify_dyn_prop_key(&m, add_untyped), FieldKey::AnyDynamic);
@@ -706,8 +706,8 @@ mod tests {
             b_entry,
             Op::Compare {
                 op: CmpOp::StrictEq,
-                left: p_start,
-                right: p_other,
+                lhs: p_start,
+                rhs: p_other,
             },
         );
         assert_eq!(classify_dyn_prop_key(&m, cmp_bool), FieldKey::AnyDynamic);

@@ -43,7 +43,10 @@ pub(super) fn build_func_has_return(module: &Module) -> FuncBitSet {
 pub(super) fn build_func_is_main_0(module: &Module) -> FuncBitSet {
     let mut out = FuncBitSet::new(module.functions.len());
     for (fi, fd) in module.functions.iter().enumerate() {
-        if module.sym.resolve(fd.name) == Some("func_main_0") {
+        if fd.role.is_module_init()
+            || (fd.role == erek_ir::FuncRole::Normal
+                && module.sym.resolve(fd.name) == Some("func_main_0"))
+        {
             let _ = out.set(fi);
         }
     }
@@ -545,13 +548,17 @@ pub(crate) fn resolve_namespace_import_sources(
             let want_spec = normalize_sdk_specifier(specifier);
             for ci in 0..module.classes.len() {
                 let cid = ClassId::new(ci as u32);
-                let req_count = module
-                    .classes
-                    .get(ci)
-                    .and_then(|c| c.es_module.as_ref())
-                    .map_or(module.module_requests.len(), |esm| {
-                        esm.module_requests.len()
-                    });
+                let req_count = if let Some(esm) = module.class_es_module(cid) {
+                    esm.module_requests.len()
+                } else if module.classes.get(ci).is_some_and(|c| {
+                    c.role.is_global()
+                        || (c.role == erek_ir::ClassRole::Normal
+                            && module.sym.resolve(c.descriptor) == Some("L_GLOBAL;"))
+                }) {
+                    module.module_requests.len()
+                } else {
+                    0
+                };
                 for req_idx in 0..(req_count as u32) {
                     let Some(s_sym) = links.namespace_external(cid, req_idx) else {
                         continue;
@@ -610,6 +617,237 @@ pub(crate) fn resolve_namespace_import_sources(
         }
     }
     ns_sources
+}
+
+pub(crate) fn const_uint_specifier(module: &Module, v: ValueId) -> Option<u32> {
+    let pv = crate::names::peel_movs_fast(module, v);
+    let cid = match module.value(pv)?.def {
+        ValueDef::Const(c) => c,
+        ValueDef::Inst(iid) => match module.inst(iid)?.op {
+            Op::LoadConst(c) => c,
+            _ => return None,
+        },
+        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
+    };
+    match module.consts.get(cid)? {
+        Const::Int8(n) => Some(u32::from(*n)),
+        Const::Int32(n) => Some(*n),
+        Const::Int64(n) => u32::try_from(*n).ok(),
+        Const::UInt64(n) => u32::try_from(*n).ok(),
+        Const::Float32(bits) => {
+            let f = f64::from(f32::from_bits(*bits));
+            (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0)
+                .then_some(f as u32)
+        }
+        Const::Number(bits) => {
+            let f = f64::from_bits(*bits);
+            (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0)
+                .then_some(f as u32)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequireModuleInfo {
+    pub(crate) spec_str: Option<String>,
+    pub(crate) owner_classes: Vec<ClassId>,
+    pub(crate) entry_funcs: Vec<FuncId>,
+}
+
+pub(crate) fn resolve_require_module_info(
+    module: &Module,
+    links: &ModuleLinkTable,
+    callgraph: Option<&CallGraph>,
+    iid: InstId,
+    specifier: ValueId,
+) -> RequireModuleInfo {
+    let spec_sym = const_string_sym(module, specifier);
+    let mut spec_str = spec_sym
+        .and_then(|s| module.sym.resolve(s))
+        .map(str::to_owned);
+    let mod_num = const_uint_specifier(module, specifier)
+        .or_else(|| spec_str.as_deref().and_then(|s| s.parse::<u32>().ok()));
+
+    let mut owner_classes: Vec<ClassId> = Vec::new();
+    let mut entry_funcs: Vec<FuncId> = Vec::new();
+    let push_cid = |vec: &mut Vec<ClassId>, cid: ClassId| {
+        if cid.index() < module.classes.len() && !vec.contains(&cid) {
+            vec.push(cid);
+        }
+    };
+    let push_fid = |vec: &mut Vec<FuncId>, fid: FuncId| {
+        if fid.index() < module.functions.len() && !vec.contains(&fid) {
+            vec.push(fid);
+        }
+    };
+
+    if let Some(cg) = callgraph {
+        for &cal in cg.callees_of_call_at(iid) {
+            push_fid(&mut entry_funcs, cal);
+            if let Some(fd) = module.func(cal) {
+                let cid = links.func_class(cal).unwrap_or(fd.class_id);
+                if module.class(cid).is_some_and(|cls| !cls.role.is_global()) {
+                    push_cid(&mut owner_classes, cid);
+                }
+            }
+        }
+    }
+
+    let norm_want = spec_str.as_deref().map(normalize_sdk_specifier);
+    for rec in &module.module_records {
+        let rec_name_str = module.sym.resolve(rec.name);
+        let matches_rec = match &rec.kind {
+            erek_ir::ModuleRecordKind::Metro { module_id } => mod_num == Some(*module_id),
+            erek_ir::ModuleRecordKind::Cjs {
+                module_id: Some(id),
+            } => {
+                mod_num == Some(*id)
+                    || (spec_sym.is_some() && spec_sym == Some(rec.name))
+                    || (spec_str.is_some() && rec_name_str == spec_str.as_deref())
+            }
+            erek_ir::ModuleRecordKind::Cjs { module_id: None }
+            | erek_ir::ModuleRecordKind::Esm(_) => {
+                (spec_sym.is_some() && spec_sym == Some(rec.name))
+                    || (spec_str.is_some()
+                        && rec_name_str.is_some_and(|rn| {
+                            Some(rn) == spec_str.as_deref()
+                                || norm_want.as_deref()
+                                    == Some(normalize_sdk_specifier(rn).as_str())
+                        }))
+            }
+        };
+        if matches_rec {
+            if spec_str.is_none()
+                && let Some(rn) = rec_name_str
+            {
+                spec_str = Some(rn.to_owned());
+            }
+            if let Some(cid) = rec.owner_class {
+                push_cid(&mut owner_classes, cid);
+            }
+            if let Some(ef) = rec.entry_func {
+                push_fid(&mut entry_funcs, ef);
+            }
+        }
+    }
+
+    if let (Some(caller_cid), Some(ssym)) = (links.inst_class(module, iid), spec_sym) {
+        let reqs: &[erek_ir::ModuleRequest] = if let Some(esm) = module.class_es_module(caller_cid)
+        {
+            &esm.module_requests
+        } else {
+            &module.module_requests
+        };
+        for (ri, req) in reqs.iter().enumerate() {
+            if req.specifier == ssym
+                && let Some(tcid) = links.namespace_target(caller_cid, ri as u32)
+            {
+                push_cid(&mut owner_classes, tcid);
+            }
+        }
+    }
+
+    RequireModuleInfo {
+        spec_str,
+        owner_classes,
+        entry_funcs,
+    }
+}
+
+pub(crate) fn resolve_require_module_sources(
+    module: &Module,
+    config: &TaintConfig,
+) -> HashMap<InstId, Option<Vec<Sym>>> {
+    let has_mod_import = config
+        .sources
+        .iter()
+        .any(|s| matches!(s, SourceSpec::ModuleImport { .. }));
+    if !has_mod_import {
+        return HashMap::new();
+    }
+    let mut out_sources: HashMap<InstId, Option<Vec<Sym>>> = HashMap::new();
+    let mut device_info_syms: Option<Vec<Sym>> = None;
+
+    for fd in &module.functions {
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                let Op::RequireModule { specifier: spec_v } = &inst.op else {
+                    continue;
+                };
+                let Some(s_sym) = const_string_sym(module, *spec_v) else {
+                    continue;
+                };
+                let Some(s_str) = module.sym.resolve(s_sym) else {
+                    continue;
+                };
+                let norm_s = normalize_sdk_specifier(s_str);
+                for src in &config.sources {
+                    let SourceSpec::ModuleImport {
+                        specifier,
+                        import_name,
+                    } = src
+                    else {
+                        continue;
+                    };
+                    let want_spec = normalize_sdk_specifier(specifier);
+                    if s_str != specifier && norm_s != want_spec {
+                        continue;
+                    }
+                    let entry_val = match import_name.as_deref() {
+                        Some("default" | "*") => None,
+                        Some(w) => {
+                            let mut syms = Vec::new();
+                            for idx in 0..module.sym.len() {
+                                let sym = Sym::new(idx as u32);
+                                if module.sym.resolve(sym) == Some(w) {
+                                    syms.push(sym);
+                                }
+                            }
+                            Some(syms)
+                        }
+                        None if norm_s == "@ohos.deviceInfo" => {
+                            let syms = device_info_syms.get_or_insert_with(|| {
+                                let mut syms_out = Vec::new();
+                                for idx in 0..module.sym.len() {
+                                    let sym = Sym::new(idx as u32);
+                                    if let Some(name) = module.sym.resolve(sym)
+                                        && matches!(name, "ODID" | "udid" | "serial" | "AAID")
+                                    {
+                                        syms_out.push(sym);
+                                    }
+                                }
+                                syms_out
+                            });
+                            Some(syms.clone())
+                        }
+                        None => None,
+                    };
+                    match out_sources.get_mut(&iid) {
+                        Some(existing) => {
+                            if entry_val.is_none() {
+                                *existing = None;
+                            } else if let (Some(ex), Some(add)) = (existing.as_mut(), entry_val) {
+                                for s in add {
+                                    if !ex.contains(&s) {
+                                        ex.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            out_sources.insert(iid, entry_val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out_sources
 }
 
 pub(super) fn ctor_this_of_module(module: &Module, fid: FuncId) -> Option<ValueId> {
@@ -844,6 +1082,19 @@ impl<'m> TaintProblem<'m> {
             .is_some_and(|fid| self.func_is_main_0.get(fid.index()))
     }
 
+    pub(crate) fn require_module_info_at(&self, iid: InstId) -> Option<RequireModuleInfo> {
+        let Op::RequireModule { specifier } = &self.module.inst(iid)?.op else {
+            return None;
+        };
+        Some(resolve_require_module_info(
+            self.module,
+            &self.links,
+            Some(self.callgraph),
+            iid,
+            *specifier,
+        ))
+    }
+
     pub(super) fn call_matches_sink_leaf(
         &self,
         caller: FuncId,
@@ -965,6 +1216,27 @@ impl<'m> TaintProblem<'m> {
             }
             if cands.iter().any(|c| sink_names.contains(c.as_str())) {
                 let _ = out.set(call_iid.index());
+            }
+        }
+        if sink_names.contains("require") {
+            for (fi, fd) in self.module.functions.iter().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                if Some(fid) == self.harness.fid {
+                    continue;
+                }
+                for &b in &fd.blocks {
+                    let Some(bb) = self.module.block(b) else {
+                        continue;
+                    };
+                    for &iid in &bb.insts {
+                        if matches!(
+                            self.module.inst(iid).map(|i| &i.op),
+                            Some(Op::RequireModule { .. })
+                        ) {
+                            let _ = out.set(iid.index());
+                        }
+                    }
+                }
             }
         }
         out

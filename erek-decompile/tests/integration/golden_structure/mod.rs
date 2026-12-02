@@ -317,8 +317,8 @@ fn s06_switch_cascade() {
         entry,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: one, // N36: semantic `p1 === one`
-            right: p1,
+            lhs: p1,
+            rhs: one,
         },
     );
     let c1 = istrue(&mut m, entry, cmp1);
@@ -334,8 +334,8 @@ fn s06_switch_cascade() {
         d2,
         Op::Compare {
             op: CmpOp::StrictEq,
-            left: two, // N36: semantic `p1 === two`
-            right: p1,
+            lhs: p1,
+            rhs: two,
         },
     );
     let c2 = istrue(&mut m, d2, cmp2);
@@ -679,8 +679,8 @@ fn s12_for_in_fold() {
         hdr,
         Op::Compare {
             op: CmpOp::Eq,
-            left: k, // N36: semantic `undef == k`
-            right: undef,
+            lhs: undef,
+            rhs: k,
         },
     );
     let c = istrue(&mut m, hdr, cmp);
@@ -856,8 +856,8 @@ fn s13_for_of_fold() {
         body,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: v,
-            right: v,
+            lhs: v,
+            rhs: v,
         },
     );
     emit_void(&mut m, body, Op::Branch { dest: back });

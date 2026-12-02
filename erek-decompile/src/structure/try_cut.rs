@@ -23,7 +23,7 @@ impl<'m> Ctx<'m> {
                 RegionNode::Labeled { body, .. } | RegionNode::Loop { body, .. } => {
                     stack.push(body);
                 }
-                RegionNode::If { head, .. } => {
+                RegionNode::If { head, .. } | RegionNode::Switch { head, .. } => {
                     if let Some(p) = self.f_mut().plan_of(head) {
                         return Some(p);
                     }
@@ -253,6 +253,20 @@ impl<'m> Ctx<'m> {
                         return false;
                     }
                     if !blocks.contains(&f) && !self.edge_has_action(*b, f) {
+                        return false;
+                    }
+                }
+                Term::Switch {
+                    cases,
+                    default_dest,
+                    ..
+                } => {
+                    for (_, tgt) in cases {
+                        if !blocks.contains(&tgt) && !self.edge_has_action(*b, tgt) {
+                            return false;
+                        }
+                    }
+                    if !blocks.contains(&default_dest) && !self.edge_has_action(*b, default_dest) {
                         return false;
                     }
                 }
@@ -671,6 +685,9 @@ impl<'m> Ctx<'m> {
                     RegionNode::If {
                         then, otherwise, ..
                     } => stack.extend([then, otherwise].into_iter().flatten().copied()),
+                    RegionNode::Switch { arms, .. } => {
+                        stack.extend(arms.iter().map(|&(_, r)| r));
+                    }
                     RegionNode::Labeled { body, .. } => stack.push(*body),
                     _ => {}
                 }

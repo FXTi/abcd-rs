@@ -1160,47 +1160,59 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
 
     let rel_lazy_sym = intern(&mut m, "./LazyPlugin");
 
-    m.classes[0].es_module = Some(EsModule {
-        imports: vec![
-            ImportDecl::Regular {
+    set_class_es_module(
+        &mut m,
+        ClassId::new(0),
+        EsModule {
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: internal_svc_sym,
+                    import_name: internal_svc_sym,
+                    module_request: rel_internal_sym,
+                },
+                ImportDecl::Regular {
+                    local_name: lazy_plugin_sym,
+                    import_name: lazy_plugin_sym,
+                    module_request: rel_lazy_sym,
+                },
+            ],
+            exports: Vec::new(),
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: rel_internal_sym,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: rel_lazy_sym,
+                    lazy: false,
+                },
+            ],
+        },
+    );
+    set_class_es_module(
+        &mut m,
+        ClassId::new(1),
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
                 local_name: internal_svc_sym,
-                import_name: internal_svc_sym,
-                module_request: rel_internal_sym,
-            },
-            ImportDecl::Regular {
+                export_name: internal_svc_sym,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+    set_class_es_module(
+        &mut m,
+        ClassId::new(2),
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
                 local_name: lazy_plugin_sym,
-                import_name: lazy_plugin_sym,
-                module_request: rel_lazy_sym,
-            },
-        ],
-        exports: Vec::new(),
-        module_requests: vec![
-            ModuleRequest {
-                specifier: rel_internal_sym,
-                lazy: false,
-            },
-            ModuleRequest {
-                specifier: rel_lazy_sym,
-                lazy: false,
-            },
-        ],
-    });
-    m.classes[1].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: internal_svc_sym,
-            export_name: internal_svc_sym,
-        }],
-        module_requests: Vec::new(),
-    });
-    m.classes[2].es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            local_name: lazy_plugin_sym,
-            export_name: lazy_plugin_sym,
-        }],
-        module_requests: Vec::new(),
-    });
+                export_name: lazy_plugin_sym,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
 
     // Record 1: `export class InternalSvc { compute() { return this; } }`
     let (svc_ctor, sc_b, sc_p) = add_record_fn(&mut m, cid_internal, "InternalSvc", 0);
@@ -1740,6 +1752,7 @@ fn multi_hop_heritage_and_unknown_receiver_store_escape_stay_sound() {
         &mut m,
         b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: leaked_cb,
             length: 1,
             captures: Vec::new(),
@@ -1820,46 +1833,56 @@ fn namespace_reexport_and_sliced_non_call_hop_cut_replay_in_pta_session() {
     let req_leaf = m.sym.intern("./Leaf");
     let req_mid = m.sym.intern("./Mid");
 
-    let mut c_leaf = ClassData::new(d_leaf, n_leaf);
-    c_leaf.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Local {
-            export_name: sym_make,
-            local_name: sym_make,
-        }],
-        module_requests: Vec::new(),
-    });
-    let mut c_mid = ClassData::new(d_mid, n_mid);
-    c_mid.es_module = Some(EsModule {
-        imports: Vec::new(),
-        exports: vec![ExportDecl::Indirect {
-            export_name: sym_leaf_ns,
-            import_name: sym_star,
-            module_request: req_leaf,
-        }],
-        module_requests: vec![ModuleRequest {
-            specifier: req_leaf,
-            lazy: false,
-        }],
-    });
-    let mut c_top = ClassData::new(d_top, n_top);
-    c_top.es_module = Some(EsModule {
-        imports: vec![ImportDecl::Regular {
-            local_name: sym_leaf_ns,
-            import_name: sym_leaf_ns,
-            module_request: req_mid,
-        }],
-        exports: Vec::new(),
-        module_requests: vec![ModuleRequest {
-            specifier: req_mid,
-            lazy: false,
-        }],
-    });
-    m.classes.push(c_leaf);
-    m.classes.push(c_mid);
-    m.classes.push(c_top);
+    m.classes.push(ClassData::new(d_leaf, n_leaf));
+    m.classes.push(ClassData::new(d_mid, n_mid));
+    m.classes.push(ClassData::new(d_top, n_top));
     let cid_leaf = ClassId::new(0);
+    let cid_mid = ClassId::new(1);
     let cid_top = ClassId::new(2);
+    set_class_es_module(
+        &mut m,
+        cid_leaf,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                export_name: sym_make,
+                local_name: sym_make,
+            }],
+            module_requests: Vec::new(),
+        },
+    );
+    set_class_es_module(
+        &mut m,
+        cid_mid,
+        EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Indirect {
+                export_name: sym_leaf_ns,
+                import_name: sym_star,
+                module_request: req_leaf,
+            }],
+            module_requests: vec![ModuleRequest {
+                specifier: req_leaf,
+                lazy: false,
+            }],
+        },
+    );
+    set_class_es_module(
+        &mut m,
+        cid_top,
+        EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: sym_leaf_ns,
+                import_name: sym_leaf_ns,
+                module_request: req_mid,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: req_mid,
+                lazy: false,
+            }],
+        },
+    );
 
     let (make_fn, mk_b, _) = add_record_fn(&mut m, cid_leaf, "make", 0);
     let leaf_alloc = alloc_object(&mut m, mk_b);
@@ -1875,6 +1898,7 @@ fn namespace_reexport_and_sliced_non_call_hop_cut_replay_in_pta_session() {
         &mut m,
         leaf_main_b,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: make_fn,
             length: 0,
             captures: Vec::new(),

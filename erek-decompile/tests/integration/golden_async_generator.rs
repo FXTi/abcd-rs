@@ -186,8 +186,8 @@ fn ag_throw_dispatch_as(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -272,8 +272,8 @@ fn ag_yield(
         cont,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: zero,
+            lhs: my,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -312,8 +312,8 @@ fn ag_yield(
         not_ret,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: one,
+            lhs: my,
+            rhs: one,
         },
     );
     let t1 = emit(
@@ -459,8 +459,8 @@ fn ag03_dispatch_mismatch_keeps_site_loud() {
         cont,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: zero,
+            lhs: my,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -494,8 +494,8 @@ fn ag03_dispatch_mismatch_keeps_site_loud() {
         not_ret,
         Op::Compare {
             op: CmpOp::Eq,
-            left: my,
-            right: one2,
+            lhs: my,
+            rhs: one2,
         },
     );
     let t1 = emit(
@@ -535,7 +535,7 @@ fn ag03_dispatch_mismatch_keeps_site_loud() {
     // independently (it is a valid d-P13 await site).
     expect(
         &text,
-        "async function* odd() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  const v6 = await 1.0;\n  yield v6;\n  const v8 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(1.0 == /*hard-fallback GetResumeMode (generator driver, R4)*/ v1)) {\n    const v14 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n    const v15 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v1;\n    if (!(0.0 == v15)) {\n      if (!(1.0 == v15)) {\n        return undefined;\n      } else {\n        throw v15;\n        /* unreachable */\n      }\n    } else {\n      const v21 = await v14;\n      return v21;\n    }\n  } else {\n    throw v8;\n    /* unreachable */\n  }\n}\n",
+        "async function* odd() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  const v6 = await 1.0;\n  yield v6;\n  const v8 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(/*hard-fallback GetResumeMode (generator driver, R4)*/ v1 == 1.0)) {\n    const v14 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n    const v15 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v1;\n    if (!(v15 == 0.0)) {\n      if (!(v15 == 1.0)) {\n        return undefined;\n      } else {\n        throw v15;\n        /* unreachable */\n      }\n    } else {\n      const v21 = await v14;\n      return v21;\n    }\n  } else {\n    throw v8;\n    /* unreachable */\n  }\n}\n",
     );
 }
 
@@ -562,7 +562,7 @@ fn ag04_entry_gate_bail_keeps_fallbacks() {
     // dispatch, and completion all keep their documented fallbacks.
     expect(
         &text,
-        "async function* weird() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  yield undefined;\n  /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  const v5 = await v1;\n  yield v5;\n  const v7 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(1.0 == /*hard-fallback GetResumeMode (generator driver, R4)*/ v1)) {\n    return { value: v1, done: undefined } /*iter-result*/;\n  } else {\n    throw v7;\n    /* unreachable */\n  }\n}\n",
+        "async function* weird() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  yield undefined;\n  /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  const v5 = await v1;\n  yield v5;\n  const v7 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(/*hard-fallback GetResumeMode (generator driver, R4)*/ v1 == 1.0)) {\n    return { value: v1, done: undefined } /*iter-result*/;\n  } else {\n    throw v7;\n    /* unreachable */\n  }\n}\n",
     );
 }
 

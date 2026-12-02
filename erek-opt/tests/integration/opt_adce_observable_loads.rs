@@ -44,7 +44,7 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, CmpOp, Const, DynPrim, FunctionKind, Module, Op, SuperKey, Ty, UnOp, ValueId,
+    BinOp, CmpOp, Const, DynPrim, EnvBase, FunctionKind, Module, Op, SuperKey, Ty, UnOp, ValueId,
 };
 use erek_opt::FuncPass;
 use erek_opt::dce::Adce;
@@ -180,8 +180,8 @@ fn adce_still_deletes_pure_dead_computations() {
         b.module.values[p0.index()].ty = Ty::DynPrim(DynPrim::Number);
         Op::BinaryOp {
             op: BinOp::Add,
-            left: p0,
-            right: p0,
+            lhs: p0,
+            rhs: p0,
         }
     });
     assert!(!survives, "dead-result typed number binop must be swept");
@@ -198,24 +198,24 @@ fn adce_preserves_untyped_coercing_ops_and_global_stores() {
             "BinaryOp::Add on Ty::Any (ToPrimitive / ToNumeric)",
             Box::new(|_b, p0| Op::BinaryOp {
                 op: BinOp::Add,
-                left: p0,
-                right: p0,
+                lhs: p0,
+                rhs: p0,
             }),
         ),
         (
             "Compare::In on Ty::Any (non-object rhs TypeError / Proxy has trap)",
             Box::new(|_b, p0| Op::Compare {
                 op: CmpOp::In,
-                left: p0,
-                right: p0,
+                lhs: p0,
+                rhs: p0,
             }),
         ),
         (
             "Compare::InstanceOf on Ty::Any (@@hasInstance call / TypeError)",
             Box::new(|_b, p0| Op::Compare {
                 op: CmpOp::InstanceOf,
-                left: p0,
-                right: p0,
+                lhs: p0,
+                rhs: p0,
             }),
         ),
         (
@@ -270,8 +270,8 @@ fn adce_removes_proven_coercion_free_ops_and_non_coercing_any_ops() {
                 let y = b.emit_number(3.0);
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: x,
-                    right: y,
+                    lhs: x,
+                    rhs: y,
                 }
             }),
         ),
@@ -282,8 +282,8 @@ fn adce_removes_proven_coercion_free_ops_and_non_coercing_any_ops() {
                 let y = b.emit_number(3.0);
                 Op::Compare {
                     op: CmpOp::Less,
-                    left: x,
-                    right: y,
+                    lhs: x,
+                    rhs: y,
                 }
             }),
         ),
@@ -303,8 +303,8 @@ fn adce_removes_proven_coercion_free_ops_and_non_coercing_any_ops() {
                 b.module.values[p0.index()].ty = Ty::DynPrim(DynPrim::Number);
                 Op::BinaryOp {
                     op: BinOp::Add,
-                    left: p0,
-                    right: p0,
+                    lhs: p0,
+                    rhs: p0,
                 }
             }),
         ),
@@ -314,8 +314,8 @@ fn adce_removes_proven_coercion_free_ops_and_non_coercing_any_ops() {
                 b.module.values[p0.index()].ty = Ty::DynPrim(DynPrim::Number);
                 Op::Compare {
                     op: CmpOp::Less,
-                    left: p0,
-                    right: p0,
+                    lhs: p0,
+                    rhs: p0,
                 }
             }),
         ),
@@ -340,8 +340,8 @@ fn adce_removes_proven_coercion_free_ops_and_non_coercing_any_ops() {
             "Compare::StrictEq on Ty::Any",
             Box::new(|_b, p0| Op::Compare {
                 op: CmpOp::StrictEq,
-                left: p0,
-                right: p0,
+                lhs: p0,
+                rhs: p0,
             }),
         ),
     ];
@@ -392,9 +392,17 @@ fn adce_still_deletes_pure_reads_and_allocs() {
         (
             "GetLexVar",
             Box::new(|_b, _p0| Op::GetLexVar {
+                env: EnvBase::Current,
                 level: 0,
                 slot: 0,
                 kind: erek_ir::LexEnvKind::Plain,
+            }),
+        ),
+        (
+            "GetEnv",
+            Box::new(|_b, _p0| Op::GetEnv {
+                env: EnvBase::Current,
+                level: 0,
             }),
         ),
         (
@@ -442,8 +450,8 @@ fn adce_output_verifies() {
         let one = b.emit_number(1.0);
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
-            left: lit,
-            right: one,
+            lhs: lit,
+            rhs: one,
         });
         let _dead = b.emit_val(Op::GetIterator { obj: p0 });
         b.emit_void(Op::Return { value: Some(sum) });

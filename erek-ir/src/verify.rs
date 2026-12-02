@@ -31,12 +31,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::cfg::{ExceptionHandlerMap, SplitValueDom, normal_succs_inline};
+use crate::cfg::{ExceptionHandlerMap, NormalSuccs, SplitValueDom, normal_succs};
 use crate::consts::Const;
+use crate::frame::FrameAbi;
 use crate::function::{Edge, EdgeKind, ValueDef};
-use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, Sym, ValueId};
-use crate::module::{AnnValue, ExportDecl, ImportDecl, Module};
-use crate::op::{CallKind, LexEnvKind, Op, OwnStoreKind};
+use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
+use crate::module::{
+    AnnValue, Dialect, EsModule, ExportDecl, ImportDecl, Modifiers, Module, ModuleRecordKind,
+};
+use crate::op::{CallKind, EnvBase, LexEnvKind, Op, OwnStoreKind};
 use crate::ty::{StaticTy, Ty};
 
 /// The error taxonomy. All variants derive their messages via thiserror
@@ -335,6 +338,47 @@ pub enum VerifyErrorKind {
         /// Description of the violated shape invariant.
         detail: &'static str,
     },
+    /// A module-record reference outside `Module::module_records`.
+    #[error("module record {0} is outside the module-record table")]
+    ModuleRecordOutOfRange(ModuleRecordId),
+    /// Bidirectional `ClassData::module_record` <-> `ModuleRecord::owner_class` mismatch.
+    #[error(
+        "module-record ownership mismatch between {class} (module_record={class_record:?}) and {module_record} (owner_class={record_owner:?})"
+    )]
+    ModuleRecordOwnerMismatch {
+        /// The class participating in the mismatched link.
+        class: ClassId,
+        /// The module record participating in the mismatched link.
+        module_record: ModuleRecordId,
+        /// `ClassData::module_record` recorded on `class`.
+        class_record: Option<ModuleRecordId>,
+        /// `ModuleRecord::owner_class` recorded on `module_record`.
+        record_owner: Option<ClassId>,
+    },
+    /// `FunctionData::frame_abi` violates calling-convention invariants (`#107`).
+    #[error("invalid frame_abi {frame_abi:?} for dialect {dialect:?}: {detail}")]
+    InvalidFrameAbi {
+        /// The function's execution dialect.
+        dialect: Dialect,
+        /// The offending calling-convention descriptor.
+        frame_abi: FrameAbi,
+        /// Description of the violated invariant.
+        detail: &'static str,
+    },
+    /// `ModuleRecord::entry_func` belongs to a different class than `ModuleRecord::owner_class`.
+    #[error(
+        "module record {module_record} declares owner_class {owner_class} but entry_func {entry_func} belongs to {actual_class}"
+    )]
+    ModuleRecordEntryClassMismatch {
+        /// The offending module record id.
+        module_record: ModuleRecordId,
+        /// `owner_class` declared on the module record.
+        owner_class: ClassId,
+        /// `entry_func` declared on the module record.
+        entry_func: FuncId,
+        /// `FunctionData::class_id` recorded on `entry_func`.
+        actual_class: ClassId,
+    },
 }
 
 /// The warning taxonomy (non-fatal findings).
@@ -443,19 +487,58 @@ impl VerifyReport {
     }
 }
 
-/// Stack-allocated Normal-edge successors of `bb` (`0..=2` targets).
+/// Normal-edge successors of `bb` (stack-inline for `0..=2` targets, heap-spilled
+/// for `>= 3`-way [`Op::Switch`]).
 #[inline]
-fn block_normal_succs(module: &Module, bb: BlockId) -> ([BlockId; 2], usize) {
+fn block_normal_succs(module: &Module, bb: BlockId) -> NormalSuccs {
     let Some(block) = module.block(bb) else {
-        return ([BlockId::new(0); 2], 0);
+        return NormalSuccs::default();
     };
     let Some(&last) = block.insts.last() else {
-        return ([BlockId::new(0); 2], 0);
+        return NormalSuccs::default();
     };
     let Some(inst) = module.inst(last) else {
-        return ([BlockId::new(0); 2], 0);
+        return NormalSuccs::default();
     };
-    normal_succs_inline(&inst.op)
+    normal_succs(&inst.op)
+}
+
+/// Precomputed normal-edge successor table for one basic block (`#107` `P3-8`):
+/// keeps encounter-ordered [`NormalSuccs`] stack-inline for `0..=2` successors
+/// (`0` heap allocation) and populates a sorted slice only when `ordered.len() > 2`,
+/// reducing `K`-way [`Op::Switch`] `PredDoesNotTarget` checks from `O(K^2)` to
+/// `O(K log K)`.
+struct BlockNormalTargets {
+    ordered: NormalSuccs,
+    sorted_large: Vec<BlockId>,
+}
+
+impl BlockNormalTargets {
+    #[inline]
+    fn from_block(module: &Module, bb: BlockId) -> Self {
+        let ordered = block_normal_succs(module, bb);
+        let slice = ordered.as_slice();
+        let sorted_large = if slice.len() > 2 {
+            let mut v = slice.to_vec();
+            v.sort_unstable();
+            v
+        } else {
+            Vec::new()
+        };
+        Self {
+            ordered,
+            sorted_large,
+        }
+    }
+
+    #[inline]
+    fn has_target(&self, target: BlockId) -> bool {
+        if self.sorted_large.is_empty() {
+            self.ordered.as_slice().contains(&target)
+        } else {
+            self.sorted_large.binary_search(&target).is_ok()
+        }
+    }
 }
 
 #[inline]
@@ -549,6 +632,29 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             .errors
             .push(err(None, None, VerifyErrorKind::ExternalFunctionHasBody));
     }
+    if !func.frame_abi.explicit && func.frame_abi != FrameAbi::DYNAMIC_DEFAULT {
+        report.errors.push(err(
+            None,
+            None,
+            VerifyErrorKind::InvalidFrameAbi {
+                dialect: func.dialect,
+                frame_abi: func.frame_abi,
+                detail: "non-explicit frame_abi must equal FrameAbi::DYNAMIC_DEFAULT",
+            },
+        ));
+    } else if func.dialect == Dialect::StaticArkTS
+        && func.frame_abi != FrameAbi::for_static_arkts(func.modifiers.contains(Modifiers::STATIC))
+    {
+        report.errors.push(err(
+            None,
+            None,
+            VerifyErrorKind::InvalidFrameAbi {
+                dialect: func.dialect,
+                frame_abi: func.frame_abi,
+                detail: "StaticArkTS function frame_abi must match FrameAbi::for_static_arkts(modifiers.contains(STATIC))",
+            },
+        ));
+    }
 
     let mut defined: HashSet<ValueId> = HashSet::new();
     for (i, &val) in func.params.iter().enumerate() {
@@ -635,9 +741,13 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             }
         }
     }
+    let mut block_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
+    let mut block_succ_table: Vec<BlockNormalTargets> = Vec::with_capacity(func.blocks.len());
     let mut block_pred_sets: HashMap<BlockId, HashSet<Edge>> =
         HashMap::with_capacity(func.blocks.len());
-    for &bb in &func.blocks {
+    for (idx, &bb) in func.blocks.iter().enumerate() {
+        block_to_idx.entry(bb).or_insert(idx);
+        block_succ_table.push(BlockNormalTargets::from_block(module, bb));
         match module.block(bb) {
             Some(b) => {
                 block_pred_sets
@@ -872,8 +982,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             }
             match edge.kind {
                 EdgeKind::Normal => {
-                    let (targets, count) = block_normal_succs(module, edge.from);
-                    if !targets[..count].contains(&bb) {
+                    let has_succ = block_to_idx
+                        .get(&edge.from)
+                        .is_some_and(|&pi| block_succ_table[pi].has_target(bb));
+                    if !has_succ {
                         report.errors.push(err(
                             Some(bb),
                             None,
@@ -965,15 +1077,19 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     ..
                 } => Some("NewLexEnv cannot use LexEnvKind::Patch"),
                 Op::GetLexVar {
+                    env,
                     level,
                     kind: LexEnvKind::Patch,
                     ..
                 }
                 | Op::PutLexVar {
+                    env,
                     level,
                     kind: LexEnvKind::Patch,
                     ..
-                } if *level != 0 => Some("LexEnvKind::Patch requires level == 0"),
+                } if *env != EnvBase::Current || *level != 0 => {
+                    Some("LexEnvKind::Patch requires env == EnvBase::Current and level == 0")
+                }
                 Op::StoreOwnPropDyn {
                     kind: OwnStoreKind::DefineProperty,
                     ..
@@ -1017,6 +1133,22 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                                 detail: "LoadConst requires a scalar constant, not a literal shape or method tag",
                             },
                         ));
+                    }
+                }
+                Op::Switch(d) => {
+                    for &(cid, _) in &d.cases {
+                        if let Some(c) = module.consts.get(cid)
+                            && !is_loadable_scalar_const(c)
+                        {
+                            report.errors.push(err(
+                                Some(bb),
+                                Some(inst_id),
+                                VerifyErrorKind::InvalidConstShape {
+                                    const_id: cid,
+                                    detail: "Switch case requires a scalar constant, not a literal shape or method tag",
+                                },
+                            ));
+                        }
                     }
                 }
                 Op::AllocObject { shape: cid }
@@ -1082,8 +1214,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     VerifyErrorKind::MissingTerminator,
                 ));
             }
-            let (targets, count) = normal_succs_inline(&last.op);
-            for &succ in &targets[..count] {
+            let succs = block_to_idx
+                .get(&bb)
+                .map_or(&[][..], |&bi| block_succ_table[bi].ordered.as_slice());
+            for &succ in succs {
                 if !func_blocks.contains(&succ) {
                     report.errors.push(err(
                         Some(bb),
@@ -1208,10 +1342,6 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         }
     }
 
-    let mut block_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
-    for (idx, &bb) in func.blocks.iter().enumerate() {
-        block_to_idx.entry(bb).or_insert(idx);
-    }
     let vdom = SplitValueDom::compute(module, &func.blocks, &block_to_idx, &exc_map);
 
     // ── N27: reachable zero-pred phi ─────────────────────────────────
@@ -1555,8 +1685,83 @@ fn check_annotations(
     }
 }
 
+fn verify_es_decls(
+    module: &Module,
+    imports: &[ImportDecl],
+    exports: &[ExportDecl],
+    module_requests: &[crate::module::ModuleRequest],
+    out: &mut Vec<VerifyError>,
+) {
+    let check_sym = |s: Sym, out: &mut Vec<VerifyError>| {
+        if module.sym.resolve(s).is_none() {
+            out.push(VerifyError {
+                func: None,
+                block: None,
+                inst: None,
+                kind: VerifyErrorKind::SymOutOfRange(s),
+            });
+        }
+    };
+    for imp in imports {
+        match imp {
+            ImportDecl::Regular {
+                local_name,
+                import_name,
+                module_request,
+            } => {
+                check_sym(*local_name, out);
+                check_sym(*import_name, out);
+                check_sym(*module_request, out);
+            }
+            ImportDecl::Namespace {
+                local_name,
+                module_request,
+            } => {
+                check_sym(*local_name, out);
+                check_sym(*module_request, out);
+            }
+        }
+    }
+    for exp in exports {
+        match exp {
+            ExportDecl::Local {
+                local_name,
+                export_name,
+            } => {
+                check_sym(*local_name, out);
+                check_sym(*export_name, out);
+            }
+            ExportDecl::Indirect {
+                export_name,
+                import_name,
+                module_request,
+            } => {
+                check_sym(*export_name, out);
+                check_sym(*import_name, out);
+                check_sym(*module_request, out);
+            }
+            ExportDecl::Star { module_request } => {
+                check_sym(*module_request, out);
+            }
+        }
+    }
+    for req in module_requests {
+        check_sym(req.specifier, out);
+    }
+}
+
+fn verify_es_module(module: &Module, esm: &EsModule, out: &mut Vec<VerifyError>) {
+    verify_es_decls(
+        module,
+        &esm.imports,
+        &esm.exports,
+        &esm.module_requests,
+        out,
+    );
+}
+
 /// Verify the whole module: every function, cross-function arena disjointness,
-/// and module-level reference & cycle integrity (`R2-H5`, `R2-D5`).
+/// and module-level reference & cycle integrity (`R2-H5`, `R2-D5`, `#107`).
 #[must_use = "verification findings must be checked via VerifyReport::is_ok()"]
 pub fn verify_module(module: &Module) -> VerifyReport {
     let mut report = VerifyReport::default();
@@ -1653,102 +1858,84 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                 Some(_) => {}
             }
         }
-        if let Some(esm) = &class.es_module {
-            for imp in &esm.imports {
-                match imp {
-                    ImportDecl::Regular {
-                        local_name,
-                        import_name,
-                        module_request,
-                    } => {
-                        check_sym(*local_name, None, &mut report.errors);
-                        check_sym(*import_name, None, &mut report.errors);
-                        check_sym(*module_request, None, &mut report.errors);
-                    }
-                    ImportDecl::Namespace {
-                        local_name,
-                        module_request,
-                    } => {
-                        check_sym(*local_name, None, &mut report.errors);
-                        check_sym(*module_request, None, &mut report.errors);
-                    }
+        if let Some(mrid) = class.module_record {
+            match module.module_record(mrid) {
+                None => report
+                    .errors
+                    .push(module_err(VerifyErrorKind::ModuleRecordOutOfRange(mrid))),
+                Some(rec) if rec.owner_class != Some(cid) => {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::ModuleRecordOwnerMismatch {
+                            class: cid,
+                            module_record: mrid,
+                            class_record: Some(mrid),
+                            record_owner: rec.owner_class,
+                        }));
                 }
-            }
-            for exp in &esm.exports {
-                match exp {
-                    ExportDecl::Local {
-                        local_name,
-                        export_name,
-                    } => {
-                        check_sym(*local_name, None, &mut report.errors);
-                        check_sym(*export_name, None, &mut report.errors);
-                    }
-                    ExportDecl::Indirect {
-                        export_name,
-                        import_name,
-                        module_request,
-                    } => {
-                        check_sym(*export_name, None, &mut report.errors);
-                        check_sym(*import_name, None, &mut report.errors);
-                        check_sym(*module_request, None, &mut report.errors);
-                    }
-                    ExportDecl::Star { module_request } => {
-                        check_sym(*module_request, None, &mut report.errors);
-                    }
-                }
-            }
-            for req in &esm.module_requests {
-                check_sym(req.specifier, None, &mut report.errors);
+                Some(_) => {}
             }
         }
     }
 
-    for imp in &module.imports {
-        match imp {
-            ImportDecl::Regular {
-                local_name,
-                import_name,
-                module_request,
-            } => {
-                check_sym(*local_name, None, &mut report.errors);
-                check_sym(*import_name, None, &mut report.errors);
-                check_sym(*module_request, None, &mut report.errors);
-            }
-            ImportDecl::Namespace {
-                local_name,
-                module_request,
-            } => {
-                check_sym(*local_name, None, &mut report.errors);
-                check_sym(*module_request, None, &mut report.errors);
-            }
-        }
-    }
-    for exp in &module.exports {
-        match exp {
-            ExportDecl::Local {
-                local_name,
-                export_name,
-            } => {
-                check_sym(*local_name, None, &mut report.errors);
-                check_sym(*export_name, None, &mut report.errors);
-            }
-            ExportDecl::Indirect {
-                export_name,
-                import_name,
-                module_request,
-            } => {
-                check_sym(*export_name, None, &mut report.errors);
-                check_sym(*import_name, None, &mut report.errors);
-                check_sym(*module_request, None, &mut report.errors);
-            }
-            ExportDecl::Star { module_request } => {
-                check_sym(*module_request, None, &mut report.errors);
+    for (mri, rec) in module.module_records.iter().enumerate() {
+        let mrid = ModuleRecordId::new(mri as u32);
+        check_sym(rec.name, None, &mut report.errors);
+        if let Some(owner_cid) = rec.owner_class {
+            match module.class(owner_cid) {
+                None => report
+                    .errors
+                    .push(module_err(VerifyErrorKind::ClassOutOfRange(owner_cid))),
+                Some(cls) if cls.module_record != Some(mrid) => {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::ModuleRecordOwnerMismatch {
+                            class: owner_cid,
+                            module_record: mrid,
+                            class_record: cls.module_record,
+                            record_owner: Some(owner_cid),
+                        }));
+                }
+                Some(_) => {}
             }
         }
+        if let Some(entry_fid) = rec.entry_func {
+            match module.func(entry_fid) {
+                None => {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::FuncOutOfRange(entry_fid)));
+                }
+                Some(entry_fn) => {
+                    if let Some(owner_cid) = rec.owner_class
+                        && module.class(owner_cid).is_some()
+                        && entry_fn.class_id != owner_cid
+                    {
+                        report.errors.push(module_err(
+                            VerifyErrorKind::ModuleRecordEntryClassMismatch {
+                                module_record: mrid,
+                                owner_class: owner_cid,
+                                entry_func: entry_fid,
+                                actual_class: entry_fn.class_id,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        match &rec.kind {
+            ModuleRecordKind::Esm(esm) => verify_es_module(module, esm, &mut report.errors),
+            ModuleRecordKind::Cjs { module_id: _ } | ModuleRecordKind::Metro { module_id: _ } => {}
+        }
     }
-    for req in &module.module_requests {
-        check_sym(req.specifier, None, &mut report.errors);
-    }
+
+    verify_es_decls(
+        module,
+        &module.imports,
+        &module.exports,
+        &module.module_requests,
+        &mut report.errors,
+    );
 
     let mut global_blocks: HashSet<BlockId> = HashSet::with_capacity(module.blocks.len());
     let mut global_insts: HashSet<InstId> = HashSet::with_capacity(module.insts.len());

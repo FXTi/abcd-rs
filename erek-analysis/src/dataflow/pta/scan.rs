@@ -563,8 +563,12 @@ pub(super) fn collect_active_harness_receivers_in(
 }
 
 #[inline]
-pub(super) fn is_harness_func(fid: FuncId, explicit_harness: Option<FuncId>) -> bool {
-    explicit_harness == Some(fid)
+pub(super) fn is_harness_func(
+    module: &Module,
+    fid: FuncId,
+    explicit_harness: Option<FuncId>,
+) -> bool {
+    crate::module_link::is_synthetic_harness_func(module, fid, explicit_harness)
 }
 
 /// Whether `heritage` in `DefineClass` inside `in_func` traces cleanly (at most
@@ -676,7 +680,7 @@ pub(super) fn compute_sliced_bfs(
         if fd.is_external || fd.blocks.is_empty() {
             continue;
         }
-        if is_harness_func(func, explicit_harness) {
+        if is_harness_func(module, func, explicit_harness) {
             if let Some(slot) = func_hop.get_mut(func.index()) {
                 *slot = 0;
             }
@@ -827,6 +831,17 @@ pub(super) fn compute_sliced_bfs(
                                     }
                                 }
                             }
+                        }
+                    }
+                    Op::RequireModule { .. } => {
+                        for &callee in base.callees_of_call_at(iid) {
+                            enqueue_extra(
+                                callee,
+                                next_hop,
+                                &mut func_hop,
+                                &mut queue,
+                                &mut extra_enqueued,
+                            );
                         }
                     }
                     Op::DefineFunc { body, .. } => {
@@ -1081,7 +1096,7 @@ impl<'m> Pta<'m> {
             return;
         };
         let func_class_id = fd.class_id;
-        let is_harness = is_harness_func(func, self.config.harness_func);
+        let is_harness = is_harness_func(self.module, func, self.config.harness_func);
         // Base-activation parameters are opaque (unrecorded callers —
         // the balanced discipline's floor); context activations (`Some(call)`
         // and `COLLAPSED`) are bound by their call edges (`#98`, `#104`).
@@ -1891,6 +1906,7 @@ impl<'m> Pta<'m> {
                         slot,
                         value,
                         kind,
+                        ..
                     } => {
                         let lkey = LexKindKey::from(*kind);
                         let env_entry = self
@@ -1899,7 +1915,7 @@ impl<'m> Pta<'m> {
                             .and_then(|es| es.chain(*kind))
                             .and_then(|ch| ch.at_level(*level))
                             .cloned();
-                        match env_entry {
+                        let unknown_put = match env_entry {
                             Some(entry) => {
                                 for &env_site in &entry.sites {
                                     self.lex_writers
@@ -1918,22 +1934,37 @@ impl<'m> Pta<'m> {
                                         );
                                     }
                                 }
-                                if entry.unknown || entry.sites.is_empty() {
+                                entry.unknown || entry.sites.is_empty()
+                            }
+                            None => true,
+                        };
+                        if unknown_put {
+                            self.add_edge(
+                                local(*value),
+                                Ptr::UnknownLexVar(func_class_id, lkey, *slot),
+                            );
+                            if *kind != erek_ir::LexEnvKind::Patch
+                                && let Some(esc_sites) =
+                                    self.ssa_escaped_env_sites_by_kind.get(&lkey).cloned()
+                            {
+                                for &esc_env_site in esc_sites.iter() {
+                                    self.unknown_target_mutated_active
+                                        .insert((esc_env_site, *slot));
                                     self.add_edge(
                                         local(*value),
-                                        Ptr::UnknownLexVar(func_class_id, lkey, *slot),
+                                        Ptr::LexVarAll(esc_env_site, *slot),
+                                    );
+                                    self.add_fact(
+                                        Ptr::LexVarAll(esc_env_site, *slot),
+                                        Obj::Unknown,
                                     );
                                 }
                             }
-                            None => {
-                                self.add_edge(
-                                    local(*value),
-                                    Ptr::UnknownLexVar(func_class_id, lkey, *slot),
-                                );
-                            }
                         }
                     }
-                    Op::GetLexVar { level, slot, kind } => {
+                    Op::GetLexVar {
+                        level, slot, kind, ..
+                    } => {
                         if let Some(r) = inst.result {
                             let lkey = LexKindKey::from(*kind);
                             let env_entry = self
@@ -2074,6 +2105,25 @@ impl<'m> Pta<'m> {
                             } else {
                                 self.add_fact(local(r), Obj::Unknown);
                             }
+                        }
+                    }
+                    Op::RequireModule { .. } => {
+                        for &target_callee in base.callees_of_call_at(iid) {
+                            if !sliced {
+                                self.activate(target_callee, PackedCtx::NONE);
+                            } else if self.is_base_slice_allowed(target_callee) {
+                                self.activate_sliced(
+                                    func,
+                                    target_callee,
+                                    PackedCtx::NONE,
+                                    next_dyn_hop,
+                                );
+                            } else {
+                                self.hop_cut_calls.insert(iid);
+                            }
+                        }
+                        if let Some(r) = inst.result {
+                            self.add_fact(local(r), Obj::Unknown);
                         }
                     }
                     Op::Await { value }

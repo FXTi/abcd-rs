@@ -52,6 +52,7 @@ fn closure_value_call_resolves() {
         &mut m,
         entry,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body,
             captures: vec![],
             length: 0,
@@ -111,6 +112,7 @@ fn phi_of_closures_resolves_to_both() {
         &mut m,
         t,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: g1,
             captures: vec![],
             length: 0,
@@ -121,6 +123,7 @@ fn phi_of_closures_resolves_to_both() {
         &mut m,
         e,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: g2,
             captures: vec![],
             length: 0,
@@ -305,6 +308,7 @@ fn arrow_closure_capturing_this_resolves_method_call() {
         &mut m,
         b_ar,
         Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             kind: erek_ir::LexEnvKind::Plain,
@@ -336,6 +340,7 @@ fn arrow_closure_capturing_this_resolves_method_call() {
         &mut m,
         b_mo,
         Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
             num_vars: 1,
             kind: erek_ir::LexEnvKind::Plain,
         },
@@ -344,6 +349,7 @@ fn arrow_closure_capturing_this_resolves_method_call() {
         &mut m,
         b_mo,
         Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
             level: 0,
             slot: 0,
             value: p_mo[2],
@@ -354,6 +360,7 @@ fn arrow_closure_capturing_this_resolves_method_call() {
         &mut m,
         b_mo,
         Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
             body: arrow_fn,
             captures: vec![],
             length: 0,

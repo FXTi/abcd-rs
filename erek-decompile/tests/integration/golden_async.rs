@@ -139,8 +139,8 @@ fn async_dispatch(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -330,7 +330,7 @@ fn a05_entry_gate_bail_keeps_fallbacks() {
     let text = decompiled(&m);
     expect(
         &text,
-        "async function weird(p1) {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  /* elided AsyncFunctionEnter: async-machinery entry; recognized and elided inside `async function` emission (§5 row 72) */\n  const v0 = undefined /*fallback AsyncFunctionEnter: async-context value used after elided AsyncFunctionEnter*/;\n  const v3 = await v0;\n  /*async-machinery suspend (R4; not a source yield)*/ v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v0;\n  if (!(1.0 == /*hard-fallback GetResumeMode (generator driver, R4)*/ v0)) {\n    return p1;\n  } else {\n    throw v5;\n    /* unreachable */\n  }\n}\n",
+        "async function weird(p1) {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  /* elided AsyncFunctionEnter: async-machinery entry; recognized and elided inside `async function` emission (§5 row 72) */\n  const v0 = undefined /*fallback AsyncFunctionEnter: async-context value used after elided AsyncFunctionEnter*/;\n  const v3 = await v0;\n  /*async-machinery suspend (R4; not a source yield)*/ v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v0;\n  if (!(/*hard-fallback GetResumeMode (generator driver, R4)*/ v0 == 1.0)) {\n    return p1;\n  } else {\n    throw v5;\n    /* unreachable */\n  }\n}\n",
     );
 }
 
@@ -355,8 +355,8 @@ fn a06_dispatch_mismatch_keeps_site_loud() {
         entry,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -388,7 +388,7 @@ fn a06_dispatch_mismatch_keeps_site_loud() {
     let text = decompiled(&m);
     expect(
         &text,
-        "async function odd(p1) {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  /* elided AsyncFunctionEnter: async-machinery entry; recognized and elided inside `async function` emission (§5 row 72) */\n  const v0 = undefined /*fallback AsyncFunctionEnter: async-context value used after elided AsyncFunctionEnter*/;\n  const v3 = await p1;\n  /*async-machinery suspend (R4; not a source yield)*/ v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v0;\n  const v6 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v0;\n  if (!(1.0 == v6)) {\n    return v5;\n  } else {\n    throw v6;\n    /* unreachable */\n  }\n}\n",
+        "async function odd(p1) {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  /* elided AsyncFunctionEnter: async-machinery entry; recognized and elided inside `async function` emission (§5 row 72) */\n  const v0 = undefined /*fallback AsyncFunctionEnter: async-context value used after elided AsyncFunctionEnter*/;\n  const v3 = await p1;\n  /*async-machinery suspend (R4; not a source yield)*/ v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v0;\n  const v6 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v0;\n  if (!(v6 == 1.0)) {\n    return v5;\n  } else {\n    throw v6;\n    /* unreachable */\n  }\n}\n",
     );
 }
 
@@ -428,8 +428,8 @@ fn a07_async_generator_kind_bails() {
         entry,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
@@ -458,7 +458,7 @@ fn a07_async_generator_kind_bails() {
     let text = decompiled(&m);
     expect(
         &text,
-        "async function* g() {\n  const v1 = /*CreateGenerator plumbing*/ this;\n  const v2 = 1.0;\n  const v3 = await v2;\n  yield v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(v2 == /*hard-fallback GetResumeMode (generator driver, R4)*/ v1)) {\n    return v5;\n  } else {\n    throw v5;\n    /* unreachable */\n  }\n}\n",
+        "async function* g() {\n  const v1 = /*CreateGenerator plumbing*/ this;\n  const v2 = 1.0;\n  const v3 = await v2;\n  yield v3;\n  const v5 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  if (!(/*hard-fallback GetResumeMode (generator driver, R4)*/ v1 == v2)) {\n    return v5;\n  } else {\n    throw v5;\n    /* unreachable */\n  }\n}\n",
     );
 }
 

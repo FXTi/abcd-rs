@@ -1,25 +1,8 @@
-//! N36 regression (`design/decisions.md`):
-//! constant folding in BOTH engines (peephole and SCCP) computes
-//! `right OP left` in IR field terms — the IR convention (lift
-//! `binary_op`/`compare`, translate.rs) is `left` = acc operand,
-//! `right` = register operand, and the vendored `*2` semantics compute
-//! `vreg OP acc`.
-//!
-//! Vendor facts (arkcompiler_ets_runtime-master/ecmascript/interpreter/
-//! interpreter_assembly.cpp):
-//! - `div2` (:1095-1096): `left = GET_VREG_VALUE(v0); right = acc;`
-//!   `FastDiv(left, right)` — i.e. `vreg / acc`.
-//! - `less` (:1188-1189): `left = GET_VREG_VALUE(v0); right = GET_ACC();`
-//!   — i.e. `vreg < acc`.
-//! - `shl2` (:1319-1320), `shr2`/`ashr2` (:1394+), `eq` (:1139-1140):
-//!   same `left = vreg, right = acc` pattern.
-//! - `shr2` is the LOGICAL (unsigned) shift (JS `>>>`): the fast path
-//!   computes `uint32(vreg) >> (acc & 0x1f)`; `ashr2` is the ARITHMETIC
-//!   (signed) shift (JS `>>`): `int32(vreg) >> (acc & 0x1f)`.
-//!
-//! Taxonomy note: arithmetic lives in [`BinOp`] (`Op::BinaryOp`),
-//! comparisons in [`CmpOp`] (`Op::Compare`) — the operand roles are
-//! identical (lift emits `left = acc, right = vreg` for both).
+//! `#107` left-to-right operand-order regression (`design/ir.md`):
+//! constant folding in BOTH engines (`Peephole` and `Sccp`) evaluates
+//! `Op::BinaryOp { op, lhs, rhs }` and `Op::Compare { op, lhs, rhs }`
+//! directly as `lhs OP rhs` across all frontends, including ECMA-262
+//! logical (`Shr`, `>>>`) vs arithmetic (`Ashr`, `>>`) shifts.
 
 use crate::common;
 use erek_ir::{BinOp, CmpOp, Const, FuncId, FunctionKind, InstId, Module, Op};
@@ -30,36 +13,34 @@ use erek_opt::sccp::Sccp;
 
 use common::V2Builder;
 
-/// Build `f() { return <acc_lit> OP <reg_lit> }` — left = the acc-slot
-/// literal, right = the register-slot literal, exactly the field order
-/// lift's `binary_op` emits — and return (module, func, binop inst).
-fn build_binop_module(op: BinOp, acc_lit: f64, reg_lit: f64) -> (Module, FuncId, InstId) {
+/// Build `f() { return <lhs_lit> OP <rhs_lit> }`.
+fn build_binop_module(op: BinOp, lhs_lit: f64, rhs_lit: f64) -> (Module, FuncId, InstId) {
     let mut module = Module::new();
     let func = V2Builder::create_function(&mut module, "f", FunctionKind::Function);
     let inst;
     {
         let mut b = V2Builder::new(&mut module, func);
-        let left = b.emit_number(acc_lit);
-        let right = b.emit_number(reg_lit);
-        let (binop_inst, _result) = b.emit(Op::BinaryOp { op, left, right });
+        let lhs = b.emit_number(lhs_lit);
+        let rhs = b.emit_number(rhs_lit);
+        let (binop_inst, result) = b.emit(Op::BinaryOp { op, lhs, rhs });
         inst = binop_inst;
         b.emit_void(Op::Return {
-            value: Some(_result.unwrap()),
+            value: Some(result.unwrap()),
         });
     }
     (module, func, inst)
 }
 
-/// Build `f() { return <acc_lit> CMP <reg_lit> }`.
-fn build_compare_module(op: CmpOp, acc_lit: f64, reg_lit: f64) -> (Module, FuncId, InstId) {
+/// Build `f() { return <lhs_lit> CMP <rhs_lit> }`.
+fn build_compare_module(op: CmpOp, lhs_lit: f64, rhs_lit: f64) -> (Module, FuncId, InstId) {
     let mut module = Module::new();
     let func = V2Builder::create_function(&mut module, "f", FunctionKind::Function);
     let inst;
     {
         let mut b = V2Builder::new(&mut module, func);
-        let left = b.emit_number(acc_lit);
-        let right = b.emit_number(reg_lit);
-        let (cmp_inst, result) = b.emit(Op::Compare { op, left, right });
+        let lhs = b.emit_number(lhs_lit);
+        let rhs = b.emit_number(rhs_lit);
+        let (cmp_inst, result) = b.emit(Op::Compare { op, lhs, rhs });
         inst = cmp_inst;
         b.emit_void(Op::Return { value: result });
     }
@@ -94,12 +75,11 @@ fn folded_bool(module: &Module, inst: InstId, ctx: &str) -> bool {
     }
 }
 
-/// The vendored semantics for the arithmetic/shift ops: `vreg OP acc`
-/// (reg_lit OP acc_lit), including the JS `>>>` (logical) vs `>>`
-/// (arithmetic) distinction for Shr/Ashr.
-fn expected_arith(op: BinOp, acc_lit: f64, reg_lit: f64) -> f64 {
-    let a = reg_lit; // vendored `left` = vreg
-    let b = acc_lit; // vendored `right` = acc
+/// Canonical left-to-right semantics for arithmetic/shift ops (`lhs OP rhs`),
+/// including JS `>>>` (logical) vs `>>` (arithmetic) for `Shr`/`Ashr`.
+fn expected_arith(op: BinOp, lhs_lit: f64, rhs_lit: f64) -> f64 {
+    let a = lhs_lit;
+    let b = rhs_lit;
     match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
@@ -118,10 +98,10 @@ fn expected_arith(op: BinOp, acc_lit: f64, reg_lit: f64) -> f64 {
     }
 }
 
-/// The vendored semantics for the comparisons: `vreg CMP acc`.
-fn expected_cmp(op: CmpOp, acc_lit: f64, reg_lit: f64) -> bool {
-    let a = reg_lit;
-    let b = acc_lit;
+/// Canonical left-to-right semantics for comparisons (`lhs CMP rhs`).
+fn expected_cmp(op: CmpOp, lhs_lit: f64, rhs_lit: f64) -> bool {
+    let a = lhs_lit;
+    let b = rhs_lit;
     match op {
         CmpOp::Eq => a == b,
         CmpOp::NotEq => a != b,
@@ -157,8 +137,8 @@ const CMP_OPS: [CmpOp; 6] = [
 ];
 
 /// Fold one binop through the given pass and return the pooled constant.
-fn fold<P: FuncPass>(pass: P, op: BinOp, acc_lit: f64, reg_lit: f64) -> (Module, FuncId, InstId) {
-    let (mut module, func, inst) = build_binop_module(op, acc_lit, reg_lit);
+fn fold<P: FuncPass>(pass: P, op: BinOp, lhs_lit: f64, rhs_lit: f64) -> (Module, FuncId, InstId) {
+    let (mut module, func, inst) = build_binop_module(op, lhs_lit, rhs_lit);
     pass.run(&mut module, func);
     (module, func, inst)
 }
@@ -167,107 +147,107 @@ fn fold<P: FuncPass>(pass: P, op: BinOp, acc_lit: f64, reg_lit: f64) -> (Module,
 fn fold_cmp<P: FuncPass>(
     pass: P,
     op: CmpOp,
-    acc_lit: f64,
-    reg_lit: f64,
+    lhs_lit: f64,
+    rhs_lit: f64,
 ) -> (Module, FuncId, InstId) {
-    let (mut module, func, inst) = build_compare_module(op, acc_lit, reg_lit);
+    let (mut module, func, inst) = build_compare_module(op, lhs_lit, rhs_lit);
     pass.run(&mut module, func);
     (module, func, inst)
 }
 
-/// Peephole: every op folds `reg OP acc` (vendored), not `acc OP reg`.
+/// Peephole: every op folds `lhs OP rhs`, never swapped.
 #[test]
 fn peephole_folds_vendored_operand_order() {
-    // Operand pairs chosen so the swapped (buggy) order gives a
-    // DIFFERENT answer for every non-commutative op.
     for op in ARITH_OPS {
-        for (acc_lit, reg_lit) in [(2.0, 8.0), (1.0, 3.0), (0.5, 4.0)] {
-            let (module, _func, inst) = fold(Peephole, op, acc_lit, reg_lit);
+        for (lhs_lit, rhs_lit) in [(8.0, 2.0), (3.0, 1.0), (4.0, 0.5)] {
+            let (module, _func, inst) = fold(Peephole, op, lhs_lit, rhs_lit);
             let got = folded_number(&module, inst, "peephole");
-            let want = expected_arith(op, acc_lit, reg_lit);
+            let want = expected_arith(op, lhs_lit, rhs_lit);
             assert_eq!(
                 got.to_bits(),
                 want.to_bits(),
-                "peephole {op:?} must fold vreg({reg_lit}) OP acc({acc_lit}) = {want}, got {got}"
+                "peephole {op:?} must fold lhs({lhs_lit}) OP rhs({rhs_lit}) = {want}, got {got}"
             );
         }
     }
     for op in CMP_OPS {
-        for (acc_lit, reg_lit) in [(0.0, 1.0), (2.0, 1.0)] {
-            let (module, _func, inst) = fold_cmp(Peephole, op, acc_lit, reg_lit);
+        for (lhs_lit, rhs_lit) in [(1.0, 0.0), (1.0, 2.0)] {
+            let (module, _func, inst) = fold_cmp(Peephole, op, lhs_lit, rhs_lit);
             let got = folded_bool(&module, inst, "peephole");
-            let want = expected_cmp(op, acc_lit, reg_lit);
+            let want = expected_cmp(op, lhs_lit, rhs_lit);
             assert_eq!(
                 got, want,
-                "peephole {op:?} must fold vreg({reg_lit}) CMP acc({acc_lit}) = {want}, got {got}"
+                "peephole {op:?} must fold lhs({lhs_lit}) CMP rhs({rhs_lit}) = {want}, got {got}"
             );
         }
     }
 }
 
-/// SCCP: same operand order, independently (the two engines share no
-/// fold code — fixing only one leaves the other misfiring).
+/// SCCP: same left-to-right operand order.
 #[test]
 fn sccp_folds_vendored_operand_order() {
     for op in ARITH_OPS {
-        for (acc_lit, reg_lit) in [(2.0, 8.0), (1.0, 3.0), (0.5, 4.0)] {
-            let (module, _func, inst) = fold(Sccp, op, acc_lit, reg_lit);
+        for (lhs_lit, rhs_lit) in [(8.0, 2.0), (3.0, 1.0), (4.0, 0.5)] {
+            let (module, _func, inst) = fold(Sccp, op, lhs_lit, rhs_lit);
             let got = folded_number(&module, inst, "sccp");
-            let want = expected_arith(op, acc_lit, reg_lit);
+            let want = expected_arith(op, lhs_lit, rhs_lit);
             assert_eq!(
                 got.to_bits(),
                 want.to_bits(),
-                "sccp {op:?} must fold vreg({reg_lit}) OP acc({acc_lit}) = {want}, got {got}"
+                "sccp {op:?} must fold lhs({lhs_lit}) OP rhs({rhs_lit}) = {want}, got {got}"
             );
         }
     }
     for op in CMP_OPS {
-        for (acc_lit, reg_lit) in [(0.0, 1.0), (2.0, 1.0)] {
-            let (module, _func, inst) = fold_cmp(Sccp, op, acc_lit, reg_lit);
+        for (lhs_lit, rhs_lit) in [(1.0, 0.0), (1.0, 2.0)] {
+            let (module, _func, inst) = fold_cmp(Sccp, op, lhs_lit, rhs_lit);
             let got = folded_bool(&module, inst, "sccp");
-            let want = expected_cmp(op, acc_lit, reg_lit);
+            let want = expected_cmp(op, lhs_lit, rhs_lit);
             assert_eq!(
                 got, want,
-                "sccp {op:?} must fold vreg({reg_lit}) CMP acc({acc_lit}) = {want}, got {got}"
+                "sccp {op:?} must fold lhs({lhs_lit}) CMP rhs({rhs_lit}) = {want}, got {got}"
             );
         }
     }
 }
 
-/// The dispatch's canonical red pins, verbatim:
-/// - `BinaryOp{Div, left: Lit(2), right: Lit(8)}` folds to 4.0 (vreg 8 /
-///   acc 2) — the swapped engines produced 0.25.
-/// - `Compare{Less, left: Lit(0), right: Lit(1)}` folds to false
-///   (vreg 1 < acc 0) — the swapped engines produced true.
+/// Canonical non-commutative probes:
+/// - `BinaryOp { Div, lhs: Lit(8), rhs: Lit(2) }` folds to `4.0`.
+/// - `BinaryOp { Sub, lhs: Lit(10), rhs: Lit(3) }` folds to `7.0`.
+/// - `Compare { Less, lhs: Lit(1), rhs: Lit(0) }` folds to `false`.
 #[test]
 fn dispatch_red_pins() {
-    let (module, _f, inst) = fold(Peephole, BinOp::Div, 2.0, 8.0);
+    let (module, _f, inst) = fold(Peephole, BinOp::Div, 8.0, 2.0);
     assert_eq!(folded_number(&module, inst, "peephole div pin"), 4.0);
-    let (module, _f, inst) = fold(Sccp, BinOp::Div, 2.0, 8.0);
+    let (module, _f, inst) = fold(Sccp, BinOp::Div, 8.0, 2.0);
     assert_eq!(folded_number(&module, inst, "sccp div pin"), 4.0);
 
-    let (module, _f, inst) = fold_cmp(Peephole, CmpOp::Less, 0.0, 1.0);
+    let (module, _f, inst) = fold(Peephole, BinOp::Sub, 10.0, 3.0);
+    assert_eq!(folded_number(&module, inst, "peephole sub pin"), 7.0);
+    let (module, _f, inst) = fold(Sccp, BinOp::Sub, 10.0, 3.0);
+    assert_eq!(folded_number(&module, inst, "sccp sub pin"), 7.0);
+
+    let (module, _f, inst) = fold_cmp(Peephole, CmpOp::Less, 1.0, 0.0);
     assert!(!folded_bool(&module, inst, "peephole less pin"));
-    let (module, _f, inst) = fold_cmp(Sccp, CmpOp::Less, 0.0, 1.0);
+    let (module, _f, inst) = fold_cmp(Sccp, CmpOp::Less, 1.0, 0.0);
     assert!(!folded_bool(&module, inst, "sccp less pin"));
 }
 
-/// Shr (`>>>`, logical) vs Ashr (`>>`, arithmetic) signedness, per the
-/// vendored fast paths: `-8 >>> 1 = 2147483644` but `-8 >> 1 = -4`.
+/// Shr (`>>>`, logical) vs Ashr (`>>`, arithmetic) signedness:
+/// `-8 >>> 1 = 2147483644` whereas `-8 >> 1 = -4`.
 #[test]
 fn shift_signedness_matches_vendored() {
     for (op, want) in [
         (BinOp::Shr, 2147483644.0), // (-8 as u32) >> 1
         (BinOp::Ashr, -4.0),        // (-8 as i32) >> 1
     ] {
-        // acc (shift amount) = 1, vreg (value) = -8.
-        let (module, _f, inst) = fold(Peephole, op, 1.0, -8.0);
+        let (module, _f, inst) = fold(Peephole, op, -8.0, 1.0);
         assert_eq!(
             folded_number(&module, inst, "peephole shift"),
             want,
             "peephole {op:?} signedness"
         );
-        let (module, _f, inst) = fold(Sccp, op, 1.0, -8.0);
+        let (module, _f, inst) = fold(Sccp, op, -8.0, 1.0);
         assert_eq!(
             folded_number(&module, inst, "sccp shift"),
             want,
@@ -280,10 +260,10 @@ fn shift_signedness_matches_vendored() {
 /// to every pass, peephole included).
 #[test]
 fn folds_keep_module_verifier_clean() {
-    let (module, func, _inst) = fold(Peephole, BinOp::Div, 2.0, 8.0);
+    let (module, func, _inst) = fold(Peephole, BinOp::Div, 8.0, 2.0);
     let report: VerifyReport = verify_func(&module, func);
     assert!(report.is_ok(), "post-peephole verify: {:?}", report.errors);
-    let (module, func, _inst) = fold(Sccp, BinOp::Div, 2.0, 8.0);
+    let (module, func, _inst) = fold(Sccp, BinOp::Div, 8.0, 2.0);
     let report = verify_func(&module, func);
     assert!(report.is_ok(), "post-sccp verify: {:?}", report.errors);
 }

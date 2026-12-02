@@ -186,6 +186,13 @@ impl<'m> TaintProblem<'m> {
                     out.push(v);
                 }
             }
+            if let Some(r_cals) = self.require_module_edges.get(&call_iid) {
+                for &v in r_cals {
+                    if is_valid(v) && !self.peek_suppress_body_for_exclusive_summary(call_iid, v) {
+                        out.push(v);
+                    }
+                }
+            }
         }
         if let Some(g_cals) = self.gap_edges.get(&call_iid) {
             for &v in g_cals {
@@ -266,7 +273,10 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if matches!(module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if matches!(
+                        module.inst(iid).map(|i| &i.op),
+                        Some(Op::Call { .. } | Op::RequireModule { .. })
+                    ) {
                         self.collect_active_call_targets(module, iid, n_funcs, &mut cals);
                     }
                 }
@@ -452,7 +462,7 @@ impl<'m> TaintProblem<'m> {
                                 for &rc in &bb.insts {
                                     if !matches!(
                                         module.inst(rc).map(|i| &i.op),
-                                        Some(Op::Call { .. })
+                                        Some(Op::Call { .. } | Op::RequireModule { .. })
                                     ) {
                                         continue;
                                     }
@@ -1163,43 +1173,107 @@ impl<'m> TaintProblem<'m> {
                         | Op::Throw { value } => {
                             record_operand_sites(*value, cand, &mut raw_heap_by_site);
                         }
-                        Op::GetLexVar { level, slot, .. } => {
+                        Op::RequireModule { specifier } => {
+                            record_operand_sites(*specifier, cand, &mut raw_heap_by_site);
+                            if has_res && let Some(efs) = self.require_module_edges.get(&iid) {
+                                for &ef in efs {
+                                    if let Some(efd) = module.func(ef) {
+                                        for &eb in &efd.blocks {
+                                            if let Some(ebb) = module.block(eb) {
+                                                for &eiid in &ebb.insts {
+                                                    if let Some(Op::Return { value: Some(rv) }) =
+                                                        module.inst(eiid).map(|i| &i.op)
+                                                    {
+                                                        let (unk_empty, open_unk) =
+                                                            record_deref_sites(
+                                                                *rv,
+                                                                cand,
+                                                                SiteBucket::Unfiltered,
+                                                                &mut raw_heap_by_site,
+                                                            );
+                                                        if unk_empty {
+                                                            raw_all_unk_empty.push(cand);
+                                                            raw_unk_empty_unfiltered.push(cand);
+                                                        }
+                                                        if open_unk {
+                                                            raw_all_unk_esc.push(cand);
+                                                            raw_unk_esc_unfiltered.push(cand);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Op::GetLexVar {
+                            env, level, slot, ..
+                        } => {
                             if !has_res {
                                 continue;
                             }
-                            if let Some(env) = self.oracle.borrow().lex_env_at(iid, *level) {
-                                let slot_sym = lex_slot_sym(*slot);
-                                if !env.has_unknown && !env.sites.is_empty() {
-                                    for es in env.sites.iter() {
-                                        raw_heap_by_site
-                                            .entry(es)
-                                            .or_default()
-                                            .push(SiteBucket::Prop(slot_sym), cand);
-                                    }
-                                } else {
-                                    let static_sites = self.static_lex_env.explicit_sites_at(iid);
-                                    if !static_sites.is_empty() {
-                                        for &es in static_sites {
+                            let slot_sym = lex_slot_sym(*slot);
+                            if !self.explicit_lex_env.has_explicit_ssa() && env.as_value().is_none()
+                            {
+                                if let Some(env_info) = self.oracle.borrow().lex_env_at(iid, *level)
+                                {
+                                    if !env_info.has_unknown && !env_info.sites.is_empty() {
+                                        for es in env_info.sites.iter() {
                                             raw_heap_by_site
                                                 .entry(es)
                                                 .or_default()
                                                 .push(SiteBucket::Prop(slot_sym), cand);
                                         }
                                     } else {
-                                        let cls_key = if self.links.has_multi_record_esm() {
-                                            self.links.func_class(fid)
+                                        let static_sites =
+                                            self.static_lex_env.explicit_sites_at(iid);
+                                        if !static_sites.is_empty() {
+                                            for &es in static_sites {
+                                                raw_heap_by_site
+                                                    .entry(es)
+                                                    .or_default()
+                                                    .push(SiteBucket::Prop(slot_sym), cand);
+                                            }
                                         } else {
-                                            None
-                                        };
-                                        raw_unk_lex_by_class_slot
-                                            .entry((cls_key, *slot))
-                                            .or_default()
-                                            .push(cand);
-                                        raw_unk_lex_by_class_any
-                                            .entry(cls_key)
-                                            .or_default()
-                                            .push(cand);
+                                            let cls_key = if self.links.has_multi_record_esm() {
+                                                self.links.func_class(fid)
+                                            } else {
+                                                None
+                                            };
+                                            raw_unk_lex_by_class_slot
+                                                .entry((cls_key, *slot))
+                                                .or_default()
+                                                .push(cand);
+                                            raw_unk_lex_by_class_any
+                                                .entry(cls_key)
+                                                .or_default()
+                                                .push(cand);
+                                        }
                                     }
+                                }
+                            } else {
+                                let resolved = self.resolve_lex_env_sites(iid, *env, *level);
+                                for es in resolved.sites.iter() {
+                                    raw_heap_by_site
+                                        .entry(es)
+                                        .or_default()
+                                        .push(SiteBucket::Prop(slot_sym), cand);
+                                }
+                                if resolved.has_unknown {
+                                    let cls_key = if self.links.has_multi_record_esm() {
+                                        self.links.func_class(fid)
+                                    } else {
+                                        None
+                                    };
+                                    raw_unk_lex_by_class_slot
+                                        .entry((cls_key, *slot))
+                                        .or_default()
+                                        .push(cand);
+                                    raw_unk_lex_by_class_any
+                                        .entry(cls_key)
+                                        .or_default()
+                                        .push(cand);
                                 }
                             }
                         }

@@ -142,8 +142,8 @@ fn dispatch_inline(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: zero,
+            lhs: mode,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -169,8 +169,8 @@ fn dispatch_inline(
         mid,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t1 = emit(
@@ -266,8 +266,8 @@ fn dispatch_shared(
         b,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: zero,
+            lhs: mode,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -293,8 +293,8 @@ fn dispatch_shared(
         mid,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t1 = emit(
@@ -385,8 +385,8 @@ fn g03_yield_result_bound() {
         b2,
         Op::BinaryOp {
             op: BinOp::Add,
-            left: one2,
-            right: r1,
+            lhs: r1,
+            rhs: one2,
         },
     );
     emit_void(&mut m, b2, Op::Return { value: Some(sum) });
@@ -474,8 +474,8 @@ fn g05_entry_gate_bail_keeps_fallbacks() {
         entry,
         Op::Compare {
             op: CmpOp::Eq,
-            left: m0,
-            right: zero,
+            lhs: m0,
+            rhs: zero,
         },
     );
     let t0 = emit(
@@ -501,8 +501,8 @@ fn g05_entry_gate_bail_keeps_fallbacks() {
         mid,
         Op::Compare {
             op: CmpOp::Eq,
-            left: m0,
-            right: one,
+            lhs: m0,
+            rhs: one,
         },
     );
     let t1 = emit(
@@ -544,7 +544,7 @@ fn g05_entry_gate_bail_keeps_fallbacks() {
     let text = decompiled(&m);
     expect(
         &text,
-        "function* seq() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  yield undefined;\n  const v4 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  const v5 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v1;\n  if (!(0.0 == v5)) {\n    if (!(1.0 == v5)) {\n      return 4.0;\n    } else {\n      throw v4;\n      /* unreachable */\n    }\n  } else {\n    return v1;\n  }\n}\n",
+        "function* seq() {\n  /* rethrow-only try/catch dissolved (semantic no-op) */\n  const v1 = /*CreateGenerator plumbing*/ this;\n  yield undefined;\n  const v4 = /*hard-fallback ResumeGenerator (generator driver, R4)*/ v1;\n  const v5 = /*hard-fallback GetResumeMode (generator driver, R4)*/ v1;\n  if (!(v5 == 0.0)) {\n    if (!(v5 == 1.0)) {\n      return 4.0;\n    } else {\n      throw v4;\n      /* unreachable */\n    }\n  } else {\n    return v1;\n  }\n}\n",
     );
 }
 
@@ -594,8 +594,8 @@ fn g06_async_driver_fold() {
         b0,
         Op::Compare {
             op: CmpOp::Eq,
-            left: mode,
-            right: one,
+            lhs: mode,
+            rhs: one,
         },
     );
     let t = emit(
