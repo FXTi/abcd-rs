@@ -711,3 +711,327 @@ fn derived_ctor_exceptional_phi_this_param_avoids_premature_tdz() {
         "derived ctor exceptional PhiAssign from Param(this) must emit `undefined`, not `this`:\n{out}"
     );
 }
+
+#[test]
+fn stage2_late_decl_preserves_module_var_when_load_global_object_or_this_present() {
+    // 1. Module containing `Op::LoadGlobalObject` inside a nested helper while
+    //    `func_main_0` writes global `sharedArr` AND an owned lexical slot:
+    //    `sharedArr = 42.0;` must NOT convert to a local `let sharedArr = 42.0;`
+    //    shadowing `var sharedArr;`, whereas the owned lexical slot STILL folds.
+    let mut m = mk_module();
+    let helper = add_func_named(&mut m, "readGlobal");
+    {
+        let _this = add_param(&mut m, helper);
+        let bh = entry_of(&m, helper);
+        let gobj = emit(&mut m, bh, Op::LoadGlobalObject);
+        let sym_arr = m.sym.intern("sharedArr");
+        let prop = emit(
+            &mut m,
+            bh,
+            Op::LoadProp {
+                object: gobj,
+                name: sym_arr,
+            },
+        );
+        emit_void(&mut m, bh, Op::Return { value: Some(prop) });
+    }
+
+    let main_fn = add_func_named(&mut m, "func_main_0");
+    {
+        let _this = add_param(&mut m, main_fn);
+        let bm = entry_of(&m, main_fn);
+        let _env = emit(
+            &mut m,
+            bm,
+            Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v42 = load_number(&mut m, bm, 42.0);
+        let sym_arr = m.sym.intern("sharedArr");
+        emit_void(
+            &mut m,
+            bm,
+            Op::StoreGlobal {
+                name: sym_arr,
+                value: v42,
+            },
+        );
+        // Split across a conditional so `scope_fold` leaves `PutLexVar` for `late_decl_fold`.
+        let b_mid = add_block(&mut m, main_fn);
+        let b_end = add_block(&mut m, main_fn);
+        let c_true = load_const(&mut m, bm, erek_ir::Const::Bool(true));
+        emit_void(
+            &mut m,
+            bm,
+            Op::CondBranch {
+                cond: c_true,
+                true_dest: b_mid,
+                false_dest: b_end,
+            },
+        );
+        link(&mut m, bm, b_mid);
+        link(&mut m, bm, b_end);
+        emit_void(&mut m, b_mid, Op::Branch { dest: b_end });
+        link(&mut m, b_mid, b_end);
+        let v7 = load_number(&mut m, b_end, 7.0);
+        emit_void(
+            &mut m,
+            b_end,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v7,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd = emit(
+            &mut m,
+            b_end,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(&mut m, b_end, Op::Return { value: Some(rd) });
+    }
+
+    let text = decompile_module(&m, &EmitOptions::default()).text;
+    assert!(
+        text.contains("var sharedArr;")
+            && text.contains("  sharedArr = 42.0;")
+            && !text.contains("let sharedArr"),
+        "GlobalStore must not become local `let` when module uses LoadGlobalObject:\n{text}"
+    );
+    assert!(
+        text.contains("let v0_0 = 7.0;"),
+        "owned lexical slot must still fold via late_decl_fold:\n{text}"
+    );
+
+    // 2. Module without `Op::LoadGlobalObject` where `func_main_0` reads `this.sharedProp`:
+    let mut m2 = mk_module();
+    let main2 = add_func_named(&mut m2, "func_main_0");
+    let this2 = add_param(&mut m2, main2);
+    let b2 = entry_of(&m2, main2);
+    let v9 = load_number(&mut m2, b2, 9.0);
+    let sym_prop = m2.sym.intern("sharedProp");
+    emit_void(
+        &mut m2,
+        b2,
+        Op::StoreGlobal {
+            name: sym_prop,
+            value: v9,
+        },
+    );
+    let prop2 = emit(
+        &mut m2,
+        b2,
+        Op::LoadProp {
+            object: this2,
+            name: sym_prop,
+        },
+    );
+    emit_void(&mut m2, b2, Op::Return { value: Some(prop2) });
+
+    let text2 = decompile_module(&m2, &EmitOptions::default()).text;
+    assert!(
+        text2.contains("var sharedProp;")
+            && text2.contains("  sharedProp = 9.0;")
+            && !text2.contains("let sharedProp"),
+        "GlobalStore must not become local `let` when top-level body observes `this`:\n{text2}"
+    );
+}
+
+#[test]
+fn stage2_while_true_internal_diamond_single_return_exit_emits_post_loop() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "iterSum");
+    let _this = add_param(&mut m, f);
+    let p_iter = add_param(&mut m, f);
+    let p_print = add_param(&mut m, f);
+
+    let h = entry_of(&m, f);
+    let step_done = add_block(&mut m, f);
+    let step_val = add_block(&mut m, f);
+    let cont_blk = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let ret_leaf = add_block(&mut m, f);
+
+    let step_cond = emit(
+        &mut m,
+        h,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: p_iter,
+        },
+    );
+    emit_void(
+        &mut m,
+        h,
+        Op::CondBranch {
+            cond: step_cond,
+            true_dest: step_done,
+            false_dest: step_val,
+        },
+    );
+    link(&mut m, h, step_done);
+    link(&mut m, h, step_val);
+
+    let undef_v = load_const(&mut m, step_done, erek_ir::Const::Undefined);
+    emit_void(&mut m, step_done, Op::Branch { dest: cont_blk });
+    link(&mut m, step_done, cont_blk);
+
+    let one_v = load_number(&mut m, step_val, 1.0);
+    emit_void(&mut m, step_val, Op::Branch { dest: cont_blk });
+    link(&mut m, step_val, cont_blk);
+
+    let phi = emit(
+        &mut m,
+        cont_blk,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: step_done,
+                        kind: EdgeKind::Normal,
+                    },
+                    undef_v,
+                ),
+                (
+                    Edge {
+                        from: step_val,
+                        kind: EdgeKind::Normal,
+                    },
+                    one_v,
+                ),
+            ],
+        },
+    );
+    let undef_chk = load_const(&mut m, cont_blk, erek_ir::Const::Undefined);
+    let is_end = emit(
+        &mut m,
+        cont_blk,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: phi,
+            rhs: undef_chk,
+        },
+    );
+    let cond_end = emit(
+        &mut m,
+        cont_blk,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: is_end,
+        },
+    );
+    emit_void(
+        &mut m,
+        cont_blk,
+        Op::CondBranch {
+            cond: cond_end,
+            true_dest: ret_leaf,
+            false_dest: latch,
+        },
+    );
+    link(&mut m, cont_blk, ret_leaf);
+    link(&mut m, cont_blk, latch);
+
+    emit_void(&mut m, latch, Op::Branch { dest: h });
+    link(&mut m, latch, h);
+
+    let printed = emit(
+        &mut m,
+        ret_leaf,
+        Op::Call {
+            callee: p_print,
+            this: None,
+            args: vec![phi],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(
+        &mut m,
+        ret_leaf,
+        Op::Return {
+            value: Some(printed),
+        },
+    );
+
+    let text = decompile_module(&m, &EmitOptions::default()).text;
+    let while_close = text
+        .rfind("  }\n")
+        .expect("closing brace of while (true) loop");
+    let call_pos = text.find("p2(").expect("post-loop print call");
+    assert!(
+        call_pos > while_close,
+        "single-block Return exit must emit AFTER while (true) closing brace, not inside loop:\n{text}"
+    );
+}
+
+#[test]
+fn stage2_deep_abrupt_if_else_guard_chain_flattens_on_256k_stack() {
+    run_on_256k_stack("stage2-abrupt-guard-chain", || {
+        const N: usize = 600;
+        let mut m = mk_module();
+        let f = add_func_named(&mut m, "shiftGuards");
+        let _this = add_param(&mut m, f);
+        let p_x = add_param(&mut m, f);
+
+        let mut cur_blk = entry_of(&m, f);
+        for i in 0..N {
+            let throw_blk = add_block(&mut m, f);
+            let next_blk = add_block(&mut m, f);
+            let rhs = load_number(&mut m, cur_blk, i as f64);
+            let neq = emit(
+                &mut m,
+                cur_blk,
+                Op::Compare {
+                    op: CmpOp::StrictNotEq,
+                    lhs: p_x,
+                    rhs,
+                },
+            );
+            let cond = emit(
+                &mut m,
+                cur_blk,
+                Op::UnaryOp {
+                    op: UnOp::IsTrue,
+                    operand: neq,
+                },
+            );
+            emit_void(
+                &mut m,
+                cur_blk,
+                Op::CondBranch {
+                    cond,
+                    true_dest: throw_blk,
+                    false_dest: next_blk,
+                },
+            );
+            link(&mut m, cur_blk, throw_blk);
+            link(&mut m, cur_blk, next_blk);
+
+            let err_val = load_number(&mut m, throw_blk, (i + 1000) as f64);
+            emit_void(&mut m, throw_blk, Op::Throw { value: err_val });
+            emit_void(&mut m, throw_blk, Op::Unreachable);
+            cur_blk = next_blk;
+        }
+        let ok = load_number(&mut m, cur_blk, 1.0);
+        emit_void(&mut m, cur_blk, Op::Return { value: Some(ok) });
+
+        let text = decompile_module(&m, &EmitOptions::default()).text;
+        assert!(
+            !text.contains("} else {"),
+            "600-deep abrupt throw guard chain must flatten with zero `else` blocks:\n{}",
+            &text[..text.len().min(600)]
+        );
+        assert_eq!(text.matches("  if (p1 !== ").count(), N);
+        assert!(text.contains("  return 1.0;\n"));
+    });
+}

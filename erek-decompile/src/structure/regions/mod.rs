@@ -1051,6 +1051,63 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
         .collect();
     loops_desc.sort_by_key(|&a| std::cmp::Reverse((loop_key(a), a)));
 
+    // Precompute per-`region_loops` backward reachability bitsets so every
+    // `EdgeClass::Break` reconciliation below queries `reaches_outside` in `O(1)`.
+    let mut region_loop_reaches_out: Vec<BitSet> = Vec::with_capacity(region_loops.len());
+    if !region_loops.is_empty() {
+        let mut empty_succ_normal_targets: Vec<Vec<u32>> = vec![Vec::new(); u_len];
+        for cur in 0..u_len {
+            if builder.succs[cur].is_empty()
+                && let Some(bb) = module.block(builder.u_blocks[cur])
+            {
+                let targets = &mut empty_succ_normal_targets[cur];
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    for &d in erek_ir::cfg::normal_succs(&inst.op).as_slice() {
+                        if let Some(&di) = builder.u_idx.get(&d)
+                            && !targets.contains(&di)
+                        {
+                            targets.push(di);
+                        }
+                    }
+                }
+            }
+        }
+        let mut work: Vec<u32> = Vec::new();
+        for (_, bits) in &region_loops {
+            let mut reaches = BitSet::empty(word_len);
+            work.clear();
+            for cur in bits.iter() {
+                let cur_usize = cur as usize;
+                let exits_directly = if builder.succs[cur_usize].is_empty() {
+                    empty_succ_normal_targets[cur_usize]
+                        .iter()
+                        .any(|&di| !bits.contains(di))
+                } else {
+                    builder.succs[cur_usize]
+                        .iter()
+                        .any(|&nxt| !bits.contains(nxt))
+                };
+                if exits_directly && reaches.insert(cur) {
+                    work.push(cur);
+                }
+            }
+            while let Some(cur) = work.pop() {
+                for &p in &builder.preds[cur as usize] {
+                    if bits.contains(p)
+                        && !builder.succs[p as usize].is_empty()
+                        && reaches.insert(p)
+                    {
+                        work.push(p);
+                    }
+                }
+            }
+            region_loop_reaches_out.push(reaches);
+        }
+    }
+
     let mut edges = Vec::new();
     let rpo_blocks: Vec<BlockId> = builder.dom.rpo().to_vec();
     for u in rpo_blocks {
@@ -1074,6 +1131,32 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
                 &rpo_pos,
                 &mut builder.escape_hatches,
             );
+            if let EdgeClass::Break { header, .. } = class {
+                let reaches_outside_at = |rli: usize, start: u32| -> bool {
+                    !region_loops[rli].1.contains(start)
+                        || region_loop_reaches_out[rli].contains(start)
+                };
+                if (0..region_loops.len())
+                    .any(|rli| region_loops[rli].0 == header && !reaches_outside_at(rli, vi))
+                {
+                    class = match (0..region_loops.len()).find(|&rli| {
+                        region_loops[rli].1.contains(ui) && reaches_outside_at(rli, vi)
+                    }) {
+                        Some(rli) => {
+                            let hdr = region_loops[rli].0;
+                            let inner_hdr = region_loops
+                                .iter()
+                                .rfind(|(_, bits)| bits.contains(ui))
+                                .map(|&(h, _)| h);
+                            EdgeClass::Break {
+                                header: hdr,
+                                labeled: inner_hdr != Some(hdr),
+                            }
+                        }
+                        None => EdgeClass::Internal,
+                    };
+                }
+            }
             if let Some(sw_hi) = enclosing_switch_head[ui as usize] {
                 match class {
                     EdgeClass::Break {
@@ -1780,6 +1863,28 @@ impl Builder {
                             excluded.insert(s);
                         }
                     }
+                }
+                let mut unique_exit: Option<u32> = None;
+                let mut multiple_exits = false;
+                'scan: for b in body.iter() {
+                    for &s in &self.succs[b as usize] {
+                        if !body.contains(s) {
+                            match unique_exit {
+                                None => unique_exit = Some(s),
+                                Some(prev) if prev == s => {}
+                                Some(_) => {
+                                    multiple_exits = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !multiple_exits
+                    && let Some(only_exit) = unique_exit
+                    && set.contains(only_exit)
+                {
+                    excluded.insert(only_exit);
                 }
             }
         }

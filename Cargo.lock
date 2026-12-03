@@ -162,6 +162,7 @@ name = "erek"
 version = "0.1.0-alpha.1"
 dependencies = [
  "erek-abc-isa",
+ "erek-hbc-isa",
  "erek-ir",
  "erek-pkg",
 ]
@@ -192,6 +193,7 @@ dependencies = [
  "erek-abc-file",
  "erek-abc-isa",
  "erek-ir",
+ "erek-lift-core",
  "rayon",
  "thiserror",
 ]
@@ -231,8 +233,12 @@ dependencies = [
  "erek-abc-lower",
  "erek-analysis",
  "erek-decompile",
+ "erek-hbc-file",
+ "erek-hbc-isa",
+ "erek-hbc-lift",
  "erek-ir",
  "erek-model-ohos",
+ "erek-model-rn",
  "erek-opt",
  "erek-pkg",
  "erek-taint",
@@ -256,10 +262,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "erek-hbc-file"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bitflags",
+ "erek-hbc-isa",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-hbc-isa"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bitflags",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-hbc-lift"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-hbc-file",
+ "erek-hbc-isa",
+ "erek-ir",
+ "erek-lift-core",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
 name = "erek-ir"
 version = "0.1.0-alpha.1"
 dependencies = [
  "hashbrown",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-lift-core"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-ir",
  "thiserror",
 ]
 
@@ -275,6 +318,15 @@ dependencies = [
  "erek-ir",
  "erek-taint",
  "serde_json",
+]
+
+[[package]]
+name = "erek-model-rn"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-analysis",
+ "erek-ir",
+ "erek-taint",
 ]
 
 [[package]]
@@ -318,8 +370,13 @@ dependencies = [
  "erek-abc-lower",
  "erek-analysis",
  "erek-decompile",
+ "erek-hbc-file",
+ "erek-hbc-isa",
+ "erek-hbc-lift",
  "erek-ir",
+ "erek-lift-core",
  "erek-model-ohos",
+ "erek-model-rn",
  "erek-opt",
  "erek-pkg",
  "erek-taint",

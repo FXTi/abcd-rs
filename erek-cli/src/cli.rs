@@ -16,16 +16,16 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-/// ArkCompiler .abc toolkit.
+/// ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit.
 #[derive(Debug, Parser)]
 #[command(
     name = "erek",
     version,
-    about = "ArkCompiler .abc toolkit: extract / info / dis / asm / decompile / rewrite / analyze / taint",
-    long_about = "ArkCompiler .abc toolkit.\n\nEvery command that takes bytecode accepts both a bare .abc file and a\ncontainer (.hap/.hsp/.app/.hqf); the input kind is sniffed by magic bytes.\nMulti-module containers require --module <name> or --all."
+    about = "ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) toolkit: extract / info / dis / asm / decompile / rewrite / analyze / taint",
+    long_about = "ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit.\n\nEvery command that takes bytecode accepts bare .abc/.hbc files (including\n.bundle/.jsbundle/.js Hermes bundles) and multi-platform containers\n(.hap/.hsp/.app/.hqf/.apk/.aab/.ipa); the input kind is sniffed by magic bytes.\nMulti-module containers require --module <name> or --all."
 )]
 pub struct Cli {
-    /// Best-effort forensic decode mode for packed or partially corrupted .abc
+    /// Best-effort forensic decode mode for packed or partially corrupted .abc/.hbc
     /// inputs (supported on read-only commands: dis, decompile, analyze, taint).
     #[arg(long, global = true)]
     pub forensic: bool,
@@ -47,21 +47,21 @@ pub struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Extract .abc bytecode (and module.json) from a container.
+    /// Extract .abc/.hbc bytecode (and module.json) from a container.
     Extract(ExtractArgs),
-    /// Print a summary of an .abc file or bytecode-carrying container.
+    /// Print a summary of an .abc/.hbc file or bytecode-carrying container.
     Info(InfoArgs),
-    /// Disassemble to pandasm .pa text (byte-identical to ark_disasm).
+    /// Disassemble .abc to pandasm .pa or .hbc to Hermes .hasm text.
     Dis(DisArgs),
     /// Assemble pandasm .pa text into .abc (round-trip direction of dis).
     Asm(AsmArgs),
-    /// Decompile bytecode to JavaScript.
+    /// Decompile bytecode to JavaScript / TypeScript / ArkTS.
     Decompile(DecompileArgs),
-    /// Rewrite bytecode through the lift→[opt]→lower pipeline.
+    /// Rewrite .abc bytecode through the lift→[opt]→lower pipeline.
     Rewrite(RewriteArgs),
-    /// Static analysis report (call graph, dominators).
+    /// Static analysis report (call graph, dominators, pointer analysis).
     Analyze(AnalyzeArgs),
-    /// Taint analysis driven by a TOML config file.
+    /// Taint analysis driven by a built-in preset and/or TOML config file.
     Taint(TaintArgs),
 }
 
@@ -79,7 +79,7 @@ pub struct SelectArgs {
 /// `erek extract <container> [-o DIR]`.
 #[derive(Debug, Args)]
 pub struct ExtractArgs {
-    /// Container file (.hap/.hsp/.app/.hqf) to extract bytecode from.
+    /// Container file (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa) to extract bytecode from.
     pub container: PathBuf,
     /// Output directory (created if missing). Defaults to the current
     /// directory. Existing files are never overwritten without --force.
@@ -93,7 +93,7 @@ pub struct ExtractArgs {
 /// `erek info [--verify] [--json] <input>`.
 #[derive(Debug, Args)]
 pub struct InfoArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
     pub input: PathBuf,
     /// Fully decode the file and verify every method's bytecode stream;
     /// the exit code carries the verdict (0 pass, 2 fail).
@@ -107,14 +107,14 @@ pub struct InfoArgs {
     pub select: SelectArgs,
 }
 
-/// `erek dis <input> [-o out.pa]`.
+/// `erek dis <input> [-o out.pa|out.hasm]`.
 #[derive(Debug, Args)]
 pub struct DisArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
     pub input: PathBuf,
-    /// Output path. With a single module this is the .pa file (stdout if
+    /// Output path. With a single module this is the .pa/.hasm file (stdout if
     /// omitted); with --all this is a directory receiving
-    /// <module-name>.pa per module and is required.
+    /// <module-name>.pa / <module-name>.hasm per module and is required.
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
     /// Module selection for multi-module containers.
@@ -184,7 +184,7 @@ pub struct RewriteArgs {
 /// `erek analyze <input> [--callgraph] [--dominators] [--pta] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--json]`.
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
     pub input: PathBuf,
     /// Include the per-function call-site listing with resolved targets.
     #[arg(long)]
@@ -219,14 +219,14 @@ pub struct AnalyzeArgs {
 /// `erek taint <input> [--config <PATH>] [--preset <NAME>] [--link-modules] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--ifds-budget <STEPS>] [--json]`.
 #[derive(Debug, Args)]
 pub struct TaintArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
     pub input: PathBuf,
     /// TOML taint configuration (sources, sinks, summaries). Optional when
     /// --preset is given; when both are passed, preset rules merge with the
     /// TOML config.
     #[arg(long, value_name = "PATH", required_unless_present = "preset")]
     pub config: Option<PathBuf>,
-    /// Built-in taint rule preset (`ohos` for OpenHarmony SDK + lifecycle modeling).
+    /// Built-in taint rule preset (`ohos` for OpenHarmony or `rn` for React Native / Metro).
     #[arg(long, value_name = "NAME")]
     pub preset: Option<String>,
     /// Link all selected container modules (`--all`) into a single unified IR
@@ -258,7 +258,7 @@ pub struct TaintArgs {
 /// `erek decompile <input> [-o out.js] [--ts] [--line-anchors] [--split-modules] [--arkui]`.
 #[derive(Debug, Args)]
 pub struct DecompileArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
     pub input: PathBuf,
     /// Output path. With a single module this is the .js file (stdout if
     /// omitted); with --all or --split-modules this is an output directory
@@ -276,8 +276,8 @@ pub struct DecompileArgs {
     /// top-level functions (off by default: human-facing output stays clean).
     #[arg(long = "call-entry")]
     pub call_entry: bool,
-    /// Reconstruct a `--merge-abc` bundle into a multi-file directory tree
-    /// (`.js`/`.ts`/`.ets` and `.json`) under `-o <DIR>`.
+    /// Reconstruct a `--merge-abc` or React Native Metro `.hbc` bundle into a
+    /// multi-file directory tree (`.js`/`.ts`/`.ets` and `.json`) under `-o <DIR>`.
     #[arg(long = "split-modules")]
     pub split_modules: bool,
     /// Reconstruct OpenHarmony ArkUI declarative `@Entry` / `@Component struct`

@@ -50,6 +50,8 @@ impl Modifiers {
     pub const CONCURRENT: Self = Self(1 << 11);
     /// `@Sendable` class or function modifier.
     pub const SENDABLE: Self = Self(1 << 12);
+    /// ECMAScript "use strict" function execution mode.
+    pub const STRICT: Self = Self(1 << 13);
 
     /// Whether `other` is fully contained in this set.
     #[must_use]
@@ -739,5 +741,45 @@ mod tests {
         );
         assert_eq!(module.class_es_module(ClassId::new(99)), None);
         assert_eq!(module.module_record(ModuleRecordId::new(99)), None);
+    }
+
+    #[test]
+    fn modifiers_strict_is_bit_orthogonal_to_all_existing_modifiers() {
+        let existing = [
+            Modifiers::PUBLIC,
+            Modifiers::PRIVATE,
+            Modifiers::PROTECTED,
+            Modifiers::STATIC,
+            Modifiers::FINAL,
+            Modifiers::ABSTRACT,
+            Modifiers::INTERFACE,
+            Modifiers::ENUM,
+            Modifiers::ANNOTATION,
+            Modifiers::READONLY,
+            Modifiers::NATIVE,
+            Modifiers::CONCURRENT,
+            Modifiers::SENDABLE,
+        ];
+
+        assert_eq!(Modifiers::STRICT, Modifiers(1 << 13));
+        assert!(!Modifiers::NONE.intersects(Modifiers::STRICT));
+
+        let mut prior_union = Modifiers::NONE;
+        for (i, &flag) in existing.iter().enumerate() {
+            assert_eq!(flag.0.count_ones(), 1);
+            assert!(!Modifiers::STRICT.intersects(flag));
+            assert!(!flag.contains(Modifiers::STRICT));
+            assert!(!Modifiers::STRICT.contains(flag));
+            for &other in &existing[i + 1..] {
+                assert!(!flag.intersects(other));
+            }
+            prior_union |= flag;
+        }
+
+        assert!(!prior_union.intersects(Modifiers::STRICT));
+        let all = prior_union | Modifiers::STRICT;
+        assert!(all.contains(Modifiers::STRICT));
+        assert!(all.contains(prior_union));
+        assert_eq!(all.0.count_ones() as usize, existing.len() + 1);
     }
 }

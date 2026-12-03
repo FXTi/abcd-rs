@@ -468,10 +468,12 @@ impl<'a> Recover<'a> {
             | Op::TryStoreGlobal { name, value } => {
                 self.record(op, Outcome::Expressed);
                 let tolerant = matches!(op, Op::TryStoreGlobal { .. });
+                let lexical_record = matches!(op, Op::StoreGlobalRecord { .. });
                 out.push(Stmt::GlobalStore {
                     name: sym_str(self.module, *name),
                     value: self.expr_of(*value),
                     tolerant,
+                    lexical_record,
                 });
             }
             Op::StoreModuleVar { index, value } => {
@@ -931,7 +933,9 @@ impl<'a> Recover<'a> {
                         pattern: sym_regexp_pattern(self.module, *pattern),
                         flags: render_regexp_flags(*flags),
                     }),
-                    Op::AllocClosure { func } => self.push_closure_of_steps(*func, &mut steps),
+                    Op::AllocClosure { func } => {
+                        self.push_closure_of_steps(*func, &mut steps, &mut vals)
+                    }
                     Op::LoadProp { object, name } => {
                         if let Some(s) = self.module.sym.as_str(*name) {
                             let raw = s.to_string();
@@ -1093,7 +1097,7 @@ impl<'a> Recover<'a> {
                         }
                     }
                     Op::DefineFunc { body, captures, .. } => {
-                        self.push_closure_node_steps(*body, captures, &mut steps);
+                        self.push_closure_node_steps(*body, captures, &mut steps, &mut vals);
                     }
                     Op::DefineClass(cls) => {
                         self.push_class_node_steps(
@@ -1323,6 +1327,11 @@ impl<'a> Recover<'a> {
                         kind,
                     });
                 }
+                RecStep::BuildSplitRecordStub(count) => {
+                    let start = vals.len().saturating_sub(count);
+                    vals.truncate(start);
+                    vals.push(Expr::Lit(Lit::Undefined));
+                }
                 RecStep::BuildClosure {
                     body,
                     name,
@@ -1543,8 +1552,40 @@ impl<'a> Recover<'a> {
         steps.push(RecStep::Val(obj));
     }
 
+    /// Whether `body` is a foreign [`erek_ir::ClassRole::ModuleRecord`] entry
+    /// function promoted to its own file in `--split-modules` mode.
+    fn is_foreign_split_record_entry(&self, body: FuncId) -> bool {
+        let Some(idx) = self.index else {
+            return false;
+        };
+        if idx.is_single_file_build || idx.per_class_env.is_none() {
+            return false;
+        }
+        let Some(my_cid) = self.module.func(self.func).map(|fd| fd.class_id) else {
+            return false;
+        };
+        let Some(body_fd) = self.module.func(body) else {
+            return false;
+        };
+        let body_cid = body_fd.class_id;
+        if body_cid == my_cid || body_fd.is_external {
+            return false;
+        }
+        if let Some(entries) = &idx.split_record_entries {
+            return entries.contains(&body);
+        }
+        self.module
+            .class(body_cid)
+            .is_some_and(|c| c.role == erek_ir::ClassRole::ModuleRecord)
+            && self
+                .module
+                .module_records
+                .iter()
+                .any(|r| r.owner_class == Some(body_cid) && r.entry_func == Some(body))
+    }
+
     /// `AllocClosure`: pair with the `DefineFunc` def (through `Mov`s).
-    fn push_closure_of_steps(&self, func: ValueId, steps: &mut Vec<RecStep>) {
+    fn push_closure_of_steps(&self, func: ValueId, steps: &mut Vec<RecStep>, vals: &mut Vec<Expr>) {
         let mut cur = func;
         for _ in 0..16 {
             let Some(value) = self.module.value(cur) else {
@@ -1557,7 +1598,7 @@ impl<'a> Recover<'a> {
                         continue;
                     }
                     Some(Op::DefineFunc { body, captures, .. }) => {
-                        self.push_closure_node_steps(body, &captures, steps);
+                        self.push_closure_node_steps(body, &captures, steps, vals);
                         return;
                     }
                     _ => break,
@@ -1573,13 +1614,26 @@ impl<'a> Recover<'a> {
         steps.push(RecStep::Val(func));
     }
 
-    /// Push deferred closure steps onto `steps`.
+    /// Push deferred closure steps onto `steps` (or emit `undefined` when
+    /// `body` is a foreign split `ModuleRecord` entry function).
     fn push_closure_node_steps(
         &self,
         body: FuncId,
         captures: &[(Sym, ValueId)],
         steps: &mut Vec<RecStep>,
+        vals: &mut Vec<Expr>,
     ) {
+        if self.is_foreign_split_record_entry(body) {
+            if captures.is_empty() {
+                vals.push(Expr::Lit(Lit::Undefined));
+            } else {
+                steps.push(RecStep::BuildSplitRecordStub(captures.len()));
+                for (_, v) in captures.iter().rev() {
+                    steps.push(RecStep::Val(*v));
+                }
+            }
+            return;
+        }
         let name = self
             .module
             .func(body)
@@ -1849,6 +1903,7 @@ enum RecStep {
         kind: CallKind,
         super_callee: bool,
     },
+    BuildSplitRecordStub(usize),
     BuildClosure {
         body: FuncId,
         name: String,
@@ -1883,7 +1938,7 @@ enum RecStep {
 }
 
 /// Chase `Mov` passthroughs to the underlying definition (bounded).
-pub(super) fn chase_mov(module: &Module, mut v: ValueId) -> ValueId {
+pub(crate) fn chase_mov(module: &Module, mut v: ValueId) -> ValueId {
     for _ in 0..16 {
         let Some(value) = module.value(v) else {
             break;
@@ -1906,7 +1961,7 @@ pub(super) fn chase_mov(module: &Module, mut v: ValueId) -> ValueId {
 }
 
 /// Resolve a value to the constant it loads, if any.
-pub(super) fn const_id_of(module: &Module, v: ValueId) -> Option<ConstId> {
+pub(crate) fn const_id_of(module: &Module, v: ValueId) -> Option<ConstId> {
     match module.value(v)?.def {
         ValueDef::Const(cid) => Some(cid),
         ValueDef::Inst(iid) => match &module.inst(iid)?.op {

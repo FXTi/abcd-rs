@@ -3,6 +3,15 @@
 use super::*;
 
 impl<'m> Emitter<'m> {
+    fn should_emit_use_strict(&self, func: FuncId, rf: &RecoveredFunc) -> bool {
+        self.module
+            .func(func)
+            .is_some_and(|fd| fd.modifiers.contains(erek_ir::Modifiers::STRICT))
+            && rf.params[rf.hidden_params.min(rf.params.len())..]
+                .iter()
+                .all(|p| !p.starts_with("..."))
+    }
+
     /// Returns the (legalized, minted) emitted name and the raw name.
     pub(crate) fn emit_top_level_function(
         &mut self,
@@ -22,6 +31,9 @@ impl<'m> Emitter<'m> {
         }
         self.hoisted = escaped_temps(&body);
         out.push_str(&format!("{keyword} {name}({params}){ret} {{\n"));
+        if self.should_emit_use_strict(func, &rf) {
+            out.push_str("  \"use strict\";\n");
+        }
         for d in lex_decls(&body, &rf.params) {
             out.push_str(&format!("  let {d};\n"));
         }
@@ -97,6 +109,9 @@ impl<'m> Emitter<'m> {
         out.push(')');
         out.push_str(&ret);
         out.push_str(if style.arrow { " => {\n" } else { " {\n" });
+        if self.class_depth == 0 && self.should_emit_use_strict(func, &p.rf) {
+            out.push_str(&format!("{body_pad}\"use strict\";\n"));
+        }
 
         let prev_kind = std::mem::replace(&mut self.current_kind, p.rf.kind);
         let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(&p.body));

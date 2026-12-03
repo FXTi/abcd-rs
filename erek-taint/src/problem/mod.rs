@@ -272,7 +272,8 @@ pub struct TaintProblem<'m> {
     /// and `CopyRestArgs` (`Some(start_index)`) instructions.
     variadic_ops: VariadicOpsMap,
     /// `(func, param indices)` seeds, resolved from the config's
-    /// function-name source specs and proxy bridge registrations at construction.
+    /// function-name source specs, `CallbackParam` specs, and proxy bridge
+    /// registrations at construction.
     param_seeds: Vec<(FuncId, Vec<ValueId>)>,
     /// Module-interned names whose `TryGetGlobal` / `globalThis.<name>` results are sources
     /// (`Sym -> wildcard_depth`).
@@ -635,6 +636,21 @@ impl<'m> TaintProblem<'m> {
             })
             .collect();
 
+        let callback_param_specs: Vec<(&str, usize, &[u16])> = config
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                SourceSpec::CallbackParam {
+                    name,
+                    callback_arg,
+                    tainted_params,
+                } if !tainted_params.is_empty() => {
+                    Some((name.as_str(), *callback_arg, tainted_params.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+
         let registrars = if config.lifecycle_harness {
             name_rules.map_or(&[][..], PlatformNameRules::jsbridge_registrars)
         } else {
@@ -644,11 +660,17 @@ impl<'m> TaintProblem<'m> {
         let mut call_return_sources = BTreeSet::new();
         let mut source_cb_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
         let mut proxy_bridge_props: Option<ProxyBridgePropIndex> = None;
-        if !call_source_names.is_empty() || !registrars.is_empty() {
+        if !call_source_names.is_empty()
+            || !callback_param_specs.is_empty()
+            || !registrars.is_empty()
+        {
             let mut wanted_leaves: HashSet<&str> = call_source_names
                 .iter()
                 .map(|s| s.rsplit('.').next().unwrap_or(s))
                 .collect();
+            for &(spec_name, _, _) in &callback_param_specs {
+                wanted_leaves.insert(spec_name.rsplit('.').next().unwrap_or(spec_name));
+            }
             for reg in registrars {
                 wanted_leaves.insert(reg.leaf_name);
             }
@@ -708,6 +730,50 @@ impl<'m> TaintProblem<'m> {
                         let cb_funcs = gap::resolve_callback_funcs(module, &oracle, last_arg, call);
                         if !cb_funcs.is_empty() {
                             source_cb_edges.insert(call, cb_funcs);
+                        }
+                    }
+                }
+                for &(spec_name, cb_arg_idx, tainted_params) in &callback_param_specs {
+                    if !cands.iter().any(|c| c == spec_name) {
+                        continue;
+                    }
+                    let Some(&cb_val) = args.get(cb_arg_idx) else {
+                        continue;
+                    };
+                    let mut cb_funcs = gap::resolve_callback_funcs(module, &oracle, cb_val, call);
+                    cb_funcs.sort();
+                    cb_funcs.dedup();
+                    for cb_fid in cb_funcs {
+                        let Some(fd) = module.func(cb_fid) else {
+                            continue;
+                        };
+                        let formals: Vec<ValueId> = match param_binding(module, cb_fid) {
+                            ParamBinding::Precise { formal_base, .. } => tainted_params
+                                .iter()
+                                .filter_map(|&p| {
+                                    fd.params.get(formal_base + usize::from(p)).copied()
+                                })
+                                .collect(),
+                            ParamBinding::OverApproxAll => fd.params.clone(),
+                        };
+                        if !formals.is_empty() {
+                            if let Some((_, existing)) =
+                                param_seeds.iter_mut().find(|(f, _)| *f == cb_fid)
+                            {
+                                for v in formals {
+                                    if !existing.contains(&v) {
+                                        existing.push(v);
+                                    }
+                                }
+                            } else {
+                                let mut deduped = Vec::with_capacity(formals.len());
+                                for v in formals {
+                                    if !deduped.contains(&v) {
+                                        deduped.push(v);
+                                    }
+                                }
+                                param_seeds.push((cb_fid, deduped));
+                            }
                         }
                     }
                 }

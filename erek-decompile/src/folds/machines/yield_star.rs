@@ -247,15 +247,15 @@ pub(in crate::folds) fn ys_mode_test(cond: &Expr, want: f64) -> Option<ValueId> 
     (n == want).then_some(t)
 }
 
-/// An `istrue`/`isfalse`/`jnez`/`jeqz`-wrapped temp test: strips the
-/// wrappers and returns (temp, positive).
-pub(in crate::folds) fn ys_flag_test(cond: &Expr) -> Option<(ValueId, bool)> {
+/// Strip unary polarity wrappers (`istrue`/`isfalse`/`jnez`/`jeqz`/`!`) iteratively,
+/// returning `(inner_expr, positive)`.
+pub(in crate::folds) fn ys_strip_polarity_wrappers(cond: &Expr) -> (&Expr, bool) {
     let mut e = cond;
     let mut positive = true;
     loop {
         match e {
             Expr::Unary {
-                op: UnOp::IsFalse | UnOp::JumpEqz,
+                op: UnOp::IsFalse | UnOp::JumpEqz | UnOp::LogicalNot,
                 operand,
             } => {
                 positive = !positive;
@@ -268,31 +268,28 @@ pub(in crate::folds) fn ys_flag_test(cond: &Expr) -> Option<(ValueId, bool)> {
             _ => break,
         }
     }
+    (e, positive)
+}
+
+/// An `istrue`/`isfalse`/`jnez`/`jeqz`/`!`-wrapped temp test: strips the
+/// wrappers and returns (temp, positive).
+pub(in crate::folds) fn ys_flag_test(cond: &Expr) -> Option<(ValueId, bool)> {
+    let (e, positive) = ys_strip_polarity_wrappers(cond);
     Some((temp_value(e)?, positive))
 }
 
-/// Polarity-aware mode test: `(IsFalse|JumpEqz|IsTrue|JumpNez)? StrictEq(Temp(phi), <num>)`.
+/// Polarity-aware mode test: `(IsFalse|JumpEqz|LogicalNot|IsTrue|JumpNez)* (StrictEq|StrictNotEq)(Temp(phi), <num>)`.
 /// Returns `(phi, positive)` where `positive == true` means the `then` arm is `phi === want`.
 pub(in crate::folds) fn ys_mode_test_pol(cond: &Expr, want: f64) -> Option<(ValueId, bool)> {
-    let (cmp_expr, positive) = match cond {
-        Expr::Unary {
-            op: UnOp::IsFalse | UnOp::JumpEqz,
-            operand,
-        } => (operand.as_ref(), false),
-        Expr::Unary {
-            op: UnOp::IsTrue | UnOp::JumpNez,
-            operand,
-        } => (operand.as_ref(), true),
-        _ => (cond, true),
-    };
-    let Expr::Compare {
-        op: CmpOp::StrictEq,
-        left,
-        right,
-    } = cmp_expr
-    else {
+    let (cmp_expr, mut positive) = ys_strip_polarity_wrappers(cond);
+    let Expr::Compare { op, left, right } = cmp_expr else {
         return None;
     };
+    match op {
+        CmpOp::StrictEq => {}
+        CmpOp::StrictNotEq => positive = !positive,
+        _ => return None,
+    }
     let (t, n) = if let Expr::Lit(Lit::Number(bits)) = right.as_ref() {
         (temp_value(left)?, f64::from_bits(*bits))
     } else if let Expr::Lit(Lit::Number(bits)) = left.as_ref() {
@@ -303,28 +300,18 @@ pub(in crate::folds) fn ys_mode_test_pol(cond: &Expr, want: f64) -> Option<(Valu
     (n == want).then_some((t, positive))
 }
 
-/// `<temp> == undefined` (either order, `Eq`):
-/// - negated (`IsFalse | JumpEqz` over `Eq(t, undefined)`) → `(t, true)` ("t is defined")
-/// - positive (`IsTrue | JumpNez` or bare `Eq(t, undefined)`) → `(t, false)` ("t is undefined")
+/// `<temp> == undefined` / `<temp> != undefined` (either order, `Eq` / `NotEq`):
+/// - negated `Eq(t, undefined)` or positive `NotEq(t, undefined)` → `(t, true)` ("t is defined")
+/// - positive `Eq(t, undefined)` or negated `NotEq(t, undefined)` → `(t, false)` ("t is undefined")
 pub(in crate::folds) fn ys_undefined_test(cond: &Expr) -> Option<(ValueId, bool)> {
-    let (cmp_expr, defined) = match cond {
-        Expr::Unary {
-            op: UnOp::IsFalse | UnOp::JumpEqz,
-            operand,
-        } => (operand.as_ref(), true),
-        Expr::Unary {
-            op: UnOp::IsTrue | UnOp::JumpNez,
-            operand,
-        } => (operand.as_ref(), false),
-        _ => (cond, false),
-    };
-    let Expr::Compare {
-        op: CmpOp::Eq,
-        left,
-        right,
-    } = cmp_expr
-    else {
+    let (cmp_expr, positive) = ys_strip_polarity_wrappers(cond);
+    let Expr::Compare { op, left, right } = cmp_expr else {
         return None;
+    };
+    let defined = match op {
+        CmpOp::Eq => !positive,
+        CmpOp::NotEq => positive,
+        _ => return None,
     };
     if matches!(right.as_ref(), Expr::Lit(Lit::Undefined)) {
         temp_value(left).map(|t| (t, defined))
@@ -379,24 +366,7 @@ pub(in crate::folds) fn ys_prop_temp(e: &Expr, name: &str) -> Option<(ValueId, S
 }
 
 pub(in crate::folds) fn ys_flag_test_pair(cond: &Expr) -> Option<((ValueId, String), bool)> {
-    let mut e = cond;
-    let mut positive = true;
-    loop {
-        match e {
-            Expr::Unary {
-                op: UnOp::IsFalse | UnOp::JumpEqz,
-                operand,
-            } => {
-                positive = !positive;
-                e = operand;
-            }
-            Expr::Unary {
-                op: UnOp::IsTrue | UnOp::JumpNez,
-                operand,
-            } => e = operand,
-            _ => break,
-        }
-    }
+    let (e, positive) = ys_strip_polarity_wrappers(cond);
     Some((ys_temp_pair(e)?, positive))
 }
 
@@ -632,11 +602,34 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
 
 pub(in crate::folds) type YsReturnArmMatch = ((ValueId, String), (ValueId, String), ValueId);
 
+fn ys_sync_propagation_return(run: &[Leaf], in_phis: impl Fn(&ValueId) -> bool) -> Option<ValueId> {
+    let ret_sig: Vec<&Leaf> = run
+        .iter()
+        .filter(|l| {
+            !matches!(
+                l,
+                Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState"
+            ) && !matches!(
+                l,
+                Leaf::Raw(Stmt::PhiAssign {
+                    exceptional: true,
+                    ..
+                })
+            )
+        })
+        .collect();
+    if let [Leaf::Raw(Stmt::Return(Some(e)))] = ret_sig.as_slice() {
+        temp_value(e).filter(in_phis)
+    } else {
+        None
+    }
+}
+
 /// The RETURN completion arm (sync shape; async shares the head):
 ///
 /// `[assigns → B_ret, [phis…, T = true, retM = it.return],
 ///   if (retM !== undefined) { assigns → B_call incl. exitPhi ← T }
-///   else { break }, return received]`
+///   else { break | return received }, (return received)?]`
 ///
 /// Returns ((it, itName), exitPhi, received).
 pub(in crate::folds) fn ys_match_return_arm(
@@ -667,37 +660,17 @@ pub(in crate::folds) fn ys_match_return_arm(
                     }
                 }
                 // The propagation return: `return received`.
-                if !async_ {
-                    let ret_sig: Vec<&Leaf> = run
-                        .iter()
-                        .filter(|l| {
-                            !matches!(
-                                l,
-                                Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState"
-                            ) && !matches!(
-                                l,
-                                Leaf::Raw(Stmt::PhiAssign {
-                                    exceptional: true,
-                                    ..
-                                })
-                            )
-                        })
-                        .collect();
-                    if let [Leaf::Raw(Stmt::Return(Some(e)))] = ret_sig.as_slice()
-                        && let Some(t) = temp_value(e).filter(in_phis)
-                    {
-                        rv_id = Some(t);
-                    }
+                if !async_ && let Some(t) = ys_sync_propagation_return(run, in_phis) {
+                    rv_id = Some(t);
                 }
-                let _ = idx;
             }
             SNode::If {
                 cond,
                 then,
                 otherwise,
             } => {
-                // `if (retM !== undefined) { assigns → B_call } else { break }`
-                // or `if (retM == undefined) { break } else { assigns → B_call }`.
+                // `if (retM !== undefined) { assigns → B_call } else { break | return received }`
+                // or `if (retM == undefined) { break | return received } else { assigns → B_call }`.
                 let Some((t, defined)) = ys_undefined_test(cond) else {
                     ys_trace("ret-arm:undefined-test");
                     return None;
@@ -738,10 +711,32 @@ pub(in crate::folds) fn ys_match_return_arm(
                     ys_trace("ret-arm:exit-phi");
                     return None;
                 }
-                let [SNode::Break { .. }] = ys_sig(break_arm).as_slice() else {
-                    ys_trace("ret-arm:break");
-                    return None;
-                };
+                let bsig = ys_sig(break_arm);
+                if async_ {
+                    match bsig.as_slice() {
+                        [SNode::Break { .. }] | [SNode::Stmts(_), ..] => {}
+                        [] if idx + 1 < arm_nodes.len() => {}
+                        _ => {
+                            ys_trace("ret-arm:break");
+                            return None;
+                        }
+                    }
+                } else {
+                    match bsig.as_slice() {
+                        [SNode::Break { .. }] => {}
+                        [SNode::Stmts(run)] => {
+                            let Some(t) = ys_sync_propagation_return(run, in_phis) else {
+                                ys_trace("ret-arm:break");
+                                return None;
+                            };
+                            rv_id = Some(t);
+                        }
+                        _ => {
+                            ys_trace("ret-arm:break");
+                            return None;
+                        }
+                    }
+                }
                 saw_break_if = true;
                 if async_ {
                     // The async RETURN arm continues with the awaited
@@ -1234,12 +1229,17 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
             (g_pair, None, Vec::new(), false)
         }
         [_, _, _, _] => {
-            // R3-M1 in-loop completion: `if (done) { exit_if; break; } else { suspend+loopback; continue; }`.
+            // R3-M1 in-loop completion: `if (done) { exit_if; break?; } else { suspend+loopback; continue; }`.
             let then_sig = ys_sig(then);
-            let [exit_if, SNode::Break { .. }] = then_sig.as_slice() else {
-                return None;
+            let (exit_if, has_break) = match then_sig.as_slice() {
+                [exit_if, SNode::Break { .. }] => (*exit_if, true),
+                [exit_if] => (*exit_if, false),
+                _ => return None,
             };
             let (bind, continuation) = ys_match_exit(exit_if, exit_phi.0, res)?;
+            if !has_break && !ys_continuation_exits_loop(&continuation) {
+                return None;
+            }
             let nsig = ys_sig(otherwise);
             let [next_runs @ .., SNode::Continue { .. }] = nsig.as_slice() else {
                 return None;
@@ -1287,17 +1287,8 @@ pub(in crate::folds) fn ys_mode_num_test(
     negated_op: CmpOp,
     positive_op: CmpOp,
 ) -> Option<()> {
-    let (cmp_expr, want_op) = match cond {
-        Expr::Unary {
-            op: UnOp::IsFalse | UnOp::JumpEqz,
-            operand,
-        } => (operand.as_ref(), negated_op),
-        Expr::Unary {
-            op: UnOp::IsTrue | UnOp::JumpNez,
-            operand,
-        } => (operand.as_ref(), positive_op),
-        _ => (cond, positive_op),
-    };
+    let (cmp_expr, positive) = ys_strip_polarity_wrappers(cond);
+    let want_op = if positive { positive_op } else { negated_op };
     let Expr::Compare {
         op: o, left, right, ..
     } = cmp_expr
@@ -1470,6 +1461,260 @@ pub(in crate::folds) fn ys_match_exit(
         return None;
     }
     Some((bind, continuation))
+}
+
+fn ys_slice_breaks_to_label(nodes: &[SNode], target: &str) -> bool {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Break { label: Some(l) } if l == target => return true,
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Labeled { label, body } => {
+                    if label != target {
+                        stack.push(body);
+                    }
+                }
+                SNode::While { label, body, .. } | SNode::DoWhile { label, body, .. } => {
+                    if label.as_deref() != Some(target) {
+                        stack.push(body);
+                    }
+                }
+                SNode::Block(body) | SNode::ForOf { body, .. } | SNode::ForIn { body, .. } => {
+                    stack.push(body);
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether every reachable path through `nodes` exits the enclosing `while (true)`
+/// driver loop (via `Return`, `Throw`, `Unreachable`, or `Break`) without falling
+/// through to the end of `nodes` or continuing the driver loop.
+pub(in crate::folds) fn ys_continuation_exits_loop(nodes: &[SNode]) -> bool {
+    #[derive(Clone, Copy)]
+    struct Res {
+        exits: bool,
+        bad_continue: bool,
+    }
+    enum Step<'a> {
+        Seq {
+            slice: &'a [SNode],
+            idx: usize,
+            awaiting: bool,
+        },
+        Node(&'a SNode),
+        FinishIf {
+            non_empty: bool,
+        },
+        FinishLabeled {
+            can_break_out: bool,
+        },
+        FinishTry {
+            catch_count: usize,
+            has_finally: bool,
+        },
+    }
+    const FALLTHROUGH: Res = Res {
+        exits: false,
+        bad_continue: false,
+    };
+    let mut steps: Vec<Step<'_>> = vec![Step::Seq {
+        slice: nodes,
+        idx: 0,
+        awaiting: false,
+    }];
+    let mut vals: Vec<Res> = Vec::new();
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Seq {
+                slice,
+                idx,
+                awaiting,
+            } => {
+                if awaiting {
+                    let r = vals.pop().unwrap_or(FALLTHROUGH);
+                    if r.bad_continue {
+                        vals.push(Res {
+                            exits: false,
+                            bad_continue: true,
+                        });
+                        continue;
+                    }
+                    if r.exits {
+                        vals.push(Res {
+                            exits: true,
+                            bad_continue: false,
+                        });
+                        continue;
+                    }
+                }
+                if idx >= slice.len() {
+                    vals.push(FALLTHROUGH);
+                } else {
+                    steps.push(Step::Seq {
+                        slice,
+                        idx: idx + 1,
+                        awaiting: true,
+                    });
+                    steps.push(Step::Node(&slice[idx]));
+                }
+            }
+            Step::Node(n) => match n {
+                SNode::Stmts(run) => vals.push(Res {
+                    exits: run.iter().any(|l| {
+                        matches!(
+                            l,
+                            Leaf::Raw(Stmt::Return(_) | Stmt::Throw(_) | Stmt::Unreachable)
+                        )
+                    }),
+                    bad_continue: false,
+                }),
+                SNode::Break { .. } => vals.push(Res {
+                    exits: true,
+                    bad_continue: false,
+                }),
+                SNode::Continue { .. } => vals.push(Res {
+                    exits: false,
+                    bad_continue: true,
+                }),
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    steps.push(Step::FinishIf {
+                        non_empty: !then.is_empty() && !otherwise.is_empty(),
+                    });
+                    steps.push(Step::Seq {
+                        slice: otherwise,
+                        idx: 0,
+                        awaiting: false,
+                    });
+                    steps.push(Step::Seq {
+                        slice: then,
+                        idx: 0,
+                        awaiting: false,
+                    });
+                }
+                SNode::Block(body) => steps.push(Step::Seq {
+                    slice: body,
+                    idx: 0,
+                    awaiting: false,
+                }),
+                SNode::Labeled { label, body } => {
+                    steps.push(Step::FinishLabeled {
+                        can_break_out: ys_slice_breaks_to_label(body, label),
+                    });
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        awaiting: false,
+                    });
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    steps.push(Step::FinishTry {
+                        catch_count: catches.len(),
+                        has_finally: finally.is_some(),
+                    });
+                    if let Some(f) = finally {
+                        steps.push(Step::Seq {
+                            slice: f,
+                            idx: 0,
+                            awaiting: false,
+                        });
+                    }
+                    for c in catches.iter().rev() {
+                        steps.push(Step::Seq {
+                            slice: &c.body,
+                            idx: 0,
+                            awaiting: false,
+                        });
+                    }
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        awaiting: false,
+                    });
+                }
+                SNode::While { .. }
+                | SNode::DoWhile { .. }
+                | SNode::ForOf { .. }
+                | SNode::ForIn { .. }
+                | SNode::Switch { .. }
+                | SNode::Honest(_) => vals.push(FALLTHROUGH),
+            },
+            Step::FinishIf { non_empty } => {
+                let o = vals.pop().unwrap_or(FALLTHROUGH);
+                let t = vals.pop().unwrap_or(FALLTHROUGH);
+                vals.push(Res {
+                    exits: non_empty && t.exits && o.exits && !t.bad_continue && !o.bad_continue,
+                    bad_continue: t.bad_continue || o.bad_continue,
+                });
+            }
+            Step::FinishLabeled { can_break_out } => {
+                let mut b = vals.pop().unwrap_or(FALLTHROUGH);
+                if can_break_out {
+                    b.exits = false;
+                }
+                vals.push(b);
+            }
+            Step::FinishTry {
+                catch_count,
+                has_finally,
+            } => {
+                let fin = has_finally.then(|| vals.pop().unwrap_or(FALLTHROUGH));
+                let mut catches_exit = true;
+                let mut bad_continue = fin.is_some_and(|f| f.bad_continue);
+                for _ in 0..catch_count {
+                    let c = vals.pop().unwrap_or(FALLTHROUGH);
+                    catches_exit &= c.exits;
+                    bad_continue |= c.bad_continue;
+                }
+                let body = vals.pop().unwrap_or(FALLTHROUGH);
+                bad_continue |= body.bad_continue;
+                let exits =
+                    !bad_continue && (fin.is_some_and(|f| f.exits) || (body.exits && catches_exit));
+                vals.push(Res {
+                    exits,
+                    bad_continue,
+                });
+            }
+        }
+    }
+    vals.pop().is_some_and(|r| r.exits && !r.bad_continue)
 }
 
 // ── the setup runs ─────────────────────────────────────────────────

@@ -160,5 +160,9 @@ fn empty_zip_container_takes_container_path_in_info() {
     .unwrap();
     let err = erek_cli::run(cli).unwrap_err();
     assert_eq!(err.exit_code(), 2);
-    assert!(err.to_string().contains("no .abc entry found"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("no .abc or .hbc bytecode entry found"),
+        "{err}"
+    );
 }

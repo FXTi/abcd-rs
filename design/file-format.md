@@ -1,6 +1,6 @@
-# `.abc` File Format Layer (`erek-abc-file`, `oracles/abc-cpp`)
+# Bytecode Container Layer (`erek-abc-file`, `erek-hbc-file`, `oracles/abc-cpp`)
 
-The file-format layer decodes `.abc` binary containers into a self-contained Rust model (`erek_abc_file::File`), serializes `Builder` / `File` into deterministic relocated `.abc` bytes (`erek_abc_file::encode` / `encode_with_options`) in 100% pure Safe Rust, and provides a lossless `pandasm` (`.pa`) text disassembler and assembler.
+The file-format layer decodes and serializes both **OpenHarmony ArkCompiler `.abc` containers (`erek-abc-file`)** and **Meta Hermes Legacy `.hbc` `v84`–`v96` containers (`erek-hbc-file`)** in 100% pure Safe Rust (`#![forbid(unsafe_code)]`), alongside lossless `.pa` (`pandasm`) and streaming `.hasm` text disassembly.
 
 ---
 
@@ -45,3 +45,14 @@ The file-format layer decodes `.abc` binary containers into a self-contained Rus
 
 - **`pandasm::emit_file` (`erek dis`)**: Produces `.pa` byte streams **byte-for-byte identical** to upstream `libstdc++`-built `ark_disasm` across all `5,517` corpus fixtures (`ADR-11`), faithfully matching record/literal ordering (`sim::U32Set` backed by GCC `libstdc++`'s exact `__prime_list` through `u32::MAX`, `R1-H4`), label naming, `%g`/scientific float formatting (`N84`), and raw MUTF-8 bytes.
 - **`pandasm::parse_file_with_version` (`erek asm`)**: Parses `.pa` text back into `erek_abc_file::File` in `O(N)` `# STRING` scanning with `BTreeSet`-backed multi-line quote-continuation resolution (`R1-H3`) for binary emission via `encode`, verified across `modules.abc` and all `5,517` corpus fixtures.
+
+---
+
+## 4. Hermes Legacy `.hbc` Container Reader, Disassembler & Test Builder (`erek-hbc-file`, `v84`–`v96`)
+
+- **100% Safe Rust Bounded Container Reader (`HbcFile::decode`, `inspect_hbc_summary`)**:
+  - Parses 128-byte aligned headers across `v84`, `v85`, `v89`, `v90`, `v94`, and `v96` (including `BytecodeOptions` bitfields, `16B` `SmallFuncHeader` + overflow `FunctionHeader`, exception handler tables, dual ASCII/Latin-1 & UTF-16LE strings with Jenkins identifier hashes and unpaired-surrogate CESU-8 preservation, RLE `SLD` array/object literal buffers, `BigInt` 2's-complement pool, `RegExp` headers/bytecode, static/dynamic CommonJS module tables, `FunctionSourceEntry` tables, VLQ source-location & lexical-scope `DebugInfo`, and pure-Rust FIPS 180-4 20-byte SHA-1 footer verification).
+  - Enforces a cumulative `DecodeOptions::max_decoded_bytes` amplification budget (`clamp(input.len() * 16, 32 MiB, 1.5 GiB)` by default) across all decoded tables to defeat shared-offset memory-amplification bombs (`DecodeError::DecodeBudgetExceeded`), supporting both `DecodeMode::Strict` and `DecodeMode::Forensic`.
+- **Streaming `.hasm` Disassembler (`disassemble_hbc_to_writer`) & Programmatic `HbcBuilder`**:
+  - Streams `hbcdump`-compatible `.hasm` output directly to `impl Write` with bounded RLE SLD run compaction (`[Null x N]`) so `erek dis` runs in bounded memory (`standards.md` §3.3).
+  - Provides `HbcBuilder` for deterministic programmatic synthesis of valid SHA-1-signed `v84`–`v96` `.hbc` fixtures in L1/L2 tests (zero binary blobs in Git).

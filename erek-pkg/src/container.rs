@@ -73,7 +73,7 @@ impl<'a> Container<'a> {
 }
 
 /// Allocation-free ASCII case-insensitive extension match.
-fn has_ascii_ext_ignore_case(name: &str, ext: &[u8]) -> bool {
+pub(crate) fn has_ascii_ext_ignore_case(name: &str, ext: &[u8]) -> bool {
     let bytes = name.as_bytes();
     bytes.len() >= ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
 }
@@ -85,7 +85,7 @@ fn is_abc_name(name: &str) -> bool {
 }
 
 /// Entry-name predicate for nested module containers inside an `.app`.
-fn is_nested_module_name(name: &str) -> bool {
+pub(crate) fn is_nested_module_name(name: &str) -> bool {
     has_ascii_ext_ignore_case(name, b".hap") || has_ascii_ext_ignore_case(name, b".hsp")
 }
 
@@ -145,9 +145,9 @@ impl AbcModule<'_> {
 
     /// Lift into an `'static` module by owning all payloads (used when the
     /// backing bytes of a nested container do not outlive the call).
-    fn into_static(self) -> AbcModule<'static> {
+    fn into_static_abc(self) -> AbcModule<'static> {
         AbcModule {
-            data: self.data.into_static(),
+            data: EntryData::into_static(self.data),
             entry_name: self.entry_name,
             compression: self.compression,
             module_json: self.module_json.map(EntryData::into_static),
@@ -159,7 +159,7 @@ impl AbcModule<'_> {
 
 /// Read one entry against both `limits.max_entry_bytes` and the running
 /// `remaining_total` budget, deducting its uncompressed byte length on success.
-fn read_checked<'a>(
+pub(crate) fn read_checked<'a>(
     archive: &ZipArchive<'a>,
     meta: &EntryMeta<'_>,
     limits: Limits,
@@ -175,7 +175,7 @@ fn read_checked<'a>(
 }
 
 /// Read an optional entry if present, `Ok(None)` otherwise.
-fn read_optional_checked<'a>(
+pub(crate) fn read_optional_checked<'a>(
     archive: &ZipArchive<'a>,
     name: &str,
     limits: Limits,
@@ -190,7 +190,7 @@ fn read_optional_checked<'a>(
 /// Force `Arc`-backed owned payloads when extracting from a nested container
 /// whose backing bytes are dropped on return, preserving existing
 /// [`EntryData::Owned`] buffers in `O(1)`.
-fn coerce<'a>(data: EntryData<'a>, force_owned: bool) -> EntryData<'a> {
+pub(crate) fn coerce<'a>(data: EntryData<'a>, force_owned: bool) -> EntryData<'a> {
     if force_owned {
         match data {
             EntryData::Borrowed(s) => EntryData::Owned(Arc::from(s)),
@@ -316,7 +316,7 @@ pub fn abc_modules_with_limits(bytes: &[u8], limits: Limits) -> Result<Vec<AbcMo
                                 limits,
                                 &mut remaining_total,
                             )? {
-                                out.push(m.into_static());
+                                out.push(m.into_static_abc());
                             }
                         }
                         Container::App {

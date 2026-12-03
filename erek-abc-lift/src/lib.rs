@@ -40,14 +40,14 @@
 //! - **Debug** — line/column tables attach to lifted [`InstId`]s (and
 //!   `Inst.loc`), local variable names carry instruction-extent scopes, and
 //!   parameter names and source text lift into [`DebugData`](erek_ir::DebugData).
-//! - **CFG + Braun SSA** — `u32`→`u16` checked parameter counts, entry
-//!   parameter seeding, explicit frame-initial constants recorded on
-//!   [`FunctionData::frame_init_consts`] ([`Const::Undefined`](erek_ir::Const)
-//!   for uninitialized vregs, [`Const::Hole`](erek_ir::Const) for
-//!   accumulator-read-before-write), catch-handler
-//!   [`ExceptionParam`](erek_ir::ValueDef) values, and predecessor-complete
-//!   Braun SSA construction with iterative union-find + user-cascade
-//!   trivial-phi elimination.
+//! - **CFG + Braun SSA (`ADR-26` §2, `#110`, via [`erek_lift_core`])** —
+//!   `u32`→`u16` checked parameter counts, entry parameter seeding, explicit
+//!   frame-initial constants recorded on [`FunctionData::frame_init_consts`]
+//!   ([`Const::Undefined`](erek_ir::Const) for uninitialized vregs,
+//!   [`Const::Hole`](erek_ir::Const) for accumulator-read-before-write),
+//!   catch-handler [`ExceptionParam`](erek_ir::ValueDef) values, and shared
+//!   frontend-neutral leader-partition CFG + iterative Braun SSA construction
+//!   with union-find + user-cascade trivial-phi elimination.
 //! - **Try regions** — structured [`TryRegion`]s preserving full lexical
 //!   [`TryRegion::protected`] and [`Catch`] handler coverage
 //!   whenever any protected block is reachable (`ADR-24` `X5`) while
@@ -71,7 +71,6 @@ mod cfg;
 mod metadata;
 mod parallel;
 mod resolve;
-mod ssa;
 mod translate;
 
 use std::collections::{BTreeSet, HashMap};
@@ -80,11 +79,14 @@ use std::sync::{Arc, OnceLock};
 use erek_abc_file::{File, Method, MethodBody};
 use erek_ir::{
     Block, BlockId, Catch, ClassId, Const, ConstId, Edge, EdgeKind, FieldId, FuncId, FunctionData,
-    Inst, InstId, Module, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
+    InstId, Module, Sym, TryRegion, Ty, ValueDef, ValueId,
+};
+use erek_lift_core::{
+    IrArenas, RegOrAcc, compute_lexical_augmented_idom, prune_non_throwing_exceptional_edges,
+    shrink_function_data, sweep_dead_blocks,
 };
 
 use cfg::{RawCfg, build_cfg};
-use ssa::RegOrAcc;
 
 pub use translate::{SuperKeyForm, super_key};
 
@@ -246,56 +248,6 @@ pub enum LiftError {
         /// Total instruction count.
         bytecode_len: usize,
     },
-}
-
-/// Backing arena storage (`blocks`, `insts`, `values`) for SSA construction and
-/// instruction emission (`Module` in sequential lifting; `LocalArenas` on
-/// parallel workers).
-pub(crate) trait IrArenas {
-    fn blocks(&self) -> &[Block];
-    fn blocks_mut(&mut self) -> &mut Vec<Block>;
-    fn insts(&self) -> &[Inst];
-    fn insts_mut(&mut self) -> &mut Vec<Inst>;
-    fn values(&self) -> &[Value];
-    fn values_mut(&mut self) -> &mut Vec<Value>;
-    fn blocks_and_insts_mut(&mut self) -> (&mut Vec<Block>, &mut Vec<Inst>);
-}
-
-impl IrArenas for Module {
-    #[inline]
-    fn blocks(&self) -> &[Block] {
-        &self.blocks
-    }
-
-    #[inline]
-    fn blocks_mut(&mut self) -> &mut Vec<Block> {
-        &mut self.blocks
-    }
-
-    #[inline]
-    fn insts(&self) -> &[Inst] {
-        &self.insts
-    }
-
-    #[inline]
-    fn insts_mut(&mut self) -> &mut Vec<Inst> {
-        &mut self.insts
-    }
-
-    #[inline]
-    fn values(&self) -> &[Value] {
-        &self.values
-    }
-
-    #[inline]
-    fn values_mut(&mut self) -> &mut Vec<Value> {
-        &mut self.values
-    }
-
-    #[inline]
-    fn blocks_and_insts_mut(&mut self) -> (&mut Vec<Block>, &mut Vec<Inst>) {
-        (&mut self.blocks, &mut self.insts)
-    }
 }
 
 /// Shared interface over sequential [`Lifter`] and worker-local
@@ -1054,22 +1006,8 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     if needs_pre_entry {
         let header0 = fx.block_map[0];
         fx.emit_void(entry_block, erek_ir::Op::Branch { dest: header0 }, None);
-        if let Some(lex_children) = fx
-            .ssa
-            .lexical_dom_children_of(entry_block)
-            .map(<[BlockId]>::to_vec)
-        {
-            for child_bb in lex_children {
-                if !fx.ssa.is_sealed(child_bb)
-                    && fx.lf.arenas().blocks()[child_bb.index()]
-                        .preds
-                        .iter()
-                        .all(|edge| edge.from.index() <= entry_block.index())
-                {
-                    fx.ssa.seal_block(child_bb, fx.lf.arenas_mut());
-                }
-            }
-        }
+        fx.ssa
+            .seal_lexical_dom_children(entry_block, fx.lf.arenas_mut());
     }
 
     // Translate bytecodes block by block.
@@ -1093,18 +1031,13 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
             .and_then(|&iid| fx.lf.arenas().insts().get(iid.index()))
             .is_some_and(|inst| inst.op.is_terminator());
         if !terminated {
-            let succs = fx.raw_cfg.blocks[bi].succs.clone();
-            match succs.as_slice() {
-                [succ_bi] => {
-                    let dest = fx.block_map[*succ_bi];
-                    fx.emit_void(ir_block, erek_ir::Op::Branch { dest }, None);
-                }
-                [] => {
-                    fx.emit_void(ir_block, erek_ir::Op::Unreachable, None);
-                }
-                _ => {
-                    fx.emit_void(ir_block, erek_ir::Op::Unreachable, None);
-                }
+            let single_dest = match fx.raw_cfg.blocks[bi].succs.as_slice() {
+                [succ_bi] => Some(fx.block_map[*succ_bi]),
+                _ => None,
+            };
+            match single_dest {
+                Some(dest) => fx.emit_void(ir_block, erek_ir::Op::Branch { dest }, None),
+                None => fx.emit_void(ir_block, erek_ir::Op::Unreachable, None),
             }
         }
 
@@ -1112,52 +1045,17 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         // dominator parent on zero-pred catch handlers) have all been processed
         // (`entry_block` and `block_map[0..=bi]` have monotonically increasing
         // `BlockId`s <= `ir_block`, giving an O(1) predecessor check).
-        let (succs, catch_succs) = {
-            let raw = &fx.raw_cfg.blocks[bi];
-            (raw.succs.clone(), raw.catch_succs.clone())
-        };
-        for &succ_bi in succs.iter().chain(catch_succs.iter()) {
-            let succ_bb = fx.block_map[succ_bi];
-            if !fx.ssa.is_sealed(succ_bb) {
-                let lex_dom_done = fx
-                    .ssa
-                    .lexical_dom_pred(succ_bb)
-                    .is_none_or(|dom_bb| dom_bb.index() <= ir_block.index());
-                let all_preds_done = lex_dom_done
-                    && fx.lf.arenas().blocks()[succ_bb.index()]
-                        .preds
-                        .iter()
-                        .all(|edge| edge.from.index() <= ir_block.index());
-                if all_preds_done {
-                    fx.ssa.seal_block(succ_bb, fx.lf.arenas_mut());
-                }
-            }
-        }
-        if let Some(lex_children) = fx
-            .ssa
-            .lexical_dom_children_of(ir_block)
-            .map(<[BlockId]>::to_vec)
-        {
-            for child_bb in lex_children {
-                if !fx.ssa.is_sealed(child_bb)
-                    && fx.lf.arenas().blocks()[child_bb.index()]
-                        .preds
-                        .iter()
-                        .all(|edge| edge.from.index() <= ir_block.index())
-                {
-                    fx.ssa.seal_block(child_bb, fx.lf.arenas_mut());
-                }
-            }
-        }
+        fx.ssa.seal_ready_successors(
+            ir_block,
+            &fx.raw_cfg.blocks[bi],
+            &fx.block_map,
+            fx.lf.arenas_mut(),
+        );
     }
 
     // Seal any remaining unsealed blocks in raw-block order (`N20`).
-    for bi in 0..fx.raw_cfg.blocks.len() {
-        let bb = fx.block_map[bi];
-        if !fx.ssa.is_sealed(bb) {
-            fx.ssa.seal_block(bb, fx.lf.arenas_mut());
-        }
-    }
+    fx.ssa
+        .seal_remaining_blocks(&fx.block_map, fx.lf.arenas_mut());
 
     // Post-translation IR consistency pass (`#100`): if a raw block containing
     // `!cannot_throw_ir(bc)` (e.g. `deprecated.ldmodulevar` in local mode)
@@ -1180,29 +1078,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     // locals with scope extents, param names, source file/code).
     metadata::finish_debug(&mut fx, &mut fd);
 
-    fd.params.shrink_to_fit();
-    fd.frame_init_consts.shrink_to_fit();
-    fd.blocks.shrink_to_fit();
-    for region in &mut fd.try_regions {
-        region.protected.shrink_to_fit();
-        region.catches.shrink_to_fit();
-    }
-    fd.try_regions.shrink_to_fit();
-    fd.annotations.shrink_to_fit();
-    if let Some(dbg) = &mut fd.debug {
-        dbg.line_table.shrink_to_fit();
-        dbg.column_table.shrink_to_fit();
-        dbg.local_names.shrink_to_fit();
-        dbg.param_names.shrink_to_fit();
-    }
-    {
-        let blocks = fx.lf.arenas_mut().blocks_mut();
-        for &bid in &fd.blocks {
-            let blk = &mut blocks[bid.index()];
-            blk.insts.shrink_to_fit();
-            blk.preds.shrink_to_fit();
-        }
-    }
+    shrink_function_data(&mut fd, fx.lf.arenas_mut());
 
     Ok(fd)
 }
@@ -1267,303 +1143,6 @@ fn build_try_regions<'f, B: LiftBackend<'f>>(
     }
 
     Ok(regions)
-}
-
-/// Compute immediate dominators over `fd.blocks` (`0..fd.blocks.len()`, rooted
-/// at `fd.blocks[0] == entry_block`) in the lexical-augmented CFG: all existing
-/// `(edge.from -> bb)` edges in `blocks[bb].preds` plus all lexical
-/// `(prot -> catch.handler)` edges from `fd.try_regions` (`#100`).
-fn compute_lexical_augmented_idom(
-    fd: &FunctionData,
-    blocks: &[Block],
-    block_base: usize,
-) -> erek_ir::IndexedDom {
-    let num_blocks = fd.blocks.len();
-    let rel_of = |bb: BlockId| -> Option<usize> {
-        bb.index()
-            .checked_sub(block_base)
-            .filter(|&rel| rel < num_blocks)
-    };
-    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); num_blocks];
-    for (dst_rel, &bb) in fd.blocks.iter().enumerate() {
-        let dst_u32 = dst_rel as u32;
-        for edge in &blocks[bb.index()].preds {
-            if let Some(src_rel) = rel_of(edge.from)
-                && !succs[src_rel].contains(&dst_u32)
-            {
-                succs[src_rel].push(dst_u32);
-            }
-        }
-    }
-    for region in &fd.try_regions {
-        for &prot in &region.protected {
-            let Some(src_rel) = rel_of(prot) else {
-                continue;
-            };
-            for catch in &region.catches {
-                if let Some(dst_rel) = rel_of(catch.handler) {
-                    let dst_u32 = dst_rel as u32;
-                    if !succs[src_rel].contains(&dst_u32) {
-                        succs[src_rel].push(dst_u32);
-                    }
-                }
-            }
-        }
-    }
-    erek_ir::IndexedDom::compute(num_blocks, &succs)
-}
-
-/// Strip `EdgeKind::Exceptional` edges (and matching handler `Op::Phi` arms)
-/// originating from any block in `fd` whose translated IR instructions all have
-/// `Op::effects().may_throw == false` (`#100`).
-fn prune_non_throwing_exceptional_edges<A: IrArenas>(
-    fd: &FunctionData,
-    arenas: &mut A,
-    ssa: &mut ssa::SsaBuilder,
-    block_base: usize,
-) {
-    if fd.try_regions.is_empty() {
-        return;
-    }
-    let Some(&entry_block) = fd.blocks.first() else {
-        return;
-    };
-    let num_blocks = fd.blocks.len();
-    let rel_of = |bb: BlockId| -> Option<usize> {
-        bb.index()
-            .checked_sub(block_base)
-            .filter(|&rel| rel < num_blocks)
-    };
-
-    let mut may_throw = vec![false; num_blocks];
-    {
-        let blocks = arenas.blocks();
-        let insts = arenas.insts();
-        for &bb in &fd.blocks {
-            let Some(bi) = rel_of(bb) else {
-                continue;
-            };
-            may_throw[bi] = blocks[bb.index()].insts.iter().any(|&iid| {
-                insts
-                    .get(iid.index())
-                    .is_some_and(|inst| !inst.op.is_phi() && inst.op.effects().may_throw)
-            });
-        }
-    }
-
-    let keep_edge = |e: &Edge| -> bool {
-        e.kind != EdgeKind::Exceptional || rel_of(e.from).is_some_and(|pi| may_throw[pi])
-    };
-
-    let mut newly_zero_pred: Vec<BlockId> = Vec::new();
-    let mut emptied_phis: Vec<(BlockId, InstId, ValueId)> = Vec::new();
-    {
-        let (blocks, insts) = arenas.blocks_and_insts_mut();
-        for &bb in &fd.blocks {
-            if blocks[bb.index()].preds.iter().all(&keep_edge) {
-                continue;
-            }
-            blocks[bb.index()].preds.retain(&keep_edge);
-            if bb != entry_block && blocks[bb.index()].preds.is_empty() {
-                newly_zero_pred.push(bb);
-            }
-            for &iid in &blocks[bb.index()].insts {
-                let Some(inst) = insts.get_mut(iid.index()) else {
-                    continue;
-                };
-                let result = inst.result;
-                if let erek_ir::Op::Phi { entries } = &mut inst.op {
-                    entries.retain(|(e, _)| keep_edge(e));
-                    if entries.is_empty()
-                        && let Some(phi_val) = result
-                    {
-                        emptied_phis.push((bb, iid, phi_val));
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    if newly_zero_pred.is_empty() && emptied_phis.is_empty() {
-        return;
-    }
-
-    let idom_aug = compute_lexical_augmented_idom(fd, arenas.blocks(), block_base);
-    for &bb in &newly_zero_pred {
-        if let Some(rel) = rel_of(bb)
-            && let Some(dom_rel) = idom_aug.idom(rel)
-            && let Some(&dom_bb) = fd.blocks.get(dom_rel as usize)
-        {
-            ssa.set_lexical_dom_pred(bb, dom_bb);
-        }
-    }
-    for (bb, iid, phi_val) in emptied_phis {
-        let loc = ssa.phi_loc(phi_val).unwrap_or(RegOrAcc::Reg(0));
-        let dom_bb = rel_of(bb)
-            .and_then(|rel| idom_aug.idom(rel))
-            .and_then(|dom_rel| fd.blocks.get(dom_rel as usize).copied());
-        let replacement = match dom_bb {
-            Some(dom_bb) => ssa.read_variable(loc, dom_bb, arenas),
-            None => ssa.frame_initial(loc, arenas),
-        };
-        ssa.replace_empty_phi(bb, iid, phi_val, loc, replacement, arenas);
-    }
-}
-
-/// N18 dead-island sweep: remove blocks unreachable over the fixed point of
-/// `Normal` terminator edges ([`erek_ir::cfg::normal_succs`]) and lexical
-/// [`TryRegion`] coverage — whenever any block in `region.protected` is
-/// reachable, all `region.catches` handlers stay reachable (`ADR-24` `X5`)
-/// without adding non-throwing [`EdgeKind::Exceptional`] edges to `Block.preds`.
-/// Only `TryRegion`s whose `protected` blocks are 100% unreachable are swept.
-fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, block_base: usize) {
-    use std::collections::VecDeque;
-
-    let num_blocks = fd.blocks.len();
-    let Some(&entry) = fd.blocks.first() else {
-        return;
-    };
-    let rel_of = |bb: BlockId| -> Option<usize> {
-        bb.index()
-            .checked_sub(block_base)
-            .filter(|&rel| rel < num_blocks)
-    };
-
-    let mut prot_regions: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
-    for (r_idx, region) in fd.try_regions.iter().enumerate() {
-        for &prot in &region.protected {
-            if let Some(pi) = rel_of(prot) {
-                prot_regions[pi].push(r_idx);
-            }
-        }
-    }
-    let mut region_activated = vec![false; fd.try_regions.len()];
-
-    let mut reachable = vec![false; num_blocks];
-    let mut reachable_count = 0usize;
-    let mut queue: VecDeque<BlockId> = VecDeque::new();
-    if let Some(ei) = rel_of(entry) {
-        reachable[ei] = true;
-        reachable_count = 1;
-        queue.push_back(entry);
-    }
-
-    while let Some(bb) = queue.pop_front() {
-        let normal = arenas.blocks()[bb.index()]
-            .insts
-            .last()
-            .and_then(|&iid| arenas.insts().get(iid.index()))
-            .map(|inst| erek_ir::cfg::normal_succs(&inst.op))
-            .unwrap_or_default();
-        for &succ in normal.as_slice() {
-            if let Some(si) = rel_of(succ)
-                && !reachable[si]
-            {
-                reachable[si] = true;
-                reachable_count += 1;
-                queue.push_back(succ);
-            }
-        }
-        if let Some(bi) = rel_of(bb) {
-            for &r_idx in &prot_regions[bi] {
-                if !region_activated[r_idx] {
-                    region_activated[r_idx] = true;
-                    for catch in &fd.try_regions[r_idx].catches {
-                        if let Some(hi) = rel_of(catch.handler)
-                            && !reachable[hi]
-                        {
-                            reachable[hi] = true;
-                            reachable_count += 1;
-                            queue.push_back(catch.handler);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if reachable_count == num_blocks {
-        return;
-    }
-
-    let is_dead = |bb: BlockId| -> bool { rel_of(bb).is_none_or(|ri| !reachable[ri]) };
-
-    {
-        let (blocks, insts) = arenas.blocks_and_insts_mut();
-        for &bb in &fd.blocks {
-            if is_dead(bb) {
-                blocks[bb.index()].insts.shrink_to_fit();
-                blocks[bb.index()].preds.shrink_to_fit();
-                continue;
-            }
-            blocks[bb.index()].preds.retain(|e| !is_dead(e.from));
-            for &iid in &blocks[bb.index()].insts {
-                let Some(inst) = insts.get_mut(iid.index()) else {
-                    continue;
-                };
-                if let erek_ir::Op::Phi { entries } = &mut inst.op {
-                    entries.retain(|(e, _)| !is_dead(e.from));
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    fd.blocks.retain(|&bb| !is_dead(bb));
-    for region in &mut fd.try_regions {
-        region.protected.retain(|&bb| !is_dead(bb));
-        region.catches.retain(|c| !is_dead(c.handler));
-    }
-    fd.try_regions
-        .retain(|r| !r.protected.is_empty() && !r.catches.is_empty());
-}
-
-/// Emit an IR instruction in `block` (helper used across modules).
-pub(crate) fn emit_inst<A: IrArenas>(
-    arenas: &mut A,
-    block: BlockId,
-    op: erek_ir::Op,
-    loc: Option<erek_ir::Loc>,
-) -> (InstId, Option<ValueId>) {
-    let has_result = op.has_result();
-    let is_phi = op.is_phi();
-    let inst_id = InstId::new(arenas.insts().len() as u32);
-    let result = if has_result {
-        let values = arenas.values_mut();
-        let val = ValueId::new(values.len() as u32);
-        values.push(Value {
-            def: ValueDef::Inst(inst_id),
-            ty: Ty::Any,
-        });
-        Some(val)
-    } else {
-        None
-    };
-    arenas.insts_mut().push(Inst {
-        op,
-        result,
-        block,
-        loc,
-    });
-    let (blocks, insts) = arenas.blocks_and_insts_mut();
-    let bb = &mut blocks[block.index()];
-    if is_phi {
-        // Phis form the block's leading prefix: insert after the
-        // existing phi run (a Braun phi can materialize for a block
-        // whose translation already started elsewhere).
-        let phi_len = bb
-            .insts
-            .iter()
-            .take_while(|&&iid| insts.get(iid.index()).is_some_and(|i| i.op.is_phi()))
-            .count();
-        bb.insts.insert(phi_len, inst_id);
-    } else {
-        bb.insts.push(inst_id);
-    }
-    (inst_id, result)
 }
 
 #[cfg(test)]

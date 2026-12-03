@@ -31,12 +31,21 @@ name = "erek"
 version = "0.1.0-alpha.1"
 dependencies = [
  "erek-abc-isa",
+ "erek-hbc-isa",
  "erek-ir",
  "erek-pkg",
 ]
 
 [[package]]
 name = "erek-abc-isa"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bitflags",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-hbc-isa"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",

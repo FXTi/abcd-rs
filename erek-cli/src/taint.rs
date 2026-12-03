@@ -196,6 +196,7 @@ pub fn resolve_config(
 pub fn report(module: &InputModule, config: &TaintConfig) -> Result<TaintCliReport, CliError> {
     report_arc(
         module.name.clone(),
+        module.kind,
         module.provenance.clone(),
         Arc::clone(&module.abc),
         module.module_json.as_deref(),
@@ -211,6 +212,7 @@ pub(crate) fn report_owned(
 ) -> Result<TaintCliReport, CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         module_json,
         provenance,
@@ -223,11 +225,12 @@ pub(crate) fn report_owned(
         run_cfg.manifest_json = Some(txt.to_owned());
     }
     drop(module_json);
-    run_single_with_cfg(name, provenance, abc, run_cfg, ctx)
+    run_single_with_cfg(name, kind, provenance, abc, run_cfg, ctx)
 }
 
 fn report_arc(
     name: String,
+    kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
     module_json: Option<&[u8]>,
@@ -241,24 +244,27 @@ fn report_arc(
     {
         run_cfg.manifest_json = Some(txt.to_owned());
     }
-    run_single_with_cfg(name, provenance, abc, run_cfg, ctx)
+    run_single_with_cfg(name, kind, provenance, abc, run_cfg, ctx)
 }
 
 fn run_single_with_cfg(
     name: String,
+    kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
     mut run_cfg: TaintConfig,
     ctx: ExecContext,
 ) -> Result<TaintCliReport, CliError> {
     if run_cfg.platform_model.is_none() {
-        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        if kind.is_hbc() {
+            erek_model_rn::attach_rn_model(&mut run_cfg);
+        } else {
+            erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        }
     }
-    let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: run_cfg.lifecycle_harness,
-        parallel: true,
-    };
-    let ir = crate::lift_abc_arc(abc, &name, &provenance, &lift_opts, ctx)?;
+    let retain_cap = kind.is_hbc() || run_cfg.lifecycle_harness;
+    let ir =
+        crate::hbc_bridge::lift_module_parts(kind, abc, &name, &provenance, retain_cap, true, ctx)?;
     let t_taint = ctx.timings.then(Instant::now);
     let prepared = erek_taint::PreparedModule::owned(ir, &run_cfg);
     let report = erek_taint::run_taint_prepared(&prepared, &run_cfg);
@@ -279,10 +285,7 @@ pub fn report_linked(
     if modules.len() == 1 {
         return report(&modules[0], config);
     }
-    let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: config.lifecycle_harness,
-        parallel: true,
-    };
+    let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
     let mut provs = Vec::with_capacity(modules.len());
@@ -293,11 +296,14 @@ pub fn report_linked(
         {
             manifests.push(txt.to_owned());
         }
-        match crate::lift_abc_arc(
+        let retain_cap = m.kind.is_hbc() || config.lifecycle_harness;
+        match crate::hbc_bridge::lift_module_parts(
+            m.kind,
             Arc::clone(&m.abc),
             &m.name,
             &m.provenance,
-            &lift_opts,
+            retain_cap,
+            true,
             ExecContext::default(),
         ) {
             Ok(ir) => {
@@ -311,16 +317,23 @@ pub fn report_linked(
             }
         }
     });
-    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned_with_policy(
-        stream,
-        erek_model_ohos::OHOS_SPECIFIER_POLICY,
-    );
+    let spec_policy = if all_hbc {
+        erek_model_rn::RN_SPECIFIER_POLICY
+    } else {
+        erek_model_ohos::OHOS_SPECIFIER_POLICY
+    };
+    let merged_ir =
+        erek_analysis::module_link::merge_ir_modules_owned_with_policy(stream, spec_policy);
     if let Some(err) = first_err {
         return Err(err);
     }
     let mut run_cfg = config.clone();
     if run_cfg.platform_model.is_none() {
-        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        if all_hbc {
+            erek_model_rn::attach_rn_model(&mut run_cfg);
+        } else {
+            erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        }
     }
     if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
         run_cfg.manifest_json = Some(manifests.join("\n"));
@@ -346,10 +359,7 @@ pub(crate) fn report_linked_owned(
     if modules.len() == 1 {
         return report_owned(modules.swap_remove(0), config, ctx);
     }
-    let lift_opts = erek_abc_lift::LiftOptions {
-        retain_tail_capacity: config.lifecycle_harness,
-        parallel: true,
-    };
+    let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
     let mut provs = Vec::with_capacity(modules.len());
@@ -357,6 +367,7 @@ pub(crate) fn report_linked_owned(
     let stream = modules.into_iter().map_while(|m| {
         let InputModule {
             name,
+            kind,
             abc,
             module_json,
             provenance,
@@ -367,7 +378,16 @@ pub(crate) fn report_linked_owned(
             manifests.push(txt.to_owned());
         }
         drop(module_json);
-        match crate::lift_abc_arc(abc, &name, &provenance, &lift_opts, ctx) {
+        let retain_cap = kind.is_hbc() || config.lifecycle_harness;
+        match crate::hbc_bridge::lift_module_parts(
+            kind,
+            abc,
+            &name,
+            &provenance,
+            retain_cap,
+            true,
+            ctx,
+        ) {
             Ok(ir) => {
                 names.push(name.clone());
                 provs.push(provenance);
@@ -379,10 +399,13 @@ pub(crate) fn report_linked_owned(
             }
         }
     });
-    let merged_ir = erek_analysis::module_link::merge_ir_modules_owned_with_policy(
-        stream,
-        erek_model_ohos::OHOS_SPECIFIER_POLICY,
-    );
+    let spec_policy = if all_hbc {
+        erek_model_rn::RN_SPECIFIER_POLICY
+    } else {
+        erek_model_ohos::OHOS_SPECIFIER_POLICY
+    };
+    let merged_ir =
+        erek_analysis::module_link::merge_ir_modules_owned_with_policy(stream, spec_policy);
     if let Some(err) = first_err {
         return Err(err);
     }
@@ -390,7 +413,11 @@ pub(crate) fn report_linked_owned(
     let linked_prov = provs.join(" + ");
     let mut run_cfg = config.clone();
     if run_cfg.platform_model.is_none() {
-        erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        if all_hbc {
+            erek_model_rn::attach_rn_model(&mut run_cfg);
+        } else {
+            erek_model_ohos::attach_ohos_model(&mut run_cfg);
+        }
     }
     if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
         run_cfg.manifest_json = Some(manifests.join("\n"));

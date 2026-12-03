@@ -946,3 +946,152 @@ fn ys_unbound_and_prefixed_positives() {
     ];
     assert!(!ys_apply_fragments(&mut full, 1, false, &uses, &mut stats));
 }
+
+#[test]
+fn ys_negated_polarity_and_loop_exit_pins() {
+    let lnot = |e| Expr::Unary {
+        op: UnOp::LogicalNot,
+        operand: bx(e),
+    };
+    let flag_e = tm("t", 5);
+    let neg_flag = crate::structure::negate(&flag_e);
+    assert_eq!(ys_flag_test(&neg_flag), Some((ValueId::new(5), false)));
+    assert_eq!(
+        ys_flag_test(&lnot(neg_flag.clone())),
+        Some((ValueId::new(5), true))
+    );
+    assert_eq!(
+        ys_flag_test_pair(&neg_flag),
+        Some(((ValueId::new(5), "t".to_string()), false))
+    );
+
+    // `ast::negate` flips `StrictEq` → `StrictNotEq` and `Eq` → `NotEq`.
+    let mode_eq = cmp(CmpOp::StrictEq, tm("m", 5), num(2.0));
+    let mode_neq = crate::structure::negate(&mode_eq);
+    assert_eq!(
+        ys_mode_test_pol(&mode_eq, 2.0),
+        Some((ValueId::new(5), true))
+    );
+    assert_eq!(
+        ys_mode_test_pol(&mode_neq, 2.0),
+        Some((ValueId::new(5), false))
+    );
+    assert_eq!(
+        ys_mode_test_pol(&lnot(mode_eq), 2.0),
+        Some((ValueId::new(5), false))
+    );
+    assert_eq!(
+        ys_mode_test_pol(&lnot(mode_neq), 2.0),
+        Some((ValueId::new(5), true))
+    );
+
+    let undef_eq = cmp(CmpOp::Eq, tm("m", 5), undef());
+    let undef_neq = crate::structure::negate(&undef_eq);
+    assert_eq!(ys_undefined_test(&undef_eq), Some((ValueId::new(5), false)));
+    assert_eq!(ys_undefined_test(&undef_neq), Some((ValueId::new(5), true)));
+    assert_eq!(
+        ys_undefined_test(&lnot(undef_eq)),
+        Some((ValueId::new(5), true))
+    );
+    assert_eq!(
+        ys_undefined_test(&lnot(undef_neq)),
+        Some((ValueId::new(5), false))
+    );
+
+    assert!(
+        ys_mode_neq_test(
+            &lnot(cmp(CmpOp::Eq, tm("m", 5), num(0.0))),
+            ValueId::new(5),
+            0.0
+        )
+        .is_some()
+    );
+    assert!(
+        ys_mode_eq_test(
+            &lnot(cmp(CmpOp::NotEq, tm("m", 5), num(1.0))),
+            ValueId::new(5),
+            1.0
+        )
+        .is_some()
+    );
+
+    let drv_g = Expr::GeneratorDriver {
+        resume: false,
+        genobj: bx(tm("g", 7)),
+    };
+    let throw_arm = vec![run(vec![
+        Leaf::Raw(Stmt::Throw(tm("r", 6))),
+        Leaf::Raw(Stmt::Unreachable),
+    ])];
+    let cont_arm = vec![SNode::Honest("cont".to_string())];
+    assert_eq!(
+        ys_async_throw_dispatch_arms(
+            &cmp(CmpOp::NotEq, drv_g.clone(), num(1.0)),
+            &cont_arm,
+            &throw_arm,
+            ValueId::new(7),
+            ValueId::new(6),
+        )
+        .map(|s| s.len()),
+        Some(1)
+    );
+    assert_eq!(
+        ys_async_throw_dispatch_arms(
+            &lnot(cmp(CmpOp::Eq, drv_g, num(1.0))),
+            &cont_arm,
+            &throw_arm,
+            ValueId::new(7),
+            ValueId::new(6),
+        )
+        .map(|s| s.len()),
+        Some(1)
+    );
+
+    // `ys_continuation_exits_loop` pins.
+    let ret_run = || run(vec![Leaf::Raw(Stmt::Return(Some(undef())))]);
+    assert!(ys_continuation_exits_loop(&[ret_run()]));
+    assert!(ys_continuation_exits_loop(&[if_node(
+        ident("c"),
+        vec![ret_run()],
+        vec![SNode::Break { label: None }],
+    )]));
+    assert!(!ys_continuation_exits_loop(&[if_node(
+        ident("c"),
+        vec![ret_run()],
+        vec![],
+    )]));
+    assert!(!ys_continuation_exits_loop(&[
+        SNode::Continue { label: None },
+        ret_run(),
+    ]));
+    assert!(!ys_continuation_exits_loop(&[SNode::Labeled {
+        label: "L0".to_string(),
+        body: vec![if_node(
+            ident("c"),
+            vec![SNode::Break {
+                label: Some("L0".to_string()),
+            }],
+            vec![ret_run()],
+        )],
+    }]));
+
+    // `ys_match_return_arm`: direct `else { return received }` without trailing `return`.
+    let phis: BTreeMap<String, ValueId> = [("vrv".to_string(), ValueId::new(101))]
+        .into_iter()
+        .collect();
+    let direct_arm = [
+        run(vec![
+            decl("vtrue", 120, Expr::Lit(Lit::Bool(true))),
+            decl("vretm", 121, prop(tm("vit", 102), "return")),
+        ]),
+        if_node(
+            cmp(CmpOp::NotEq, tm("vretm", 121), undef()),
+            vec![run(vec![phi_assign("vexit", tm("vtrue", 120))])],
+            vec![run(vec![Leaf::Raw(Stmt::Return(Some(tm("vrv", 101))))])],
+        ),
+    ];
+    let refs: Vec<&SNode> = direct_arm.iter().collect();
+    let matched = ys_match_return_arm(&refs, &phis, BlockId::new(7), false).expect("direct return");
+    assert_eq!(matched.0.0, ValueId::new(102));
+    assert_eq!(matched.2, ValueId::new(101));
+}

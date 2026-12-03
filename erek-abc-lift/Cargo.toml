@@ -11,6 +11,7 @@ readme = "README.md"
 erek-abc-file.workspace = true
 erek-abc-isa.workspace = true
 erek-ir.workspace = true
+erek-lift-core.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

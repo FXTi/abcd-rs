@@ -2301,3 +2301,299 @@ fn prepared_module_pins_platform_model_across_bare_run_taint_prepared() {
         );
     }
 }
+
+/// Verify `SourceSpec::CallbackParam` on `sub = sensor.subscribe(onData, onError)`:
+/// - `onData(pos, meta)` (`args[0]`, visible formal `0`) is tainted and reaches the sink
+///   with a valid multi-step witness path;
+/// - `onData`'s non-selected formal `meta` (`param 1`), `onError(err)` (`args[1]`), and
+///   the registration call's own return value `sub` are NOT tainted (even when `onData`
+///   returns `pos`);
+/// - `sparse == dense` report equivalence holds across alias rungs `0`, `1`, and `2` and
+///   under both 3-implicit-slot (`FrameSlots::DEFAULT`) and 1-implicit-slot
+///   (`FrameSlots::THIS_ONLY`) callback frame conventions.
+#[test]
+fn callback_param_source_taints_only_selected_callback_formal_and_matches_dense() {
+    use erek_ir::frame::{FrameAbi, FrameSlots};
+
+    for this_only_abi in [false, true] {
+        let mut m = Module::new();
+        let d_root = m.sym.intern("RootMod");
+        let cid = ClassId::new(0);
+        let mut c0 = ClassData::new(d_root, d_root);
+        c0.role = erek_ir::ClassRole::Global;
+        m.classes.push(c0);
+
+        let implicit_slots: u16 = if this_only_abi { 1 } else { 3 };
+        let sym_coords = m.sym.intern("coords");
+        let sym_sensor = m.sym.intern("sensor");
+        let sym_subscribe = m.sym.intern("subscribe");
+        let sym_sink_data = m.sym.intern("sink_data");
+        let sym_sink_meta = m.sym.intern("sink_meta");
+        let sym_sink_err = m.sym.intern("sink_err");
+        let sym_sink_sub = m.sym.intern("sink_sub");
+
+        // `onData(pos, meta)`: visible formal 0 (`pos`) -> `pos.coords` -> `sink_data`;
+        // visible formal 1 (`meta`) -> `sink_meta`; returns `pos`.
+        let (on_data_fn, b_data, data_params) = add_fn(
+            &mut m,
+            cid,
+            "onData",
+            FunctionKind::Arrow,
+            implicit_slots + 2,
+        );
+        if this_only_abi {
+            m.functions[on_data_fn.index()].modifiers = Modifiers::PUBLIC;
+            m.functions[on_data_fn.index()].frame_abi = FrameAbi {
+                slots: FrameSlots::THIS_ONLY,
+                explicit: true,
+                has_extra_argc: false,
+            };
+        }
+        let v_pos = data_params[usize::from(implicit_slots)];
+        let v_meta = data_params[usize::from(implicit_slots) + 1];
+        let v_coords = emit_val(
+            &mut m,
+            b_data,
+            Op::LoadProp {
+                object: v_pos,
+                name: sym_coords,
+            },
+        );
+        let v_sink_data = emit_val(
+            &mut m,
+            b_data,
+            Op::TryGetGlobal {
+                name: sym_sink_data,
+                default: None,
+            },
+        );
+        let sink_data_iid = emit_void(
+            &mut m,
+            b_data,
+            Op::Call {
+                callee: v_sink_data,
+                this: None,
+                args: vec![v_coords],
+                kind: CallKind::Direct,
+            },
+        );
+        let v_sink_meta = emit_val(
+            &mut m,
+            b_data,
+            Op::TryGetGlobal {
+                name: sym_sink_meta,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_data,
+            Op::Call {
+                callee: v_sink_meta,
+                this: None,
+                args: vec![v_meta],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_data, Op::Return { value: Some(v_pos) });
+
+        // `onError(err)`: `args[1]` callback -> `sink_err(err)` (must stay untainted).
+        let (on_error_fn, b_err, err_params) = add_fn(
+            &mut m,
+            cid,
+            "onError",
+            FunctionKind::Arrow,
+            implicit_slots + 1,
+        );
+        if this_only_abi {
+            m.functions[on_error_fn.index()].modifiers = Modifiers::PUBLIC;
+            m.functions[on_error_fn.index()].frame_abi = FrameAbi {
+                slots: FrameSlots::THIS_ONLY,
+                explicit: true,
+                has_extra_argc: false,
+            };
+        }
+        let v_err = err_params[usize::from(implicit_slots)];
+        let v_sink_err = emit_val(
+            &mut m,
+            b_err,
+            Op::TryGetGlobal {
+                name: sym_sink_err,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_err,
+            Op::Call {
+                callee: v_sink_err,
+                this: None,
+                args: vec![v_err],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_err, Op::Return { value: None });
+
+        // Module entry: `const sub = sensor.subscribe(onData, onError); sink_sub(sub);`
+        let (entry_fn, b_entry, _) = add_fn(&mut m, cid, "entry_main", FunctionKind::Function, 3);
+        m.functions[entry_fn.index()].role = erek_ir::FuncRole::ModuleInit;
+        let v_sensor = emit_val(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: sym_sensor,
+                default: None,
+            },
+        );
+        let v_subscribe = emit_val(
+            &mut m,
+            b_entry,
+            Op::LoadProp {
+                object: v_sensor,
+                name: sym_subscribe,
+            },
+        );
+        let v_on_data = emit_val(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: on_data_fn,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        let v_on_error = emit_val(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: on_error_fn,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let v_sub = emit_val(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: v_subscribe,
+                this: Some(v_sensor),
+                args: vec![v_on_data, v_on_error],
+                kind: CallKind::Dynamic,
+            },
+        );
+        let v_sink_sub = emit_val(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: sym_sink_sub,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: v_sink_sub,
+                this: None,
+                args: vec![v_sub],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_entry, Op::Return { value: None });
+
+        for rung in [0u8, 1, 2] {
+            let cfg = TaintConfig {
+                sources: vec![SourceSpec::CallbackParam {
+                    name: "sensor.subscribe".into(),
+                    callback_arg: 0,
+                    tainted_params: vec![0],
+                }],
+                sinks: vec![
+                    SinkSpec::Call {
+                        name: "sink_data".into(),
+                    },
+                    SinkSpec::Call {
+                        name: "sink_meta".into(),
+                    },
+                    SinkSpec::Call {
+                        name: "sink_err".into(),
+                    },
+                    SinkSpec::Call {
+                        name: "sink_sub".into(),
+                    },
+                ],
+                alias_rung: rung,
+                ..TaintConfig::default()
+            };
+
+            let (sparse_rep, _) = run_taint_with_sparse_for_test(&m, &cfg, true);
+            let (dense_rep, _) = run_taint_with_sparse_for_test(&m, &cfg, false);
+
+            assert_eq!(
+                sparse_rep.hits.len(),
+                dense_rep.hits.len(),
+                "sparse vs dense hit count mismatch (this_only_abi={this_only_abi}, rung={rung})"
+            );
+            for (sh, dh) in sparse_rep.hits.iter().zip(dense_rep.hits.iter()) {
+                assert_eq!(sh.sink, dh.sink);
+                assert_eq!(sh.call, dh.call);
+                assert_eq!(sh.loc, dh.loc);
+                assert_eq!(sh.position, dh.position);
+                assert_eq!(sh.fact, dh.fact);
+                assert_eq!(sh.seed, dh.seed);
+                assert_eq!(sh.path.first(), dh.path.first());
+                assert_eq!(sh.path.last(), dh.path.last());
+            }
+            assert_eq!(
+                sparse_rep.summaries_applied, dense_rep.summaries_applied,
+                "sparse vs dense summaries_applied mismatch (this_only_abi={this_only_abi}, rung={rung})"
+            );
+            assert_eq!(
+                sparse_rep.summary_hits, dense_rep.summary_hits,
+                "sparse vs dense summary_hits mismatch (this_only_abi={this_only_abi}, rung={rung})"
+            );
+            assert_eq!(
+                sparse_rep.summary_misses, dense_rep.summary_misses,
+                "sparse vs dense summary_misses mismatch (this_only_abi={this_only_abi}, rung={rung})"
+            );
+            assert_eq!(
+                sparse_rep.gap_sites_resolved, dense_rep.gap_sites_resolved,
+                "sparse vs dense gap_sites_resolved mismatch"
+            );
+            assert_eq!(
+                sparse_rep.gap_sites_unresolved, dense_rep.gap_sites_unresolved,
+                "sparse vs dense gap_sites_unresolved mismatch"
+            );
+
+            assert_eq!(
+                sparse_rep.hits.len(),
+                1,
+                "expected exactly sink_data hit (this_only_abi={this_only_abi}, rung={rung}), got: {:?}",
+                sparse_rep.hits
+            );
+            let hit = &sparse_rep.hits[0];
+            assert_eq!(hit.sink, "sink_data");
+            assert_eq!(hit.call, sink_data_iid);
+            assert_eq!(hit.position, "arg 0");
+            assert_eq!(hit.seed, (on_data_fn, Fact::of(TaintFact::local(v_pos))));
+            assert!(
+                hit.path.len() >= 2,
+                "expected multi-step witness path in callback body, got: {:?}",
+                hit.path
+            );
+            assert_eq!(
+                hit.path.last().map(|s| s.inst),
+                Some(sink_data_iid),
+                "witness path must end at sink_data call: {:?}",
+                hit.path
+            );
+            assert!(
+                hit.path.iter().any(|s| s.op == "LoadProp"),
+                "witness path must include LoadProp step `pos.coords`: {:?}",
+                hit.path
+            );
+        }
+    }
+}

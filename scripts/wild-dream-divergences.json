@@ -30,7 +30,7 @@
    1073
   ],
   "OpenHarmony-5.1.0-Release/Photos.hap": [
-   10,
+   8,
    7294
   ],
   "OpenHarmony-6.0-Release/AuthWidget.hap": [
@@ -42,7 +42,7 @@
    3901
   ],
   "OpenHarmony-6.1-LTS/Photos.hap": [
-   10,
+   8,
    7300
   ],
   "OpenHarmony-7.0-Beta1/Launcher.hap": [
@@ -50,7 +50,7 @@
    3450
   ],
   "OpenHarmony-7.0-Beta1/Settings.hap": [
-   2,
+   1,
    5841
   ]
  }

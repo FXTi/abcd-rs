@@ -24,59 +24,15 @@ use rayon::prelude::*;
 
 use erek_abc_file::{Class, File, Method};
 use erek_ir::{
-    Block, BlockId, ClassData, ClassId, Const, ConstId, Dialect, ExportDecl, FieldId, FuncId,
-    FunctionData, IdRemapper, ImportDecl, Inst, InstId, ModuleRecord, ModuleRequest, Sym,
-    SymbolTable, Value, ValueId,
+    BlockId, ClassData, ClassId, Const, ConstId, Dialect, ExportDecl, FieldId, FuncId,
+    FunctionData, IdRemapper, ImportDecl, InstId, ModuleRecord, ModuleRequest, Sym, SymbolTable,
+    ValueId,
 };
+use erek_lift_core::LocalArenas;
 
 use crate::metadata::{self, LegacyModuleSlotIndex};
 use crate::resolve::{self, LitWrap};
-use crate::{IrArenas, LiftBackend, LiftError, Lifter, lift_method_with};
-
-/// Isolated per-function IR arenas populated on a Rayon worker (`0`-based local IDs).
-#[derive(Default)]
-pub(crate) struct LocalArenas {
-    pub(crate) blocks: Vec<Block>,
-    pub(crate) insts: Vec<Inst>,
-    pub(crate) values: Vec<Value>,
-}
-
-impl IrArenas for LocalArenas {
-    #[inline]
-    fn blocks(&self) -> &[Block] {
-        &self.blocks
-    }
-
-    #[inline]
-    fn blocks_mut(&mut self) -> &mut Vec<Block> {
-        &mut self.blocks
-    }
-
-    #[inline]
-    fn insts(&self) -> &[Inst] {
-        &self.insts
-    }
-
-    #[inline]
-    fn insts_mut(&mut self) -> &mut Vec<Inst> {
-        &mut self.insts
-    }
-
-    #[inline]
-    fn values(&self) -> &[Value] {
-        &self.values
-    }
-
-    #[inline]
-    fn values_mut(&mut self) -> &mut Vec<Value> {
-        &mut self.values
-    }
-
-    #[inline]
-    fn blocks_and_insts_mut(&mut self) -> (&mut Vec<Block>, &mut Vec<Inst>) {
-        (&mut self.blocks, &mut self.insts)
-    }
-}
+use crate::{LiftBackend, LiftError, Lifter, lift_method_with};
 
 /// Exact encounter-ordered table mutation recorded while lifting one method in parallel.
 pub(crate) enum MethodEvent {
@@ -156,11 +112,11 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
     fn new(shared: &'a SharedLiftState<'a, 'f>, insn_hint: usize) -> Self {
         Self {
             shared,
-            arenas: LocalArenas {
-                blocks: Vec::with_capacity(if insn_hint > 0 { 4 } else { 0 }),
-                insts: Vec::with_capacity(insn_hint),
-                values: Vec::with_capacity(insn_hint),
-            },
+            arenas: LocalArenas::with_capacity(
+                if insn_hint > 0 { 4 } else { 0 },
+                insn_hint,
+                insn_hint,
+            ),
             events: Vec::new(),
             local_sym_count: 0,
             local_sid_to_sym: HashMap::new(),

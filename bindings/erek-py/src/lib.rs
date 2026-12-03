@@ -1,7 +1,7 @@
 //! Python (`PyO3` `abi3-py39`) bindings for **EREK** (**E**CMAScript **R**everse
 //! **E**ngineering **K**it).
 
-use ::erek::{PayloadFormat, abc_isa, classify_payload as rust_classify, pkg};
+use ::erek::{PayloadFormat, abc_isa, classify_payload as rust_classify, hbc_isa, pkg};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -102,6 +102,69 @@ fn decode_abc_bytecode<'py>(
     Ok(list)
 }
 
+/// Extract magic-verified `.abc` and `.hbc` bytecode modules from any supported
+/// mobile archive (`.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, `.zip`,
+/// including RNOH hybrid packages) in memory.
+#[pyfunction]
+fn extract_pkg_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
+    let modules = pkg::pkg_modules(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let list = PyList::empty(py);
+    for m in &modules {
+        let bytecode_kind = match m.kind {
+            pkg::BytecodeKind::Abc => "abc",
+            pkg::BytecodeKind::Hbc => "hbc",
+            pkg::BytecodeKind::HbcDelta => "hbc_delta",
+        };
+        let container_kind = match m.container_kind {
+            pkg::ContainerKind::HarmonyModule => "harmony_module",
+            pkg::ContainerKind::HarmonyApp => "harmony_app",
+            pkg::ContainerKind::AndroidApk => "android_apk",
+            pkg::ContainerKind::AndroidAab => "android_aab",
+            pkg::ContainerKind::IosIpa => "ios_ipa",
+            pkg::ContainerKind::GenericZip => "generic_zip",
+        };
+        let row = PyDict::new(py);
+        row.set_item("container_path", &m.container_path)?;
+        row.set_item("entry_name", &m.entry_name)?;
+        row.set_item("bytecode_kind", bytecode_kind)?;
+        row.set_item("container_kind", container_kind)?;
+        row.set_item("data", PyBytes::new(py, m.data.as_slice()))?;
+        list.append(row)?;
+    }
+    Ok(list)
+}
+
+/// Decode a Meta Hermes (`.hbc` `v84`–`v96`) function bytecode stream into a list
+/// of `{"offset": int, "byte_len": int, "mnemonic": str, "op": str}` dictionaries.
+#[pyfunction]
+#[pyo3(signature = (code, jump_tables = None, base_align_mod4 = 0, version = 96))]
+fn decode_hbc_bytecode<'py>(
+    py: Python<'py>,
+    code: &[u8],
+    jump_tables: Option<&[u8]>,
+    base_align_mod4: u8,
+    version: u32,
+) -> PyResult<Bound<'py, PyList>> {
+    let ver = hbc_isa::HbcVersion::from_u32(version).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unsupported Hermes bytecode version {version} (expected 84, 85, 89, 90, 94, or 96)"
+        ))
+    })?;
+    let slice = hbc_isa::CodeSlice::new(code, jump_tables.unwrap_or(&[]), base_align_mod4);
+    let decoded = hbc_isa::decode(ver, slice).map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let list = PyList::empty(py);
+    for inst in &decoded {
+        let row = PyDict::new(py);
+        row.set_item("offset", inst.byte_offset)?;
+        row.set_item("byte_len", inst.byte_len)?;
+        row.set_item("mnemonic", inst.raw_mnemonic.name())?;
+        row.set_item("op", format!("{:?}", inst.op))?;
+        list.append(row)?;
+    }
+    Ok(list)
+}
+
 /// Native Rust extension module for `erek`.
 #[pymodule]
 fn erek(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -109,6 +172,8 @@ fn erek(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(classify_payload, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_zip_entries, m)?)?;
     m.add_function(wrap_pyfunction!(extract_abc_modules, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_pkg_modules, m)?)?;
     m.add_function(wrap_pyfunction!(decode_abc_bytecode, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_hbc_bytecode, m)?)?;
     Ok(())
 }

@@ -35,9 +35,11 @@ use erek_ir::{
     SourceLang, StaticTy, Sym, Ty, ValueId,
 };
 
+use erek_lift_core::IrArenas;
+
 use crate::resolve;
 use crate::translate::FnLift;
-use crate::{IrArenas, LiftBackend, LiftError, Lifter};
+use crate::{LiftBackend, LiftError, Lifter};
 
 /// Pre-indexed `O(1)` lookup tables for legacy `0.0.0.2` module-var and
 /// module-namespace bytecodes (`#103`, `D8`).

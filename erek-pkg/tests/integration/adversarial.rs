@@ -190,6 +190,15 @@ fn read_all(archive: &ZipArchive<'_>, input: &[u8]) {
             let _ = m.manifest_summary();
         }
     }
+    if let Ok(modules) = erek_pkg::pkg_modules(input) {
+        for m in &modules {
+            let _ = m.manifest_summary();
+        }
+    }
+    let _ = erek_pkg::classify_payload(input);
+    let _ = erek_pkg::detect_bytecode_kind(input);
+    let _ = erek_pkg::peek_hbc_version(input);
+    let _ = erek_pkg::peek_abc_version(input);
     let _ = parse_manifest_summary(input);
 }
 

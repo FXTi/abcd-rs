@@ -20,6 +20,7 @@ fn rest_param_body() -> Vec<SNode> {
                 name: "g".to_string(),
                 value: ident("v"),
                 tolerant: false,
+                lexical_record: false,
             }),
             Leaf::Decl {
                 name: "ld".to_string(),
@@ -319,6 +320,7 @@ fn late_decl_fold_bail_pins() {
                     name: "m".to_string(),
                     value: ident("v"),
                     tolerant: false,
+                    lexical_record: false,
                 }),
             ]),
         ],
@@ -346,6 +348,17 @@ fn late_decl_fold_bail_pins() {
             name: "g".to_string(),
             value: ident("v"),
             tolerant: false,
+            lexical_record: false,
+        })])],
+        &[],
+        false,
+    );
+    bail(
+        vec![run(vec![Leaf::Raw(Stmt::GlobalStore {
+            name: "g_lex".to_string(),
+            value: ident("v"),
+            tolerant: false,
+            lexical_record: true,
         })])],
         &[],
         false,
@@ -443,6 +456,49 @@ fn late_decl_fold_bail_pins() {
     };
     assert!(matches!(&got[0], Leaf::Decl { name, .. } if name == "ok"));
     assert!(matches!(&got[1], Leaf::Assign { target, .. } if target == "ok"));
+
+    // Observing `globalThis` (`Expr::GlobalThis` or `Expr::Ident("globalThis")`)
+    // or top-level `this` (`Expr::Ident("this")`) prevents object-record
+    // `GlobalStore { lexical_record: false }` conversion (avoiding local `let`
+    // shadowing of `var` hoist), while still converting owned `LexStore` AND
+    // declarative-record `GlobalStore { lexical_record: true }` bindings!
+    for receiver in [Expr::GlobalThis, ident("globalThis"), ident("this")] {
+        let mut nodes = vec![
+            push(),
+            run(vec![
+                store("lex_ok"),
+                Leaf::Raw(Stmt::GlobalStore {
+                    name: "lex_glob".to_string(),
+                    value: undef(),
+                    tolerant: false,
+                    lexical_record: true,
+                }),
+                Leaf::Raw(Stmt::GlobalStore {
+                    name: "glob_g".to_string(),
+                    value: num(1.0),
+                    tolerant: false,
+                    lexical_record: false,
+                }),
+                expr_stmt(Expr::PropName {
+                    object: bx(receiver),
+                    name: "glob_g".to_string(),
+                    dot_legal: true,
+                }),
+            ]),
+        ];
+        let mut stats = FoldStats::default();
+        late_decl_fold_with_var_global(&mut nodes, &[], true, false, &mut stats);
+        assert_eq!(stats.late_decl, 2, "{nodes:?}");
+        let SNode::Stmts(got) = &nodes[1] else {
+            unreachable!()
+        };
+        assert!(matches!(&got[0], Leaf::Decl { name, .. } if name == "lex_ok"));
+        assert!(matches!(&got[1], Leaf::Decl { name, .. } if name == "lex_glob"));
+        assert!(matches!(
+            &got[2],
+            Leaf::Raw(Stmt::GlobalStore { name, .. }) if name == "glob_g"
+        ));
+    }
 }
 
 #[test]

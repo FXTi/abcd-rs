@@ -120,7 +120,12 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
         "erek-pkg",
         "erek-abc-isa",
         "erek-abc-file",
+        "erek-hbc-isa",
+        "erek-hbc-file",
+        "erek-lift-core",
+        "erek-hbc-lift",
         "erek-model-ohos",
+        "erek-model-rn",
     ] {
         let lib_rs = fs::read_to_string(root.join(krate).join("src/lib.rs"))
             .unwrap_or_else(|e| panic!("read {krate}/src/lib.rs: {e}"));

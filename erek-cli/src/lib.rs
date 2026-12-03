@@ -21,6 +21,7 @@ pub mod cli;
 pub mod decompile;
 pub mod dis;
 pub mod extract;
+pub mod hbc_bridge;
 pub mod info;
 pub mod input;
 pub mod rewrite;
@@ -41,9 +42,11 @@ use input::ModuleSelection;
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Execution toggles shared across subcommand handlers (`--forensic`, `--timings`).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ExecContext {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecContext {
+    /// Enable best-effort forensic container/bytecode recovery.
     pub forensic: bool,
+    /// Emit per-phase wall-clock timings to `stderr`.
     pub timings: bool,
 }
 
@@ -509,6 +512,7 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
     let padded = input::read_padded_file(&args.input)?;
     let logical = &padded[..padded.len() - 16];
     let reports: Vec<info::InfoReport> = if !input::is_container(logical) {
+        let kind = input::resolve_bare_bytecode_kind(logical, &source_name)?;
         let stem = input::file_stem(&source_name);
         if let ModuleSelection::Named(want) = selection
             && want != stem
@@ -518,7 +522,14 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
             )));
         }
         let t0 = ctx.timings.then(Instant::now);
-        let report = info::report_zeropadded(&stem, &source_name, &padded, args.verify)?;
+        let report = match kind {
+            erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => {
+                info::report_hbc(&stem, &source_name, logical, args.verify)?
+            }
+            erek_pkg::BytecodeKind::Abc => {
+                info::report_zeropadded(&stem, &source_name, &padded, args.verify)?
+            }
+        };
         if let Some(start) = t0 {
             log_timing(true, &stem, "info", start.elapsed());
         }

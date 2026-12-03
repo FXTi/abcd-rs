@@ -13,3 +13,12 @@ corpus_archive = "corpus-abc-v1.tar.zst"
 corpus_sha256 = "06a49c0b5e9a7764d2a2f043678a4627ad320c7c8e5f126e6bde56bc22134d5c"
 wild_archive = "wild-haps-v1.tar.zst"
 wild_sha256 = "4d83f3e011a92bda47dc6eeb1c6a9a607b30509c9835ca524c09c20f6915124d"
+
+[hbc]
+repo = "erek-rs/erek-oracles"
+toolchain_release = "toolchain-hermes-v1"
+toolchain_archive = "hermes-cli-linux-x64-v1.tar.zst"
+toolchain_sha256 = "706b56e4730891d612db457b8de1bf5f6cf6563796dd3ced43bc1b241506d0a8"
+corpus_release = "corpus-hbc-v1"
+corpus_archive = "corpus-hbc-v1.tar.zst"
+corpus_sha256 = "642ad6e4df3f8c5ffb052b81be1a7d243cb0a4ac3f562811f4ccb3a24596d0fe"

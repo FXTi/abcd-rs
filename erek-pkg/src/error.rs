@@ -71,6 +71,10 @@ pub enum Error {
     /// (neither `ets/modules.abc` nor any per-ability bytecode).
     #[error("no .abc entry found")]
     NoAbcEntry,
+    /// The container (or its nested modules) carries no magic-verified `.abc`
+    /// or `.hbc` bytecode entry.
+    #[error("no .abc or .hbc bytecode entry found")]
+    NoBytecodeEntry,
     /// `read()` was asked for an entry that does not exist.
     #[error("entry not found: {0}")]
     EntryNotFound(String),

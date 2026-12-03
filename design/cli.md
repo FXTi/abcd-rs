@@ -1,6 +1,6 @@
 # Command-Line Interface (`erek-cli`)
 
-`erek-cli` provides the single unified `erek` binary exposing every layer of `erek` with automatic `.abc` vs. OpenHarmony container (`.hap`, `.hsp`, `.app`, `.hqf`) input detection.
+`erek-cli` provides the single unified `erek` binary exposing every layer of `erek` with automatic magic-byte `.abc` / `.hbc` vs. mobile package container (`.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH) input detection.
 
 ---
 
@@ -8,14 +8,15 @@
 
 Every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) shares a single input loader (`erek-cli/src/input.rs`):
 
-1. **Magic-Byte Sniffing & Zero-Copy `Arc<[u8]>` Handoff (`#49`, `#78`)**:
+1. **Magic-Byte Sniffing & Zero-Copy `Arc<[u8]>` Handoff (`#49`, `#78`, `#110`)**:
    - `PANDA\0\0\0` → wrapped once as `Arc<[u8]>` and decoded lazily via `erek_abc_file::decode_lazy` (`MethodCode::Span`).
-   - `PK\x03\x04` / `PK\x05\x06` → unpacked in memory via `erek_pkg::abc_modules` and handed off via `EntryData::into_arc` (`O(1)` zero copy on inflated payloads), dropping the backing `Arc<[u8]>` immediately once IR lifting finishes.
+   - `\xC6\x1F\xBC\x03\xC1\x03\x19\x1F` (`Hermes` `.hbc` `v84`–`v96`) → decoded via `erek_hbc_file::HbcFile::decode_with_options`.
+   - `PK\x03\x04` / `PK\x05\x06` → unpacked in memory via `erek_pkg::pkg_modules` (magic-byte sniffing across `.hap`/`.hsp`/`.app`/`.hqf`, Android `.apk`/`.aab` `assets/*.bundle`, iOS `.ipa` `Payload/*.app/*.jsbundle`, and hybrid RNOH `resources/rawfile/*.hbc`) and handed off via `EntryData::into_arc` (`O(1)` zero copy on inflated payloads), dropping the backing `Arc<[u8]>` immediately once IR lifting finishes.
 2. **Global Execution Flags (`#49`, `#84`)**:
    - `-j` / `--jobs <N>` configures a host-owned `rayon::ThreadPool` (`8 MiB` worker stacks); `--timings` emits phase wall-clock durations strictly to `stderr`; `--forensic` enables best-effort `DecodeMode::Forensic` recovery on read-only inspection subcommands (`dis`, `decompile`, `analyze`, `taint`), surfacing `DecodeDiagnostics` on `stderr`.
 3. **Multi-Module Disambiguation**:
-   - Single-module `.hap`/`.hsp`/`.hqf` inputs run directly without extra flags.
-   - Multi-module containers (`.app` bundles or per-ability `.hap`s) **never** pick an arbitrary module silently: the user must pass either `--module <NAME>` or `--all` (disambiguated as `<module>__<entry-stem>` when multiple `.abc` entries share a package).
+   - Single-module `.hap`/`.hsp`/`.hqf`/`.apk`/`.ipa` inputs run directly without extra flags.
+   - Multi-module containers (`.app` bundles, per-ability `.hap`s, or hybrid RNOH `.hap`s carrying both `.abc` and `.hbc` payloads) **never** pick an arbitrary module silently: the user must pass either `--module <NAME>` or `--all`.
 
 ---
 
@@ -23,14 +24,14 @@ Every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `ana
 
 | Subcommand | Pipeline | Key Options |
 | :--- | :--- | :--- |
-| `erek extract` | `erek-pkg::unpack` | `-o <dir>`, `--force` (safe Zip-Slip sanitized extraction of `.abc` + manifests) |
-| `erek info` | `erek-abc-file` header / full `decode` | `--verify` (full decode check), `--json`, `--module` / `--all` |
-| `erek dis` | `decode` → `pandasm::emit_file` | `-o <path>`, `--module` / `--all` (byte-identical to upstream `ark_disasm`) |
-| `erek asm` | `pandasm::parse_file_with_version` → `encode` | `-o <out.abc>`, `--version <M.m.p.b>`, `--check` (readback verification) |
-| `erek decompile` | `decode` → `lift_file` → `erek-decompile` | `-o <path>`, `--split-modules` (`--merge-abc` source tree), `--arkui` (`@Component struct` sugar), `--ts`, `--line-anchors`, `--call-entry`, `--module` / `--all` |
-| `erek rewrite` | `decode` → `lift_file` → `verify` → `[opt]` → `rewrite_file` → `encode` | `-o <path>`, `--opt`, `--check` (re-decode + re-lift + re-verify), `--module` / `--all` |
-| `erek analyze` | `decode` → `lift_file` → `erek-analysis` | `--callgraph`, `--dominators`, `--pta` (Rung 2, exposes `root_sliced`), `--alias-rung`, `--pta-budget`, `--json`, `--module` / `--all` |
-| `erek taint` | `decode` → `lift_file` → `[merge_ir_modules]` → `run_taint` | `--preset ohos` or `--config <taint.toml>` (`any_param_from:N` variadic flows), `--link-modules` (cross-`.abc` linking), `--json` (`pta_root_sliced`, `ohos_lifecycle`), `--module` / `--all` |
+| `erek extract` | `erek-pkg::unpack` | `-o <dir>`, `--force` (safe Zip-Slip sanitized extraction of `.abc`/`.hbc` + manifests) |
+| `erek info` | `erek-{abc,hbc}-file` header / full `decode` | `--verify` (full decode + SHA-1 check), `--json`, `--module` / `--all` |
+| `erek dis` | `.abc` → `pandasm::emit_file` (`.pa`); `.hbc` → `disassemble_hbc` (`.hasm`) | `-o <path>`, `--module` / `--all` |
+| `erek asm` | `pandasm::parse_file_with_version` → `encode` (`.abc`) | `-o <out.abc>`, `--version <M.m.p.b>`, `--check` (readback verification) |
+| `erek decompile` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-decompile` | `-o <path>`, `--split-modules` (`OHOS_SPLIT_POLICY` / `RN_SPLIT_POLICY`), `--arkui` (`@Component struct` sugar), `--ts`, `--line-anchors`, `--call-entry`, `--module` / `--all` |
+| `erek rewrite` | `.abc`: `decode` → `lift_file` → `verify` → `[opt]` → `rewrite_file` → `encode` | `-o <path>`, `--opt`, `--check` (`.hbc` rewriting returns exit `1` until Stage 3 `#111`) |
+| `erek analyze` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-analysis` | `--callgraph`, `--dominators`, `--pta` (Rung 2, exposes `root_sliced`), `--alias-rung`, `--pta-budget`, `--json`, `--module` / `--all` |
+| `erek taint` | `decode` → `lift_{file,hbc}` → `[merge_ir_modules / synthesize_{ohos,rn}_harness]` → `run_taint` | `--preset {ohos\|rn}` or `--config <taint.toml>` (`any_param_from:N`), `--link-modules`, `--json`, `--module` / `--all` |
 
 ---
 

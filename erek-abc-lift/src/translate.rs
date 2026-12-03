@@ -153,10 +153,11 @@ use erek_ir::{
     ValueId,
 };
 
+use erek_lift_core::{IrArenas, RegOrAcc, SsaBuilder, emit_inst};
+
 use crate::cfg::RawCfg;
 use crate::resolve;
-use crate::ssa::{RegOrAcc, SsaBuilder};
-use crate::{IrArenas, LiftBackend, LiftError, emit_inst};
+use crate::{LiftBackend, LiftError};
 
 /// A super-property key in the three conceivable forms; the ISA
 /// provides name/dynamic producers only.

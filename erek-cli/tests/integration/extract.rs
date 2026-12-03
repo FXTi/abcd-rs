@@ -168,7 +168,11 @@ fn empty_zip_container_is_recognized_as_container_and_returns_tool_error() {
         2,
         "empty ZIP is a container without .abc entries (tool error, not user error): {err}"
     );
-    assert!(err.to_string().contains("no .abc entry found"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("no .abc or .hbc bytecode entry found"),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]
