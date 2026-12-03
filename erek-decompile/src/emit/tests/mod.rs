@@ -94,6 +94,7 @@ pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
         sugar_components: std::collections::HashMap::new(),
+        split_rewrite: None,
     }
 }
 
@@ -2544,3 +2545,4 @@ fn adr26_escaped_getenv_emits_honest_fallback() {
 // ── Streaming, batching, orphan equivalence & 256 KiB stack tests (#33) ──
 
 mod batch_and_stack;
+mod hermes_strict_globals;

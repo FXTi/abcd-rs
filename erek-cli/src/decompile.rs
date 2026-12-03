@@ -79,19 +79,45 @@ impl From<DecompileOptions> for EmitOptions {
     }
 }
 
+fn emit_options_for(
+    opts: DecompileOptions,
+    kind: erek_pkg::BytecodeKind,
+) -> Result<EmitOptions, CliError> {
+    if kind.is_hbc() {
+        if opts.arkui {
+            return Err(CliError::User(
+                "--arkui is only supported on OpenHarmony .abc inputs (use --split-modules for React Native Metro .hbc bundles)"
+                    .to_string(),
+            ));
+        }
+        Ok(EmitOptions {
+            line_anchors: opts.line_anchors,
+            ts: opts.ts,
+            call_entry: opts.call_entry,
+            extension: None,
+            split_policy: Some(crate::hbc_bridge::RN_SPLIT_POLICY),
+        })
+    } else {
+        Ok(opts.into())
+    }
+}
+
 /// Decompile one module to JS text.
 pub fn decompile(
     module: &InputModule,
     opts: DecompileOptions,
 ) -> Result<DecompiledModule, CliError> {
-    let ir = crate::lift_abc_arc(
+    let emit_opts = emit_options_for(opts, module.kind)?;
+    let ir = crate::hbc_bridge::lift_module_parts(
+        module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        &erek_abc_lift::LiftOptions::default(),
+        false,
+        false,
         ExecContext::default(),
     )?;
-    Ok(decompile_module(&ir, &opts.into()))
+    Ok(decompile_module(&ir, &emit_opts))
 }
 
 /// Stream one decompiled module directly to `out`, returning the number of
@@ -102,6 +128,7 @@ pub fn decompile_to_writer<W: std::io::Write>(
     out: W,
 ) -> Result<usize, CliError> {
     decompile_arc_to_writer(
+        module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
@@ -119,14 +146,16 @@ pub(crate) fn decompile_owned_to_writer<W: std::io::Write>(
 ) -> Result<usize, CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         provenance,
         ..
     } = module;
-    decompile_arc_to_writer(abc, &name, &provenance, opts, out, ctx)
+    decompile_arc_to_writer(kind, abc, &name, &provenance, opts, out, ctx)
 }
 
 fn decompile_arc_to_writer<W: std::io::Write>(
+    kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
@@ -134,15 +163,10 @@ fn decompile_arc_to_writer<W: std::io::Write>(
     out: W,
     ctx: ExecContext,
 ) -> Result<usize, CliError> {
-    let ir = crate::lift_abc_arc(
-        abc,
-        name,
-        provenance,
-        &erek_abc_lift::LiftOptions::default(),
-        ctx,
-    )?;
+    let emit_opts = emit_options_for(opts, kind)?;
+    let ir = crate::hbc_bridge::lift_module_parts(kind, abc, name, provenance, false, false, ctx)?;
     let t_dec = ctx.timings.then(Instant::now);
-    let res = match emit_counted(&ir, &opts.into(), out) {
+    let res = match emit_counted(&ir, &emit_opts, out) {
         Ok(n) => Ok(n),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
         Err(e) => Err(CliError::Tool(format!("failed writing to stdout: {e}"))),
@@ -162,6 +186,7 @@ pub fn decompile_to_path(
     path: &Path,
 ) -> Result<usize, CliError> {
     decompile_arc_to_path(
+        module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
@@ -179,14 +204,16 @@ pub(crate) fn decompile_owned_to_path(
 ) -> Result<usize, CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         provenance,
         ..
     } = module;
-    decompile_arc_to_path(abc, &name, &provenance, opts, path, ctx)
+    decompile_arc_to_path(kind, abc, &name, &provenance, opts, path, ctx)
 }
 
 fn decompile_arc_to_path(
+    kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
@@ -194,17 +221,12 @@ fn decompile_arc_to_path(
     path: &Path,
     ctx: ExecContext,
 ) -> Result<usize, CliError> {
-    let ir = crate::lift_abc_arc(
-        abc,
-        name,
-        provenance,
-        &erek_abc_lift::LiftOptions::default(),
-        ctx,
-    )?;
+    let emit_opts = emit_options_for(opts, kind)?;
+    let ir = crate::hbc_bridge::lift_module_parts(kind, abc, name, provenance, false, false, ctx)?;
     let out_file = std::fs::File::create(path)
         .map_err(|e| CliError::Tool(format!("cannot write {}: {e}", path.display())))?;
     let t_dec = ctx.timings.then(Instant::now);
-    let size = emit_counted(&ir, &opts.into(), out_file)
+    let size = emit_counted(&ir, &emit_opts, out_file)
         .map_err(|e| CliError::Tool(format!("cannot write {}: {e}", path.display())))?;
     if let Some(start) = t_dec {
         crate::log_timing(true, name, "decompile", start.elapsed());
@@ -217,14 +239,17 @@ pub fn decompile_split(
     module: &InputModule,
     opts: DecompileOptions,
 ) -> Result<SplitDecompiledModule, CliError> {
-    let ir = crate::lift_abc_arc(
+    let emit_opts = emit_options_for(opts, module.kind)?;
+    let ir = crate::hbc_bridge::lift_module_parts(
+        module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        &erek_abc_lift::LiftOptions::default(),
+        false,
+        true,
         ExecContext::default(),
     )?;
-    Ok(decompile_module_split(&ir, &opts.into()))
+    Ok(decompile_module_split(&ir, &emit_opts))
 }
 
 /// Write a split module tree under `out_dir`, enforcing relative-path containment.
@@ -234,6 +259,7 @@ pub fn write_split(
     opts: DecompileOptions,
 ) -> Result<(usize, usize), CliError> {
     write_split_arc(
+        module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
@@ -251,14 +277,16 @@ pub(crate) fn write_split_owned(
 ) -> Result<(usize, usize), CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         provenance,
         ..
     } = module;
-    write_split_arc(abc, &name, &provenance, out_dir, opts, ctx)
+    write_split_arc(kind, abc, &name, &provenance, out_dir, opts, ctx)
 }
 
 fn write_split_arc(
+    kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
@@ -266,13 +294,8 @@ fn write_split_arc(
     opts: DecompileOptions,
     ctx: ExecContext,
 ) -> Result<(usize, usize), CliError> {
-    let ir = crate::lift_abc_arc(
-        abc,
-        name,
-        provenance,
-        &erek_abc_lift::LiftOptions::default(),
-        ctx,
-    )?;
+    let emit_opts = emit_options_for(opts, kind)?;
+    let ir = crate::hbc_bridge::lift_module_parts(kind, abc, name, provenance, false, true, ctx)?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
         CliError::Tool(format!(
             "cannot create output directory {}: {e}",
@@ -282,7 +305,7 @@ fn write_split_arc(
     let t_dec = ctx.timings.then(Instant::now);
     let mut total_files = 0usize;
     let mut total_bytes = 0usize;
-    decompile_module_split_each(&ir, &opts.into(), |sf| -> Result<(), CliError> {
+    decompile_module_split_each(&ir, &emit_opts, |sf| -> Result<(), CliError> {
         let dst = safe_join(out_dir, &sf.rel_path)?;
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {

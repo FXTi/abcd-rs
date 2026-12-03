@@ -33,7 +33,7 @@
 //! sequence for d-P3's literal-fold desugar rule (the fold itself is
 //! deliberately NOT Stage A).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::dataflow::UseDefChains;
 use erek_ir::function::{Edge, EdgeKind, Loc, Value, ValueDef};
@@ -234,6 +234,9 @@ pub enum Stmt {
         value: Expr,
         /// Absence-tolerant form.
         tolerant: bool,
+        /// Whether this writes to the global declarative record (`Op::StoreGlobalRecord`,
+        /// script-level `let`/`const`/`class`) rather than the global object record.
+        lexical_record: bool,
     },
     /// A module-local slot store (gap G2: synthetic name).
     ModuleStore {
@@ -778,6 +781,8 @@ pub(super) struct Recover<'m> {
     pub(super) class_fold: Option<Option<crate::classfold::ClassFieldFold>>,
     /// Fallback G2 map when no [`DecompileIndex`] was supplied.
     pub(super) owned_slot_names: BTreeMap<u32, String>,
+    /// Fallback descendant bare-global set when no [`DecompileIndex`] was supplied.
+    pub(super) owned_descendant_globals: BTreeSet<String>,
     pub(super) histogram: BTreeMap<&'static str, OpStat>,
 }
 
@@ -825,6 +830,7 @@ impl<'m> Recover<'m> {
             barriers: HashMap::new(),
             class_fold: None,
             owned_slot_names: BTreeMap::new(),
+            owned_descendant_globals: BTreeSet::new(),
             histogram: BTreeMap::new(),
         };
         r.precompute_positions();
@@ -1210,6 +1216,16 @@ impl<'m> Recover<'m> {
                 }
             }
         }
+        if let Some(idx) = self.index {
+            if let Some(desc) = idx.descendant_bare_globals(self.func) {
+                self.referenced_bare_names.extend(desc.iter().cloned());
+            }
+        } else {
+            self.owned_descendant_globals =
+                collect_descendant_bare_globals_unindexed(self.module, self.func);
+            self.referenced_bare_names
+                .extend(self.owned_descendant_globals.iter().cloned());
+        }
     }
 
     /// Reserve every name that can appear as a bare identifier in an
@@ -1263,6 +1279,17 @@ impl<'m> Recover<'m> {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(idx) = self.index {
+            if let Some(desc) = idx.descendant_bare_globals(self.func) {
+                for n in desc {
+                    self.legal.reserve(n);
+                }
+            }
+        } else {
+            for n in &self.owned_descendant_globals {
+                self.legal.reserve(n);
             }
         }
     }
@@ -1693,9 +1720,92 @@ impl<'m> Recover<'m> {
     }
 }
 
+/// Unindexed fallback for [`DecompileIndex::descendant_bare_globals`]:
+/// iteratively collects sanitized bare global names referenced by any
+/// transitively defined child function of `root_func` using an explicit
+/// `Vec<FuncId>` workstack and `HashSet<FuncId>` cycle guard.
+fn collect_descendant_bare_globals_unindexed(
+    module: &Module,
+    root_func: FuncId,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(root_f) = module.func(root_func) else {
+        return out;
+    };
+    let has_child_define = root_f.blocks.iter().any(|&b| {
+        module.block(b).is_some_and(|bl| {
+            bl.insts.iter().any(|&iid| {
+                module.inst(iid).is_some_and(|inst| {
+                    matches!(
+                        inst.op,
+                        Op::DefineFunc { .. }
+                            | Op::DefineClass(_)
+                            | Op::DefineSendableClass(_)
+                            | Op::AllocObject { .. }
+                    )
+                })
+            })
+        })
+    });
+    if !has_child_define {
+        return out;
+    }
+
+    let method_refs = crate::consts::ConstMethodRefCache::build(module);
+    let mut visited: HashSet<FuncId> = HashSet::new();
+    visited.insert(root_func);
+    let mut work: Vec<FuncId> = Vec::new();
+    for &b in &root_f.blocks {
+        let Some(block) = module.block(b) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            crate::names::for_each_defined_child(&method_refs, &inst.op, |child| {
+                if visited.insert(child) {
+                    work.push(child);
+                }
+            });
+        }
+    }
+
+    while let Some(fid) = work.pop() {
+        let Some(df) = module.func(fid) else {
+            continue;
+        };
+        for &b in &df.blocks {
+            let Some(block) = module.block(b) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::TryGetGlobal { name, .. }
+                    | Op::StoreGlobal { name, .. }
+                    | Op::StoreGlobalRecord { name, .. }
+                    | Op::TryStoreGlobal { name, .. } => {
+                        out.insert(sanitize(&sym_str(module, *name)));
+                    }
+                    _ => {}
+                }
+                crate::names::for_each_defined_child(&method_refs, &inst.op, |child| {
+                    if visited.insert(child) {
+                        work.push(child);
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
 mod ops;
 mod phi;
 #[cfg(test)]
 mod tests;
 
-use ops::{chase_mov, const_id_of};
+pub(crate) use ops::{chase_mov, const_id_of};

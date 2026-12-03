@@ -610,6 +610,122 @@ impl<'a> ZipArchive<'a> {
         }
     }
 
+    /// Read or stream-inflate up to `max_bytes` from the start of `meta`
+    /// without allocating the full uncompressed entry, computing full-entry
+    /// CRC-32, or charging [`Limits`].
+    ///
+    /// Used by `pkg_modules` to sniff 8–12 byte `.abc` / `.hbc` magic headers
+    /// in `O(1)` heap memory (`Box<InflateState>`, safe on `256 KiB` stacks)
+    /// without failing on oversized non-bytecode media/asset entries.
+    pub(crate) fn peek_entry_prefix(
+        &self,
+        meta: &EntryMeta<'_>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
+        if meta.flags & FLAG_ENCRYPTED != 0 {
+            return Err(Error::Encrypted {
+                name: meta.name.as_ref().to_owned(),
+            });
+        }
+        if meta.method != METHOD_STORED && meta.method != METHOD_DEFLATE {
+            return Err(Error::UnsupportedMethod {
+                name: meta.name.as_ref().to_owned(),
+                method: meta.method,
+            });
+        }
+
+        let range = self.entry_data_range(meta)?;
+        let data = self.data.get(range).ok_or(Error::Truncated {
+            context: "entry data",
+        })?;
+
+        match meta.method {
+            METHOD_STORED => {
+                if meta.compressed_size != meta.uncompressed_size {
+                    return Err(Error::BadCentralDirectory(
+                        "stored entry compressed and uncompressed sizes differ",
+                    ));
+                }
+                if meta.uncompressed_size == 0 || max_bytes == 0 {
+                    return Ok(Vec::new());
+                }
+                let take = data.len().min(max_bytes);
+                Ok(data[..take].to_vec())
+            }
+            METHOD_DEFLATE => {
+                if meta.compressed_size == 0 && meta.uncompressed_size > 0 {
+                    return Err(Error::Inflate {
+                        name: meta.name.as_ref().to_owned(),
+                        reason: "empty deflate stream for non-empty entry".to_string(),
+                    });
+                }
+                if meta.uncompressed_size == 0 || max_bytes == 0 {
+                    return Ok(Vec::new());
+                }
+                let target =
+                    usize::try_from(meta.uncompressed_size).map_or(max_bytes, |u| u.min(max_bytes));
+                let mut out = vec![0u8; target];
+                let mut written = 0usize;
+                let mut in_pos = 0usize;
+                let mut state = miniz_oxide::inflate::stream::InflateState::new_boxed(
+                    miniz_oxide::DataFormat::Raw,
+                );
+                const IN_CHUNK: usize = 4096;
+                const MAX_SYNC_SCAN_BYTES: usize = 64 * 1024;
+
+                while written < target {
+                    if written == 0 && in_pos >= MAX_SYNC_SCAN_BYTES {
+                        break;
+                    }
+                    let remaining_in = data.len().saturating_sub(in_pos);
+                    let chunk_len = remaining_in.min(IN_CHUNK);
+                    let chunk = &data[in_pos..in_pos + chunk_len];
+                    let flush = if chunk.is_empty() {
+                        miniz_oxide::MZFlush::Finish
+                    } else {
+                        miniz_oxide::MZFlush::None
+                    };
+                    let res = miniz_oxide::inflate::stream::inflate(
+                        &mut state,
+                        chunk,
+                        &mut out[written..],
+                        flush,
+                    );
+                    in_pos += res.bytes_consumed;
+                    written += res.bytes_written;
+                    if written >= target {
+                        break;
+                    }
+                    match res.status {
+                        Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+                        Ok(miniz_oxide::MZStatus::Ok | miniz_oxide::MZStatus::NeedDict) => {
+                            if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                                return Err(Error::Inflate {
+                                    name: meta.name.as_ref().to_owned(),
+                                    reason: "deflate stream stalled before prefix completed"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        Err(miniz_oxide::MZError::Buf) if written >= target => break,
+                        Err(err) => {
+                            return Err(Error::Inflate {
+                                name: meta.name.as_ref().to_owned(),
+                                reason: format!("{err:?}"),
+                            });
+                        }
+                    }
+                }
+                out.truncate(written);
+                Ok(out)
+            }
+            method => Err(Error::UnsupportedMethod {
+                name: meta.name.as_ref().to_owned(),
+                method,
+            }),
+        }
+    }
+
     /// Compute the entry data range from the local file header (whose
     /// name/extra lengths are authoritative and may differ from the CD
     /// record). The range may extend past the input; callers bounds-check at

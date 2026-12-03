@@ -819,6 +819,10 @@ pub(in crate::folds) struct LateStore {
     pub(in crate::folds) func_valued: bool,
     /// Lexical store (vs global store).
     pub(in crate::folds) lexical: bool,
+    /// Global declarative-record store (`Op::StoreGlobalRecord`) when `!lexical`.
+    pub(in crate::folds) lexical_record: bool,
+    /// Absence-tolerant global store (`Op::TryStoreGlobal`) when `!lexical`.
+    pub(in crate::folds) tolerant: bool,
     /// Whether the lexical store targets an own pushed frame of this function.
     pub(in crate::folds) own: bool,
     /// The scope-chain level (lexical only; 0 for globals).
@@ -857,6 +861,11 @@ pub(in crate::folds) struct LateDeclCx {
     /// for-update-continue-1: `let v2_0` declared twice for two
     /// iterations' slots, the inner shadowing the outer's read).
     pub(in crate::folds) scope_edges: Vec<usize>,
+    /// Whether any expression in the body observes the global receiver
+    /// (`globalThis` or top-level `this`, where converting a global store
+    /// to a local `let` would shadow the module-top `var` hoist and leave
+    /// `globalThis.<name>` / `this.<name>` reading `undefined`).
+    pub(in crate::folds) saw_global_receiver: bool,
 }
 
 impl LateDeclCx {
@@ -869,22 +878,26 @@ impl LateDeclCx {
             next_try: 1,
             seq: 0,
             scope_edges: Vec::new(),
+            saw_global_receiver: false,
         }
     }
 }
 
-/// Whether `e` mentions `name` as an identifier (a read of the
-/// binding; declaration sites and store targets are recorded by the
-/// caller).
-pub(in crate::folds) fn collect_ident_uses(
-    e: &Expr,
-    try_stack: &[usize],
-    out: &mut Vec<(String, Vec<usize>)>,
-) {
+/// Record identifier reads inside `e` (plus whether `e` observes
+/// `globalThis` or the `this` receiver; declaration sites and store
+/// targets are recorded by the caller).
+pub(in crate::folds) fn collect_ident_uses(e: &Expr, try_stack: &[usize], cx: &mut LateDeclCx) {
     let mut stack: Vec<&Expr> = vec![e];
     while let Some(cur) = stack.pop() {
-        if let Expr::Ident(name) = cur {
-            out.push((name.clone(), try_stack.to_vec()));
+        match cur {
+            Expr::GlobalThis => cx.saw_global_receiver = true,
+            Expr::Ident(name) => {
+                if name == "this" || name == "globalThis" {
+                    cx.saw_global_receiver = true;
+                }
+                cx.uses.push((name.clone(), try_stack.to_vec()));
+            }
+            _ => {}
         }
         for c in expr_children(cur).into_iter().rev() {
             stack.push(c);
@@ -945,7 +958,7 @@ pub(in crate::folds) fn late_decl_census(
                 region_stack.pop();
             }
             Task::Expr(e) => {
-                collect_ident_uses(e, region_stack, &mut cx.uses);
+                collect_ident_uses(e, region_stack, cx);
             }
             Task::SwitchCases(cases) => {
                 if let Some((first, rest)) = cases.split_first() {
@@ -988,7 +1001,7 @@ pub(in crate::folds) fn late_decl_census(
                                     ..
                                 }) => {
                                     let name = crate::legalize::sanitize(name);
-                                    collect_ident_uses(value, region_stack, &mut cx.uses);
+                                    collect_ident_uses(value, region_stack, cx);
                                     cx.uses.push((name.clone(), region_stack.clone()));
                                     cx.stores.push(LateStore {
                                         func_valued: matches!(
@@ -997,6 +1010,8 @@ pub(in crate::folds) fn late_decl_census(
                                         ),
                                         name,
                                         lexical: true,
+                                        lexical_record: false,
+                                        tolerant: false,
                                         own: *own,
                                         level: *level,
                                         region: capable
@@ -1005,9 +1020,14 @@ pub(in crate::folds) fn late_decl_census(
                                         seq: cx.seq,
                                     });
                                 }
-                                Leaf::Raw(Stmt::GlobalStore { name, value, .. }) => {
+                                Leaf::Raw(Stmt::GlobalStore {
+                                    name,
+                                    value,
+                                    tolerant,
+                                    lexical_record,
+                                }) => {
                                     let name = crate::legalize::sanitize(name);
-                                    collect_ident_uses(value, region_stack, &mut cx.uses);
+                                    collect_ident_uses(value, region_stack, cx);
                                     cx.uses.push((name.clone(), region_stack.clone()));
                                     cx.stores.push(LateStore {
                                         func_valued: matches!(
@@ -1016,6 +1036,8 @@ pub(in crate::folds) fn late_decl_census(
                                         ),
                                         name,
                                         lexical: false,
+                                        lexical_record: *lexical_record,
+                                        tolerant: *tolerant,
                                         own: true,
                                         level: 0,
                                         region: capable
@@ -1027,23 +1049,23 @@ pub(in crate::folds) fn late_decl_census(
                                 Leaf::Decl { name, value, .. } => {
                                     cx.declared.insert(name.clone());
                                     if let Some(v) = value {
-                                        collect_ident_uses(v, region_stack, &mut cx.uses);
+                                        collect_ident_uses(v, region_stack, cx);
                                     }
                                 }
                                 Leaf::Raw(Stmt::ScopePop) => {
                                     cx.scope_edges.push(cx.seq);
                                 }
                                 Leaf::Assign { target, value } => {
-                                    collect_ident_uses(value, region_stack, &mut cx.uses);
+                                    collect_ident_uses(value, region_stack, cx);
                                     cx.uses.push((target.clone(), region_stack.clone()));
                                 }
                                 Leaf::Raw(s) => {
                                     for e in stmt_exprs_of(s) {
-                                        collect_ident_uses(e, region_stack, &mut cx.uses);
+                                        collect_ident_uses(e, region_stack, cx);
                                     }
                                 }
                                 Leaf::Destructure { obj, .. } => {
-                                    collect_ident_uses(obj, region_stack, &mut cx.uses);
+                                    collect_ident_uses(obj, region_stack, cx);
                                 }
                             }
                         }
@@ -1063,7 +1085,7 @@ pub(in crate::folds) fn late_decl_census(
                             capable: true,
                             push_new_id: true,
                         });
-                        collect_ident_uses(cond, region_stack, &mut cx.uses);
+                        collect_ident_uses(cond, region_stack, cx);
                     }
                     SNode::While { cond, body, .. } => {
                         stack.push(Task::Nodes {
@@ -1071,7 +1093,7 @@ pub(in crate::folds) fn late_decl_census(
                             capable: false,
                         });
                         if let Some(c) = cond {
-                            collect_ident_uses(c, region_stack, &mut cx.uses);
+                            collect_ident_uses(c, region_stack, cx);
                         }
                     }
                     SNode::DoWhile { body, cond, .. } => {
@@ -1093,14 +1115,14 @@ pub(in crate::folds) fn late_decl_census(
                             slice: body,
                             capable: false,
                         });
-                        collect_ident_uses(iter, region_stack, &mut cx.uses);
+                        collect_ident_uses(iter, region_stack, cx);
                     }
                     SNode::ForIn { obj, body, .. } => {
                         stack.push(Task::Nodes {
                             slice: body,
                             capable: false,
                         });
-                        collect_ident_uses(obj, region_stack, &mut cx.uses);
+                        collect_ident_uses(obj, region_stack, cx);
                     }
                     SNode::Try {
                         body,
@@ -1132,7 +1154,7 @@ pub(in crate::folds) fn late_decl_census(
                         if !cases.is_empty() {
                             stack.push(Task::SwitchCases(cases));
                         }
-                        collect_ident_uses(disc, region_stack, &mut cx.uses);
+                        collect_ident_uses(disc, region_stack, cx);
                     }
                     SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
                 }
@@ -1175,11 +1197,30 @@ pub(in crate::folds) fn stmt_exprs_of(s: &Stmt) -> Vec<&Expr> {
 
 /// See the section comment. Runs AFTER [`scope_fold`] (it consumes the
 /// stores scope_fold could not turn into declarations). `top_level`
-/// gates the global-store half (nested functions would shadow).
+/// gates both declarative-record and object-record global stores.
 pub fn late_decl_fold(
     nodes: &mut [SNode],
     params: &[String],
     top_level: bool,
+    stats: &mut FoldStats,
+) {
+    late_decl_fold_with_var_global(nodes, params, top_level, top_level, stats);
+}
+
+/// Late declaration-site reconstruction with separate gates for global
+/// declarative-record stores (`Op::StoreGlobalRecord`) vs global object-record
+/// stores (`Op::StoreGlobal` / `Op::TryStoreGlobal`).
+///
+/// Under ECMA-262 Global Environment Records, `StoreGlobalRecord` writes to the
+/// declarative record and converts to `let` whenever `allow_lex_global_let` is
+/// true (even if `Op::LoadGlobalObject` or `this` / `globalThis` is observed),
+/// whereas `StoreGlobal` / `TryStoreGlobal` writes to the global object and
+/// converts only when `allow_var_global_let && !cx.saw_global_receiver`.
+pub fn late_decl_fold_with_var_global(
+    nodes: &mut [SNode],
+    params: &[String],
+    allow_lex_global_let: bool,
+    allow_var_global_let: bool,
     stats: &mut FoldStats,
 ) {
     let mut cx = LateDeclCx::new();
@@ -1206,17 +1247,32 @@ pub fn late_decl_fold(
         {
             continue;
         }
-        // Global stores convert only at the top level.
-        if sites.iter().any(|s| !s.lexical) && !top_level {
-            continue;
+        // Global stores:
+        // - `StoreGlobalRecord` (`lexical_record == true`, optionally followed by
+        //   `TryStoreGlobal` reassignments) writes to the global declarative record
+        //   and converts whenever `allow_lex_global_let` is true, even if the module
+        //   or body observes `globalThis` / `this`.
+        // - `StoreGlobal` / `TryStoreGlobal` (`lexical_record == false`) writes to
+        //   the global object record and converts only when `allow_var_global_let`
+        //   is true and the body does not observe `globalThis` / `this`.
+        if sites.iter().any(|s| !s.lexical) {
+            let has_lex_record = sites.iter().any(|s| s.lexical_record);
+            if has_lex_record {
+                let has_var_store = sites.iter().any(|s| !s.lexical_record && !s.tolerant);
+                if has_var_store || !sites[0].lexical_record || !allow_lex_global_let {
+                    continue;
+                }
+            } else if !allow_var_global_let || cx.saw_global_receiver {
+                continue;
+            }
         }
         // A function/class-valued binding AT THE MODULE TOP is the
         // module's public surface: converting its first store to a local
-        // `let` shadows the module-scope `var` hoist and external readers
+        // `let` shadows the module-scope hoist and external readers
         // (e.g. a test driver appended after `func_main_0.call(this)`)
         // see `undefined` (the yield-star golden/node regression).
         // Function-local closures keep the `let` conversion (s38).
-        if top_level && sites.iter().any(|s| s.func_valued) {
+        if (allow_lex_global_let || allow_var_global_let) && sites.iter().any(|s| s.func_valued) {
             continue;
         }
         // Not a parameter, not already declared by scope_fold, not a

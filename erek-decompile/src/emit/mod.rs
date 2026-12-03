@@ -304,6 +304,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
         sugar_components: HashMap::new(),
+        split_rewrite: None,
     };
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
     out.write_all(
@@ -370,14 +371,25 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     // global scope) share this story — the module-scope `var` shadows
     // the global object inside the emitted module exactly like the
     // lexical record did (recover.rs `Stmt::GlobalStore` fold).
+    let is_hermes_abi = module
+        .functions
+        .first()
+        .is_some_and(|f| f.frame_abi == erek_ir::FrameAbi::HERMES_DEFAULT);
     let mut globals = BTreeSet::new();
     let mut record_globals = BTreeSet::new();
     for inst in &module.insts {
         match &inst.op {
-            Op::StoreGlobal { name, .. } | Op::TryStoreGlobal { name, .. } => {
+            Op::TryStoreGlobal { name, .. } => {
                 let n = sanitize(&sym_str(module, *name));
                 if globals.insert(n.clone()) {
                     em.fn_names.reserve(&n);
+                }
+            }
+            Op::StoreGlobal { name, .. } => {
+                let n = sanitize(&sym_str(module, *name));
+                em.fn_names.reserve(&n);
+                if !is_hermes_abi {
+                    globals.insert(n);
                 }
             }
             Op::StoreGlobalRecord { name, .. } => {
@@ -1013,6 +1025,32 @@ pub(crate) fn try_extend_batch_funcs_cached(
     batch_inst_weight: &mut usize,
     abort_over: Option<BatchLimits>,
 ) -> bool {
+    try_extend_batch_funcs_split_cached(
+        module,
+        method_refs,
+        inst_weights,
+        roots,
+        visited,
+        batch_inst_weight,
+        abort_over,
+        &BTreeSet::new(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "split batch extender threads module, cached method refs, instruction weights, roots, visited set, budget, and foreign record-entry barrier set"
+)]
+pub(crate) fn try_extend_batch_funcs_split_cached(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+    inst_weights: &[u32],
+    roots: &[FuncId],
+    visited: &mut BTreeSet<FuncId>,
+    batch_inst_weight: &mut usize,
+    abort_over: Option<BatchLimits>,
+    stop_at: &BTreeSet<FuncId>,
+) -> bool {
     let orig_weight = *batch_inst_weight;
     let mut added_weight = 0usize;
     let mut added: Vec<FuncId> = Vec::new();
@@ -1052,6 +1090,12 @@ pub(crate) fn try_extend_batch_funcs_cached(
                 };
                 match &inst.op {
                     Op::DefineFunc { body, .. } => {
+                        if !stop_at.is_empty()
+                            && stop_at.contains(body)
+                            && module.func(*body).map(|f| f.class_id) != Some(fd.class_id)
+                        {
+                            continue;
+                        }
                         if visited.insert(*body) {
                             added.push(*body);
                             stack.push(*body);
@@ -1155,20 +1199,52 @@ pub(crate) fn next_bounded_top_batch_cached(
     top_funcs: &[FuncId],
     limits: BatchLimits,
 ) -> (usize, Vec<FuncId>) {
+    next_bounded_top_batch_split_cached(
+        module,
+        method_refs,
+        inst_weights,
+        top_funcs,
+        limits,
+        &BTreeSet::new(),
+    )
+}
+
+pub(crate) fn next_bounded_top_batch_split_cached(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+    inst_weights: &[u32],
+    top_funcs: &[FuncId],
+    limits: BatchLimits,
+    stop_at: &BTreeSet<FuncId>,
+) -> (usize, Vec<FuncId>) {
     let mut visited = BTreeSet::new();
     let mut batch_inst_weight = 0usize;
     let mut take = 0usize;
     for (idx, &root) in top_funcs.iter().enumerate() {
         let cap = (idx > 0).then_some(limits);
-        if !try_extend_batch_funcs_cached(
-            module,
-            method_refs,
-            inst_weights,
-            &[root],
-            &mut visited,
-            &mut batch_inst_weight,
-            cap,
-        ) {
+        let ok = if stop_at.is_empty() {
+            try_extend_batch_funcs_cached(
+                module,
+                method_refs,
+                inst_weights,
+                &[root],
+                &mut visited,
+                &mut batch_inst_weight,
+                cap,
+            )
+        } else {
+            try_extend_batch_funcs_split_cached(
+                module,
+                method_refs,
+                inst_weights,
+                &[root],
+                &mut visited,
+                &mut batch_inst_weight,
+                cap,
+                stop_at,
+            )
+        };
+        if !ok {
             break;
         }
         take = idx + 1;
@@ -1228,6 +1304,9 @@ pub struct Emitter<'m> {
     /// `(ctor, var_name)` so [`Emitter::step_start_class`] splices extension
     /// renderings without mutual call-graph cycles.
     pub(crate) sugar_components: HashMap<(FuncId, String), (String, DecompileStats, bool)>,
+    /// Optional per-record `require(...)` specifier rewrite context active
+    /// during `--split-modules` emission (`None` in single-file mode).
+    pub(crate) split_rewrite: Option<crate::split_records::SplitRequireContext<'m>>,
 }
 
 /// Precomputed per-function Stage A → Stage B → desugar-folds bundle.
@@ -1472,7 +1551,12 @@ pub(crate) fn orphan_lexenv_names_in_func(rf: &RecoveredFunc) -> BTreeSet<String
     out
 }
 
-fn finish_prepare(module: &Module, mut rf: RecoveredFunc, top_level: bool) -> PreparedFunc {
+fn finish_prepare(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    mut rf: RecoveredFunc,
+    top_level: bool,
+) -> PreparedFunc {
     let mut structured = structure_func(module, &rf);
     let mut fstats = FoldStats::default();
     folds::generator_machine_fold(&mut structured.body, rf.kind, &mut fstats);
@@ -1482,13 +1566,33 @@ fn finish_prepare(module: &Module, mut rf: RecoveredFunc, top_level: bool) -> Pr
     folds::yield_star_fold(&mut structured.body, rf.kind, &mut fstats);
     folds::fold(&mut structured.body, &mut fstats);
     folds::scope_fold(&mut structured.body, &rf.params, &mut fstats);
-    folds::late_decl_fold(&mut structured.body, &rf.params, top_level, &mut fstats);
+    let is_strict_or_hermes = module.func(rf.func).is_some_and(|fd| {
+        fd.modifiers.contains(erek_ir::Modifiers::STRICT)
+            || fd.frame_abi == erek_ir::FrameAbi::HERMES_DEFAULT
+    });
+    let has_global_obj = match index {
+        Some(idx) => idx.has_load_global_object(),
+        None => module
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::LoadGlobalObject)),
+    };
+    let allow_lex_global_let = top_level && !is_strict_or_hermes;
+    let allow_var_global_let = allow_lex_global_let && !has_global_obj;
+    folds::late_decl_fold_with_var_global(
+        &mut structured.body,
+        &rf.params,
+        allow_lex_global_let,
+        allow_var_global_let,
+        &mut fstats,
+    );
     folds::rest_param_fold(
         &mut structured.body,
         &mut rf.params,
         rf.hidden_params,
         &mut fstats,
     );
+    folds::unnest_deep_abrupt_else_chains(&mut structured.body);
     PreparedFunc {
         top_level,
         rf,
@@ -1511,7 +1615,7 @@ pub(crate) fn prepare_func_only(
         Some(idx) => recover_func_with_index(module, func, idx),
         None => recover_func(module, func),
     };
-    finish_prepare(module, rf, top_level)
+    finish_prepare(module, index, rf, top_level)
 }
 
 /// Pure per-function pipeline: Stage A → orphan scan → Stage B → folds.
@@ -1526,7 +1630,7 @@ pub(crate) fn prepare_func(
         None => recover_func(module, func),
     };
     let orphans = orphan_lexenv_names_in_func(&rf);
-    (finish_prepare(module, rf, top_level), orphans)
+    (finish_prepare(module, index, rf, top_level), orphans)
 }
 
 /// Public state accessors and per-function Stage A → Stage B → folds helpers on [`Emitter`].
@@ -1654,9 +1758,20 @@ impl<'m> Emitter<'m> {
         if let Some(p) = self.prepared.get(&func)
             && p.top_level == top_level
         {
+            if let Some(ctx) = &self.split_rewrite
+                && crate::split_records::nodes_have_require_call(&p.body)
+            {
+                let mut owned = p.clone();
+                crate::split_records::rewrite_split_prepared_func(ctx, &mut owned);
+                return Cow::Owned(owned);
+            }
             return Cow::Borrowed(p);
         }
-        Cow::Owned(prepare_func_only(self.module, self.index, func, top_level))
+        let mut owned = prepare_func_only(self.module, self.index, func, top_level);
+        if let Some(ctx) = &self.split_rewrite {
+            crate::split_records::rewrite_split_prepared_func(ctx, &mut owned);
+        }
+        Cow::Owned(owned)
     }
 
     /// Consume the precomputed Stage A → Stage B → folds output (removing it
@@ -1664,7 +1779,7 @@ impl<'m> Emitter<'m> {
     /// recompute on demand for the `< 0.1%` tail-duplicated inline closures.
     pub fn func_nodes(&mut self, func: FuncId, top_level: bool) -> (RecoveredFunc, Vec<SNode>) {
         self.stats.function_bodies += 1;
-        let p = match self.prepared.remove(&func) {
+        let mut p = match self.prepared.remove(&func) {
             Some(pre) if pre.top_level == top_level => pre,
             Some(other) => {
                 self.prepared.insert(func, other);
@@ -1672,6 +1787,9 @@ impl<'m> Emitter<'m> {
             }
             None => prepare_func_only(self.module, self.index, func, top_level),
         };
+        if let Some(ctx) = &self.split_rewrite {
+            crate::split_records::rewrite_split_prepared_func(ctx, &mut p);
+        }
         self.stats.structure =
             merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
         self.stats.folds = merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);

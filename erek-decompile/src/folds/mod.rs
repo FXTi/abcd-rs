@@ -115,6 +115,7 @@ use erek_ir::module::FunctionKind;
 use erek_ir::op::{CmpOp, UnOp};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod abrupt_chains;
 mod control;
 mod for_await;
 mod literals;
@@ -129,11 +130,12 @@ use control::{fold_finally, fold_switches};
 use literals::fold_tagged_templates;
 use loops::{fold_loops, fold_single_pass_for_ins, sweep_dead_loop_exit_throws};
 
+pub use abrupt_chains::unnest_deep_abrupt_else_chains;
 pub use machines::{
     async_driver_fold, async_generator_machine_fold, async_machine_fold, generator_machine_fold,
     yield_star_fold,
 };
-pub use scope::{late_decl_fold, rest_param_fold, scope_fold};
+pub use scope::{late_decl_fold, late_decl_fold_with_var_global, rest_param_fold, scope_fold};
 
 /// Fold firing counters (the corpus gate prints them verbatim).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1017,7 +1019,7 @@ pub(in crate::folds) fn nodes_use_temp(nodes: &[SNode], id: ValueId) -> bool {
 /// header expressions (`If.cond`, `While.cond`, `DoWhile.cond`, `ForOf.iter`,
 /// `ForIn.obj`, `Switch.disc`, `SwitchCase.tests`), `Try.{body, catches, finally}`,
 /// and `Leaf` expressions (`#87.1`, iterative with zero recursion).
-pub(in crate::folds) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usize>) {
+pub(crate) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usize>) {
     fn count_expr(root: &Expr, uses: &mut BTreeMap<ValueId, usize>) {
         let mut estack = vec![root];
         while let Some(e) = estack.pop() {
@@ -1097,7 +1099,7 @@ pub(in crate::folds) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<Val
 
 /// Remove `Declare` leaves whose SSA value is in `dead` (callers prove
 /// zero remaining uses first).
-pub(in crate::folds) fn sweep_dead_decls(nodes: &mut [SNode], dead: &BTreeSet<ValueId>) {
+pub(crate) fn sweep_dead_decls(nodes: &mut [SNode], dead: &BTreeSet<ValueId>) {
     walk_stmts_runs_mut(nodes, |run| {
         run.retain(|l| {
             !matches!(

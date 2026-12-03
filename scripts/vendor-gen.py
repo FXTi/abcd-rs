@@ -31,18 +31,21 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+import hermes_codegen
 import panda_codegen
 from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_ROOT / "vendor"
 SNAPSHOT_DIR = VENDOR_DIR / "arkcompiler_runtime_core"
+HERMES_DIR = VENDOR_DIR / "hermes"
 UPSTREAM_TOML = VENDOR_DIR / "UPSTREAM.toml"
 VENDOR_GEN_DIR = VENDOR_DIR / "generated"
 
 ABC_CPP_ORACLE_ROOT = REPO_ROOT / "oracles" / "abc-cpp"
 ISA_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-isa-sys"
 ISA_DIR = REPO_ROOT / "erek-abc-isa"
+HBC_ISA_DIR = REPO_ROOT / "erek-hbc-isa"
 FILE_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-file-sys"
 FILE_DIR = REPO_ROOT / "erek-abc-file"
 ORACLE_CRATE_DIR = ABC_CPP_ORACLE_ROOT / "abc-cpp-oracle"
@@ -1433,6 +1436,7 @@ class CodegenTargets:
     file_sys_src_gen: pathlib.Path
     file_src_gen: pathlib.Path
     file_pandasm_gen: pathlib.Path
+    hbc_isa_src_gen: pathlib.Path
 
 
 def default_targets() -> CodegenTargets:
@@ -1445,6 +1449,7 @@ def default_targets() -> CodegenTargets:
         file_sys_src_gen=FILE_SYS_DIR / "src" / "generated",
         file_src_gen=FILE_DIR / "src" / "generated",
         file_pandasm_gen=FILE_DIR / "src" / "pandasm" / "generated",
+        hbc_isa_src_gen=HBC_ISA_DIR / "src" / "generated",
     )
 
 
@@ -1462,6 +1467,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
         targets.file_sys_src_gen,
         targets.file_src_gen,
         targets.file_pandasm_gen,
+        targets.hbc_isa_src_gen,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -1569,6 +1575,17 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     (targets.vendor_gen / "file_bridge_enum_checks.h").write_text(
         enum_cpp_checks, encoding="utf-8"
     )
+
+    # 5. Pure-Rust erek-hbc-isa generated multi-version tables (from vendor/hermes/)
+    if HERMES_DIR.is_dir():
+        try:
+            hermes_codegen.generate_hermes_isa(
+                HERMES_DIR,
+                targets.hbc_isa_src_gen,
+                HBC_ISA_DIR / "spec" / "overlay.toml",
+            )
+        except RuntimeError as exc:
+            fail(str(exc))
 
 
 def compare_dirs(want_dir: pathlib.Path, got_dir: pathlib.Path, label: str) -> List[str]:
@@ -1713,6 +1730,14 @@ def cmd_codegen(_args: argparse.Namespace) -> None:
 
 def cmd_verify(_args: argparse.Namespace) -> None:
     verify_snapshot()
+    if HERMES_DIR.is_dir():
+        try:
+            v_cnt, f_cnt = hermes_codegen.verify_hermes_snapshot(HERMES_DIR)
+        except RuntimeError as exc:
+            fail(str(exc))
+        print(
+            f"Hermes snapshot verified: {f_cnt} files across {v_cnt} versions match vendor/hermes/UPSTREAM.toml"
+        )
     committed = default_targets()
     with tempfile.TemporaryDirectory(prefix="erek-vendor-verify-") as tmp:
         root = pathlib.Path(tmp)
@@ -1725,6 +1750,7 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             file_sys_src_gen=root / "file_sys_src_gen",
             file_src_gen=root / "file_src_gen",
             file_pandasm_gen=root / "file_pandasm_gen",
+            hbc_isa_src_gen=root / "hbc_isa_src_gen",
         )
         run_codegen_into(fresh)
         errs: List[str] = []
@@ -1737,6 +1763,7 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             (fresh.file_sys_src_gen, committed.file_sys_src_gen, "oracles/abc-cpp/erek-abc-file-sys/src/generated"),
             (fresh.file_src_gen, committed.file_src_gen, "erek-abc-file/src/generated"),
             (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc-file/src/pandasm/generated"),
+            (fresh.hbc_isa_src_gen, committed.hbc_isa_src_gen, "erek-hbc-isa/src/generated"),
         ]:
             errs.extend(compare_dirs(want_d, got_d, lbl))
         if errs:

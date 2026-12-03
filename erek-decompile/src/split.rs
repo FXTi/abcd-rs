@@ -21,13 +21,16 @@ use crate::emit::{
     BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
     ORPHAN_SCAN_BATCH, PreparedFunc, accumulate_decompile_stats, collect_orphans_for_funcs,
     consumed_functions_cached, emit_esm_imports, func_may_have_orphan_lexenv,
-    index_has_fallback_module_slot, module_facing_name, next_bounded_top_batch_cached,
+    index_has_fallback_module_slot, module_facing_name, next_bounded_top_batch_split_cached,
     orphan_lexenv_names_in_func, precompute_func_inst_weights, prepare_func, prepare_func_only,
-    try_extend_batch_funcs_cached,
+    try_extend_batch_funcs_split_cached,
 };
 use crate::legalize::{Legalizer, sanitize};
 use crate::names::{DecompileIndex, module_slot_fallback};
 use crate::recover::recover_func_with_index;
+use crate::split_records::{
+    SplitRequireContext, build_module_id_map, collect_module_record_entries,
+};
 
 /// Pluggable path-peeling, external-SDK filtering, and intra-bundle specifier
 /// resolution policy for `--split-modules` (`ADR-26` §3).
@@ -379,7 +382,14 @@ where
         .unwrap_or(if opts.ts { "ts" } else { "js" });
 
     let index = DecompileIndex::build_split(module);
-    let consumed = consumed_functions_cached(module, &index.const_method_refs);
+    let record_entries = index
+        .split_record_entries
+        .clone()
+        .unwrap_or_else(|| collect_module_record_entries(module));
+    let mut consumed = consumed_functions_cached(module, &index.const_method_refs);
+    for fid in &record_entries {
+        consumed.remove(fid);
+    }
     let inst_weights = precompute_func_inst_weights(module);
     let has_fallback_slot = index_has_fallback_module_slot(&index);
 
@@ -396,7 +406,7 @@ where
 
     // Plan output paths for all non-synthetic records first so cross-record
     // internal imports can resolve to exact relative paths.
-    let is_standalone = is_standalone_single_module(module);
+    let is_standalone = is_standalone_single_module(module, &class_all_funcs);
     let mut planned: Vec<PlannedRecord> = Vec::new();
     let mut used_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -455,6 +465,7 @@ where
             spec_to_idx.entry(key).or_insert(idx);
         }
     }
+    let id_to_planned_idx = build_module_id_map(module, &planned);
 
     let max_records_per_batch = limits.max_funcs.max(1);
     let mut total_stats = DecompileStats::default();
@@ -475,7 +486,7 @@ where
             let tfs = class_funcs.get(&plan.cid).map(Vec::as_slice).unwrap_or(&[]);
             if batch_end == batch_start {
                 if tfs.len() <= 1 {
-                    let _ = try_extend_batch_funcs_cached(
+                    let _ = try_extend_batch_funcs_split_cached(
                         module,
                         &index.const_method_refs,
                         &inst_weights,
@@ -483,8 +494,9 @@ where
                         &mut visited_fids,
                         &mut batch_inst_weight,
                         None,
+                        &record_entries,
                     );
-                } else if !try_extend_batch_funcs_cached(
+                } else if !try_extend_batch_funcs_split_cached(
                     module,
                     &index.const_method_refs,
                     &inst_weights,
@@ -492,6 +504,7 @@ where
                     &mut visited_fids,
                     &mut batch_inst_weight,
                     Some(limits),
+                    &record_entries,
                 ) {
                     single_oversized = true;
                     batch_end = batch_start + 1;
@@ -502,7 +515,7 @@ where
                     break;
                 }
             } else {
-                if !try_extend_batch_funcs_cached(
+                if !try_extend_batch_funcs_split_cached(
                     module,
                     &index.const_method_refs,
                     &inst_weights,
@@ -510,6 +523,7 @@ where
                     &mut visited_fids,
                     &mut batch_inst_weight,
                     Some(limits),
+                    &record_entries,
                 ) {
                     break;
                 }
@@ -636,7 +650,14 @@ where
                 None
             };
 
-            let record_funcs: &[FuncId] = &cls.methods;
+            let record_funcs: &[FuncId] = if !cls.methods.is_empty() {
+                &cls.methods
+            } else {
+                class_all_funcs
+                    .get(&plan.cid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
             let top_funcs = class_funcs.get(&plan.cid).map(Vec::as_slice).unwrap_or(&[]);
             let orphans = batch_orphans.remove(&plan.cid).unwrap_or_default();
 
@@ -653,6 +674,16 @@ where
                 prepared: std::mem::take(&mut batch_prepared),
                 emitting_funcs: HashSet::new(),
                 sugar_components: HashMap::new(),
+                split_rewrite: Some(SplitRequireContext {
+                    module,
+                    my_idx,
+                    my_rel_path: &plan.rel_path,
+                    planned: &planned,
+                    id_to_planned_idx: &id_to_planned_idx,
+                    spec_to_idx: &spec_to_idx,
+                    active_ext: ext,
+                    policy,
+                }),
             };
 
             let text = emit_single_record(
@@ -664,6 +695,7 @@ where
                 top_funcs,
                 orphans,
                 &consumed,
+                &record_entries,
                 &inst_weights,
                 limits,
                 single_oversized,
@@ -692,7 +724,10 @@ where
     Ok(total_stats)
 }
 
-fn is_standalone_single_module(module: &Module) -> bool {
+fn is_standalone_single_module(
+    module: &Module,
+    class_all_funcs: &HashMap<ClassId, Vec<FuncId>>,
+) -> bool {
     let mut non_synth = 0usize;
     let mut has_global = false;
     for (ci, cls) in module.classes.iter().enumerate() {
@@ -701,7 +736,11 @@ fn is_standalone_single_module(module: &Module) -> bool {
         if cls.role.is_metadata() || SYNTHETIC_DESCRIPTORS.contains(&desc.as_str()) {
             continue;
         }
-        if cls.methods.is_empty()
+        let has_any_funcs =
+            !cls.methods.is_empty() || class_all_funcs.get(&cid).is_some_and(|v| !v.is_empty());
+        if !has_any_funcs
+            && !cls.role.is_module_record()
+            && module.class_module_record(cid).is_none()
             && module.class_es_module(cid).is_none()
             && !has_json_content(module, cls)
         {
@@ -778,11 +817,11 @@ fn strip_ext_with_active<'a>(path: &'a str, active_ext: &str) -> &'a str {
     strip_known_ext(path)
 }
 
-struct PlannedRecord {
-    cid: ClassId,
-    rel_path: String,
-    record_name: String,
-    kind: SplitFileKind,
+pub(crate) struct PlannedRecord {
+    pub(crate) cid: ClassId,
+    pub(crate) rel_path: String,
+    pub(crate) record_name: String,
+    pub(crate) kind: SplitFileKind,
 }
 
 #[allow(
@@ -798,6 +837,7 @@ fn emit_single_record(
     top_funcs: &[FuncId],
     orphan_names: BTreeSet<String>,
     consumed: &BTreeSet<FuncId>,
+    record_entries: &BTreeSet<FuncId>,
     inst_weights: &[u32],
     limits: BatchLimits,
     chunk_top_funcs: bool,
@@ -987,12 +1027,13 @@ fn emit_single_record(
         };
         let mut cursor = 0usize;
         while cursor < top_funcs.len() {
-            let (take, batch_fids) = next_bounded_top_batch_cached(
+            let (take, batch_fids) = next_bounded_top_batch_split_cached(
                 module,
                 method_refs,
                 inst_weights,
                 &top_funcs[cursor..],
                 limits,
+                record_entries,
             );
             let chunk = &top_funcs[cursor..cursor + take];
             cursor += take;
@@ -1104,7 +1145,7 @@ fn emit_single_record(
 /// Rewrite internal bundle specifiers (via `policy.internal_bundle_lookup_keys`)
 /// or extensionless JSON relative imports (`./cfg` → `./cfg.json`) when the
 /// target record exists in `planned`.
-fn rewrite_specifier(
+pub(crate) fn rewrite_specifier(
     raw: &str,
     from_rel_path: &str,
     planned: &[PlannedRecord],
@@ -1163,6 +1204,10 @@ fn resolve_posix_relative(from_file: &str, rel_spec: &str) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+pub(crate) fn relative_module_specifier(from_file: &str, to_target: &str) -> String {
+    relative_posix_path(from_file, to_target)
 }
 
 fn relative_posix_path(from_file: &str, to_target: &str) -> String {
@@ -1640,5 +1685,75 @@ mod tests {
                 assert_eq!(got.stats, baseline.stats, "stats mismatch at {lim:?}");
             }
         }
+    }
+
+    #[test]
+    fn module_record_entries_stay_out_of_global_split_batch() {
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+        let cid_global = add_cls(&mut m, "L_GLOBAL;");
+        m.classes[cid_global.index()].role = erek_ir::ClassRole::Global;
+        let cid_mod = add_cls(&mut m, "Lsrc/mod.js;");
+        m.classes[cid_mod.index()].role = erek_ir::ClassRole::ModuleRecord;
+
+        let f_global = add_fn_to_cls(&mut m, cid_global, "boot", FunctionKind::Function);
+        let f_mod = add_fn_to_cls(&mut m, cid_mod, "factory", FunctionKind::Function);
+        let name = m.classes[cid_mod.index()].descriptor;
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name,
+            owner_class: Some(cid_mod),
+            entry_func: Some(f_mod),
+            kind: erek_ir::ModuleRecordKind::Metro { module_id: 0 },
+        });
+
+        let bg = entry_of(&m, f_global);
+        let df = emit_val(
+            &mut m,
+            bg,
+            Op::DefineFunc {
+                body: f_mod,
+                env: erek_ir::EnvBase::Current,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        emit_void(&mut m, bg, Op::Return { value: Some(df) });
+        let bm = entry_of(&m, f_mod);
+        emit_void(&mut m, bm, Op::Return { value: None });
+
+        let stop_at = collect_module_record_entries(&m);
+        assert_eq!(stop_at, BTreeSet::from([f_mod]));
+
+        let method_refs = crate::consts::ConstMethodRefCache::build(&m);
+        let weights = precompute_func_inst_weights(&m);
+        let mut visited = BTreeSet::new();
+        let mut w = 0usize;
+        assert!(try_extend_batch_funcs_split_cached(
+            &m,
+            &method_refs,
+            &weights,
+            &[f_global],
+            &mut visited,
+            &mut w,
+            None,
+            &stop_at,
+        ));
+        assert_eq!(
+            visited,
+            BTreeSet::from([f_global]),
+            "global batch must not pull foreign ModuleRecord entry ASTs"
+        );
+
+        let opts = EmitOptions::default();
+        let full = decompile_module_split(&m, &opts);
+        let tiny = split_with_limits(
+            &m,
+            &opts,
+            BatchLimits {
+                max_insts: 1,
+                max_funcs: 1,
+            },
+        );
+        assert_eq!(full.files, tiny.files);
+        assert_eq!(full.files.len(), 2);
     }
 }

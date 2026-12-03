@@ -970,3 +970,246 @@ fn while_true_single_break_chain_stays_post_loop_continuation() {
         tree.nodes
     );
 }
+
+/// Single-exit `while (true)` where the exit branch sits on an internal
+/// diamond join `cont_blk` (`cont_blk != entry` and `cont_blk` not in
+/// `latches`) and jumps to a single-block `Return` leaf `ret_leaf`
+/// (`succs[ret_leaf].is_empty()`), as produced by Hermes `IteratorNext`
+/// expansion on `local/iterator`: `ret_leaf` must remain the post-loop
+/// continuation `Seq([Loop, Block(ret_leaf)])` rather than being absorbed
+/// into the loop body past `break;`.
+#[test]
+fn while_true_internal_diamond_single_return_exit_stays_post_loop() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let h = entry_of(&m, f);
+    let step_t = add_block(&mut m, f);
+    let step_f = add_block(&mut m, f);
+    let cont_blk = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let ret_leaf = add_block(&mut m, f);
+
+    cond_branch(&mut m, h, step_t, step_f);
+    link(&mut m, h, step_t);
+    link(&mut m, h, step_f);
+
+    branch(&mut m, step_t, cont_blk);
+    link(&mut m, step_t, cont_blk);
+    branch(&mut m, step_f, cont_blk);
+    link(&mut m, step_f, cont_blk);
+
+    cond_branch(&mut m, cont_blk, ret_leaf, latch);
+    link(&mut m, cont_blk, ret_leaf);
+    link(&mut m, cont_blk, latch);
+
+    branch(&mut m, latch, h);
+    link(&mut m, latch, h);
+
+    ret(&mut m, ret_leaf);
+
+    let tree = structure_regions(&m, f);
+    assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+    assert!(tree.escape_hatches.is_empty(), "{:?}", tree.escape_hatches);
+    let root = tree.root.expect("root");
+    let RegionNode::Seq(items) = tree.node(root) else {
+        panic!(
+            "expected root Seq([Loop, Block(ret_leaf)]), got {:?}",
+            tree.nodes
+        );
+    };
+    assert_eq!(items.len(), 2);
+    assert!(matches!(tree.node(items[0]), RegionNode::Loop { header, .. } if *header == h));
+    assert_eq!(tree.node(items[1]), &RegionNode::Block(ret_leaf));
+    assert_eq!(
+        edge(&tree, cont_blk, ret_leaf),
+        EdgeClass::Break {
+            header: h,
+            labeled: false,
+        }
+    );
+}
+
+/// Post-absorption `region_loops` break reconciliation:
+/// 1. When a loop absorbs pure `Return` leaves (`ret_a`, `ret_b`), edges from
+///    the loop body into those absorbed `Return` leaves stay inside
+///    `RegionNode::Loop` and reconcile from `EdgeClass::Break` to
+///    `EdgeClass::Internal`.
+/// 2. When an outer loop (`oh`) absorbs two `Return` leaves (`ret_a`, `ret_b`)
+///    while an inner loop (`ih`) exits solely to `ret_a` (so `ret_a` is outside
+///    `ih` but absorbed into `oh`), `(ih_cont -> ret_a)` reconciles from
+///    labeled outer break `Break { header: oh, labeled: true }` to unlabeled
+///    inner break `Break { header: ih, labeled: false }`.
+#[test]
+fn absorbed_return_sinks_reconcile_break_against_region_loops() {
+    // Part 1: single loop with two distinct Return leaves (both absorbed).
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let h = entry_of(&m, f);
+    let b1 = add_block(&mut m, f);
+    let b2 = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let ret_a = add_block(&mut m, f);
+    let ret_b = add_block(&mut m, f);
+
+    branch(&mut m, h, b1);
+    link(&mut m, h, b1);
+    cond_branch(&mut m, b1, ret_a, b2);
+    link(&mut m, b1, ret_a);
+    link(&mut m, b1, b2);
+    cond_branch(&mut m, b2, ret_b, latch);
+    link(&mut m, b2, ret_b);
+    link(&mut m, b2, latch);
+    branch(&mut m, latch, h);
+    link(&mut m, latch, h);
+    ret(&mut m, ret_a);
+    ret(&mut m, ret_b);
+
+    let tree = structure_regions(&m, f);
+    assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+    assert_eq!(edge(&tree, b1, ret_a), EdgeClass::Internal);
+    assert_eq!(edge(&tree, b2, ret_b), EdgeClass::Internal);
+
+    // Part 2: nested loop exiting to an outer-absorbed shared Return leaf
+    // (`o_ret_a` is entered from both `o_branch2` in `oh` and `i_cont` in `ih`,
+    // so `oh` absorbs `o_ret_a` while `start_acyclic` demotes `o_ret_a` past
+    // `ih`, leaving `o_ret_a` inside `region_loops[oh]` and outside `region_loops[ih]`).
+    let mut m2 = mk_module();
+    let f2 = add_func(&mut m2);
+    let oh = entry_of(&m2, f2);
+    let o_branch = add_block(&mut m2, f2);
+    let o_branch2 = add_block(&mut m2, f2);
+    let ih = add_block(&mut m2, f2);
+    let i_cont = add_block(&mut m2, f2);
+    let i_latch = add_block(&mut m2, f2);
+    let o_latch = add_block(&mut m2, f2);
+    let o_ret_a = add_block(&mut m2, f2);
+    let o_ret_b = add_block(&mut m2, f2);
+
+    branch(&mut m2, oh, o_branch);
+    link(&mut m2, oh, o_branch);
+    cond_branch(&mut m2, o_branch, o_ret_b, o_branch2);
+    link(&mut m2, o_branch, o_ret_b);
+    link(&mut m2, o_branch, o_branch2);
+    cond_branch(&mut m2, o_branch2, o_ret_a, ih);
+    link(&mut m2, o_branch2, o_ret_a);
+    link(&mut m2, o_branch2, ih);
+
+    cond_branch(&mut m2, ih, i_cont, o_latch);
+    link(&mut m2, ih, i_cont);
+    link(&mut m2, ih, o_latch);
+
+    cond_branch(&mut m2, i_cont, o_ret_a, i_latch);
+    link(&mut m2, i_cont, o_ret_a);
+    link(&mut m2, i_cont, i_latch);
+
+    branch(&mut m2, i_latch, ih);
+    link(&mut m2, i_latch, ih);
+    branch(&mut m2, o_latch, oh);
+    link(&mut m2, o_latch, oh);
+    ret(&mut m2, o_ret_a);
+    ret(&mut m2, o_ret_b);
+
+    let tree2 = structure_regions(&m2, f2);
+    assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+    assert_eq!(
+        edge(&tree2, i_cont, o_ret_a),
+        EdgeClass::Break {
+            header: ih,
+            labeled: false,
+        }
+    );
+
+    // Part 3: loop inside a conditional arm (`set` = `{lh, lb1, lb2, l_err}`)
+    // with ONE in-`set` Return/Throw exit `l_err` AND ONE out-of-`set` exit
+    // `l_done` (shared with the enclosing `entry` conditional): `l_err` is NOT
+    // the loop's sole exit, so `l_err` MUST be absorbed into `Loop(lh)`
+    // (`edge(lb1, l_err) == Internal`) while `(lb2 -> l_done)` remains `Break`.
+    let mut m3 = mk_module();
+    let f3 = add_func(&mut m3);
+    let top = entry_of(&m3, f3);
+    let lh = add_block(&mut m3, f3);
+    let lb1 = add_block(&mut m3, f3);
+    let lb2 = add_block(&mut m3, f3);
+    let l_err = add_block(&mut m3, f3);
+    let l_done = add_block(&mut m3, f3);
+
+    cond_branch(&mut m3, top, lh, l_done);
+    link(&mut m3, top, lh);
+    link(&mut m3, top, l_done);
+
+    branch(&mut m3, lh, lb1);
+    link(&mut m3, lh, lb1);
+    cond_branch(&mut m3, lb1, l_err, lb2);
+    link(&mut m3, lb1, l_err);
+    link(&mut m3, lb1, lb2);
+    cond_branch(&mut m3, lb2, l_done, lh);
+    link(&mut m3, lb2, l_done);
+    link(&mut m3, lb2, lh);
+
+    ret(&mut m3, l_err);
+    ret(&mut m3, l_done);
+
+    let tree3 = structure_regions(&m3, f3);
+    assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+    assert_eq!(edge(&tree3, lb1, l_err), EdgeClass::Internal);
+    assert_eq!(
+        edge(&tree3, lb2, l_done),
+        EdgeClass::Break {
+            header: lh,
+            labeled: false,
+        }
+    );
+
+    // Part 4: multi-hop chains absorbed into `region_loops[h4]`:
+    // - `c1 -> sink_step -> sink_ret (Return)` stays completely inside
+    //   `region_loops[h4]` (`reaches_outside == false` -> `EdgeClass::Internal`);
+    // - `c2 -> esc1 -> esc2 -> ext_done` has `esc1, esc2` absorbed into
+    //   `region_loops[h4]` while reaching `ext_done` outside `region_loops[h4]`
+    //   across two hops (`region_loop_reaches_out` backward propagation ->
+    //   `reaches_outside == true` -> `EdgeClass::Break`).
+    let mut m4 = mk_module();
+    let f4 = add_func(&mut m4);
+    let h4 = entry_of(&m4, f4);
+    let c1 = add_block(&mut m4, f4);
+    let c2 = add_block(&mut m4, f4);
+    let latch4 = add_block(&mut m4, f4);
+    let sink_step = add_block(&mut m4, f4);
+    let sink_ret = add_block(&mut m4, f4);
+    let esc1 = add_block(&mut m4, f4);
+    let esc2 = add_block(&mut m4, f4);
+    let ext_done = add_block(&mut m4, f4);
+
+    cond_branch(&mut m4, h4, c1, ext_done);
+    link(&mut m4, h4, c1);
+    link(&mut m4, h4, ext_done);
+
+    cond_branch(&mut m4, c1, sink_step, c2);
+    link(&mut m4, c1, sink_step);
+    link(&mut m4, c1, c2);
+    branch(&mut m4, sink_step, sink_ret);
+    link(&mut m4, sink_step, sink_ret);
+
+    cond_branch(&mut m4, c2, esc1, latch4);
+    link(&mut m4, c2, esc1);
+    link(&mut m4, c2, latch4);
+    branch(&mut m4, esc1, esc2);
+    link(&mut m4, esc1, esc2);
+    branch(&mut m4, esc2, ext_done);
+    link(&mut m4, esc2, ext_done);
+    branch(&mut m4, latch4, h4);
+    link(&mut m4, latch4, h4);
+
+    ret(&mut m4, sink_ret);
+    ret(&mut m4, ext_done);
+
+    let tree4 = structure_regions(&m4, f4);
+    assert!(tree4.errors.is_empty(), "{:?}", tree4.errors);
+    assert_eq!(edge(&tree4, c1, sink_step), EdgeClass::Internal);
+    assert_eq!(
+        edge(&tree4, c2, esc1),
+        EdgeClass::Break {
+            header: h4,
+            labeled: false,
+        }
+    );
+}

@@ -47,6 +47,7 @@ pub mod legalize;
 pub mod names;
 pub mod recover;
 pub mod split;
+pub(crate) mod split_records;
 pub mod structure;
 pub mod sugar;
 

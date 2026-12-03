@@ -944,6 +944,7 @@ pub(super) fn ys_async_shape() -> Vec<SNode> {
     ]
 }
 
+mod abrupt_chains;
 mod control;
 mod literals_scope;
 mod loops;

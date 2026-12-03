@@ -250,3 +250,30 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 }
+
+/// Synthesize an in-memory Panda `.abc` payload with a genuine 8-byte
+/// `"PANDA\0\0\0"` magic header, 4-byte checksum, and 4-byte version tuple.
+pub fn panda_abc_payload(version: [u8; 4], tag: u8, pad_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + pad_len);
+    out.extend_from_slice(&erek_pkg::PANDA_MAGIC);
+    out.extend_from_slice(&0xA1B2_C3D4u32.to_le_bytes());
+    out.extend_from_slice(&version);
+    out.extend(std::iter::repeat_n(tag, pad_len));
+    out
+}
+
+/// Synthesize an in-memory Meta Hermes `.hbc` (or delta `.hbc`) payload with a
+/// genuine 8-byte `HBC_MAGIC_U64` / `HBC_DELTA_MAGIC_U64` header and 4-byte
+/// little-endian format version.
+pub fn hermes_hbc_payload(version: u32, delta: bool, tag: u8, pad_len: usize) -> Vec<u8> {
+    let magic = if delta {
+        erek_pkg::HBC_DELTA_MAGIC_U64
+    } else {
+        erek_pkg::HBC_MAGIC_U64
+    };
+    let mut out = Vec::with_capacity(12 + pad_len);
+    out.extend_from_slice(&magic.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend(std::iter::repeat_n(tag, pad_len));
+    out
+}

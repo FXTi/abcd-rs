@@ -6,7 +6,7 @@ use crate::folds::temp_value;
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode};
 use erek_ir::id::ValueId;
-use erek_ir::op::{CmpOp, UnOp};
+use erek_ir::op::CmpOp;
 use std::collections::BTreeMap;
 
 /// The async driver tail: the call + Await(inner) + pass-through
@@ -236,11 +236,15 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
         return None;
     }
 
-    // ── done arm: the completion dispatch, then break ──
+    // ── done arm: the completion dispatch, then optional break ──
     let dasig = ys_sig(done_arm);
-    let [exit_if, SNode::Break { .. }] = dasig.as_slice() else {
-        ys_trace("a-tail:done-arm");
-        return None;
+    let (exit_if, has_break) = match dasig.as_slice() {
+        [exit_if, SNode::Break { .. }] => (*exit_if, true),
+        [exit_if] => (*exit_if, false),
+        _ => {
+            ys_trace("a-tail:done-arm");
+            return None;
+        }
     };
     let SNode::If {
         cond: econd,
@@ -277,6 +281,10 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
         continuation.push(SNode::Stmts(nrun[bind_idx + 1..].to_vec()));
     }
     continuation.extend(nrest.iter().map(|n| (*n).clone()));
+    if !has_break && !ys_continuation_exits_loop(&continuation) {
+        ys_trace("a-tail:done-arm-fallthrough");
+        return None;
+    }
     // Return completion: `v = resume1.value; return v` (+ plumbing).
     let rsig = ys_sig(retarm);
     let Some(SNode::Stmts(rrun)) = rsig.first() else {
@@ -378,25 +386,15 @@ pub(in crate::folds) fn ys_async_throw_dispatch_arms<'a>(
     g: ValueId,
     resume: ValueId,
 ) -> Option<&'a [SNode]> {
-    let (cmp_expr, throw_first) = match cond {
-        Expr::Unary {
-            op: UnOp::IsFalse | UnOp::JumpEqz,
-            operand,
-        } => (operand.as_ref(), false),
-        Expr::Unary {
-            op: UnOp::IsTrue | UnOp::JumpNez,
-            operand,
-        } => (operand.as_ref(), true),
-        _ => (cond, true),
-    };
-    let Expr::Compare {
-        op: CmpOp::Eq,
-        left,
-        right,
-    } = cmp_expr
-    else {
+    let (cmp_expr, mut throw_first) = ys_strip_polarity_wrappers(cond);
+    let Expr::Compare { op, left, right } = cmp_expr else {
         return None;
     };
+    match op {
+        CmpOp::Eq => {}
+        CmpOp::NotEq => throw_first = !throw_first,
+        _ => return None,
+    }
     let ok = |d: &Expr, n: &Expr| {
         ys_driver(d, false, g)
             && matches!(n, Expr::Lit(Lit::Number(b)) if f64::from_bits(*b) == 1.0)

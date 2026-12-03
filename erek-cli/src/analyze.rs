@@ -216,6 +216,7 @@ const ENTRY_NAME: &str = "func_main_0";
 pub fn report(module: &InputModule, opts: AnalyzeOptions) -> Result<AnalyzeReport, CliError> {
     report_arc(
         module.name.clone(),
+        module.kind,
         module.provenance.clone(),
         Arc::clone(&module.abc),
         opts,
@@ -230,15 +231,17 @@ pub(crate) fn report_owned(
 ) -> Result<AnalyzeReport, CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         provenance,
         ..
     } = module;
-    report_arc(name, provenance, abc, opts, ctx)
+    report_arc(name, kind, provenance, abc, opts, ctx)
 }
 
 fn report_arc(
     name: String,
+    kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
     opts: AnalyzeOptions,
@@ -257,21 +260,26 @@ fn report_arc(
         )));
     }
     let input_bytes = abc.len();
-    let ir = crate::lift_abc_arc(
-        abc,
-        &name,
-        &provenance,
-        &erek_abc_lift::LiftOptions::default(),
-        ctx,
-    )?;
+    let ir = crate::hbc_bridge::lift_module_parts(kind, abc, &name, &provenance, false, true, ctx)?;
 
     let t_an = ctx.timings.then(Instant::now);
-    let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
-        &ir,
-        None,
-        erek_model_ohos::OHOS_SPECIFIER_POLICY,
-    );
-    let reactive = Arc::new(erek_model_ohos::build_ohos_reactive_index(&ir, &links));
+    let (links, reactive, canary_policy) = if kind.is_hbc() {
+        let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
+            &ir,
+            None,
+            erek_model_rn::RN_SPECIFIER_POLICY,
+        );
+        let reactive = Arc::new(erek_model_rn::build_rn_reactive_index(&ir, &links));
+        (links, reactive, erek_model_rn::RN_CHANNEL_CANARY_POLICY)
+    } else {
+        let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
+            &ir,
+            None,
+            erek_model_ohos::OHOS_SPECIFIER_POLICY,
+        );
+        let reactive = Arc::new(erek_model_ohos::build_ohos_reactive_index(&ir, &links));
+        (links, reactive, erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY)
+    };
     let base = CallGraph::build_with_reactive(&ir, &links, &reactive);
     let (graph, pta_report) = match opts.alias_rung {
         0 => (base, None),
@@ -283,7 +291,7 @@ fn report_arc(
             let cfg = PtaConfig {
                 step_budget: opts.pta_budget.unwrap_or(DEFAULT_STEP_BUDGET),
                 reactive_model: Some(Arc::clone(&reactive)),
-                canary_policy: erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY,
+                canary_policy,
                 ..PtaConfig::default()
             };
             let mut outcome = pta::analyze_with_links_and_roots(&ir, &links, &base, &cfg, None);

@@ -1,6 +1,6 @@
 [package]
 name = "erek-cli"
-description = "Command-line interface for the erek ArkCompiler bytecode toolkit (extract / info / dis / asm / decompile / rewrite / analyze / taint)"
+description = "Command-line interface for the erek ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit (extract / info / dis / asm / decompile / rewrite / analyze / taint)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -22,15 +22,19 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 erek-abc-file.workspace = true
+erek-hbc-isa.workspace = true
+erek-hbc-file.workspace = true
 erek-pkg.workspace = true
 erek-ir.workspace = true
 erek-abc-lift.workspace = true
+erek-hbc-lift.workspace = true
 erek-opt.workspace = true
 erek-abc-lower.workspace = true
 erek-analysis.workspace = true
 erek-taint.workspace = true
 erek-decompile.workspace = true
 erek-model-ohos = { workspace = true, features = ["decompile"] }
+erek-model-rn.workspace = true
 rayon.workspace = true
 toml.workspace = true
 

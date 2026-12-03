@@ -1,14 +1,16 @@
-//! Shared input layer (design/cli.md §1).
+//! Shared input layer (design/cli.md §1, ADR-26 §3).
 //!
-//! Every bytecode-consuming command accepts both a bare `.abc` file and a
-//! container (`.hap` / `.hsp` / `.app` / `.hqf`). The kind is sniffed by
-//! magic bytes: a leading `PK\x03\x04` (local header) or `PK\x05\x06` (empty
-//! ZIP end-of-central-directory) means ZIP container (handled by erek-pkg),
-//! anything else is read as raw Ark bytecode.
+//! Every bytecode-consuming command accepts bare `.abc` / `.hbc` files
+//! (including `.bundle` / `.jsbundle` / `.js` Hermes bundles) and multi-platform
+//! ZIP containers (`.hap` / `.hsp` / `.app` / `.hqf` / `.apk` / `.aab` / `.ipa`).
+//! Format classification is driven strictly by magic bytes: a leading
+//! `PK\x03\x04` (local header) or `PK\x05\x06` (empty ZIP EOCD) routes through
+//! [`erek_pkg::pkg_modules`], and standalone files sniff [`erek_pkg::BytecodeKind`]
+//! via [`erek_pkg::detect_bytecode_kind`].
 //!
-//! Multi-module containers (`.app`) never resolve silently: without
-//! `--module <name>` or `--all` the caller gets a hard error listing the
-//! available module names.
+//! Multi-module containers (`.app`, hybrid RNOH `.hap`, multi-bundle `.apk`/`.aab`)
+//! never resolve silently: without `--module <name>` or `--all` the caller gets
+//! a hard error listing the available module names.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -40,14 +42,25 @@ pub struct InputModule {
     /// otherwise derived from the container entry name, otherwise the
     /// source file stem.
     pub name: String,
-    /// Raw `.abc` bytes (`Arc<[u8]>` for O(1) zero-copy sharing from inflated
-    /// container entries and lazy `MethodCode::Span` decoding).
+    /// Magic-verified bytecode format (`Abc`, `Hbc`, or `HbcDelta`).
+    pub kind: erek_pkg::BytecodeKind,
+    /// Raw bytecode payload (`Arc<[u8]>` for O(1) zero-copy sharing from inflated
+    /// container entries and lazy `MethodCode::Span` decoding; kept as `abc` for
+    /// API compatibility).
     pub abc: Arc<[u8]>,
     /// Raw `module.json` / `config.json` bytes, if the container carried one.
     pub module_json: Option<Vec<u8>>,
     /// Human-readable provenance chain (e.g.
     /// `app.app::entry.hap::ets/modules.abc`).
     pub provenance: String,
+}
+
+impl InputModule {
+    /// Borrow the raw bytecode payload (`&self.abc`).
+    #[inline]
+    pub fn payload(&self) -> &Arc<[u8]> {
+        &self.abc
+    }
 }
 
 /// True when `bytes` looks like a ZIP container (magic-byte sniff:
@@ -75,6 +88,36 @@ pub fn read_padded_file(path: &Path) -> Result<Vec<u8>, CliError> {
     Ok(buf)
 }
 
+fn has_ascii_suffix_ignore_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Classify a standalone (non-ZIP) input buffer by magic bytes first, falling
+/// back to case-insensitive `source_name` suffixes when magic bytes do not match.
+pub fn resolve_bare_bytecode_kind(
+    bytes: &[u8],
+    source_name: &str,
+) -> Result<erek_pkg::BytecodeKind, CliError> {
+    if let Some(kind) = erek_pkg::detect_bytecode_kind(bytes) {
+        return Ok(kind);
+    }
+    if has_ascii_suffix_ignore_case(source_name, ".hbc")
+        || has_ascii_suffix_ignore_case(source_name, ".hbc.bin")
+    {
+        return Ok(erek_pkg::BytecodeKind::Hbc);
+    }
+    if [".bundle", ".jsbundle", ".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| has_ascii_suffix_ignore_case(source_name, ext))
+    {
+        return Err(CliError::Tool(format!(
+            "{source_name} is not precompiled Hermes (.hbc) or Panda (.abc) bytecode (appears to be plain-text JavaScript source)"
+        )));
+    }
+    Ok(erek_pkg::BytecodeKind::Abc)
+}
+
 /// Read `path` and resolve it to module(s) per `selection`.
 pub fn load(path: &Path, selection: ModuleSelection<'_>) -> Result<Vec<InputModule>, CliError> {
     let bytes = std::fs::read(path)
@@ -85,8 +128,10 @@ pub fn load(path: &Path, selection: ModuleSelection<'_>) -> Result<Vec<InputModu
         drop(bytes);
         mods
     } else {
+        let kind = resolve_bare_bytecode_kind(&bytes, &source_name)?;
         vec![InputModule {
             name: file_stem(&source_name),
+            kind,
             abc: Arc::from(bytes),
             module_json: None,
             provenance: source_name.clone(),
@@ -96,7 +141,7 @@ pub fn load(path: &Path, selection: ModuleSelection<'_>) -> Result<Vec<InputModu
 }
 
 /// In-memory twin of [`load`] (tests drive this directly). `source_name` is
-/// used for provenance and the bare-abc module-name fallback.
+/// used for provenance and the bare-bytecode module-name fallback.
 pub fn load_bytes(
     bytes: &[u8],
     source_name: &str,
@@ -105,8 +150,10 @@ pub fn load_bytes(
     let modules = if is_container(bytes) {
         container_modules(bytes, source_name)?
     } else {
+        let kind = resolve_bare_bytecode_kind(bytes, source_name)?;
         vec![InputModule {
             name: file_stem(source_name),
+            kind,
             abc: Arc::from(bytes),
             module_json: None,
             provenance: source_name.to_string(),
@@ -123,8 +170,8 @@ pub fn load_container_modules(
 ) -> Result<Vec<InputModule>, CliError> {
     if !is_container(bytes) {
         return Err(CliError::User(format!(
-            "{source_name} is not a container (expected .hap/.hsp/.app/.hqf; \
-             use `erek info`/`erek decompile` for bare .abc files)"
+            "{source_name} is not a container (expected .hap/.hsp/.app/.hqf/.apk/.aab/.ipa; \
+             use `erek info`/`erek decompile` for bare .abc/.hbc files)"
         )));
     }
     container_modules(bytes, source_name)
@@ -132,31 +179,48 @@ pub fn load_container_modules(
 
 /// Map erek-pkg modules onto owned [`InputModule`]s with resolved names.
 fn container_modules(bytes: &[u8], source_name: &str) -> Result<Vec<InputModule>, CliError> {
-    let modules = erek_pkg::abc_modules(bytes)
+    let modules = erek_pkg::pkg_modules(bytes)
         .map_err(|e| CliError::Tool(format!("failed to read container {source_name}: {e}")))?;
     let mut out = Vec::with_capacity(modules.len());
     let mut used_keys: BTreeSet<String> = BTreeSet::new();
     for m in modules {
         let summary = m.manifest_summary();
+        let kind = m.kind;
         let abc = m.data.into_arc();
         let module_json = m.module_json.as_ref().map(|d| d.as_slice().to_vec());
-        let raw_base = resolve_module_name(
-            summary.as_ref().and_then(|s| s.module_name.as_deref()),
-            module_json.as_deref(),
-            &m.container_path,
-            source_name,
-        );
+        let raw_base = match m.container_kind {
+            erek_pkg::ContainerKind::HarmonyModule | erek_pkg::ContainerKind::HarmonyApp => {
+                resolve_module_name(
+                    summary.as_ref().and_then(|s| s.module_name.as_deref()),
+                    module_json.as_deref(),
+                    &m.container_path,
+                    source_name,
+                )
+            }
+            erek_pkg::ContainerKind::AndroidApk
+            | erek_pkg::ContainerKind::AndroidAab
+            | erek_pkg::ContainerKind::IosIpa
+            | erek_pkg::ContainerKind::GenericZip => {
+                let entry_stem = file_stem(&m.entry_name);
+                if entry_stem.is_empty() {
+                    file_stem(source_name)
+                } else {
+                    entry_stem
+                }
+            }
+        };
         // Sanitize container-supplied names deterministically rather than
         // aborting read-only subcommands (`info`, `analyze`, `taint`, `dis`,
         // `decompile`) when a container carries quirky `module.json` strings,
         // while guaranteeing `is_safe_path_segment` for writer commands.
         let base = sanitize_module_name(&raw_base);
-        // A per-ability hap (ets/<Ability>/<Name>.abc …) or a container with
-        // case-only name variants (`Entry` + `entry`) yields modules whose
-        // output filenames collide on case-insensitive filesystems (APFS/NTFS).
-        // Deduplicate collision keys case-insensitively while preserving the
-        // original case in `m.name`: first occurrence keeps `base`, collisions
-        // get `<base>__<entry-stem>`, then `__N` on repeat.
+        // A per-ability hap (ets/<Ability>/<Name>.abc …), RNOH hybrid hap
+        // (`ets/modules.abc` + `resources/rawfile/bundle.harmony.js`), or a
+        // container with case-only name variants (`Entry` + `entry`) yields
+        // modules whose output filenames collide on case-insensitive
+        // filesystems (APFS/NTFS). Deduplicate collision keys case-insensitively
+        // while preserving the original case in `m.name`: first occurrence keeps
+        // `base`, collisions get `<base>__<entry-stem>`, then `__N` on repeat.
         let name = if used_keys.contains(&base.to_ascii_lowercase()) {
             let stem = sanitize_module_name(&file_stem(&m.entry_name));
             let mut candidate = sanitize_module_name(&format!("{base}__{stem}"));
@@ -180,6 +244,7 @@ fn container_modules(bytes: &[u8], source_name: &str) -> Result<Vec<InputModule>
         provenance.push_str(&m.entry_name);
         out.push(InputModule {
             name,
+            kind,
             abc,
             module_json,
             provenance,
@@ -366,9 +431,79 @@ mod tests {
     fn bare_abc_is_single_module() {
         let mods = load_bytes(b"\x00\x01", "foo/modules.abc", ModuleSelection::Single).unwrap();
         assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].kind, erek_pkg::BytecodeKind::Abc);
         assert_eq!(mods[0].name, "modules");
         assert_eq!(mods[0].abc.as_ref(), b"\x00\x01");
         assert_eq!(mods[0].provenance, "foo/modules.abc");
+    }
+
+    #[test]
+    fn resolve_bare_bytecode_kind_handles_corrupt_hbc_and_plaintext_js_suffixes() {
+        let hbc_magic = erek_pkg::HBC_MAGIC_U64.to_le_bytes();
+        // Magic bytes always take precedence over filename suffixes.
+        for name in ["index.android.bundle", "app.js", "main.jsbundle", "odd.abc"] {
+            assert_eq!(
+                resolve_bare_bytecode_kind(&hbc_magic, name).unwrap(),
+                erek_pkg::BytecodeKind::Hbc
+            );
+        }
+        assert_eq!(
+            resolve_bare_bytecode_kind(b"PANDA\x00\x00\x00", "weird.js").unwrap(),
+            erek_pkg::BytecodeKind::Abc
+        );
+
+        // Corrupt or truncated `.hbc` / `.hbc.bin` falls back to `BytecodeKind::Hbc`
+        // (including multi-byte UTF-8 stems where byte offsets could split codepoints).
+        for name in [
+            "corrupt.hbc",
+            "TRUNC.HBC",
+            "bundle.hbc.bin",
+            "BUNDLE.HBC.BIN",
+            "🎉.hbc",
+            "模块.hbc.bin",
+        ] {
+            assert_eq!(
+                resolve_bare_bytecode_kind(b"bad", name).unwrap(),
+                erek_pkg::BytecodeKind::Hbc,
+                "name={name}"
+            );
+            let mods = load_bytes(b"bad", name, ModuleSelection::Single).unwrap();
+            assert_eq!(mods[0].kind, erek_pkg::BytecodeKind::Hbc, "name={name}");
+        }
+
+        // Plain-text JS/Metro source suffixes produce a clear non-bytecode tool error.
+        let js_src = b"var __BUNDLE_START_TIME__ = Date.now(); console.log('plain');\n";
+        for name in [
+            "index.android.bundle",
+            "INDEX.IOS.BUNDLE",
+            "main.jsbundle",
+            "MAIN.JSBUNDLE",
+            "app.js",
+            "APP.JS",
+            "esm.mjs",
+            "ESM.MJS",
+            "common.cjs",
+            "COMMON.CJS",
+            "🎉a.js",
+        ] {
+            let err = load_bytes(js_src, name, ModuleSelection::Single).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "name={name}: {err}");
+            assert!(
+                err.to_string().contains(
+                    "is not precompiled Hermes (.hbc) or Panda (.abc) bytecode (appears to be plain-text JavaScript source)"
+                ),
+                "name={name}: {err}"
+            );
+        }
+
+        // Other unrecognized bare files default to `.abc`.
+        for name in ["bad.abc", "🎉a", "unknown.bin"] {
+            assert_eq!(
+                resolve_bare_bytecode_kind(b"bad", name).unwrap(),
+                erek_pkg::BytecodeKind::Abc,
+                "name={name}"
+            );
+        }
     }
 
     #[test]

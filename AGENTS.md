@@ -26,12 +26,12 @@ For binding architectural rules and historical design rulings, read:
 
 | Layer | Crates | Allowed Workspace Dependencies |
 | :--- | :--- | :--- |
-| **Container & ISA Base** | `erek-abc-isa`, `erek-abc-file`, `erek-pkg` | `erek-abc-isa` → *(none)*; `erek-abc-file` → `erek-abc-isa`; `erek-pkg` → *(none)* (all `#![forbid(unsafe_code)]`, zero `*-sys`) |
-| **Semantic SSA IR** | `erek-ir` | *(none — zero internal workspace dependencies)* |
+| **Container & ISA Base** | `erek-abc-isa`, `erek-abc-file`, `erek-hbc-isa`, `erek-hbc-file`, `erek-pkg` | `erek-abc-isa`, `erek-hbc-isa`, `erek-pkg` → *(none)*; `erek-abc-file` → `erek-abc-isa`; `erek-hbc-file` → `erek-hbc-isa` (all `#![forbid(unsafe_code)]`, zero `*-sys`) |
+| **Semantic SSA IR & Lift Core** | `erek-ir`, `erek-lift-core` | `erek-ir` → *(none — zero internal workspace dependencies)*; `erek-lift-core` → `erek-ir` |
 | **IR Passes & Analysis** | `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile` | `erek-opt`, `erek-analysis` → `erek-ir`; `erek-taint`, `erek-decompile` → `erek-ir`, `erek-analysis` |
-| **Format Converters** | `erek-abc-lift`, `erek-abc-lower` | `erek-abc-lift` → `erek-abc-file`, `erek-ir`, `erek-abc-isa`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa` |
-| **Platform Model Packs** | `erek-model-ohos` | `erek-model-ohos` → `erek-ir`, `erek-analysis`, `erek-taint`, optional `erek-decompile` (`feature = "decompile"`) |
-| **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` (gated behind optional default feature `mimalloc`) |
+| **Format Converters** | `erek-abc-lift`, `erek-abc-lower`, `erek-hbc-lift` | `erek-abc-lift` → `erek-abc-file`, `erek-abc-isa`, `erek-ir`, `erek-lift-core`; `erek-abc-lower` → `erek-ir`, `erek-abc-file`, `erek-abc-isa`; `erek-hbc-lift` → `erek-hbc-file`, `erek-hbc-isa`, `erek-ir`, `erek-lift-core` |
+| **Platform Model Packs** | `erek-model-ohos`, `erek-model-rn` | `erek-model-ohos` → `erek-ir`, `erek-analysis`, `erek-taint`, optional `erek-decompile` (`feature = "decompile"`); `erek-model-rn` → `erek-ir`, `erek-analysis`, `erek-taint` |
+| **Facade, Bindings & CLI** | `erek`, `bindings/erek-py`, `erek-cli`, `erek-workspace` (`tests/*`) | `erek` → 100% pure-Rust foundation (`erek-pkg`, `erek-abc-isa`, `erek-hbc-isa`, `erek-ir`); `erek-cli` is the **only** crate permitted to set `#[global_allocator]` (gated behind optional default feature `mimalloc`) |
 | **Excluded C++ Oracles** | `oracles/abc-cpp` (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) | Excluded from default Cargo workspace (`./scripts/test-local.sh oracle`); zero impact on default `cargo build/test --workspace` |
 
 ### Multi-Agent Coordination Rule
@@ -63,15 +63,17 @@ For binding architectural rules and historical design rulings, read:
 ## 4. Host Verification, 32 GiB Shared-Host Memory Ceiling & Cloud CI Policy
 
 - **Hard 32 GiB Physical-RAM Ceiling on Shared PVE Hosts (`refmon3`)**: Shared hosts such as `refmon3` run co-located team services (including GitLab CI runners) on shared physical memory. Every `erek` build, test, or CLI command on Linux dev hosts **must** run inside the shared systemd user cgroup slice `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`, plus polite `CARGO_BUILD_JOBS=8` / `RUST_TEST_THREADS=8` / `RAYON_NUM_THREADS=8`). `./scripts/run-capped.sh`, `./scripts/test-local.sh`, and `./scripts/bootstrap-cloud.sh` wrap the entire `cargo` / `rustc` / linker process tree in `erek.slice`, whereas `.cargo/config.toml` (`target.*.runner = "./scripts/run-capped.sh"`) wraps executed test/CLI binaries only — **never** run bare `cargo build|test|clippy` outside `./scripts/run-capped.sh` on `refmon3`.
-- **Zero Host Docker / C++ / Ruby Default Requirement**: Never invoke `docker` or `orbctl` during interactive development on local or cloud dev hosts (`refmon3`). Feature-free workspace builds (`cargo test --workspace --no-default-features`) compile **zero C and zero C++ crates** (requiring only `cargo`, the standard host linker `cc`, and `python3`); default workspace builds (`./scripts/test-local.sh full`) add only `erek-cli`'s optional default `mimalloc` allocator (`0` ArkCompiler C++, `0` Ruby, `0` Docker), while vendored C++17 differential oracles live in the excluded `oracles/abc-cpp/` workspace (`./scripts/test-local.sh oracle`). Public corpora hydrate over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh`; cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, 3-way parallel `Coverage`, and containerized `ark_js_vm` / `es2abc` oracle comparisons run on GitHub Actions CI (`22` jobs across 4 tiers + `erek-private-bench`).
+- **Zero Host Docker / C++ / Ruby Default Requirement**: Never invoke `docker` or `orbctl` during interactive development on local or cloud dev hosts (`refmon3`). Feature-free workspace builds (`cargo test --workspace --no-default-features`) compile **zero C and zero C++ crates** (requiring only `cargo`, the standard host linker `cc`, and `python3`); default workspace builds (`./scripts/test-local.sh full`) add only `erek-cli`'s optional default `mimalloc` allocator (`0` ArkCompiler C++, `0` Ruby, `0` Docker), while vendored C++17 differential oracles live in the excluded `oracles/abc-cpp/` workspace (`./scripts/test-local.sh oracle`). Public corpora hydrate over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh`; cross-OS builds, 32-bit targets, `ASan` / `UBSan` / `TSan` sanitizers, 3-way parallel `Coverage`, and containerized `ark_js_vm` / `es2abc` oracle comparisons run on GitHub Actions CI (`23` jobs across 4 tiers + `erek-private-bench`).
 - **Standard Cloud Bootstrap & Gate Runners**:
   ```sh
   ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + 32G erek.slice + pre-commit guard + corpus hydration + full L1 gate
   ./scripts/fetch-corpus.sh both       # hydrate 5,517 .abc + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
+  ./scripts/fetch-corpus.sh hbc-all    # hydrate 4,016 .hbc/RN fixtures + Hermes v84/v89/v96 CLI over HTTPS
   ./scripts/run-capped.sh <cmd...>     # run any ad-hoc cargo/python/CLI command inside shared 32 GiB erek.slice
   ./scripts/test-local.sh quick        # fmt + clippy + fast unit tests (<5s incremental)
   ./scripts/test-local.sh full         # fmt + clippy + rustdoc (-D warnings) + vendor-verify + workspace L1 tests (<15s)
   ./scripts/test-local.sh oracle       # optional C++17 differential oracle workspace (oracles/abc-cpp)
+  ./scripts/test-local.sh hbc-oracle   # Hermes v84/v89/v96 offline corpus + hermesc/hermes test262 Dream Gate
   ./scripts/test-local.sh corpus       # host-native #[ignore] corpus suites against hydrated exports/
   ./scripts/test-local.sh all          # full + corpus (zero Docker)
   ```

@@ -16,6 +16,12 @@
 //!   "environment input" stand-in).
 //! - [`SourceSpec::GlobalLoad`] — every `TryGetGlobal(name)` result is a
 //!   source (e.g. a host-provided global).
+//! - [`SourceSpec::CallReturn`] — every matching call taints its return value
+//!   (and trailing `(err, data)` / `(data)` callback data parameter).
+//! - [`SourceSpec::ModuleImport`] — every matching ES module / `RequireModule`
+//!   import binding is tainted at load.
+//! - [`SourceSpec::CallbackParam`] — every matching call resolves the closure
+//!   passed at `callback_arg` and seeds taint on its `tainted_params` formals.
 //! - [`SinkSpec::Call`] — calls whose callee names resolve to `name`
 //!   (through the global-load chain OR a resolved callee's
 //!   [`erek_ir::FunctionData::name`]).
@@ -84,6 +90,18 @@ pub enum SourceSpec {
         specifier: String,
         /// Exported binding name; `None` matches all bindings from `specifier`.
         import_name: Option<String>,
+    },
+    /// Every call whose callee-name candidates match `name` resolves the closure
+    /// passed at `callback_arg` (`0`-indexed call argument) and seeds taint on
+    /// the specified `0`-indexed visible formal parameters (`tainted_params`) of
+    /// that callback without tainting the call's own return value.
+    CallbackParam {
+        /// Canonical or qualified callee name (e.g. `"sensor.subscribe"`).
+        name: String,
+        /// `0`-indexed call argument position holding the callback closure.
+        callback_arg: usize,
+        /// `0`-indexed visible formal parameter indices of the callback to taint.
+        tainted_params: Vec<u16>,
     },
 }
 

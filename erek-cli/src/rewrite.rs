@@ -87,6 +87,7 @@ fn shape(file: &File) -> (usize, usize) {
 pub fn rewrite(module: &InputModule, opts: RewriteOptions) -> Result<RewrittenModule, CliError> {
     rewrite_core(
         module.name.clone(),
+        module.kind,
         module.provenance.clone(),
         Arc::clone(&module.abc),
         opts,
@@ -101,20 +102,27 @@ pub(crate) fn rewrite_owned(
 ) -> Result<RewrittenModule, CliError> {
     let InputModule {
         name,
+        kind,
         abc,
         provenance,
         ..
     } = module;
-    rewrite_core(name, provenance, abc, opts, timings)
+    rewrite_core(name, kind, provenance, abc, opts, timings)
 }
 
 fn rewrite_core(
     name: String,
+    kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc_in: Arc<[u8]>,
     opts: RewriteOptions,
     timings: bool,
 ) -> Result<RewrittenModule, CliError> {
+    if kind != erek_pkg::BytecodeKind::Abc {
+        return Err(CliError::User(format!(
+            "cannot rewrite {name} ({provenance}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)"
+        )));
+    }
     let ctx = || format!("rewrite {name} ({provenance})");
 
     // Stage 1: lazily decode the input bytes (`MethodCode::Span`).
@@ -268,6 +276,14 @@ pub fn write_all(
     out_dir: &Path,
     opts: RewriteOptions,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+    for m in modules {
+        if m.kind != erek_pkg::BytecodeKind::Abc {
+            return Err(CliError::User(format!(
+                "cannot rewrite {} ({}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)",
+                m.name, m.provenance
+            )));
+        }
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| {
         CliError::Tool(format!(
             "cannot create output directory {}: {e}",
@@ -294,6 +310,14 @@ pub(crate) fn write_all_owned(
     opts: RewriteOptions,
     timings: bool,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+    for m in &modules {
+        if m.kind != erek_pkg::BytecodeKind::Abc {
+            return Err(CliError::User(format!(
+                "cannot rewrite {} ({}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)",
+                m.name, m.provenance
+            )));
+        }
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| {
         CliError::Tool(format!(
             "cannot create output directory {}: {e}",
@@ -405,6 +429,7 @@ mod tests {
 
         let module = InputModule {
             name: "dbg".to_string(),
+            kind: erek_pkg::BytecodeKind::Abc,
             abc: Arc::from(input_abc),
             module_json: None,
             provenance: "dbg.abc".to_string(),

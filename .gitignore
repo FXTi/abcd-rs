@@ -1,5 +1,6 @@
 /target
 *.abc
+*.hbc
 /output
 .DS_Store
 

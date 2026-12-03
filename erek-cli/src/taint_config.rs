@@ -78,7 +78,7 @@ fn default_alias_rung() -> u8 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaintToml {
-    /// Optional built-in rule preset (`"ohos"`).
+    /// Optional built-in rule preset (`"ohos"` or `"rn"`).
     preset: Option<String>,
     /// Taint sources.
     #[serde(default)]
@@ -98,9 +98,9 @@ struct TaintToml {
     /// Unknown-call identity heuristic (default true).
     #[serde(default = "driver_default_true")]
     native_identity: bool,
-    /// Synthesize OpenHarmony lifecycle harness when applicable (default true).
-    /// Accepts both `ohos_lifecycle` and `lifecycle_harness`.
-    #[serde(default, alias = "lifecycle_harness")]
+    /// Synthesize platform lifecycle harness when applicable (default true).
+    /// Accepts `ohos_lifecycle`, `rn_lifecycle`, and `lifecycle_harness`.
+    #[serde(default, alias = "lifecycle_harness", alias = "rn_lifecycle")]
     ohos_lifecycle: Option<bool>,
     /// Access-path k-limit (default `DEFAULT_MAX_FIELD_CHAIN` = 5).
     #[serde(default = "default_max_field_chain")]
@@ -264,15 +264,19 @@ pub fn parse(text: &str) -> Result<TaintConfig, CliError> {
     raw.into_config()
 }
 
-/// Apply a named preset (`"ohos"`) onto `config`, rejecting unknown preset names.
+/// Apply a named preset (`"ohos"` or `"rn"`) onto `config`, rejecting unknown preset names.
 pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<(), CliError> {
     match preset {
         "ohos" => {
             erek_model_ohos::apply_ohos_preset(config);
             Ok(())
         }
+        "rn" => {
+            erek_model_rn::apply_rn_preset(config);
+            Ok(())
+        }
         other => Err(CliError::User(format!(
-            "unknown taint preset {other:?} (expected \"ohos\")"
+            "unknown taint preset {other:?} (expected \"ohos\" or \"rn\")"
         ))),
     }
 }
@@ -384,6 +388,16 @@ mod tests {
             parse("preset = \"ohos\"\nlifecycle_harness = false\n").unwrap();
         assert!(!preset_override_alias.lifecycle_harness);
         assert!(preset_override_alias.platform_model.is_some());
+
+        let rn_preset_cfg = parse("preset = \"rn\"").unwrap();
+        assert!(rn_preset_cfg.lifecycle_harness);
+        assert!(rn_preset_cfg.platform_model.is_some());
+        assert!(!rn_preset_cfg.sources.is_empty());
+        assert!(!rn_preset_cfg.sinks.is_empty());
+
+        let rn_override = parse("preset = \"rn\"\nrn_lifecycle = false\n").unwrap();
+        assert!(!rn_override.lifecycle_harness);
+        assert!(rn_override.platform_model.is_some());
     }
 
     #[test]

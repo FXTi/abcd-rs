@@ -228,6 +228,7 @@ fn dump_stmt(out: &mut String, s: &Stmt) {
             name,
             value,
             tolerant,
+            ..
         } => {
             let target = if crate::legalize::is_legal_ident(name) {
                 name.clone()
@@ -915,6 +916,7 @@ mod tests {
                 name: "1x".to_string(),
                 value: Expr::Lit(Lit::Null),
                 tolerant: true,
+                lexical_record: false,
             },
         );
         assert_eq!(out, "    globalThis[\"1x\"] = null /*try*/\n");

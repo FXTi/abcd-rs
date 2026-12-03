@@ -91,10 +91,11 @@ Higher-order summaries (`Array.prototype.{forEach,map,filter}`, `String.prototyp
   fall back to `Rung0` local def-chains without fabricating must-alias kills. If whole-module
   PTA exceeds `TaintConfig::pta_step_budget`, Rung 2 degrades explicitly to Rung 1 (with
   `Rung0` query fallback) and reports the active tier in `TaintReport::alias_rung_used`.
-- **Frame-ABI Discipline (`N66`)**: Call, callback-gap, `CallReturn`, and `JsBridgeRegistrationSpec`
-  proxy-bridge parameter binding honors implicit `[func][new.target][this]` / `[this]` / static
-  `H = 0` slots (`erek_analysis::frame::frame_slots_of`), over-approximating to all callee
-  parameter slots when a non-static `DynamicEcma` function carries an implicit ABI.
+- **Frame-ABI Discipline (`N66`)**: Call, callback-gap, `CallReturn`, `CallbackParam`, and
+  `JsBridgeRegistrationSpec` proxy-bridge parameter binding honors implicit
+  `[func][new.target][this]` / `[this]` / static `H = 0` slots
+  (`erek_analysis::frame::frame_slots_of`), over-approximating to all callee parameter slots
+  when a non-static `DynamicEcma` function carries an implicit ABI.
 - **Deterministic Reports (`N20`)**: Summary counters, gap edge tables, channel postings, and
   family sets use ordered maps/sets (`BTreeMap`/`BTreeSet`) or dense index order, and
   `TaintReport::hits` are canonically ordered by `(call, position, fact, sink)` with

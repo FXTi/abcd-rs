@@ -1,6 +1,6 @@
-# OpenHarmony Application Containers (`erek-pkg`)
+# Application Package Unpacker (`erek-pkg`)
 
-`erek-pkg` is a pure-Rust, zero-C container reader for OpenHarmony and HarmonyOS NEXT application packages (`.hap`, `.hsp`, `.app`, `.hqf`), extracting bytecode payloads and manifest metadata directly from in-memory byte slices (`&[u8]`).
+`erek-pkg` is a pure-Rust, zero-C magic-byte container unpacker for OpenHarmony/HarmonyOS NEXT packages (`.hap`, `.hsp`, `.app`, `.hqf`), Android packages (`.apk`, `.aab`), and iOS archives (`.ipa`), extracting `.abc` and `.hbc` bytecode payloads plus manifest metadata directly from in-memory byte slices (`&[u8]`).
 
 ---
 
@@ -27,6 +27,7 @@ OpenHarmony packages are restricted PKZIP archives produced by upstream `develop
 1. Within a single module container (`Container::Module`), `ets/modules.abc` is emitted **first** when present, followed by all remaining `.abc` entries (allocation-free ASCII case-insensitive `.abc` suffix match) in central-directory order.
 2. Every extracted `AbcModule<'a>` carries its `entry_name`, `container_path` provenance chain (for `.app` bundles), `EntryData<'a>`, `Compression` metadata, and associated manifest JSON (`module_json` from `module.json` / `config.json`, plus `patch_json` from `patch.json`) when present.
 3. Inside `Container::App`, resource-only or native-only nested `.hap`/`.hsp` archives that contain zero `.abc` entries are skipped cleanly (`Error::NoAbcEntry` is returned only when the entire container yields zero `.abc` modules across all nested packages, whereas structural corruption or CRC errors propagate immediately).
+4. **Magic-Byte Cross-Platform Extraction (`extract_pkg_modules`, `ADR-26` §3)**: Peeks at the first 12 uncompressed bytes of candidate ZIP entries (`Stored` slice or bounded streaming DEFLATE prefix) to classify `BytecodeKind::Abc` (`PANDA\0\0\0`) vs. `BytecodeKind::Hbc` (`HERMES_MAGIC`) regardless of file extension (`.bundle`, `.hbc`, `.so`, `.png`, `.dat`), classifies `.app` strictly from root-level `pack.info` / root `*.hap`/`*.hsp`, always preserves top-level bytecode alongside nested packages, and skips oversized non-bytecode media assets without aborting extraction.
 
 ---
 

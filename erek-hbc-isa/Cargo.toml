@@ -1,0 +1,15 @@
+[package]
+name = "erek-hbc-isa"
+description = "Meta Hermes Bytecode (.hbc) multi-version instruction set codec, switch-table alignment, and Fenwick branch relaxation for EREK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+bitflags = { workspace = true }

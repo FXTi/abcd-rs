@@ -81,6 +81,13 @@ pub struct DecompileIndex {
     pub slot_names: BTreeMap<u32, String>,
     /// Optional per-class isolated ES module slot tables (`build_split`).
     pub per_class_env: Option<HashMap<ClassId, RecordModuleEnv>>,
+    /// True when built for single-file emission (`DecompileIndex::build`), so
+    /// single-file mode keeps inline `Expr::Closure` emission even when `has_esm`
+    /// populates `per_class_env`.
+    pub(crate) is_single_file_build: bool,
+    /// Precomputed [`erek_ir::ClassRole::ModuleRecord`] entry functions promoted
+    /// to split files when built via [`Self::build_split`].
+    pub(crate) split_record_entries: Option<BTreeSet<FuncId>>,
     /// Constructors referenced by `DefineClass` / `DefineSendableClass`.
     pub class_ctors: HashSet<FuncId>,
     /// `(level, slot)` → closure bodies stored via `PutLexVar` anywhere in
@@ -88,13 +95,21 @@ pub struct DecompileIndex {
     pub lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>>,
     /// Memoized `ConstId` → sorted `MethodRef` [`FuncId`]s (`#103` `P3-DEC-1`).
     pub const_method_refs: ConstMethodRefCache,
+    /// `func.index()` → sanitized bare global names referenced by transitively
+    /// defined child functions of `func`.
+    descendant_bare_globals: Vec<BTreeSet<String>>,
+    /// True when any instruction in `module.insts` is `Op::LoadGlobalObject`.
+    has_load_global_object: bool,
 }
 
 impl DecompileIndex {
     /// Build all module-wide decompile lookup tables in one linear pass.
     pub fn build(module: &Module) -> Self {
         let const_method_refs = ConstMethodRefCache::build(module);
-        let mut parents = vec![None; module.functions.len()];
+        let n_funcs = module.functions.len();
+        let mut parents = vec![None; n_funcs];
+        let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
+        let mut own_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
         for (fi, f) in module.functions.iter().enumerate() {
             let p = FuncId::new(fi as u32);
             for &b in &f.blocks {
@@ -105,13 +120,57 @@ impl DecompileIndex {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
+                    match &inst.op {
+                        Op::TryGetGlobal { name, .. }
+                        | Op::StoreGlobal { name, .. }
+                        | Op::StoreGlobalRecord { name, .. }
+                        | Op::TryStoreGlobal { name, .. } => {
+                            own_bare_globals[fi].insert(sanitize(&sym_str(module, *name)));
+                        }
+                        _ => {}
+                    }
                     for_each_defined_child(&const_method_refs, &inst.op, |child| {
-                        if child != p
-                            && let Some(slot) = parents.get_mut(child.index())
-                        {
-                            slot.get_or_insert(p);
+                        if child != p {
+                            if let Some(slot) = parents.get_mut(child.index()) {
+                                slot.get_or_insert(p);
+                            }
+                            if let Some(plist) = defined_parents.get_mut(child.index())
+                                && !plist.contains(&p)
+                            {
+                                plist.push(p);
+                            }
                         }
                     });
+                }
+            }
+        }
+
+        let mut descendant_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
+        let mut work: Vec<FuncId> = Vec::new();
+        let mut visited: HashSet<FuncId> = HashSet::new();
+        for (fi, own) in own_bare_globals.iter().enumerate() {
+            if own.is_empty() {
+                continue;
+            }
+            visited.clear();
+            visited.insert(FuncId::new(fi as u32));
+            work.clear();
+            for &p in &defined_parents[fi] {
+                if visited.insert(p) {
+                    work.push(p);
+                }
+            }
+            while let Some(anc) = work.pop() {
+                let ai = anc.index();
+                if let Some(set) = descendant_bare_globals.get_mut(ai) {
+                    set.extend(own.iter().cloned());
+                }
+                if let Some(anc_parents) = defined_parents.get(ai) {
+                    for &gp in anc_parents {
+                        if visited.insert(gp) {
+                            work.push(gp);
+                        }
+                    }
                 }
             }
         }
@@ -119,9 +178,13 @@ impl DecompileIndex {
         let seed_chains = precompute_seed_chains(module, &parents, &const_method_refs);
 
         let mut class_ctors = HashSet::new();
+        let mut has_load_global_object = false;
         for inst in &module.insts {
             if let Op::DefineClass(cls) | Op::DefineSendableClass(cls) = &inst.op {
                 class_ctors.insert(cls.ctor);
+            }
+            if matches!(inst.op, Op::LoadGlobalObject) {
+                has_load_global_object = true;
             }
         }
 
@@ -160,9 +223,13 @@ impl DecompileIndex {
             seed_chains,
             slot_names: module_slot_names(module),
             per_class_env: has_esm.then(|| build_per_class_module_envs(module, &const_method_refs)),
+            is_single_file_build: true,
+            split_record_entries: None,
             class_ctors,
             lex_closure_stores,
             const_method_refs,
+            descendant_bare_globals,
+            has_load_global_object,
         }
     }
 
@@ -170,6 +237,9 @@ impl DecompileIndex {
     /// for `--split-modules` (#26 Phase 2).
     pub fn build_split(module: &Module) -> Self {
         let mut base = Self::build(module);
+        base.is_single_file_build = false;
+        base.split_record_entries =
+            Some(crate::split_records::collect_module_record_entries(module));
         if base.per_class_env.is_none() {
             base.per_class_env = Some(build_per_class_module_envs(module, &base.const_method_refs));
         }
@@ -189,6 +259,19 @@ impl DecompileIndex {
             .get(func.index())
             .and_then(Option::as_deref)
             .unwrap_or(&[])
+    }
+
+    /// Sanitized bare global names referenced by transitively defined child
+    /// functions of `func` (`O(1)` lookup).
+    #[inline]
+    pub(crate) fn descendant_bare_globals(&self, func: FuncId) -> Option<&BTreeSet<String>> {
+        self.descendant_bare_globals.get(func.index())
+    }
+
+    /// True when any instruction in `module.insts` is `Op::LoadGlobalObject` (`O(1)` lookup).
+    #[inline]
+    pub(crate) fn has_load_global_object(&self) -> bool {
+        self.has_load_global_object
     }
 }
 
@@ -527,7 +610,11 @@ fn common_prefix(a: &[Arc<EnvFrame>], b: &[Arc<EnvFrame>]) -> Vec<Arc<EnvFrame>>
 /// object-shape `MethodRef`s (all emitted inline at the site, so their
 /// captured chain is the site's env stack), resolved in `O(1)` via `method_refs`.
 #[inline]
-fn for_each_defined_child(method_refs: &ConstMethodRefCache, op: &Op, mut f: impl FnMut(FuncId)) {
+pub(crate) fn for_each_defined_child(
+    method_refs: &ConstMethodRefCache,
+    op: &Op,
+    mut f: impl FnMut(FuncId),
+) {
     match op {
         Op::DefineFunc { body, .. } => f(*body),
         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {

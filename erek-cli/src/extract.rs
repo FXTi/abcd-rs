@@ -1,4 +1,4 @@
-//! `erek extract` — write each module's `.abc` (and `module.json`) to disk.
+//! `erek extract` — write each module's `.abc` / `.hbc` (and `module.json`) to disk.
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +10,9 @@ use crate::input::{InputModule, load_container_modules};
 pub struct ExtractedModule {
     /// Module name (see [`crate::input::InputModule::name`]).
     pub name: String,
-    /// Byte size of the `.abc` payload.
+    /// Byte size of the extracted bytecode payload (`.abc` or `.hbc`).
     pub abc_size: usize,
-    /// Path the `.abc` was written to.
+    /// Path the bytecode payload (`.abc` or `.hbc`) was written to.
     pub abc_path: PathBuf,
     /// Path the module manifest was written to, if one existed.
     pub json_path: Option<PathBuf>,
@@ -57,7 +57,11 @@ fn plan_and_write(
     // enforces globally unique module names (input.rs dedup loop), so two
     // modules can never share a name at this point.
     for m in modules {
-        let abc_path = out_dir.join(format!("{}.abc", m.name));
+        let ext = match m.kind {
+            erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => "hbc",
+            erek_pkg::BytecodeKind::Abc => "abc",
+        };
+        let abc_path = out_dir.join(format!("{}.{ext}", m.name));
         let json_path = m
             .module_json
             .as_ref()

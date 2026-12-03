@@ -302,14 +302,18 @@ impl<'m> Emitter<'m> {
         {
             return self.peek_prepared(func, false).into_owned();
         }
-        match self.prepared.remove(&func) {
+        let mut pre = match self.prepared.remove(&func) {
             Some(pre) if !pre.top_level => pre,
             Some(other) => {
                 self.prepared.insert(func, other);
                 prepare_func_only(self.module, self.index, func, false)
             }
             None => prepare_func_only(self.module, self.index, func, false),
+        };
+        if let Some(ctx) = &self.split_rewrite {
+            crate::split_records::rewrite_split_prepared_func(ctx, &mut pre);
         }
+        pre
     }
 
     pub(in crate::emit) fn run_print_tasks(&mut self, root: PrintRoot<'_>, out: &mut String) {

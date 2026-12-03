@@ -1,6 +1,6 @@
 # Decompiler Architecture (`erek-decompile`)
 
-`erek-decompile` translates [`erek-ir::Module`](ir.md) into readable, syntactically valid JavaScript / TypeScript (and optional OpenHarmony ArkUI `@Component struct` source), verified end-to-end by recompiling emitted source with `es2abc` and comparing runtime behavior on `ark_js_vm`.
+`erek-decompile` translates [`erek-ir::Module`](ir.md) into readable, syntactically valid JavaScript / TypeScript (plus optional OpenHarmony ArkUI `@Component struct` source and CommonJS / Metro `module_records` splitting), verified end-to-end by recompiling emitted source with both `es2abc` (`ark_js_vm`) and `hermesc` (`hermes` `v84` / `v89` / `v96`).
 
 ---
 
@@ -46,3 +46,4 @@
 | **`dream_gate_t262`** | **`2,676 / 2,685`** `test262` fixtures pass `decompile → es2abc → ark_js_vm` (`0` decompile bugs; `9` documented generator-plumbing fallbacks in `scripts/test262-dream-divergences.json`) |
 | **`wild_gate`** | **`64 / 64`** `.abc` modules across the core-25 wild OpenHarmony `.hap` set recompile cleanly under `es2abc`, exercise `--split-modules` + `--arkui`, and match `scripts/wild-dream-divergences.json` (`< 1%` global fallback ceiling) |
 | **`merge-abc`** | Multi-file `--merge-abc` bundles across `12.0.6.0`–`24.0.0.0` decompiled with `--split-modules`, re-bundled by `es2abc --merge-abc`, and verified on `ark_js_vm` |
+| **`hbc_dream_gate` (`tests/hbc-pipeline/`)** | **`3,539 / 3,539`** runnable Hermes `v84` / `v89` / `v96` `project`, `upstream`, and `test262` `.hbc` fixtures recompile `100%` cleanly under `hermesc` and execute against `hermes` (`3,505` exact passes + `34` documented coroutine/loop-rotation ledger entries in `scripts/hbc-dream-divergences.json`, `0` undocumented, `0` stale) |

@@ -18,14 +18,19 @@ members = [
     "erek",
     "erek-abc-isa",
     "erek-abc-file",
+    "erek-hbc-isa",
+    "erek-hbc-file",
     "erek-ir",
+    "erek-lift-core",
     "erek-abc-lift",
     "erek-abc-lower",
+    "erek-hbc-lift",
     "erek-opt",
     "erek-analysis",
     "erek-taint",
     "erek-decompile",
     "erek-model-ohos",
+    "erek-model-rn",
     "erek-pkg",
     "erek-cli",
 ]
@@ -63,14 +68,19 @@ hashbrown = { version = "0.17", default-features = false }
 
 erek-abc-isa = { version = "0.1.0-alpha.1", path = "erek-abc-isa" }
 erek-abc-file = { path = "erek-abc-file" }
+erek-hbc-isa = { version = "0.1.0-alpha.1", path = "erek-hbc-isa" }
+erek-hbc-file = { path = "erek-hbc-file" }
 erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
+erek-lift-core = { path = "erek-lift-core" }
 erek-abc-lift = { path = "erek-abc-lift" }
 erek-abc-lower = { path = "erek-abc-lower" }
+erek-hbc-lift = { path = "erek-hbc-lift" }
 erek-opt = { path = "erek-opt" }
 erek-analysis = { path = "erek-analysis" }
 erek-taint = { path = "erek-taint" }
 erek-decompile = { path = "erek-decompile" }
 erek-model-ohos = { path = "erek-model-ohos" }
+erek-model-rn = { path = "erek-model-rn" }
 erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
 
 # (The root package has no runtime dependencies by design: it exists only
@@ -90,6 +100,11 @@ erek-analysis = { workspace = true }
 erek-taint = { workspace = true }
 erek-decompile = { workspace = true }
 erek-model-ohos = { workspace = true, features = ["decompile"] }
+erek-model-rn = { workspace = true }
+erek-hbc-isa = { workspace = true }
+erek-hbc-file = { workspace = true }
+erek-lift-core = { workspace = true }
+erek-hbc-lift = { workspace = true }
 erek-pkg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
