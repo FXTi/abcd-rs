@@ -1,15 +1,33 @@
-//! Narrowest-width `RawMnemonic` selection and operand packing for non-jump `HbcOp`s.
+//! Narrowest-width `RawMnemonic` selection and operand packing for non-relaxable `HbcOp`s.
 
 use crate::error::IsaError;
 use crate::generated::{HbcVersion, RawMnemonic};
-use crate::op::{HbcOp, Reg};
-use crate::switch::validate_switch_cases;
+use crate::op::{HbcOp, Label, Reg};
+use crate::switch::{validate_string_switch_cases, validate_switch_cases};
 
 #[derive(Clone, Copy)]
 pub(crate) enum PrepackedKind {
-    Fixed { bytes: [u8; 16], len: u8 },
-    Jump { site_idx: usize },
-    Switch { val: u8 },
+    Fixed {
+        bytes: [u8; 16],
+        len: u8,
+    },
+    Jump {
+        site_idx: usize,
+    },
+    FixedAddr32Jump {
+        opcode: u8,
+        target: Label,
+        cond_reg: u8,
+        types_mask: u16,
+    },
+    DenseSwitch {
+        opcode: u8,
+        val: u8,
+    },
+    StringSwitch {
+        opcode: u8,
+        val: u8,
+    },
 }
 
 #[inline]
@@ -165,25 +183,39 @@ fn pack_r2_u16_u32(
 fn pack_r2_u8_u32(
     ver: HbcVersion,
     name: &'static str,
-    r0: Reg,
-    r1: Reg,
+    imm_field: &'static str,
+    regs: (Reg, Reg),
     imm: u32,
-    m8: RawMnemonic,
-    m32: RawMnemonic,
+    mnems: (RawMnemonic, RawMnemonic),
 ) -> Result<FixedBuf, IsaError> {
-    let (a, b_reg) = (check_reg8(name, "r0", r0)?, check_reg8(name, "r1", r1)?);
+    let (a, b_reg) = (
+        check_reg8(name, "r0", regs.0)?,
+        check_reg8(name, "r1", regs.1)?,
+    );
     if let Ok(v8) = u8::try_from(imm) {
-        let mut b = FixedBuf::new(require_opcode(ver, m8, name)?);
+        let mut b = FixedBuf::new(require_opcode(ver, mnems.0, name)?);
         b.push_u8(a);
         b.push_u8(b_reg);
         b.push_u8(v8);
         Ok(b)
-    } else {
-        let mut b = FixedBuf::new(require_opcode(ver, m32, name)?);
+    } else if let Some(op32) = mnems.1.raw_opcode_in(ver) {
+        let mut b = FixedBuf::new(op32);
         b.push_u8(a);
         b.push_u8(b_reg);
         b.push_u32(imm);
         Ok(b)
+    } else if mnems.0.raw_opcode_in(ver).is_some() {
+        Err(IsaError::OperandOutOfRange {
+            op_name: name,
+            field: imm_field,
+            value: u64::from(imm),
+            max: u64::from(u8::MAX),
+        })
+    } else {
+        Err(IsaError::UnsupportedInVersion {
+            version: ver,
+            op_name: name,
+        })
     }
 }
 
@@ -209,7 +241,31 @@ fn pack_r1_u16_u32(
     }
 }
 
-/// Pack a non-jump instruction at its narrowest valid width for `ver`.
+#[inline]
+fn require_legacy(ver: HbcVersion, op_name: &'static str) -> Result<(), IsaError> {
+    if ver.is_v1() {
+        Err(IsaError::UnsupportedInVersion {
+            version: ver,
+            op_name,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn require_v1(ver: HbcVersion, op_name: &'static str) -> Result<(), IsaError> {
+    if ver.is_v1() {
+        Ok(())
+    } else {
+        Err(IsaError::UnsupportedInVersion {
+            version: ver,
+            op_name,
+        })
+    }
+}
+
+/// Pack a non-relaxable instruction at its narrowest valid width for `ver`.
 pub(crate) fn pack_non_branch(
     ver: HbcVersion,
     op: &HbcOp,
@@ -283,6 +339,7 @@ pub(crate) fn pack_non_branch(
             key_buf_idx,
             val_buf_idx,
         } => {
+            require_legacy(ver, name)?;
             let d = r8!("dst", dst);
             if let (Ok(k16), Ok(v16)) = (u16::try_from(*key_buf_idx), u16::try_from(*val_buf_idx)) {
                 let mut b = FixedBuf::new(op_byte!(NewObjectWithBuffer));
@@ -301,6 +358,62 @@ pub(crate) fn pack_non_branch(
                 b.push_u32(*val_buf_idx);
                 b
             }
+        }
+        HbcOp::NewObjectWithBufferV98 {
+            dst,
+            shape_id,
+            val_buf_idx,
+        } => {
+            require_v1(ver, name)?;
+            let d = r8!("dst", dst);
+            if let (Ok(s16), Ok(v16)) = (u16::try_from(shape_id.0), u16::try_from(*val_buf_idx)) {
+                let mut b = FixedBuf::new(op_byte!(NewObjectWithBuffer));
+                b.push_u8(d);
+                b.push_u16(s16);
+                b.push_u16(v16);
+                b
+            } else {
+                let mut b = FixedBuf::new(op_byte!(NewObjectWithBufferLong));
+                b.push_u8(d);
+                b.push_u32(shape_id.0);
+                b.push_u32(*val_buf_idx);
+                b
+            }
+        }
+        HbcOp::NewObjectWithBufferAndParent {
+            dst,
+            parent,
+            shape_id,
+            val_buf_idx,
+        } => {
+            let mut b = f2!(NewObjectWithBufferAndParent, dst, parent);
+            b.push_u32(shape_id.0);
+            b.push_u32(*val_buf_idx);
+            b
+        }
+        HbcOp::NewTypedObjectWithBuffer {
+            dst,
+            parent,
+            shape_id,
+            val_buf_idx,
+            non_enumerable,
+        } => {
+            let mut b = f2!(NewTypedObjectWithBuffer, dst, parent);
+            b.push_u32(shape_id.0);
+            b.push_u32(*val_buf_idx);
+            b.push_u8(*non_enumerable);
+            b
+        }
+        HbcOp::CacheNewObject {
+            dst,
+            constructor,
+            keys_shape_id,
+            cache_idx,
+        } => {
+            let mut b = f2!(CacheNewObject, dst, constructor);
+            b.push_u32(keys_shape_id.0);
+            b.push_u8(*cache_idx);
+            b
         }
         HbcOp::NewObject { dst } => f1!(NewObject, dst),
         HbcOp::NewObjectWithParent { dst, parent } => f2!(NewObjectWithParent, dst, parent),
@@ -332,6 +445,23 @@ pub(crate) fn pack_non_branch(
             b.push_u16(*size);
             b
         }
+        HbcOp::NewFastArray { dst, size } => {
+            let mut b = f1!(NewFastArray, dst);
+            b.push_u16(*size);
+            b
+        }
+        HbcOp::FastArrayLength { dst, array } => f2!(FastArrayLength, dst, array),
+        HbcOp::FastArrayLoad { dst, array, index } => f3!(FastArrayLoad, dst, array, index),
+        HbcOp::FastArrayStore {
+            array,
+            index,
+            value,
+        } => f3!(FastArrayStore, array, index, value),
+        HbcOp::FastArrayPush { array, value } => f2!(FastArrayPush, array, value),
+        HbcOp::FastArrayAppend {
+            dst_array,
+            src_array,
+        } => f2!(FastArrayAppend, dst_array, src_array),
         HbcOp::Mov { dst, src } => {
             if let (Ok(d8), Ok(s8)) = (u8::try_from(dst.0), u8::try_from(src.0)) {
                 let mut b = FixedBuf::new(op_byte!(Mov));
@@ -349,6 +479,15 @@ pub(crate) fn pack_non_branch(
         HbcOp::Not { dst, src } => f2!(Not, dst, src),
         HbcOp::BitNot { dst, src } => f2!(BitNot, dst, src),
         HbcOp::TypeOf { dst, src } => f2!(TypeOf, dst, src),
+        HbcOp::TypeOfIs {
+            dst,
+            src,
+            types_mask,
+        } => {
+            let mut b = f2!(TypeOfIs, dst, src);
+            b.push_u16(*types_mask);
+            b
+        }
         HbcOp::Eq { dst, lhs, rhs } => f3!(Eq, dst, lhs, rhs),
         HbcOp::StrictEq { dst, lhs, rhs } => f3!(StrictEq, dst, lhs, rhs),
         HbcOp::Neq { dst, lhs, rhs } => f3!(Neq, dst, lhs, rhs),
@@ -359,6 +498,7 @@ pub(crate) fn pack_non_branch(
         HbcOp::GreaterEq { dst, lhs, rhs } => f3!(GreaterEq, dst, lhs, rhs),
         HbcOp::Add { dst, lhs, rhs } => f3!(Add, dst, lhs, rhs),
         HbcOp::AddN { dst, lhs, rhs } => f3!(AddN, dst, lhs, rhs),
+        HbcOp::AddS { dst, lhs, rhs } => f3!(AddS, dst, lhs, rhs),
         HbcOp::Mul { dst, lhs, rhs } => f3!(Mul, dst, lhs, rhs),
         HbcOp::MulN { dst, lhs, rhs } => f3!(MulN, dst, lhs, rhs),
         HbcOp::Div { dst, lhs, rhs } => f3!(Div, dst, lhs, rhs),
@@ -376,11 +516,34 @@ pub(crate) fn pack_non_branch(
         HbcOp::Dec { dst, src } => f2!(Dec, dst, src),
         HbcOp::InstanceOf { dst, lhs, rhs } => f3!(InstanceOf, dst, lhs, rhs),
         HbcOp::IsIn { dst, lhs, rhs } => f3!(IsIn, dst, lhs, rhs),
+        HbcOp::PrivateIsIn {
+            dst,
+            sym,
+            obj,
+            cache_idx,
+        } => {
+            let mut b = f3!(PrivateIsIn, dst, sym, obj);
+            b.push_u8(*cache_idx);
+            b
+        }
+        HbcOp::GetParentEnvironment { dst, level } => {
+            let mut b = f1!(GetParentEnvironment, dst);
+            b.push_u8(*level);
+            b
+        }
         HbcOp::GetEnvironment { dst, depth } => {
+            require_legacy(ver, name)?;
             let mut b = f1!(GetEnvironment, dst);
             b.push_u8(*depth);
             b
         }
+        HbcOp::GetEnvironmentV98 { dst, env, level } => {
+            require_v1(ver, name)?;
+            let mut b = f2!(GetEnvironment, dst, env);
+            b.push_u8(*level);
+            b
+        }
+        HbcOp::GetClosureEnvironment { dst, closure } => f2!(GetClosureEnvironment, dst, closure),
         HbcOp::StoreToEnvironment { env, slot, value } => pack_env_store(
             ver,
             name,
@@ -412,7 +575,32 @@ pub(crate) fn pack_non_branch(
         }
         HbcOp::GetGlobalObject { dst } => f1!(GetGlobalObject, dst),
         HbcOp::GetNewTarget { dst } => f1!(GetNewTarget, dst),
-        HbcOp::CreateEnvironment { dst } => f1!(CreateEnvironment, dst),
+        HbcOp::LoadParentNoTraps { dst, obj } => f2!(LoadParentNoTraps, dst, obj),
+        HbcOp::TypedLoadParent { dst, obj } => f2!(TypedLoadParent, dst, obj),
+        HbcOp::CreateFunctionEnvironment { dst, size } => {
+            let mut b = f1!(CreateFunctionEnvironment, dst);
+            b.push_u8(*size);
+            b
+        }
+        HbcOp::CreateTopLevelEnvironment { dst, size } => {
+            let mut b = f1!(CreateTopLevelEnvironment, dst);
+            b.push_u32(*size);
+            b
+        }
+        HbcOp::CreateEnvironment { dst } => {
+            require_legacy(ver, name)?;
+            f1!(CreateEnvironment, dst)
+        }
+        HbcOp::CreateEnvironmentV98 {
+            dst,
+            parent_env,
+            size,
+        } => {
+            require_v1(ver, name)?;
+            let mut b = f2!(CreateEnvironment, dst, parent_env);
+            b.push_u32(*size);
+            b
+        }
         HbcOp::CreateInnerEnvironment { dst, parent, size } => {
             let mut b = f2!(CreateInnerEnvironment, dst, parent);
             b.push_u32(*size);
@@ -443,6 +631,19 @@ pub(crate) fn pack_non_branch(
                 ic_id!(dst, obj, cache_idx, name_id, GetById, GetByIdLong)
             }
         }
+        HbcOp::GetByIdWithReceiver {
+            dst,
+            obj,
+            cache_idx,
+            receiver,
+            name_id,
+        } => {
+            let mut b = f2!(GetByIdWithReceiverLong, dst, obj);
+            b.push_u8(*cache_idx);
+            b.push_u8(r8!("receiver", receiver));
+            b.push_u32(name_id.0);
+            b
+        }
         HbcOp::TryGetById {
             dst,
             obj,
@@ -455,12 +656,139 @@ pub(crate) fn pack_non_branch(
             cache_idx,
             name_id,
         } => ic_id!(obj, value, cache_idx, name_id, PutById, PutByIdLong),
+        HbcOp::PutByIdLoose {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        } => ic_id!(
+            obj,
+            value,
+            cache_idx,
+            name_id,
+            PutByIdLoose,
+            PutByIdLooseLong
+        ),
+        HbcOp::PutByIdStrict {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        } => ic_id!(
+            obj,
+            value,
+            cache_idx,
+            name_id,
+            PutByIdStrict,
+            PutByIdStrictLong
+        ),
         HbcOp::TryPutById {
             obj,
             value,
             cache_idx,
             name_id,
         } => ic_id!(obj, value, cache_idx, name_id, TryPutById, TryPutByIdLong),
+        HbcOp::TryPutByIdLoose {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        } => ic_id!(
+            obj,
+            value,
+            cache_idx,
+            name_id,
+            TryPutByIdLoose,
+            TryPutByIdLooseLong
+        ),
+        HbcOp::TryPutByIdStrict {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        } => ic_id!(
+            obj,
+            value,
+            cache_idx,
+            name_id,
+            TryPutByIdStrict,
+            TryPutByIdStrictLong
+        ),
+        HbcOp::PutOwnBySlotIdx {
+            obj,
+            value,
+            slot_idx,
+        } => pack_r2_u8_u32(
+            ver,
+            name,
+            "slot_idx",
+            (*obj, *value),
+            *slot_idx,
+            (
+                RawMnemonic::PutOwnBySlotIdx,
+                RawMnemonic::PutOwnBySlotIdxLong,
+            ),
+        )?,
+        HbcOp::GetOwnBySlotIdx { dst, obj, slot_idx } => pack_r2_u8_u32(
+            ver,
+            name,
+            "slot_idx",
+            (*dst, *obj),
+            *slot_idx,
+            (
+                RawMnemonic::GetOwnBySlotIdx,
+                RawMnemonic::GetOwnBySlotIdxLong,
+            ),
+        )?,
+        HbcOp::DefineOwnById {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        } => ic_id!(
+            obj,
+            value,
+            cache_idx,
+            name_id,
+            DefineOwnById,
+            DefineOwnByIdLong
+        ),
+        HbcOp::DefineOwnByIndex { obj, value, index } => pack_r2_u8_u32(
+            ver,
+            name,
+            "index",
+            (*obj, *value),
+            *index,
+            (
+                RawMnemonic::DefineOwnByIndex,
+                RawMnemonic::DefineOwnByIndexL,
+            ),
+        )?,
+        HbcOp::DefineOwnInDenseArray {
+            array,
+            value,
+            index,
+        } => {
+            if let Ok(idx8) = u8::try_from(*index) {
+                let mut b = f2!(DefineOwnInDenseArray, array, value);
+                b.push_u8(idx8);
+                b
+            } else {
+                let mut b = f2!(DefineOwnInDenseArrayL, array, value);
+                b.push_u16(*index);
+                b
+            }
+        }
+        HbcOp::DefineOwnByVal {
+            obj,
+            value,
+            key,
+            enumerable,
+        } => {
+            let mut b = f3!(DefineOwnByVal, obj, value, key);
+            b.push_u8(*enumerable);
+            b
+        }
         HbcOp::PutNewOwnById {
             obj,
             value,
@@ -482,11 +810,10 @@ pub(crate) fn pack_non_branch(
         HbcOp::PutOwnByIndex { obj, value, index } => pack_r2_u8_u32(
             ver,
             name,
-            *obj,
-            *value,
+            "index",
+            (*obj, *value),
             *index,
-            RawMnemonic::PutOwnByIndex,
-            RawMnemonic::PutOwnByIndexL,
+            (RawMnemonic::PutOwnByIndex, RawMnemonic::PutOwnByIndexL),
         )?,
         HbcOp::PutOwnByVal {
             obj,
@@ -502,8 +829,74 @@ pub(crate) fn pack_non_branch(
             r2_id!(dst, obj, name_id, DelById, DelByIdLong)
         }
         HbcOp::GetByVal { dst, obj, key } => f3!(GetByVal, dst, obj, key),
+        HbcOp::GetByIndex { dst, obj, index } => {
+            let mut b = f2!(GetByIndex, dst, obj);
+            b.push_u8(*index);
+            b
+        }
+        HbcOp::GetByValWithReceiver {
+            dst,
+            obj,
+            key,
+            receiver,
+        } => {
+            let mut b = f3!(GetByValWithReceiver, dst, obj, key);
+            b.push_u8(r8!("receiver", receiver));
+            b
+        }
         HbcOp::PutByVal { obj, key, value } => f3!(PutByVal, obj, key, value),
-        HbcOp::DelByVal { dst, obj, key } => f3!(DelByVal, dst, obj, key),
+        HbcOp::PutByValLoose { obj, key, value } => f3!(PutByValLoose, obj, key, value),
+        HbcOp::PutByValStrict { obj, key, value } => f3!(PutByValStrict, obj, key, value),
+        HbcOp::PutByValWithReceiver {
+            obj,
+            key,
+            value,
+            receiver,
+            is_strict,
+        } => {
+            let mut b = f3!(PutByValWithReceiver, obj, key, value);
+            b.push_u8(r8!("receiver", receiver));
+            b.push_u8(*is_strict);
+            b
+        }
+        HbcOp::DelByVal { dst, obj, key } => {
+            require_legacy(ver, name)?;
+            f3!(DelByVal, dst, obj, key)
+        }
+        HbcOp::DelByValV98 {
+            dst,
+            obj,
+            key,
+            is_strict,
+        } => {
+            require_v1(ver, name)?;
+            let mut b = f3!(DelByVal, dst, obj, key);
+            b.push_u8(*is_strict);
+            b
+        }
+        HbcOp::AddOwnPrivateBySym { obj, value, sym } => f3!(AddOwnPrivateBySym, obj, value, sym),
+        HbcOp::GetOwnPrivateBySym {
+            dst,
+            obj,
+            cache_idx,
+            sym,
+        } => {
+            let mut b = f2!(GetOwnPrivateBySym, dst, obj);
+            b.push_u8(*cache_idx);
+            b.push_u8(r8!("sym", sym));
+            b
+        }
+        HbcOp::PutOwnPrivateBySym {
+            obj,
+            value,
+            cache_idx,
+            sym,
+        } => {
+            let mut b = f2!(PutOwnPrivateBySym, obj, value);
+            b.push_u8(*cache_idx);
+            b.push_u8(r8!("sym", sym));
+            b
+        }
         HbcOp::PutOwnGetterSetterByVal {
             obj,
             key,
@@ -514,6 +907,18 @@ pub(crate) fn pack_non_branch(
             let mut b = f3!(PutOwnGetterSetterByVal, obj, key, getter);
             b.push_u8(r8!("setter", setter));
             b.push_u8(u8::from(*is_enumerable));
+            b
+        }
+        HbcOp::DefineOwnGetterSetterByVal {
+            obj,
+            key,
+            getter,
+            setter,
+            enumerable,
+        } => {
+            let mut b = f3!(DefineOwnGetterSetterByVal, obj, key, getter);
+            b.push_u8(r8!("setter", setter));
+            b.push_u8(*enumerable);
             b
         }
         HbcOp::GetPNameList {
@@ -541,22 +946,49 @@ pub(crate) fn pack_non_branch(
         HbcOp::Call { dst, callee, argc } => pack_r2_u8_u32(
             ver,
             name,
-            *dst,
-            *callee,
+            "argc",
+            (*dst, *callee),
             *argc,
-            RawMnemonic::Call,
-            RawMnemonic::CallLong,
+            (RawMnemonic::Call, RawMnemonic::CallLong),
         )?,
         HbcOp::Construct { dst, callee, argc } => pack_r2_u8_u32(
             ver,
             name,
-            *dst,
-            *callee,
+            "argc",
+            (*dst, *callee),
             *argc,
-            RawMnemonic::Construct,
-            RawMnemonic::ConstructLong,
+            (RawMnemonic::Construct, RawMnemonic::ConstructLong),
         )?,
         HbcOp::Call1 { dst, callee, arg0 } => f3!(Call1, dst, callee, arg0),
+        HbcOp::CallWithNewTarget {
+            dst,
+            callee,
+            new_target,
+            argc,
+        } => {
+            let mut b = f3!(CallWithNewTarget, dst, callee, new_target);
+            b.push_u8(*argc);
+            b
+        }
+        HbcOp::CallWithNewTargetLong {
+            dst,
+            callee,
+            new_target,
+            argc_reg,
+        } => {
+            let mut b = f3!(CallWithNewTargetLong, dst, callee, new_target);
+            b.push_u8(r8!("argc_reg", argc_reg));
+            b
+        }
+        HbcOp::CallRequire {
+            dst,
+            callee,
+            mod_idx,
+        } => {
+            let mut b = f2!(CallRequire, dst, callee);
+            b.push_u32(*mod_idx);
+            b
+        }
         HbcOp::CallDirect { dst, argc, func_id } => {
             let d = r8!("dst", dst);
             if let Ok(f16) = u16::try_from(func_id.0) {
@@ -651,7 +1083,7 @@ pub(crate) fn pack_non_branch(
             if sig.len() == 3 {
                 let strict = is_strict.ok_or(IsaError::UnsupportedInVersion {
                     version: ver,
-                    op_name: "DirectEval(missing is_strict for v96)",
+                    op_name: "DirectEval(missing is_strict for v96+)",
                 })?;
                 b.push_u8(u8::from(strict));
             } else if is_strict.is_some() {
@@ -664,12 +1096,50 @@ pub(crate) fn pack_non_branch(
         }
         HbcOp::Throw { value } => f1!(Throw, value),
         HbcOp::ThrowIfEmpty { dst, src } => f2!(ThrowIfEmpty, dst, src),
+        HbcOp::ThrowIfUndefined { dst, src } => f2!(ThrowIfUndefined, dst, src),
+        HbcOp::ThrowIfThisInitialized { checked_this } => f1!(ThrowIfThisInitialized, checked_this),
         HbcOp::Debugger => FixedBuf::new(op_byte!(Debugger)),
         HbcOp::AsyncBreakCheck => FixedBuf::new(op_byte!(AsyncBreakCheck)),
         HbcOp::ProfilePoint { point_idx } => {
             let mut b = FixedBuf::new(op_byte!(ProfilePoint));
             b.push_u16(*point_idx);
             b
+        }
+        HbcOp::CreateBaseClass {
+            dst_closure,
+            dst_home_obj,
+            env,
+            func_id,
+        } => {
+            if let Ok(f16) = u16::try_from(func_id.0) {
+                let mut b = f3!(CreateBaseClass, dst_closure, dst_home_obj, env);
+                b.push_u16(f16);
+                b
+            } else {
+                let mut b = f3!(CreateBaseClassLongIndex, dst_closure, dst_home_obj, env);
+                b.push_u32(func_id.0);
+                b
+            }
+        }
+        HbcOp::CreateDerivedClass {
+            dst_closure,
+            dst_home_obj,
+            env,
+            super_class,
+            func_id,
+        } => {
+            let sc = r8!("super_class", super_class);
+            if let Ok(f16) = u16::try_from(func_id.0) {
+                let mut b = f3!(CreateDerivedClass, dst_closure, dst_home_obj, env);
+                b.push_u8(sc);
+                b.push_u16(f16);
+                b
+            } else {
+                let mut b = f3!(CreateDerivedClassLongIndex, dst_closure, dst_home_obj, env);
+                b.push_u8(sc);
+                b.push_u32(func_id.0);
+                b
+            }
         }
         HbcOp::CreateClosure { dst, env, func_id } => {
             r2_id!(dst, env, func_id, CreateClosure, CreateClosureLongIndex)
@@ -693,6 +1163,25 @@ pub(crate) fn pack_non_branch(
             prototype,
             closure,
         } => f3!(CreateThis, dst, prototype, closure),
+        HbcOp::CreateThisForNew {
+            dst,
+            closure,
+            cache_idx,
+        } => {
+            let mut b = f2!(CreateThisForNew, dst, closure);
+            b.push_u8(*cache_idx);
+            b
+        }
+        HbcOp::CreateThisForSuper {
+            dst,
+            super_ctor,
+            new_target,
+            cache_idx,
+        } => {
+            let mut b = f3!(CreateThisForSuper, dst, super_ctor, new_target);
+            b.push_u8(*cache_idx);
+            b
+        }
         HbcOp::SelectObject {
             dst,
             this_obj,
@@ -758,14 +1247,33 @@ pub(crate) fn pack_non_branch(
         HbcOp::ToNumber { dst, src } => f2!(ToNumber, dst, src),
         HbcOp::ToNumeric { dst, src } => f2!(ToNumeric, dst, src),
         HbcOp::ToInt32 { dst, src } => f2!(ToInt32, dst, src),
+        HbcOp::ToUint32 { dst, src } => f2!(ToUint32, dst, src),
+        HbcOp::ToPropertyKey { dst, src } => f2!(ToPropertyKey, dst, src),
         HbcOp::AddEmptyString { dst, src } => f2!(AddEmptyString, dst, src),
+        HbcOp::CreatePrivateName { dst, desc_id } => {
+            let mut b = f1!(CreatePrivateName, dst);
+            b.push_u32(desc_id.0);
+            b
+        }
         HbcOp::GetArgumentsPropByVal {
             dst,
             index,
             lazy_reg,
         } => f3!(GetArgumentsPropByVal, dst, index, lazy_reg),
+        HbcOp::GetArgumentsPropByValLoose {
+            dst,
+            index,
+            lazy_reg,
+        } => f3!(GetArgumentsPropByValLoose, dst, index, lazy_reg),
+        HbcOp::GetArgumentsPropByValStrict {
+            dst,
+            index,
+            lazy_reg,
+        } => f3!(GetArgumentsPropByValStrict, dst, index, lazy_reg),
         HbcOp::GetArgumentsLength { dst, lazy_reg } => f2!(GetArgumentsLength, dst, lazy_reg),
         HbcOp::ReifyArguments { lazy_reg } => f1!(ReifyArguments, lazy_reg),
+        HbcOp::ReifyArgumentsStrict { lazy_reg } => f1!(ReifyArgumentsStrict, lazy_reg),
+        HbcOp::ReifyArgumentsLoose { lazy_reg } => f1!(ReifyArgumentsLoose, lazy_reg),
         HbcOp::CreateRegExp {
             dst,
             pattern_id,
@@ -786,7 +1294,7 @@ pub(crate) fn pack_non_branch(
             cases,
             ..
         } => {
-            let _ = op_byte!(SwitchImm);
+            let opcode = op_byte!(SwitchImm);
             let v8 = r8!("val", val);
             if (default_target.0 as usize) >= n {
                 return Err(IsaError::LabelOutOfBounds {
@@ -795,7 +1303,65 @@ pub(crate) fn pack_non_branch(
                 });
             }
             validate_switch_cases(*min, *max, cases, n)?;
-            return Ok((PrepackedKind::Switch { val: v8 }, 18));
+            return Ok((PrepackedKind::DenseSwitch { opcode, val: v8 }, 18));
+        }
+        HbcOp::UIntSwitchImm {
+            val,
+            default_target,
+            min,
+            max,
+            cases,
+        } => {
+            let opcode = op_byte!(UIntSwitchImm);
+            let v8 = r8!("val", val);
+            if (default_target.0 as usize) >= n {
+                return Err(IsaError::LabelOutOfBounds {
+                    label: *default_target,
+                    inst_count: n,
+                });
+            }
+            validate_switch_cases(*min, *max, cases, n)?;
+            return Ok((PrepackedKind::DenseSwitch { opcode, val: v8 }, 18));
+        }
+        HbcOp::StringSwitchImm {
+            val,
+            default_target,
+            cases,
+            ..
+        } => {
+            let opcode = op_byte!(StringSwitchImm);
+            let v8 = r8!("val", val);
+            if (default_target.0 as usize) >= n {
+                return Err(IsaError::LabelOutOfBounds {
+                    label: *default_target,
+                    inst_count: n,
+                });
+            }
+            validate_string_switch_cases(cases, n)?;
+            return Ok((PrepackedKind::StringSwitch { opcode, val: v8 }, 18));
+        }
+        HbcOp::JmpTypeOfIs {
+            target,
+            cond,
+            types_mask,
+        } => {
+            let opcode = op_byte!(JmpTypeOfIs);
+            let cond_reg = r8!("cond", cond);
+            if (target.0 as usize) >= n {
+                return Err(IsaError::LabelOutOfBounds {
+                    label: *target,
+                    inst_count: n,
+                });
+            }
+            return Ok((
+                PrepackedKind::FixedAddr32Jump {
+                    opcode,
+                    target: *target,
+                    cond_reg,
+                    types_mask: *types_mask,
+                },
+                8,
+            ));
         }
         HbcOp::StartGenerator => FixedBuf::new(op_byte!(StartGenerator)),
         HbcOp::ResumeGenerator { dst, is_return } => f2!(ResumeGenerator, dst, is_return),
@@ -820,7 +1386,41 @@ pub(crate) fn pack_non_branch(
             b.push_u8(u8::from(*ignore_inner_exception));
             b
         }
-        _ => unreachable!("jump variants are handled by classify_jump"),
+        HbcOp::Jmp { .. }
+        | HbcOp::JmpTrue { .. }
+        | HbcOp::JmpFalse { .. }
+        | HbcOp::JmpUndefined { .. }
+        | HbcOp::JmpBuiltinIs { .. }
+        | HbcOp::JmpBuiltinIsNot { .. }
+        | HbcOp::SaveGenerator { .. }
+        | HbcOp::JLess { .. }
+        | HbcOp::JNotLess { .. }
+        | HbcOp::JLessN { .. }
+        | HbcOp::JNotLessN { .. }
+        | HbcOp::JLessEqual { .. }
+        | HbcOp::JNotLessEqual { .. }
+        | HbcOp::JLessEqualN { .. }
+        | HbcOp::JNotLessEqualN { .. }
+        | HbcOp::JGreater { .. }
+        | HbcOp::JNotGreater { .. }
+        | HbcOp::JGreaterN { .. }
+        | HbcOp::JNotGreaterN { .. }
+        | HbcOp::JGreaterEqual { .. }
+        | HbcOp::JNotGreaterEqual { .. }
+        | HbcOp::JGreaterEqualN { .. }
+        | HbcOp::JNotGreaterEqualN { .. }
+        | HbcOp::JEqual { .. }
+        | HbcOp::JNotEqual { .. }
+        | HbcOp::JStrictEqual { .. }
+        | HbcOp::JStrictNotEqual { .. } => {
+            // Relaxable jump variants are classified ahead of `pack_non_branch` by `classify_jump`.
+            return Err(IsaError::OperandOutOfRange {
+                op_name: name,
+                field: "opcode",
+                value: 0,
+                max: 0,
+            });
+        }
     };
 
     let len = buf.len;

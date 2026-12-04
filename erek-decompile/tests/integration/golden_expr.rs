@@ -594,7 +594,7 @@ fn t08_guard_elision() {
     throw (new TypeError("Cannot destructure undefined or null"))
     ; fallback ThrowDeleteSuperProperty: `delete super.x` reconstruction (N); the throw IS the delete's semantics, but the op carries no object operand — the member expression is unrecoverable at Stage A (§5 row 63)
     throw (new TypeError("Assignment to constant variable."))
-    ; elided ThrowIfNotObject: for-in/for-of coercion guard; elided in loop reconstruction (§5 row 65)
+    throw-if-not-object p1
     ; elided AsyncFunctionEnter: async-machinery entry; recognized and elided inside `async function` emission (§5 row 72)
     throw p1
 "#;

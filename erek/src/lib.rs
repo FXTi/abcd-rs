@@ -13,9 +13,9 @@
 //! - [`abc_isa`] (`erek-abc-isa`) — table-driven ArkCompiler (`.abc`) bytecode
 //!   decoder (`0.0.0.2` and `9.0.0.0`–`24.0.0.0`), Fenwick branch-relaxing
 //!   encoder, and in-place entity relocator.
-//! - [`hbc_isa`] (`erek-hbc-isa`) — table-driven Meta Hermes (`.hbc` `v84`–`v96`)
+//! - [`hbc_isa`] (`erek-hbc-isa`) — table-driven Meta Hermes (`.hbc` `v84`–`v99`)
 //!   bytecode decoder, narrowest-width Fenwick branch-relaxing encoder, and
-//!   4-byte aligned `SwitchImm` jump-table codec.
+//!   4-byte aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` jump-table codec.
 //! - [`ir`] (`erek-ir`) — closed, container-neutral SSA intermediate
 //!   representation, Georgiadis Semi-NCA dominator tree, two-tier JS `Effects`,
 //!   and SSA verifier.

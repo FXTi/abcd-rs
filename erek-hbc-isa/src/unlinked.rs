@@ -4,7 +4,7 @@ use crate::error::IsaError;
 use crate::generated::{HbcVersion, OperandType, RawMnemonic};
 use crate::op::Reg;
 
-/// Maximum number of wire operands on any Legacy HBC instruction (`Call4` has 6).
+/// Maximum number of wire operands on any HBC instruction across `v84`–`v99` (`Call4` has 6).
 pub const MAX_RAW_OPERANDS: usize = 6;
 
 /// Width-normalized wire operand value decoded directly from an [`OperandType`] slot.

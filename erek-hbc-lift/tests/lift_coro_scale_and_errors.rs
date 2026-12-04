@@ -726,3 +726,112 @@ fn sld_materialization_budget_rejects_excess_identically_in_parallel_and_sequent
         }
     );
 }
+
+#[test]
+fn huge_frame_size_and_argc_rejected_immediately() {
+    let mut b = HbcBuilder::new(HbcVersion::V96);
+    let g_name = b.add_identifier("global");
+    b.add_function(FunctionSpec::new(
+        g_name,
+        1,
+        4,
+        vec![
+            HbcOp::LoadConstUndefined { dst: Reg(0) },
+            HbcOp::Ret { value: Reg(0) },
+        ],
+    ));
+    let mut file = HbcFile::decode(&b.build().unwrap()).unwrap();
+    file.functions[0].frame_size = 0xFFFF_FFFF;
+    file.functions[0].instructions[0].op = HbcOp::CallBuiltin {
+        dst: Reg(0),
+        builtin_idx: 0,
+        argc: 0xFFFF_FFF0,
+    };
+    assert!(matches!(
+        lift_hbc(&file),
+        Err(LiftError::RegIndexOverflow {
+            func_id: FunctionId(0),
+            reg: 0xFFFF_FFFF,
+        })
+    ));
+}
+
+#[test]
+fn generator_set_delegated_emits_set_generator_state_marker() {
+    let (ver, set_del_idx) = [
+        HbcVersion::V99,
+        HbcVersion::V98,
+        HbcVersion::V96,
+        HbcVersion::V89,
+        HbcVersion::V84,
+    ]
+    .into_iter()
+    .find_map(|v| {
+        HbcBuiltin::HermesBuiltinGeneratorSetDelegated
+            .to_index(v)
+            .map(|idx| (v, idx))
+    })
+    .expect("HermesBuiltinGeneratorSetDelegated present in supported version");
+    let mut b = HbcBuilder::new(ver);
+    let g_name = b.add_identifier("global");
+    let gen_name = b.add_identifier("?anon_0_gen");
+    b.add_function(FunctionSpec::new(
+        g_name,
+        1,
+        6,
+        vec![
+            HbcOp::LoadConstUndefined { dst: Reg(0) },
+            HbcOp::CreateGenerator {
+                dst: Reg(1),
+                env: Reg(0),
+                func_id: FunctionId(1),
+            },
+            HbcOp::Ret { value: Reg(1) },
+        ],
+    ));
+    b.add_function(FunctionSpec::new(
+        gen_name,
+        1,
+        8,
+        vec![
+            HbcOp::StartGenerator,
+            HbcOp::ResumeGenerator {
+                dst: Reg(0),
+                is_return: Reg(1),
+            },
+            HbcOp::CallBuiltin {
+                dst: Reg(2),
+                builtin_idx: set_del_idx,
+                argc: 1,
+            },
+            HbcOp::SaveGenerator { target: Label(5) },
+            HbcOp::Ret { value: Reg(0) },
+            HbcOp::ResumeGenerator {
+                dst: Reg(3),
+                is_return: Reg(1),
+            },
+            HbcOp::CompleteGenerator,
+            HbcOp::Ret { value: Reg(3) },
+        ],
+    ));
+    let hbc = HbcFile::decode(&b.build().unwrap()).unwrap();
+    let m = lift_hbc(&hbc).expect("lift delegated generator");
+    assert!(verify_module(&m).is_ok());
+    let ops: Vec<&Op> = m
+        .func(FuncId::new(1))
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|&bb| &m.block(bb).unwrap().insts)
+        .map(|&iid| &m.inst(iid).unwrap().op)
+        .collect();
+    let set_pos = ops
+        .iter()
+        .position(|op| matches!(op, Op::SetGeneratorState { state: 1, .. }))
+        .expect("expected Op::SetGeneratorState { state: 1, .. }");
+    let suspend_pos = ops
+        .iter()
+        .position(|op| matches!(op, Op::SuspendGenerator { .. }))
+        .expect("expected Op::SuspendGenerator");
+    assert!(set_pos < suspend_pos);
+}

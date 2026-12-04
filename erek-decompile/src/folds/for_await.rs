@@ -234,7 +234,12 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
         return None;
     }
     h += 1;
-    while matches!(hdr.get(h), Some(Leaf::Raw(Stmt::Elided { .. }))) {
+    while matches!(
+        hdr.get(h),
+        Some(Leaf::Raw(
+            Stmt::Elided { .. } | Stmt::ThrowIfNotObject { .. }
+        ))
+    ) {
         h += 1;
     }
     let await_name = match hdr.get(h) {
@@ -250,7 +255,12 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
         _ => return None,
     };
     h += 1;
-    while matches!(hdr.get(h), Some(Leaf::Raw(Stmt::Elided { .. }))) {
+    while matches!(
+        hdr.get(h),
+        Some(Leaf::Raw(
+            Stmt::Elided { .. } | Stmt::ThrowIfNotObject { .. }
+        ))
+    ) {
         h += 1;
     }
     let done_name = match hdr.get(h) {

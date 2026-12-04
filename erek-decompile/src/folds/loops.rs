@@ -1080,7 +1080,12 @@ pub(in crate::folds) fn match_for_of(
         }
     }
     k += 1;
-    while matches!(hdr.get(k), Some(Leaf::Raw(Stmt::Elided { .. }))) {
+    while matches!(
+        hdr.get(k),
+        Some(Leaf::Raw(
+            Stmt::Elided { .. } | Stmt::ThrowIfNotObject { .. }
+        ))
+    ) {
         k += 1;
     }
     let done_name = match hdr.get(k) {
@@ -1494,7 +1499,8 @@ pub(in crate::folds) fn subst_temp_in_leaf(l: &mut Leaf, vid: ValueId, replaceme
             Stmt::Declare { value, .. }
             | Stmt::PhiAssign { value, .. }
             | Stmt::Expr(value)
-            | Stmt::Throw(value) => subst_temp_in_expr(value, vid, replacement),
+            | Stmt::Throw(value)
+            | Stmt::ThrowIfNotObject { value, .. } => subst_temp_in_expr(value, vid, replacement),
             Stmt::Return(Some(e)) => subst_temp_in_expr(e, vid, replacement),
             Stmt::StoreProp { object, value, .. } => {
                 subst_temp_in_expr(object, vid, replacement);
@@ -1964,6 +1970,11 @@ pub(in crate::folds) fn walk_cleanup(
                                     *return_load = true;
                                 }
                                 if !cleanup_expr_ok(e, &return_fn_temps) {
+                                    *bad = true;
+                                }
+                            }
+                            Leaf::Raw(Stmt::ThrowIfNotObject { value, .. }) => {
+                                if !cleanup_expr_ok(value, &return_fn_temps) {
                                     *bad = true;
                                 }
                             }

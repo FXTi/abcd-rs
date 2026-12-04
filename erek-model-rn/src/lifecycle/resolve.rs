@@ -7,11 +7,14 @@ use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::consts::Const;
 use erek_ir::function::{Inst, ValueDef};
-use erek_ir::id::{ConstId, FuncId, ModuleRecordId, ValueId};
+use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{Module, ModuleRecordKind};
-use erek_ir::op::{CallKind, Op};
+use erek_ir::op::{CallKind, LexEnvKind, Op};
 
-use crate::metro::{const_string_from_val, peel_closure_func, sym_str};
+use crate::metro::{
+    classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
+    peel_closure_func, peel_interop_wrapper_val, sym_str,
+};
 use crate::taint::names::{normalize_rn_specifier, rn_canonical_import_alias};
 
 #[derive(Clone, Debug)]
@@ -64,7 +67,10 @@ pub(super) fn resolve_component_values(
     let mut stack = seed_vals;
 
     while let Some((in_fid, raw_v)) = stack.pop() {
-        let v = peel_movs(module, raw_v);
+        let owner_cid = links
+            .func_class(in_fid)
+            .or_else(|| module.func(in_fid).map(|f| f.class_id));
+        let v = peel_interop_wrapper_val(module, owner_cid, raw_v);
         if !visited.insert((in_fid, v)) || visited.len() > 64 {
             continue;
         }
@@ -94,7 +100,7 @@ pub(super) fn resolve_component_values(
                 }
             }
             Op::LoadModuleVar { index, kind } => {
-                if let Some(cid) = links.func_class(in_fid) {
+                if let Some(cid) = owner_cid {
                     if kind.is_local() {
                         let sr = ModuleSlotRef {
                             class_id: cid,
@@ -123,6 +129,19 @@ pub(super) fn resolve_component_values(
             }
             Op::LoadProp { object, .. } => {
                 stack.push((in_fid, *object));
+            }
+            Op::LoadPropDyn { object, key } if const_string_sym_str(module, *key).is_some() => {
+                stack.push((in_fid, *object));
+            }
+            Op::Call {
+                callee,
+                args,
+                kind: CallKind::Direct | CallKind::Dynamic,
+                ..
+            } if args.len() == 1
+                && classify_interop_callee_in_class(module, owner_cid, *callee).is_some() =>
+            {
+                stack.push((in_fid, args[0]));
             }
             Op::GetLexVar { slot, .. } => {
                 if let Some(cid) = module.func(in_fid).map(|f| f.class_id)
@@ -310,15 +329,16 @@ pub(super) fn collect_object_callable_props(
     class_defs: &BTreeMap<ValueId, ClassDefSummary>,
 ) -> BTreeMap<String, Vec<FuncId>> {
     let mut out: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
-    let root = peel_movs(module, obj_val);
+    let owner_cid = module.func(caller_fid).map(|f| f.class_id);
+    let root = peel_interop_wrapper_val(module, owner_cid, obj_val);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def) {
         match module.inst(iid).map(|i| &i.op) {
             Some(Op::Call {
                 callee,
-                kind: CallKind::New,
+                kind: CallKind::New | CallKind::NewSpread,
                 ..
             }) => {
-                let pc = peel_movs(module, *callee);
+                let pc = peel_interop_wrapper_val(module, owner_cid, *callee);
                 if let Some(sum) = class_defs.get(&pc) {
                     return sum.methods.clone();
                 }
@@ -358,7 +378,8 @@ pub(super) fn extract_named_object_props(
     want_prop: &str,
 ) -> Vec<(FuncId, ValueId)> {
     let mut out = Vec::new();
-    let root = peel_movs(module, obj_val);
+    let owner_cid = module.func(caller_fid).map(|f| f.class_id);
+    let root = peel_interop_wrapper_val(module, owner_cid, obj_val);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def)
         && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
         && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
@@ -448,12 +469,16 @@ pub(crate) fn resolve_rn_callee_name(
     in_func: FuncId,
     val: ValueId,
 ) -> Option<String> {
+    let mut cur_func = in_func;
     let mut cur = val;
     let mut suffixes: Vec<&str> = Vec::new();
     let mut visited: BTreeSet<ValueId> = BTreeSet::new();
 
     let mut base = loop {
-        let root = peel_movs(module, cur);
+        let owner_cid = links
+            .func_class(cur_func)
+            .or_else(|| module.func(cur_func).map(|f| f.class_id));
+        let root = peel_interop_wrapper_val(module, owner_cid, cur);
         if !visited.insert(root) || visited.len() > 24 {
             return None;
         }
@@ -468,32 +493,34 @@ pub(crate) fn resolve_rn_callee_name(
                 cur = *object;
             }
             Op::LoadPropDyn { object, key } => {
-                let k = const_string_from_val(module, *key)?;
-                let matched_static = match k.as_str() {
-                    "registerComponent" => "registerComponent",
-                    "registerRunnable" => "registerRunnable",
-                    "registerCallableModule" => "registerCallableModule",
-                    "addListener" => "addListener",
-                    "emit" => "emit",
-                    "addEventListener" => "addEventListener",
-                    "WebView" => "WebView",
-                    "Screen" => "Screen",
-                    "default" => "default",
-                    _ => return None,
-                };
-                suffixes.push(matched_static);
+                let k = const_string_sym_str(module, *key)?;
+                if k.is_empty() {
+                    return None;
+                }
+                suffixes.push(k);
                 cur = *object;
             }
             Op::RequireModule { specifier } => {
-                return resolve_require_spec_name(module, links, in_func, *specifier).map(
+                return resolve_require_spec_name(module, links, cur_func, *specifier).map(
                     |mut b| {
                         append_suffixes(&mut b, suffixes);
                         b
                     },
                 );
             }
+            Op::LoadModuleVar { index, kind } if kind.is_local() => {
+                let cid = owner_cid?;
+                let &(sfid, sv) = links
+                    .stored_values(ModuleSlotRef {
+                        class_id: cid,
+                        slot: *index,
+                    })
+                    .first()?;
+                cur_func = sfid;
+                cur = sv;
+            }
             Op::LoadModuleVar { index, kind } if !kind.is_local() => {
-                let cid = links.func_class(in_func)?;
+                let cid = owner_cid?;
                 let ext = links.external_load(cid, *index)?;
                 if let Some(&(spec_sym, imp_sym)) = ext.external_imports.first() {
                     let raw_spec = sym_str(module, spec_sym);
@@ -508,16 +535,21 @@ pub(crate) fn resolve_rn_callee_name(
                     }
                     break format!("{norm_spec}.{imp}");
                 }
-                if let Some(&sr) = ext.slots.first()
-                    && let Some(rec) = module.class_module_record(sr.class_id)
-                {
-                    let rname = sym_str(module, rec.name);
-                    break normalize_rn_specifier(rname).unwrap_or_else(|| rname.to_owned());
+                if let Some(&sr) = ext.slots.first() {
+                    if let Some(&(sfid, sv)) = links.stored_values(sr).first() {
+                        cur_func = sfid;
+                        cur = sv;
+                        continue;
+                    }
+                    if let Some(rec) = module.class_module_record(sr.class_id) {
+                        let rname = sym_str(module, rec.name);
+                        break normalize_rn_specifier(rname).unwrap_or_else(|| rname.to_owned());
+                    }
                 }
                 return None;
             }
             Op::GetModuleNamespace { index } => {
-                let cid = links.func_class(in_func)?;
+                let cid = owner_cid?;
                 if let Some(spec_sym) = links.namespace_external(cid, *index) {
                     let raw = sym_str(module, spec_sym);
                     break normalize_rn_specifier(raw).unwrap_or_else(|| raw.to_owned());
@@ -530,13 +562,25 @@ pub(crate) fn resolve_rn_callee_name(
                 }
                 return None;
             }
+            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                let cid = owner_cid?;
+                let (sfid, sv) = unique_class_lex_store(module, cid, *slot)?;
+                cur_func = sfid;
+                cur = sv;
+            }
             Op::Call {
                 callee: inner_cal,
                 args: inner_args,
                 kind: CallKind::Direct | CallKind::Dynamic,
                 ..
             } => {
-                let inner_root = peel_movs(module, *inner_cal);
+                if inner_args.len() == 1
+                    && classify_interop_callee_in_class(module, owner_cid, *inner_cal).is_some()
+                {
+                    cur = inner_args[0];
+                    continue;
+                }
+                let inner_root = peel_interop_wrapper_val(module, owner_cid, *inner_cal);
                 if let Some(ValueDef::Inst(ciid)) = module.value(inner_root).map(|v| v.def)
                     && let Some(Op::TryGetGlobal { name, .. } | Op::LoadProp { name, .. }) =
                         module.inst(ciid).map(|i| &i.op)
@@ -561,7 +605,7 @@ pub(crate) fn resolve_rn_callee_name(
             }
             Op::Call {
                 callee: new_cal,
-                kind: CallKind::New,
+                kind: CallKind::New | CallKind::NewSpread,
                 ..
             } => {
                 cur = *new_cal;
@@ -572,6 +616,40 @@ pub(crate) fn resolve_rn_callee_name(
 
     append_suffixes(&mut base, suffixes);
     if base.is_empty() { None } else { Some(base) }
+}
+
+fn unique_class_lex_store(module: &Module, cid: ClassId, slot: u16) -> Option<(FuncId, ValueId)> {
+    let cls = module.class(cid)?;
+    let mut found: Option<(FuncId, ValueId)> = None;
+    for &mfid in &cls.methods {
+        let Some(mfd) = module.func(mfid) else {
+            continue;
+        };
+        for &mb in &mfd.blocks {
+            let Some(mbb) = module.block(mb) else {
+                continue;
+            };
+            for &miid in &mbb.insts {
+                if let Some(Op::PutLexVar {
+                    slot: pslot,
+                    value,
+                    kind,
+                    ..
+                }) = module.inst(miid).map(|i| &i.op)
+                    && *kind != LexEnvKind::Patch
+                    && *pslot == slot
+                {
+                    let pv = peel_movs(module, *value);
+                    match found {
+                        None => found = Some((mfid, pv)),
+                        Some((_, prev)) if prev == pv => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 fn append_suffixes(base: &mut String, suffixes: Vec<&str>) {
@@ -623,5 +701,136 @@ fn record_canonical_name(module: &Module, mid: ModuleRecordId) -> Option<String>
         None
     } else {
         Some(normalize_rn_specifier(raw).unwrap_or_else(|| raw.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::specifier::RN_SPECIFIER_POLICY;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, FunctionData, Value};
+    use erek_ir::id::{BlockId, InstId};
+    use erek_ir::module::{ClassData, ClassRole, FuncRole, FunctionKind};
+    use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
+
+    fn emit_val(module: &mut Module, bid: BlockId, op: Op) -> ValueId {
+        let iid = InstId::new(module.insts.len() as u32);
+        let vid = ValueId::new(module.values.len() as u32);
+        module.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        module.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: bid,
+            loc: None,
+        });
+        module.blocks[bid.index()].insts.push(iid);
+        vid
+    }
+
+    #[test]
+    fn resolve_rn_callee_peels_babel_and_metro_interop_wrappers_and_default() {
+        let mut m = Module::new();
+        let desc = m.sym.intern("L_GLOBAL;");
+        let gname = m.sym.intern("_GLOBAL");
+        let mut cls = ClassData::new(desc, gname);
+        cls.role = ClassRole::Global;
+        let cid = ClassId::new(0);
+        m.classes.push(cls);
+
+        let fn_sym = m.sym.intern("entry");
+        let fid = FuncId::new(0);
+        let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+        fd.role = FuncRole::ModuleInit;
+        fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+        let bid = BlockId::new(0);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+
+        let rn_sym = m.sym.intern("react-native");
+        let rn_cid = m.consts.intern(Const::String(rn_sym));
+        let spec_v = emit_val(&mut m, bid, Op::LoadConst(rn_cid));
+        let req_v = emit_val(&mut m, bid, Op::RequireModule { specifier: spec_v });
+        let undef_cid = m.consts.intern(Const::Undefined);
+        let undef_v = emit_val(&mut m, bid, Op::LoadConst(undef_cid));
+
+        let mut check_helper = |helper: &str, with_default: bool| -> ValueId {
+            let hsym = m.sym.intern(helper);
+            let hfn = emit_val(
+                &mut m,
+                bid,
+                Op::TryGetGlobal {
+                    name: hsym,
+                    default: Some(undef_v),
+                },
+            );
+            let mut obj = emit_val(
+                &mut m,
+                bid,
+                Op::Call {
+                    callee: hfn,
+                    this: Some(undef_v),
+                    args: vec![req_v],
+                    kind: CallKind::Direct,
+                },
+            );
+            if with_default {
+                let dsym = m.sym.intern("default");
+                obj = emit_val(
+                    &mut m,
+                    bid,
+                    Op::LoadProp {
+                        object: obj,
+                        name: dsym,
+                    },
+                );
+            }
+            let lsym = m.sym.intern("Linking");
+            let lnk = emit_val(
+                &mut m,
+                bid,
+                Op::LoadProp {
+                    object: obj,
+                    name: lsym,
+                },
+            );
+            let osym = m.sym.intern("openURL");
+            emit_val(
+                &mut m,
+                bid,
+                Op::LoadProp {
+                    object: lnk,
+                    name: osym,
+                },
+            )
+        };
+
+        let c_def = check_helper("_interopRequireDefault", true);
+        let c_wild = check_helper("_interopRequireWildcard", false);
+        let c_imp_def = check_helper("importDefault", true);
+        let c_imp_all = check_helper("importAll", false);
+        let ret_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(ret_iid);
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, RN_SPECIFIER_POLICY);
+        for v in [c_def, c_wild, c_imp_def, c_imp_all] {
+            assert_eq!(
+                resolve_rn_callee_name(&m, &links, fid, v).as_deref(),
+                Some("Linking.openURL")
+            );
+        }
     }
 }

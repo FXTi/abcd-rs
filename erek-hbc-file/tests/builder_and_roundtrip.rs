@@ -15,7 +15,7 @@ use erek_hbc_file::{
 
 #[test]
 fn roundtrip_across_all_legacy_versions_v84_to_v96() {
-    for &version in HbcVersion::ALL {
+    for &version in HbcVersion::ALL.iter().filter(|v| !v.is_v1()) {
         let mut b = HbcBuilder::new(version);
         b.set_options(BytecodeOptions {
             static_builtins: true,
@@ -332,6 +332,7 @@ fn debug_info_roundtrip_legacy_v84_and_scoped_v96_with_256k_stack() {
                     filename_id: 0,
                     start_line: 1,
                     start_column: 1,
+                    start_env_idx: 0,
                     locations: vec![DebugSourceLocation {
                         address: 2,
                         filename_id: 0,
@@ -340,6 +341,7 @@ fn debug_info_roundtrip_legacy_v84_and_scoped_v96_with_256k_stack() {
                         statement: 1,
                         scope_address: None,
                         env_reg: None,
+                        env_idx: 0,
                     }],
                 }],
                 lexical_entries: vec![LexicalScopeEntry {
@@ -391,6 +393,7 @@ fn debug_info_roundtrip_legacy_v84_and_scoped_v96_with_256k_stack() {
                     filename_id: 0,
                     start_line: 10,
                     start_column: 2,
+                    start_env_idx: 0,
                     locations: vec![DebugSourceLocation {
                         address: 2,
                         filename_id: 0,
@@ -399,6 +402,7 @@ fn debug_info_roundtrip_legacy_v84_and_scoped_v96_with_256k_stack() {
                         statement: 2,
                         scope_address: Some(0),
                         env_reg: Some(0),
+                        env_idx: 0,
                     }],
                 }],
                 lexical_entries: Vec::new(),

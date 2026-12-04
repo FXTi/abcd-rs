@@ -1,22 +1,29 @@
-//! End-to-end Hermes (`.hbc` `v84`–`v96`) + React Native (`erek-model-rn`)
-//! cross-crate integration, offline corpus, and `test262` Dream Gate suite (`#110`).
+//! End-to-end Hermes (`.hbc` `v84`–`v99`) + React Native (`erek-model-rn`) +
+//! RNOH (`erek-model-rnoh`) cross-crate integration, offline corpus, `v99`
+//! rewrite parity, and `test262` Dream Gate suite (`#110`, `#111`).
 //!
 //! Targets:
 //! - `e2e_synthetic`: hermetic L1 tests (synthesized `.apk`/`.ipa`/RNOH `.hap` + Metro `.hbc`
 //!   through `erek-pkg` → `erek-hbc-file` → `erek-hbc-lift` → `erek-ir::verify_module` →
 //!   `erek-model-rn` → `erek-opt` → `erek-analysis` → `erek-taint` → `erek-decompile`).
-//! - `corpus_offline` (`#[ignore]`): sweeps all `4,016` `.hbc` fixtures + RN containers in
+//! - `rnoh_e2e`: hermetic L1 hybrid RNOH `.hap` cross-bridge taint, decompile, and dual-engine
+//!   (`.abc` + `v99` `.hbc`) rewrite gate.
+//! - `v99_rewrite_gate`: hermetic L1 cross-engine `.abc`/`v96` → `v99` rewrite gate + `#[ignore]`
+//!   live `hermesc`/`hermes` `v99` VM execution gate.
+//! - `corpus_offline` (`#[ignore]`): sweeps all `7,706` `.hbc` fixtures + RN containers in
 //!   `exports/hbc-corpus/` through decode, `.hasm` disassembly, SSA lift + verify, decompile
 //!   determinism, and `erek-opt::optimize_module` + post-opt verify.
-//! - `dream_gate` (`#[ignore]`): sweeps all `3,539` runnable `project`, `upstream`, and
-//!   `test262` `.hbc` rows (`v84`, `v89`, `v96`) through `decode → lift → decompile →
-//!   hermesc recompile → hermes VM execution` behavioral equivalence.
+//! - `dream_gate` (`#[ignore]`): sweeps all `6,833` runnable `project`, `upstream`, and
+//!   `test262` `.hbc` rows (`v84`, `v89`, `v96`, `v98`, `v99`) through `decode → lift →
+//!   decompile → hermesc recompile → hermes VM execution` behavioral equivalence.
 
 use std::path::PathBuf;
 
 mod corpus_offline;
 mod dream_gate;
 mod e2e_synthetic;
+mod rnoh_e2e;
+mod v99_rewrite_gate;
 
 pub(crate) fn hbc_corpus_root() -> PathBuf {
     std::env::var_os("EREK_HBC_CORPUS_ROOT")

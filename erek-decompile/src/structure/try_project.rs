@@ -27,6 +27,7 @@ pub(in crate::structure) struct LegacyWrapState {
     pub(in crate::structure) prologues: Vec<TryPrologue>,
     pub(in crate::structure) pending_mark: usize,
     pub(in crate::structure) verified_chain_len: usize,
+    pub(in crate::structure) retry_target: Option<(BlockId, String)>,
 }
 
 pub(in crate::structure) struct CutTryPlan {
@@ -248,7 +249,7 @@ impl<'m> Ctx<'m> {
                     try_regions: &try_regions,
                 },
             );
-            let plans = tree
+            let mut plans: Vec<Plan> = tree
                 .try_plans
                 .iter()
                 .map(|p| Plan {
@@ -258,6 +259,7 @@ impl<'m> Ctx<'m> {
                     cuts: p.cuts_structured_region,
                 })
                 .collect();
+            self.absorb_pure_return_islands(&tree, &mut plans);
             self.shim_trees.insert(h, tree);
             self.shim_plans.insert(h, plans);
             self.shim_sets.insert(h, set.clone());
@@ -402,7 +404,7 @@ impl<'m> Ctx<'m> {
                     try_regions: &try_regions,
                 },
             );
-            let plans = tree
+            let mut plans: Vec<Plan> = tree
                 .try_plans
                 .iter()
                 .map(|p| Plan {
@@ -412,6 +414,7 @@ impl<'m> Ctx<'m> {
                     cuts: p.cuts_structured_region,
                 })
                 .collect();
+            self.absorb_pure_return_islands(&tree, &mut plans);
             self.uniq_trees.insert(h, tree);
             self.uniq_plans.insert(h, plans);
             self.uniq_sets.insert(h, set.clone());
@@ -488,6 +491,30 @@ impl<'m> Ctx<'m> {
                 "try region {region}: protected statements are not contiguous in the structured output — this is wrapper #{wraps} for the same region (catch body duplicated, finally-style)"
             )));
         }
+        let retry_target = ids
+            .first()
+            .and_then(|&first_id| match self.entry_of(first_id) {
+                Follow::Entry(try_entry) if !self.f().loop_headers.contains(&try_entry) => {
+                    let has_retry = handlers.iter().any(|h| {
+                        self.shim_sets.get(h).is_some_and(|set| {
+                            set.contains(h)
+                                && set.iter().any(|&b| {
+                                    block_succs(self.module, b)
+                                        .into_iter()
+                                        .any(|s| !set.contains(&s) && s == try_entry)
+                                })
+                        })
+                    });
+                    if has_retry {
+                        let lbl = format!("T${}", self.state_counter);
+                        self.state_counter += 1;
+                        Some((try_entry, lbl))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
         let st = Box::new(LegacyWrapState {
             region,
             handlers,
@@ -496,12 +523,20 @@ impl<'m> Ctx<'m> {
             prologues,
             pending_mark: 0,
             verified_chain_len: verified_chain.len(),
+            retry_target,
         });
         ts.sinks.push(body);
         ts.tasks.push(StructTask::LegacyWrapAfterBody(st));
-        for &id in ids.iter().rev() {
+        if ids.len() == 1 {
             ts.tasks.push(StructTask::EmitContent {
-                id,
+                id: ids[0],
+                active: Some(p),
+                follow,
+            });
+        } else {
+            ts.tasks.push(StructTask::SeqStep {
+                children: ids,
+                idx: 0,
                 active: Some(p),
                 follow,
             });
@@ -870,7 +905,7 @@ impl<'m> Ctx<'m> {
         if tree_entry(&tree, root) != Some(head) {
             return None;
         }
-        let plans = tree
+        let mut plans: Vec<Plan> = tree
             .try_plans
             .iter()
             .map(|p| Plan {
@@ -880,6 +915,7 @@ impl<'m> Ctx<'m> {
                 cuts: p.cuts_structured_region,
             })
             .collect();
+        self.absorb_pure_return_islands(&tree, &mut plans);
         Some((tree, plans))
     }
 
@@ -903,6 +939,20 @@ impl<'m> Ctx<'m> {
             return false;
         }
         let handlers = self.f().plans[p].handlers.clone();
+        if let Some(Follow::Entry(try_entry)) = ids.first().map(|&id| self.entry_of(id))
+            && handlers.iter().any(|h| {
+                self.shim_sets.get(h).is_some_and(|set| {
+                    set.contains(h)
+                        && set.iter().any(|&b| {
+                            block_succs(self.module, b)
+                                .into_iter()
+                                .any(|s| !set.contains(&s) && s == try_entry)
+                        })
+                })
+            })
+        {
+            return false;
+        }
         let chain = self.select_wrap_chain(p, &handlers);
         if chain.is_empty() {
             return false; // v1: towers (handler-protecting chains) only
@@ -1259,9 +1309,16 @@ impl<'m> Ctx<'m> {
         });
         ts.sinks.push(body);
         ts.tasks.push(StructTask::DeabsorbAfterBody(st));
-        for &id in ids.iter().rev() {
+        if ids.len() == 1 {
             ts.tasks.push(StructTask::EmitContent {
-                id,
+                id: ids[0],
+                active: Some(p),
+                follow,
+            });
+        } else if !ids.is_empty() {
+            ts.tasks.push(StructTask::SeqStep {
+                children: ids.to_vec(),
+                idx: 0,
                 active: Some(p),
                 follow,
             });
@@ -1751,22 +1808,34 @@ impl<'m> Ctx<'m> {
                     self.pending_wraps.push(cp.clone());
                     self.suppress_wraps.push(cp.clone());
                 }
+                let retry_mark = self.catch_retry_scopes.len();
+                if let Some((try_entry, ref retry_label)) = st.retry_target
+                    && !nodes_have_free_unlabeled_loop_jump(&body)
+                {
+                    for &h in &st.handlers {
+                        self.catch_retry_scopes
+                            .push((h, try_entry, retry_label.clone()));
+                    }
+                }
                 let handlers = st.handlers.clone();
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::LegacyWrapAfterPCatches {
                     st,
                     body,
                     suppress_mark,
+                    retry_mark,
                 });
                 schedule_dedup_handlers(&handlers, false, false, &mut ts.tasks);
             }
             StructTask::LegacyWrapAfterPCatches {
                 st,
-                body,
+                mut body,
                 suppress_mark,
+                retry_mark,
             } => {
+                self.catch_retry_scopes.truncate(retry_mark);
                 self.suppress_wraps.truncate(suppress_mark);
-                let catches = ts.catch_lists.pop().unwrap_or_default();
+                let mut catches = ts.catch_lists.pop().unwrap_or_default();
                 let region = st.region;
                 let note = if catches.len() > 1 {
                     self.stats.multi_catch += 1;
@@ -1777,11 +1846,42 @@ impl<'m> Ctx<'m> {
                 } else {
                     None
                 };
-                let node = SNode::Try {
-                    body,
-                    catches,
-                    note,
-                    finally: None,
+                let used_retry = st
+                    .retry_target
+                    .as_ref()
+                    .and_then(|(_, lbl)| self.used_catch_retry_labels.take(lbl));
+                let node = if let Some(retry_label) = used_retry {
+                    if !body.last().is_some_and(is_terminal_node) {
+                        body.push(SNode::Break {
+                            label: Some(retry_label.clone()),
+                        });
+                    }
+                    for c in &mut catches {
+                        if !c.body.last().is_some_and(is_terminal_node) {
+                            c.body.push(SNode::Break {
+                                label: Some(retry_label.clone()),
+                            });
+                        }
+                    }
+                    self.stats.loops_while_true += 1;
+                    let try_node = SNode::Try {
+                        body,
+                        catches,
+                        note,
+                        finally: None,
+                    };
+                    SNode::While {
+                        label: Some(retry_label),
+                        cond: None,
+                        body: vec![try_node],
+                    }
+                } else {
+                    SNode::Try {
+                        body,
+                        catches,
+                        note,
+                        finally: None,
+                    }
                 };
                 self.advance_legacy_wrap_chain(st, 0, node, ts);
             }

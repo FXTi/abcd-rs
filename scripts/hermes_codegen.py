@@ -15,6 +15,7 @@ upstream doc-comment drift verification when `overlay.toml` is present.
 from __future__ import annotations
 
 import hashlib
+import os
 import pathlib
 import re
 import subprocess
@@ -299,6 +300,17 @@ def parse_bytecode_list_def(path: pathlib.Path, version: int) -> VersionIsaSpec:
             doc_acc.clear()
             continue
 
+        m_jl = re.match(
+            r"^DEFINE_JUMP_LONG_VARIANT\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)$",
+            full_call,
+        )
+        if m_jl:
+            jump_long_of[m_jl.group(1)] = m_jl.group(2)
+            continue
+
+        if full_call.startswith("DEFINE_VALUE_BUFFER_USER("):
+            continue
+
         m_ret = re.match(r"^DEFINE_RET_TARGET\s*\(\s*([A-Za-z0-9_]+)\s*\)$", full_call)
         if m_ret:
             ret_targets.add(m_ret.group(1))
@@ -375,9 +387,16 @@ def parse_builtins_def(path: pathlib.Path) -> List[BuiltinEntry]:
         line = raw.split("//", 1)[0].strip()
         if not line or line.startswith("#") or line.startswith("/*") or line.startswith("*"):
             continue
-        if line.startswith("BUILTIN_OBJECT(") or line.startswith("MARK_FIRST_"):
+        if (
+            line.startswith("BUILTIN_OBJECT(")
+            or line.startswith("NORMAL_OBJECT(")
+            or line.startswith("MARK_FIRST_")
+        ):
             continue
-        m_pub = re.match(r"^BUILTIN_METHOD\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)$", line)
+        m_pub = re.match(
+            r"^(?:BUILTIN_METHOD|NORMAL_METHOD)\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)$",
+            line,
+        )
         if m_pub:
             obj, fn = m_pub.group(1), m_pub.group(2)
             entries.append(
@@ -435,10 +454,40 @@ def parse_regex_opcodes_def(path: pathlib.Path) -> List[str]:
     return ops
 
 
+def _collect_all_mnemonics_and_docs(
+    versions: List[int],
+    specs: Dict[int, VersionIsaSpec],
+) -> Tuple[List[str], Dict[str, str], Dict[str, int]]:
+    # Preserve `v96` (`0..192`) declaration order first when `96` is present so existing
+    # Legacy HBC discriminants stay stable, then append newer versions (`v98`, `v99`, ...).
+    seen: Set[str] = set()
+    all_mnemonics: List[str] = []
+    visit_order: List[int] = []
+    if 96 in specs:
+        visit_order.append(96)
+    for ver in sorted(versions):
+        if ver not in visit_order:
+            visit_order.append(ver)
+    for ver in visit_order:
+        for op in specs[ver].opcodes:
+            if op.name not in seen:
+                seen.add(op.name)
+                all_mnemonics.append(op.name)
+
+    latest_doc_hash: Dict[str, str] = {}
+    latest_doc_ver: Dict[str, int] = {}
+    for ver in sorted(versions):
+        for op in specs[ver].opcodes:
+            latest_doc_hash[op.name] = op.doc_hash
+            latest_doc_ver[op.name] = ver
+    return all_mnemonics, latest_doc_hash, latest_doc_ver
+
+
 def verify_hermes_overlay(
     overlay_path: pathlib.Path,
     all_mnemonics: List[str],
-    latest_spec: VersionIsaSpec,
+    latest_doc_hash: Dict[str, str],
+    latest_doc_ver: Dict[str, int],
 ) -> None:
     if not overlay_path.is_file():
         return
@@ -453,35 +502,22 @@ def verify_hermes_overlay(
             f"{overlay_path}: overlay mnemonic mismatch against vendor/hermes "
             f"(missing={missing}, extra={extra})"
         )
-    latest_by_name = {op.name: op for op in latest_spec.opcodes}
     for mname, entry in sorted(op_table.items()):
         if not isinstance(entry.get("may_throw"), bool):
             _fail(f"{overlay_path}: [opcodes.{mname}] missing boolean `may_throw`")
         if not isinstance(entry.get("reads"), list) or not isinstance(entry.get("writes"), list):
             _fail(f"{overlay_path}: [opcodes.{mname}] missing `reads` or `writes` array")
-        if "doc_sha256" in entry and mname in latest_by_name:
-            want_doc = latest_by_name[mname].doc_hash
+        if "doc_sha256" in entry and mname in latest_doc_hash:
+            want_doc = latest_doc_hash[mname]
             if entry["doc_sha256"] != want_doc:
                 _fail(
                     f"{overlay_path}: [opcodes.{mname}] doc_sha256 drift "
-                    f"(overlay={entry['doc_sha256']}, v{latest_spec.version}={want_doc})"
+                    f"(overlay={entry['doc_sha256']}, v{latest_doc_ver[mname]}={want_doc})"
                 )
 
 
 def _emit_opcodes_rs(versions: List[int], specs: Dict[int, VersionIsaSpec]) -> str:
-    # Collect union of mnemonics in deterministic encounter order across versions (v96-first order
-    # preserves upstream declaration order cleanly, appending any removed-later opcodes if any).
-    seen: Set[str] = set()
-    all_mnemonics: List[str] = []
-    for ver in sorted(versions, reverse=True):
-        for op in specs[ver].opcodes:
-            if op.name not in seen:
-                seen.add(op.name)
-                all_mnemonics.append(op.name)
-    # Re-order by v96 order when all legacy opcodes are a subset of v96:
-    v_last = specs[max(versions)]
-    if len(v_last.opcodes) == len(all_mnemonics):
-        all_mnemonics = [op.name for op in v_last.opcodes]
+    all_mnemonics, latest_doc_hash, _latest_doc_ver = _collect_all_mnemonics_and_docs(versions, specs)
 
     mnem_index = {name: i for i, name in enumerate(all_mnemonics)}
 
@@ -520,7 +556,7 @@ def _emit_opcodes_rs(versions: List[int], specs: Dict[int, VersionIsaSpec]) -> s
     lines: List[str] = [
         "// @generated by scripts/vendor-gen.py from vendor/hermes/ — DO NOT EDIT.",
         "",
-        "/// Supported Meta Hermes Legacy bytecode format versions (`ADR-25`, `#110`).",
+        "/// Supported Meta Hermes Legacy & V1 bytecode format versions (`ADR-25`, `#110`, `#111`).",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]",
         "#[repr(u32)]",
         "pub enum HbcVersion {",
@@ -533,7 +569,7 @@ def _emit_opcodes_rs(versions: List[int], specs: Dict[int, VersionIsaSpec]) -> s
             "}",
             "",
             "impl HbcVersion {",
-            "    /// All supported Legacy HBC versions in ascending order.",
+            "    /// All supported HBC versions in ascending order.",
             "    pub const ALL: &'static [HbcVersion] = &[",
             "        " + ", ".join(f"HbcVersion::V{v}" for v in versions),
             "    ];",
@@ -581,11 +617,26 @@ def _emit_opcodes_rs(versions: List[int], specs: Dict[int, VersionIsaSpec]) -> s
             "        (self as u32) >= 89",
             "    }",
             "",
-            "    /// Whether `DebugInfoHeader` & `DebugOffsets` use the `v94+` scope-descriptor layout.",
+            "    /// Whether this format belongs to the Hermes V1 generation (`>= v98`).",
+            "    #[must_use]",
+            "    #[inline]",
+            "    pub const fn is_v1(self) -> bool {",
+            "        (self as u32) >= 98",
+            "    }",
+            "",
+            "    /// Whether `DebugInfoHeader` & `DebugOffsets` use the `v94`–`v96` scope-descriptor layout.",
             "    #[must_use]",
             "    #[inline]",
             "    pub const fn has_scope_desc_debug(self) -> bool {",
-            "        (self as u32) >= 94",
+            "        let v = self as u32;",
+            "        v >= 94 && v < 98",
+            "    }",
+            "",
+            "    /// Whether `DebugInfo` uses the Hermes V1 (`v98+`) `envIdx`-tagged source-location layout.",
+            "    #[must_use]",
+            "    #[inline]",
+            "    pub const fn has_v1_debug(self) -> bool {",
+            "        (self as u32) >= 98",
             "    }",
             "}",
             "",
@@ -632,9 +683,9 @@ def _emit_opcodes_rs(versions: List[int], specs: Dict[int, VersionIsaSpec]) -> s
             "    }",
             "}",
             "",
-            "/// Union of all raw upstream Hermes bytecode mnemonics across `v84`–`v96`.",
+            "/// Union of all raw upstream Hermes bytecode mnemonics across `v84`–`v99`.",
             "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]",
-            "#[repr(u8)]",
+            "#[repr(u16)]",
             "pub enum RawMnemonic {",
         ]
     )
@@ -1069,10 +1120,9 @@ def generate_hermes_isa(
             _fail(f"RegexOpcodes.def differed in v{ver} (expected {regex_ref}, got {rops})")
 
     assert regex_ref is not None
-    latest_spec = specs[max(versions)]
-    all_mnemonics = [op.name for op in latest_spec.opcodes]
+    all_mnemonics, latest_doc_hash, latest_doc_ver = _collect_all_mnemonics_and_docs(versions, specs)
     if overlay_path is not None:
-        verify_hermes_overlay(overlay_path, all_mnemonics, latest_spec)
+        verify_hermes_overlay(overlay_path, all_mnemonics, latest_doc_hash, latest_doc_ver)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     files = {

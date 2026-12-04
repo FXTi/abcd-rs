@@ -18,7 +18,7 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::call_base_value;
-use crate::reactive::{is_context_sym, is_domain_0_sym, is_domain_1_sym};
+use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym};
 use crate::summary::Endpoint;
 
 use super::channel_index::{AllowedIdBySliceMemo, Batch3cMemo, BatchHpubMemo, ProjRootBatch};
@@ -509,8 +509,7 @@ pub(super) struct ChannelObserverIndex {
     pub(super) global_by_sym: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) dyn_global_insts: PidGroupedPostings,
     pub(super) reactive_context_insts: PidGroupedPostings,
-    pub(super) reactive_domain_0_insts: PidGroupedPostings,
-    pub(super) reactive_domain_1_insts: PidGroupedPostings,
+    pub(super) reactive_domain_insts: [PidGroupedPostings; ChannelDomain::COUNT],
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), PidGroupedPostings>,
     pub(super) lexvar_by_slot: DetHashMap<u16, PidGroupedPostings>,
     pub(super) heap_by_site: DetHashMap<InstId, SiteObserverPostings>,
@@ -1253,12 +1252,11 @@ impl<'m> TaintProblem<'m> {
                     if !idx.reactive_context_insts.is_empty() {
                         grouped_buckets.push(&idx.reactive_context_insts);
                     }
-                } else if is_domain_0_sym(*sym) {
-                    if !idx.reactive_domain_0_insts.is_empty() {
-                        grouped_buckets.push(&idx.reactive_domain_0_insts);
+                } else if let Some(dom) = channel_domain_of_sym(*sym) {
+                    let bucket = &idx.reactive_domain_insts[dom.idx()];
+                    if !bucket.is_empty() {
+                        grouped_buckets.push(bucket);
                     }
-                } else if is_domain_1_sym(*sym) && !idx.reactive_domain_1_insts.is_empty() {
-                    grouped_buckets.push(&idx.reactive_domain_1_insts);
                 }
             }
             TaintBase::ModuleVar(cid, slot) => {

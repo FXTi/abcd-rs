@@ -1,9 +1,9 @@
 //! Offline L2 corpus gate (`hbc_corpus_offline_gate`) over `exports/hbc-corpus/`.
 //!
-//! Sweeps all `4,016` compiled `.hbc` fixtures (`v84`, `v89`, `v96`) and the `2` React Native
-//! Metro `.apk`/`.ipa` containers through `HbcFile::decode` → `disassemble_hbc` → `lift_hbc` →
-//! `verify_module` → `decompile_module` (determinism check) → `erek_opt::optimize_module` →
-//! `verify_module`, asserting zero panics and zero verification errors.
+//! Sweeps all `7,706` compiled `.hbc` fixtures (`v84`, `v89`, `v96`, `v98`, `v99`) and the `3`
+//! React Native Metro `.apk`/`.ipa` containers through `HbcFile::decode` → `disassemble_hbc` →
+//! `lift_hbc` → `verify_module` → `decompile_module` (determinism check) →
+//! `erek_opt::optimize_module` → `verify_module`, asserting zero panics and zero verification errors.
 
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -96,11 +96,18 @@ fn hbc_corpus_offline_gate() {
 
     let rows = load_corpus_rows(&root);
     assert!(
-        rows.len() >= 4000,
-        "expected >= 4,000 .hbc fixtures in {}, found {}",
+        rows.len() >= 7700,
+        "expected >= 7,700 .hbc fixtures in {}, found {}",
         root.display(),
         rows.len()
     );
+    for expected_ver in [84u32, 89, 96, 98, 99] {
+        assert!(
+            rows.iter().any(|r| r.bytecode_version == expected_ver),
+            "missing bytecode_version {expected_ver} in {}",
+            root.display()
+        );
+    }
 
     let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none()
         && std::env::var_os("EREK_SKIP_DOUBLE_DECOMPILE").is_none();
@@ -190,12 +197,12 @@ fn hbc_corpus_offline_gate() {
             .join("\n  ")
     );
 
-    // Verify React Native Metro `.apk` and `.ipa` container fixtures end-to-end.
+    // Verify React Native Metro `.apk` and `.ipa` container fixtures (`v96` + `v99`) end-to-end.
     let cman_raw = fs::read_to_string(root.join("containers/manifest.json"))
         .expect("read containers/manifest.json");
     let cman: ContainerManifest =
         serde_json::from_str(&cman_raw).expect("parse containers/manifest.json");
-    assert_eq!(cman.containers.len(), 2);
+    assert_eq!(cman.containers.len(), 3);
 
     for crow in &cman.containers {
         let zip_bytes = fs::read(root.join(&crow.container)).expect("read container archive");

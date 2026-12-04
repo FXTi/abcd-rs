@@ -1185,7 +1185,7 @@ pub(in crate::folds) fn stmt_exprs_of(s: &Stmt) -> Vec<&Expr> {
         Stmt::LexStore { value, .. }
         | Stmt::GlobalStore { value, .. }
         | Stmt::ModuleStore { value, .. } => vec![value],
-        Stmt::Throw(e) => vec![e],
+        Stmt::Throw(e) | Stmt::ThrowIfNotObject { value: e, .. } => vec![e],
         Stmt::Return(Some(e)) => vec![e],
         Stmt::CondBranch { cond, .. } => vec![cond],
         Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
@@ -1549,7 +1549,8 @@ pub(in crate::folds) fn map_exprs_mut(nodes: &mut [SNode], f: &mut impl FnMut(&m
                 Stmt::Declare { value, .. }
                 | Stmt::PhiAssign { value, .. }
                 | Stmt::Expr(value)
-                | Stmt::Throw(value) => one_expr(value, f),
+                | Stmt::Throw(value)
+                | Stmt::ThrowIfNotObject { value, .. } => one_expr(value, f),
                 Stmt::Return(Some(e)) => one_expr(e, f),
                 Stmt::StoreProp { object, value, .. } => {
                     one_expr(object, f);

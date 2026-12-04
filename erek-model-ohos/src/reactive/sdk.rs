@@ -59,12 +59,12 @@ pub(super) struct IndexedSdkAndStorage {
     pub(super) cand_local_storage_loads: HashMap<InstId, ValueId>,
     pub(super) local_storage_method_syms: HashSet<Sym>,
     pub(super) view_local_storage_loads: HashSet<InstId>,
-    pub(super) all_storage_writer_funcs: [Vec<FuncId>; 2],
-    pub(super) dyn_storage_writer_funcs: [Vec<FuncId>; 2],
-    pub(super) storage_writer_funcs_by_key: [HashMap<Sym, Vec<FuncId>>; 2],
-    pub(super) has_any_dyn_storage_read: [bool; 2],
-    pub(super) storage_write_site_count: [usize; 2],
-    pub(super) dyn_storage_write_site_count: [usize; 2],
+    pub(super) all_storage_writer_funcs: [Vec<FuncId>; ChannelDomain::COUNT],
+    pub(super) dyn_storage_writer_funcs: [Vec<FuncId>; ChannelDomain::COUNT],
+    pub(super) storage_writer_funcs_by_key: [HashMap<Sym, Vec<FuncId>>; ChannelDomain::COUNT],
+    pub(super) has_any_dyn_storage_read: [bool; ChannelDomain::COUNT],
+    pub(super) storage_write_site_count: [usize; ChannelDomain::COUNT],
+    pub(super) dyn_storage_write_site_count: [usize; ChannelDomain::COUNT],
     pub(super) const_strings: ConstStringAnalysis,
 }
 

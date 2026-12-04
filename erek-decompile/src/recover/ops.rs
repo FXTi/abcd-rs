@@ -41,7 +41,7 @@ impl<'a> Recover<'a> {
                 return;
             }
             Op::ThrowUndefinedIfHoleWithName { name, value }
-                if provably_hole(self.module, *value) =>
+                if provably_hole_in_func(self.module, self.func, *value) =>
             {
                 self.record(op, Outcome::Expressed);
                 let n = sym_str(self.module, *name);
@@ -51,7 +51,9 @@ impl<'a> Recover<'a> {
                 )));
                 return;
             }
-            Op::ThrowUndefinedIfHole { name, value } if provably_hole(self.module, *value) => {
+            Op::ThrowUndefinedIfHole { name, value }
+                if provably_hole_in_func(self.module, self.func, *value) =>
+            {
                 self.record(op, Outcome::Expressed);
                 let label = match &self.expr_of(*name) {
                     Expr::Lit(Lit::String(s)) => s.clone(),
@@ -61,6 +63,14 @@ impl<'a> Recover<'a> {
                     "ReferenceError",
                     format!("Cannot access '{label}' before initialization"),
                 )));
+                return;
+            }
+            Op::ThrowIfNotObject { value } => {
+                self.record(op, Outcome::Plumbing);
+                out.push(Stmt::ThrowIfNotObject {
+                    value: self.expr_of(*value),
+                    loc,
+                });
                 return;
             }
             Op::ThrowNotExists => {

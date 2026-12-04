@@ -1137,8 +1137,8 @@ fn compute_externally_invocable(
     external_super_ctors: &DetHashSet<FuncId>,
     reactive: &ReactiveModelIndex,
     this_filter: &ThisFilterIndex,
-    mega_storage_write_ptrs: &[Vec<Ptr>; 4],
-    mega_storage_direct_objs: &[Vec<Obj>; 4],
+    mega_storage_write_ptrs: &[Vec<Ptr>; StorageCanaryGroup::COUNT],
+    mega_storage_direct_objs: &[Vec<Obj>; StorageCanaryGroup::COUNT],
     const_method_refs: &mut ConstMethodRefMemo,
 ) -> ExternallyInvocableOut {
     let n_funcs = module.functions.len();
@@ -1272,7 +1272,7 @@ fn compute_externally_invocable(
     // Index object fields `ObjLoc -> Vec<Ptr::Field>` once so transitive
     // heap escape runs in linear time over `pts` in deterministic `PtrId` order (`N20`).
     let mut fields_by_obj: DetHashMap<ObjLoc, Vec<Ptr>> = DetHashMap::default();
-    let mut storage_field_ptrs: [[Vec<Ptr>; 2]; 2] =
+    let mut storage_field_ptrs: [[Vec<Ptr>; 2]; crate::callgraph::reactive::ChannelDomain::COUNT] =
         std::array::from_fn(|_| [Vec::new(), Vec::new()]);
     let mut escaped_objs: DetHashSet<Obj> = DetHashSet::default();
     let mut obj_queue: VecDeque<Obj> = VecDeque::new();
@@ -1345,7 +1345,7 @@ fn compute_externally_invocable(
     }
 
     if roots.is_some() {
-        for gi in 0..4 {
+        for gi in 0..StorageCanaryGroup::COUNT {
             for &vp in &mega_storage_write_ptrs[gi] {
                 enqueue_ptr(vp, pts, &mut escaped_objs, &mut obj_queue);
             }

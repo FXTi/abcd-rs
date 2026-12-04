@@ -1,5 +1,5 @@
-//! Shared Meta Hermes (`.hbc` `v84`–`v96`) decode, forensic stubbing, SSA lifting,
-//! and React Native Metro `--split-modules` policy helpers (`#110`, `ADR-26` §3).
+//! Shared Meta Hermes (`.hbc` `v84`–`v99`) decode, forensic stubbing, SSA lifting,
+//! and React Native Metro `--split-modules` policy helpers (`#110`, `#111`, `ADR-26` §3).
 
 use std::sync::Arc;
 use std::time::Instant;

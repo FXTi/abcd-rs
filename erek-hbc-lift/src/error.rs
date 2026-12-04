@@ -2,10 +2,10 @@
 //!
 //! Malformed or truncated untrusted `.hbc` containers return typed [`LiftError`]
 //! variants without panicking or aborting. Per `ADR-07`, zero `Unsupported*`
-//! error variants exist: every valid Meta Hermes `v84`–`v96` bytecode construct
+//! error variants exist: every valid Meta Hermes `v84`–`v99` bytecode construct
 //! lifts to verified `erek_ir::Module` IR.
 
-use erek_hbc_isa::{BigIntId, FunctionId, HbcVersion, RegExpId, StringId};
+use erek_hbc_isa::{BigIntId, FunctionId, HbcVersion, RegExpId, ShapeId, StringId};
 use erek_lift_core::CfgError;
 
 /// Errors returned when lifting an [`erek_hbc_file::HbcFile`] into [`erek_ir::Module`].
@@ -57,7 +57,16 @@ pub enum LiftError {
         regexp_count: usize,
     },
 
-    /// `CallBuiltin` or `GetBuiltinClosure` carries an unknown builtin index for `version`.
+    /// A Hermes V1 `ShapeId` operand exceeds `HbcFile::obj_shape_table`.
+    #[error("invalid ShapeId {id} (shape_count = {shape_count})")]
+    InvalidShapeId {
+        /// Out-of-bounds object shape table ID.
+        id: ShapeId,
+        /// Total shapes in `HbcFile::obj_shape_table`.
+        shape_count: usize,
+    },
+
+    /// `CallBuiltin`, `GetBuiltinClosure`, or `JmpBuiltinIs*` carries an unknown builtin index for `version`.
     #[error("invalid builtin index {builtin_idx} for Hermes {version:?}")]
     InvalidBuiltinIndex {
         /// Container bytecode version.

@@ -233,6 +233,12 @@ pub(in crate::structure) struct Ctx<'m> {
     /// Pending `(tok, region, handlers, wraps)` jobs scheduled onto `run_emit_tasks`
     /// without synchronous `emit_handler` recursion.
     pub(in crate::structure) deferred_try_catches: Vec<(usize, usize, Vec<BlockId>, usize)>,
+    /// Active `(handler_entry, try_entry, loop_label)` scopes for handler shims
+    /// whose out-of-shim Normal edge loops back to `try_entry`.
+    pub(in crate::structure) catch_retry_scopes: Vec<(BlockId, BlockId, String)>,
+    /// Labels in `catch_retry_scopes` actually referenced by a `continue T$k;`
+    /// inside an emitted handler shim.
+    pub(in crate::structure) used_catch_retry_labels: HashSet<String>,
 }
 
 impl<'m> Ctx<'m> {
@@ -286,6 +292,8 @@ impl<'m> Ctx<'m> {
             chains: None,
             deferred_try_counter: 0,
             deferred_try_catches: Vec::new(),
+            catch_retry_scopes: Vec::new(),
+            used_catch_retry_labels: HashSet::new(),
         }
     }
 
@@ -362,7 +370,7 @@ impl<'m> Ctx<'m> {
     pub(in crate::structure) fn build(mut self) -> Structured {
         let tree = structure_regions(self.module, self.rf.func);
         self.build_shims(&tree);
-        let plans = tree
+        let mut plans: Vec<Plan> = tree
             .try_plans
             .iter()
             .map(|p| Plan {
@@ -372,6 +380,7 @@ impl<'m> Ctx<'m> {
                 cuts: p.cuts_structured_region,
             })
             .collect();
+        self.absorb_pure_return_islands(&tree, &mut plans);
         let mut body = Vec::new();
         let mut root_frame = Frame::new(tree, plans);
         let has_cross_edge = root_frame
@@ -773,6 +782,20 @@ impl<'m> Ctx<'m> {
                 label: Some(ab.done.clone()),
             });
         }
+        // 2b. Handler-shim retry back-edge targeting the enclosing `try` run's
+        //     entry block (`T$k: while (true) { try { … } catch (e) { … continue T$k; } }`).
+        if let Some(shim_h) = self.f().shim_of
+            && self.frame_shim_set().is_some_and(|s| !s.contains(&to))
+            && let Some((_, _, label)) = self
+                .catch_retry_scopes
+                .iter()
+                .rev()
+                .find(|(h, te, _)| *h == shim_h && *te == to)
+                .cloned()
+        {
+            self.used_catch_retry_labels.insert(label.clone());
+            return Some(SNode::Continue { label: Some(label) });
+        }
         // 3. The structural classification.
         match self.f().eclass.get(&(from, to)).copied() {
             Some(EdgeClass::Break { header, labeled }) => {
@@ -935,9 +958,8 @@ pub(in crate::structure) enum StructTask {
         active: Option<usize>,
         follow: Follow,
     },
-    SeqAltPrefixStep {
+    SeqAfterAltPrefix {
         children: Vec<RegionId>,
-        idx: usize,
         alt_idx: usize,
         popped: usize,
         active: Option<usize>,
@@ -1083,6 +1105,7 @@ pub(in crate::structure) enum StructTask {
         st: Box<try_project::LegacyWrapState>,
         body: Vec<SNode>,
         suppress_mark: usize,
+        retry_mark: usize,
     },
     LegacyWrapAfterQCatches {
         st: Box<try_project::LegacyWrapState>,
@@ -1398,92 +1421,29 @@ impl<'m> Ctx<'m> {
                 } => {
                     self.step_seq(children, &mut idx, active, follow, &mut ts);
                 }
-                StructTask::SeqAltPrefixStep {
+                StructTask::SeqAfterAltPrefix {
                     children,
-                    mut idx,
                     alt_idx,
                     popped,
                     active,
                     follow,
                 } => {
-                    while idx < alt_idx {
-                        let consumed = if let Some(mut sink) = ts.sinks.pop() {
-                            let c = self.try_run_fold(&children, idx, active, follow, &mut sink);
-                            ts.sinks.push(sink);
-                            c
-                        } else {
-                            0
-                        };
-                        if consumed > 0 {
-                            idx += consumed;
-                        } else {
-                            break;
-                        }
+                    for _ in 0..popped {
+                        self.f_mut().arm_scopes.pop();
                     }
-                    if idx < alt_idx {
-                        if let Some((off, tgt)) = self.find_ramsey_forward_merge(
-                            &children[idx..alt_idx],
-                            active,
-                            Follow::Unknown,
-                        ) {
-                            let d_max = idx + off;
-                            let (label, inner_fl, is_irr) = self.open_ramsey_scope(tgt);
-                            ts.sinks.push(Vec::new());
-                            ts.tasks.push(StructTask::SeqAltPrefixStep {
-                                children: children.clone(),
-                                idx: d_max,
-                                alt_idx,
-                                popped,
-                                active,
-                                follow,
-                            });
-                            ts.tasks
-                                .push(StructTask::FinishRamseyScope { label, is_irr });
-                            ts.tasks.push(StructTask::SeqStep {
-                                children: children[idx..d_max].to_vec(),
-                                idx: 0,
-                                active,
-                                follow: inner_fl,
-                            });
-                            continue;
-                        }
-                        let fl = if idx + 1 < alt_idx {
-                            self.entry_of(children[idx + 1])
-                        } else {
-                            Follow::Unknown
-                        };
-                        let child = children[idx];
-                        ts.tasks.push(StructTask::SeqAltPrefixStep {
-                            children,
-                            idx: idx + 1,
-                            alt_idx,
-                            popped,
-                            active,
-                            follow,
-                        });
-                        ts.tasks.push(StructTask::EmitNode {
-                            id: child,
-                            active,
-                            follow: fl,
-                        });
-                    } else {
-                        for _ in 0..popped {
-                            self.f_mut().arm_scopes.pop();
-                        }
-                        let prefix = ts.sinks.last_mut().map(std::mem::take).unwrap_or_default();
-                        let alt_id = children[alt_idx];
-                        ts.tasks.push(StructTask::SeqAfterAlt {
-                            children,
-                            next_idx: alt_idx + 1,
-                            active,
-                            follow,
-                        });
-                        ts.tasks.push(StructTask::AlternatesStart {
-                            id: alt_id,
-                            prefix,
-                            active,
-                        });
-                    }
+                    let prefix = ts.sinks.pop().unwrap_or_default();
+                    let alt_id = children[alt_idx];
+                    ts.tasks.push(StructTask::SeqAfterAlt {
+                        children,
+                        next_idx: alt_idx + 1,
+                        active,
+                        follow,
+                    });
+                    ts.tasks.push(StructTask::AlternatesStart {
+                        id: alt_id,
+                        prefix,
+                        active,
+                    });
                 }
                 StructTask::SeqAfterAlt {
                     children,
@@ -1750,12 +1710,14 @@ impl<'m> Ctx<'m> {
                     if !arm_body.last().is_some_and(is_terminal_node) {
                         arm_body.extend(cur_act);
                     }
-                    if cur_no_act
-                        && cur_arm_is_none
-                        && Follow::Entry(cur_target) != follow
-                        && let Some((tail, _)) = self.shim_tail_dup(cur_target)
-                    {
-                        arm_body.extend(tail);
+                    if cur_no_act && cur_arm_is_none && Follow::Entry(cur_target) != follow {
+                        if self.f().cross_arm.contains(&(head, cur_target))
+                            && let Some(dup) = self.try_cross_arm_fold(head, cur_target, follow)
+                        {
+                            arm_body.extend(dup);
+                        } else if let Some((tail, _)) = self.shim_tail_dup(cur_target) {
+                            arm_body.extend(tail);
+                        }
                     }
                     if cur_is_default {
                         if !arm_body.is_empty() {
@@ -2008,6 +1970,295 @@ impl<'m> Ctx<'m> {
         }
         *out = ts.sinks.pop().unwrap_or_default();
     }
+    /// Absorb unprotected, guaranteed-non-throwing `Return` island blocks into
+    /// their sole predecessor `TryPlan` (and laminar outer supersets) when every
+    /// Normal predecessor across the entire function (including handler sub-CFGs)
+    /// belongs to the same innermost plan `p`.
+    pub(in crate::structure) fn absorb_pure_return_islands(
+        &self,
+        tree: &RegionTree,
+        plans: &mut [Plan],
+    ) {
+        if plans.is_empty() {
+            return;
+        }
+        let Some(func_data) = self.module.func(self.rf.func) else {
+            return;
+        };
+        let entry_block = func_data.blocks.first().copied();
+        let in_tree = tree_blocks(tree);
+        let mut all_handlers: HashSet<BlockId> = HashSet::new();
+        for tr in &func_data.try_regions {
+            for c in &tr.catches {
+                all_handlers.insert(c.handler);
+            }
+        }
+        // Build full-function Normal predecessor map (including handler blocks)
+        // so catch continuations (`try { … } catch { … } return 0;`) are never
+        // absorbed into `try`.
+        let mut full_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for &ub in &func_data.blocks {
+            for s in block_succs(self.module, ub) {
+                full_preds.entry(s).or_default().push(ub);
+            }
+        }
+        let orig_prots: Vec<BTreeSet<BlockId>> =
+            plans.iter().map(|pl| pl.protected.clone()).collect();
+        let block_pos: HashMap<BlockId, usize> = func_data
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i))
+            .collect();
+        // Direct children of the root `Seq` (trailing post-try `return` blocks
+        // in a flat `try { … } catch { … } return v;` stay outside `try` unless
+        // another protected block of the same plan follows them in `func.blocks`).
+        let root_seq_blocks: HashSet<BlockId> = match tree.root.map(|r| tree.node(r)) {
+            Some(RegionNode::Seq(ch)) => ch
+                .iter()
+                .filter_map(|&cid| match tree.node(cid) {
+                    RegionNode::Block(b) => Some(*b),
+                    _ => None,
+                })
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let mut order: Vec<usize> = (0..plans.len()).collect();
+        order.sort_by_key(|&i| orig_prots[i].len());
+        let innermost_of = |b: BlockId, prots: &[BTreeSet<BlockId>]| -> Option<usize> {
+            order.iter().copied().find(|&i| prots[i].contains(&b))
+        };
+
+        // Iterate to fixed point in case a trivial pure trampoline feeds a pure return island.
+        let mut cur_prots = orig_prots.clone();
+        loop {
+            let mut changed = false;
+            for &b in &in_tree {
+                if Some(b) == entry_block
+                    || all_handlers.contains(&b)
+                    || cur_prots.iter().any(|pr| pr.contains(&b))
+                {
+                    continue;
+                }
+                let parts = self.block_parts(b);
+                if !parts.phi.is_empty() || !matches!(parts.term, Term::None) {
+                    continue;
+                }
+                if !block_is_pure_return_island(&parts.main, &self.safe_idents) {
+                    continue;
+                }
+                let Some(preds) = full_preds.get(&b) else {
+                    continue;
+                };
+                if preds.is_empty() || preds.iter().any(|p| !in_tree.contains(p)) {
+                    continue;
+                }
+                let Some(first_plan) = innermost_of(preds[0], &cur_prots) else {
+                    continue;
+                };
+                if root_seq_blocks.contains(&b) {
+                    let bpos = block_pos.get(&b).copied().unwrap_or(usize::MAX);
+                    let has_later_prot = orig_prots[first_plan]
+                        .iter()
+                        .any(|pb| block_pos.get(pb).copied().unwrap_or(0) > bpos);
+                    if !has_later_prot {
+                        continue;
+                    }
+                }
+                if preds[1..]
+                    .iter()
+                    .all(|&pr| innermost_of(pr, &cur_prots) == Some(first_plan))
+                {
+                    let base = orig_prots[first_plan].clone();
+                    for (qi, orig_q) in orig_prots.iter().enumerate() {
+                        if base.is_subset(orig_q) {
+                            cur_prots[qi].insert(b);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (pl, new_prot) in plans.iter_mut().zip(cur_prots) {
+            pl.protected = new_prot;
+        }
+    }
+}
+
+fn expr_may_throw_with_locals(
+    e: &Expr,
+    safe_idents: &HashSet<String>,
+    local_safe: &HashSet<&str>,
+) -> bool {
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(_)
+            | Expr::Temp { .. }
+            | Expr::Arguments
+            | Expr::NewTarget
+            | Expr::GlobalThis
+            | Expr::SelfFunction(_)
+            | Expr::Closure { .. }
+            | Expr::RegExp { .. }
+            | Expr::ObjectLit { .. }
+            | Expr::ArrayLit { .. }
+            | Expr::SuperMarker
+            | Expr::ModuleNamespace { .. } => {}
+            Expr::Fallback { .. } => return true,
+            Expr::Ident(name) => {
+                if !safe_idents.contains(name) && !local_safe.contains(name.as_str()) {
+                    return true;
+                }
+            }
+            Expr::Unary {
+                op:
+                    UnOp::LogicalNot
+                    | UnOp::IsTrue
+                    | UnOp::IsFalse
+                    | UnOp::TypeOf
+                    | UnOp::Void
+                    | UnOp::JumpEqz
+                    | UnOp::JumpNez,
+                operand,
+            } => stack.push(operand),
+            Expr::Compare {
+                op: CmpOp::StrictEq | CmpOp::StrictNotEq,
+                left,
+                right,
+            } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn block_is_pure_return_island(main: &[Stmt], safe_idents: &HashSet<String>) -> bool {
+    let Some(last_idx) = main.iter().rposition(|s| !matches!(s, Stmt::Unreachable)) else {
+        return false;
+    };
+    if !matches!(main[last_idx], Stmt::Return(_)) {
+        return false;
+    }
+    let mut fresh_objs: HashSet<&str> = HashSet::new();
+    let mut local_safe: HashSet<&str> = HashSet::new();
+    for s in main {
+        match s {
+            Stmt::Declare { name, value, .. } => {
+                if expr_may_throw_with_locals(value, safe_idents, &local_safe) {
+                    return false;
+                }
+                if matches!(value, Expr::ObjectLit { .. }) {
+                    fresh_objs.insert(name.as_str());
+                }
+                local_safe.insert(name.as_str());
+            }
+            Stmt::StoreProp {
+                object,
+                value,
+                own: true,
+                ..
+            } => {
+                let is_fresh = match object {
+                    Expr::Temp { name, .. } | Expr::Ident(name) => {
+                        fresh_objs.contains(name.as_str())
+                    }
+                    _ => false,
+                };
+                if !is_fresh || expr_may_throw_with_locals(value, safe_idents, &local_safe) {
+                    return false;
+                }
+            }
+            Stmt::StoreIndex {
+                object,
+                index: key,
+                value,
+                own: true,
+            }
+            | Stmt::StoreDyn {
+                object,
+                key,
+                value,
+                own: true,
+            } => {
+                let is_fresh = match object {
+                    Expr::Temp { name, .. } | Expr::Ident(name) => {
+                        fresh_objs.contains(name.as_str())
+                    }
+                    _ => false,
+                };
+                if !is_fresh
+                    || !matches!(key, Expr::Lit(_))
+                    || expr_may_throw_with_locals(value, safe_idents, &local_safe)
+                {
+                    return false;
+                }
+            }
+            Stmt::Return(None) => {}
+            Stmt::Return(Some(v)) => {
+                if expr_may_throw_with_locals(v, safe_idents, &local_safe) {
+                    return false;
+                }
+            }
+            Stmt::Elided { .. } | Stmt::ScopePush { .. } | Stmt::ScopePop | Stmt::Unreachable => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `nodes` contains an unlabeled `break;` or `continue;` that is NOT
+/// bound to an inner loop or `switch` inside `nodes` (iterative).
+pub(in crate::structure) fn nodes_have_free_unlabeled_loop_jump(nodes: &[SNode]) -> bool {
+    let mut stack: Vec<(&[SNode], bool)> = vec![(nodes, false)];
+    while let Some((slice, in_switch)) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Break { label: None } if !in_switch => return true,
+                SNode::Continue { label: None } => return true,
+                SNode::While { .. }
+                | SNode::DoWhile { .. }
+                | SNode::ForOf { .. }
+                | SNode::ForIn { .. } => {}
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push((&c.body, true));
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push((otherwise, in_switch));
+                    stack.push((then, in_switch));
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                    stack.push((b, in_switch));
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push((f, in_switch));
+                    }
+                    for c in catches {
+                        stack.push((&c.body, in_switch));
+                    }
+                    stack.push((body, in_switch));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Collect every `Expr::Ident` / `Expr::Temp` name referenced inside `e`
@@ -2031,6 +2282,7 @@ pub(in crate::structure) fn stmt_reads_any_name(stmt: &Stmt, names: &HashSet<&st
         | Stmt::Expr(value)
         | Stmt::Return(Some(value))
         | Stmt::Throw(value)
+        | Stmt::ThrowIfNotObject { value, .. }
         | Stmt::CondBranch { cond: value, .. }
         | Stmt::PhiAssign { value, .. }
         | Stmt::LexStore { value, .. }
@@ -2152,6 +2404,7 @@ pub(in crate::structure) fn stmt_may_throw(s: &Stmt, safe_idents: &HashSet<Strin
         | Stmt::Debugger
         | Stmt::Fallback { .. } => false,
         Stmt::Throw(_)
+        | Stmt::ThrowIfNotObject { .. }
         | Stmt::StoreProp { .. }
         | Stmt::StoreIndex { .. }
         | Stmt::StoreDyn { .. }

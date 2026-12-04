@@ -47,7 +47,9 @@ pub(in crate::folds) fn collect_value_uses_in_leaf(
             | Stmt::LexStore { value, .. }
             | Stmt::GlobalStore { value, .. }
             | Stmt::ModuleStore { value, .. } => collect_value_uses_in_expr(value, counts),
-            Stmt::Expr(e) | Stmt::Throw(e) => collect_value_uses_in_expr(e, counts),
+            Stmt::Expr(e) | Stmt::Throw(e) | Stmt::ThrowIfNotObject { value: e, .. } => {
+                collect_value_uses_in_expr(e, counts)
+            }
             Stmt::Return(Some(e)) => collect_value_uses_in_expr(e, counts),
             Stmt::StoreProp { object, value, .. } | Stmt::StorePrivate { object, value, .. } => {
                 collect_value_uses_in_expr(object, counts);
@@ -330,6 +332,7 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_leaf(
             | Stmt::ModuleStore { value, .. }
             | Stmt::Expr(value)
             | Stmt::Throw(value)
+            | Stmt::ThrowIfNotObject { value, .. }
             | Stmt::Return(Some(value)) => try_rewrite_tagged_call_in_expr(
                 value,
                 tpl_vid,
@@ -559,6 +562,7 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
         // definition) do not end it — they are RE-EMITTED above the
         // folded declaration (pure, so the reorder is free).
         let mut skipped: Vec<Leaf> = Vec::new();
+        let mut deferred_lex: Vec<(usize, String)> = Vec::new();
         let mut j = i + 1;
         while j < leaves.len() {
             match absorb_one(&leaves[j], vid, is_array, &absorbed, shape_len) {
@@ -578,6 +582,22 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                     skipped_idx.push(j);
                     j += 1;
                 }
+                // Hermes V1 stores the freshly allocated literal reference into
+                // its lexical slot (`v0_2 = v43;`) before `DefineOwnGetterSetterByVal`.
+                // Keeping that reference store immediately after the folded literal
+                // is observationally identical whenever all subsequent absorbed/skipped
+                // expressions are pure (no calls/coercions) and do not synchronously
+                // read the lexical slot name.
+                None if matches!(
+                    &leaves[j],
+                    Leaf::Raw(Stmt::LexStore { value, .. }) if temp_value(value) == Some(vid)
+                ) =>
+                {
+                    if let Leaf::Raw(Stmt::LexStore { name, .. }) = &leaves[j] {
+                        deferred_lex.push((j, name.clone()));
+                    }
+                    j += 1;
+                }
                 None => break,
             }
         }
@@ -591,6 +611,7 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
             let keep = skipped_idx.partition_point(|&idx| idx < last_abs);
             skipped.truncate(keep);
             skipped_idx.truncate(keep);
+            deferred_lex.retain(|(idx, _)| *idx < last_abs);
         }
         // N74-W4: resolve the skipped interleaved declares BEFORE
         // rebuilding: a temp used exactly ONCE across the absorbed
@@ -648,6 +669,39 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
             if !bail && !literal_eval_order_ok(&absorbed, &absorbed_idx, &inline) {
                 bail = true;
             }
+            if !bail && !deferred_lex.is_empty() {
+                for (lex_j, lex_name) in &deferred_lex {
+                    let mut forbidden = std::collections::HashSet::new();
+                    forbidden.insert(lex_name.as_str());
+                    for (m, a) in absorbed.iter().enumerate() {
+                        if absorbed_idx[m] > *lex_j {
+                            for e in absorb_exprs(a) {
+                                if !expr_safe_past_lex_store(e, &forbidden) {
+                                    bail = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if bail {
+                            break;
+                        }
+                    }
+                    if !bail {
+                        for (sk, (_, v, keep)) in skip_vals.iter().enumerate() {
+                            if skipped_idx[sk] > *lex_j
+                                && (*keep || inline.iter().any(|(_, _, ij)| *ij == skipped_idx[sk]))
+                                && !expr_safe_past_lex_store(v, &forbidden)
+                            {
+                                bail = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bail {
+                        break;
+                    }
+                }
+            }
             // Inline in decision order: an earlier inline may feed a
             // later one (temp chains), so substitute into the later
             // inline values too.
@@ -701,7 +755,18 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                                     Lit::String(ref s) if s == "__proto__" => {
                                         out.push(ObjEntry::Computed(Expr::Lit(k), v));
                                     }
-                                    _ => out.push(ObjEntry::KeyValue(k, v)),
+                                    _ => {
+                                        if let Some(prev_idx) = out.iter().rposition(|en| {
+                                            matches!(en, ObjEntry::KeyValue(pk, Expr::Lit(_)) if pk == &k)
+                                        }) && out[prev_idx + 1..]
+                                            .iter()
+                                            .all(|en| matches!(en, ObjEntry::KeyValue(_, Expr::Lit(_))))
+                                        {
+                                            out[prev_idx] = ObjEntry::KeyValue(k, v);
+                                        } else {
+                                            out.push(ObjEntry::KeyValue(k, v));
+                                        }
+                                    }
                                 },
                                 Absorb::ObjComputed(k, v) => out.push(ObjEntry::Computed(k, v)),
                                 Absorb::ObjSpread(s) => out.push(ObjEntry::Spread(s)),
@@ -883,6 +948,28 @@ fn expr_root_is_pure_for_lit(e: &Expr) -> bool {
                 ..
             }
     )
+}
+
+fn expr_safe_past_lex_store(
+    root: &Expr,
+    forbidden_names: &std::collections::HashSet<&str>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Closure { .. } => continue,
+            Expr::Ident(name) => {
+                if forbidden_names.contains(name.as_str()) {
+                    return false;
+                }
+            }
+            _ if expr_root_is_pure_for_lit(cur) => {
+                stack.extend(expr_children(cur));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Verify that inlining skipped `Declare`s into `absorbed` preserves the

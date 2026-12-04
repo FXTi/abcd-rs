@@ -407,11 +407,13 @@ pub(in crate::folds) fn ys_declare_of(l: &Leaf) -> Option<(&str, ValueId, &Expr)
     Some((name, *value_id, value))
 }
 
-/// Does the subtree contain an `Elided` with this op name?
+/// Does the subtree contain an `Elided` (or `Stmt::ThrowIfNotObject`) with this op name?
 pub(in crate::folds) fn ys_contains_elided(nodes: &[SNode], op: &str) -> bool {
     let mut found = false;
     walk_leaves(nodes, &mut |l| {
-        if matches!(l, Leaf::Raw(Stmt::Elided { op: o, .. }) if *o == op) {
+        if matches!(l, Leaf::Raw(Stmt::Elided { op: o, .. }) if *o == op)
+            || (op == "ThrowIfNotObject" && matches!(l, Leaf::Raw(Stmt::ThrowIfNotObject { .. })))
+        {
             found = true;
         }
     });
@@ -1188,6 +1190,7 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
                 }
             }
             Leaf::Raw(Stmt::Elided { op, .. }) if *op == "ThrowIfNotObject" => {}
+            Leaf::Raw(Stmt::ThrowIfNotObject { .. }) => {}
             l if ys_skip_plumbing_leaf(l) => {}
             _ => return None,
         }

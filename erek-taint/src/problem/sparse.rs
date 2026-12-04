@@ -14,7 +14,7 @@ use erek_ir::{
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::names::{call_base_value, peel_movs_fast, resolve_namespace_classes_cached};
 use crate::reactive::{
-    LAZY_BRIDGE_VAL_TAG, is_context_sym, is_domain_0_sym, is_domain_1_sym, matches_channel_sym,
+    ChannelDomain, LAZY_BRIDGE_VAL_TAG, channel_domain_of_sym, is_context_sym, matches_channel_sym,
 };
 
 use super::indexes::is_global_object;
@@ -156,8 +156,7 @@ pub(super) struct FuncSparseIndex {
     pub(super) dyn_global_insts: Box<[InstId]>,
     pub(super) reactive_channel_insts: Box<[(InstId, Sym)]>,
     has_context_channel_inst: bool,
-    has_domain_0_channel_inst: bool,
-    has_domain_1_channel_inst: bool,
+    has_domain_channel_inst: [bool; ChannelDomain::COUNT],
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), Box<[InstId]>>,
     pub(super) lexvar_by_slot: DetHashMap<u16, Box<[InstId]>>,
     pub(super) call_info: DetHashMap<InstId, CallSparseInfo>,
@@ -212,14 +211,22 @@ impl FuncSparseIndex {
     }
 
     #[inline]
+    fn has_channel_domain_inst(&self, sym: Sym) -> bool {
+        if is_context_sym(sym) {
+            self.has_context_channel_inst
+        } else if let Some(dom) = channel_domain_of_sym(sym) {
+            self.has_domain_channel_inst[dom.idx()]
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn has_direct_global_reader(&self, sym: Sym) -> bool {
         if self.global_by_sym.contains_key(&sym) || !self.dyn_global_insts.is_empty() {
             return true;
         }
-        let check_chan = (is_context_sym(sym) && self.has_context_channel_inst)
-            || (is_domain_0_sym(sym) && self.has_domain_0_channel_inst)
-            || (is_domain_1_sym(sym) && self.has_domain_1_channel_inst);
-        check_chan
+        self.has_channel_domain_inst(sym)
             && self
                 .reactive_channel_insts
                 .iter()
@@ -238,10 +245,7 @@ impl FuncSparseIndex {
         if Self::contains_sorted(&self.dyn_global_insts, inst) {
             return true;
         }
-        let check_chan = (is_context_sym(sym) && self.has_context_channel_inst)
-            || (is_domain_0_sym(sym) && self.has_domain_0_channel_inst)
-            || (is_domain_1_sym(sym) && self.has_domain_1_channel_inst);
-        if !check_chan {
+        if !self.has_channel_domain_inst(sym) {
             return false;
         }
         let Ok(mut pos) = self
@@ -368,8 +372,7 @@ impl<'m> TaintProblem<'m> {
                 dyn_global_insts: Box::new([]),
                 reactive_channel_insts: Box::new([]),
                 has_context_channel_inst: false,
-                has_domain_0_channel_inst: false,
-                has_domain_1_channel_inst: false,
+                has_domain_channel_inst: [false; ChannelDomain::COUNT],
                 modvar_by_slot: DetHashMap::default(),
                 lexvar_by_slot: DetHashMap::default(),
                 call_info: DetHashMap::default(),
@@ -956,15 +959,12 @@ impl<'m> TaintProblem<'m> {
         reactive_channel_insts.sort_by_key(|&(iid, sym)| (iid, sym.raw()));
         reactive_channel_insts.dedup();
         let mut has_context_channel_inst = false;
-        let mut has_domain_0_channel_inst = false;
-        let mut has_domain_1_channel_inst = false;
+        let mut has_domain_channel_inst = [false; ChannelDomain::COUNT];
         for &(_, s) in &reactive_channel_insts {
             if is_context_sym(s) {
                 has_context_channel_inst = true;
-            } else if is_domain_0_sym(s) {
-                has_domain_0_channel_inst = true;
-            } else if is_domain_1_sym(s) {
-                has_domain_1_channel_inst = true;
+            } else if let Some(dom) = channel_domain_of_sym(s) {
+                has_domain_channel_inst[dom.idx()] = true;
             }
         }
         all_callees_vec.sort_unstable();
@@ -1027,8 +1027,7 @@ impl<'m> TaintProblem<'m> {
             dyn_global_insts: dyn_global_insts.into_boxed_slice(),
             reactive_channel_insts: reactive_channel_insts.into_boxed_slice(),
             has_context_channel_inst,
-            has_domain_0_channel_inst,
-            has_domain_1_channel_inst,
+            has_domain_channel_inst,
             modvar_by_slot: finalize_inst_map(raw_modvar_by_slot),
             lexvar_by_slot: finalize_inst_map(raw_lexvar_by_slot),
             call_info,

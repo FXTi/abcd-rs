@@ -615,3 +615,114 @@ fn metro_hermes_ssa_getenv_newlexenv_value_pattern_rewrites_cleanly() {
         vec![f_mod1]
     );
 }
+
+#[test]
+fn metro_babel_interop_require_default_and_wildcard_peeling_reaches_sinks() {
+    let build = |tainted: bool| -> erek_ir::Module {
+        let mut b = IrTestBuilder::new();
+        let gcid = b.global_cid;
+        let abi = FrameAbi::HERMES_DEFAULT;
+
+        let (_f_global, b_global, _) = b.add_func(
+            gcid,
+            "global",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+            abi,
+            0,
+        );
+        let mut empty_factories = Vec::new();
+        for name in ["interop_def", "interop_wild", "rn_index", "expo_fs"] {
+            let (fid, bid, _) =
+                b.add_func(gcid, name, FunctionKind::Function, FuncRole::Normal, abi, 7);
+            b.ret(bid, None);
+            empty_factories.push(fid);
+        }
+
+        // Module 0 (`depMap = [1, 2, 3, 4]`):
+        //   var _interopRequireDefault = _$$_REQUIRE(d[0]);
+        //   var _interopRequireWildcard = _$$_REQUIRE(d[1]);
+        //   _interopRequireDefault(_$$_REQUIRE(d[2])).default.Linking.openURL(payload);
+        //   _interopRequireWildcard(_$$_REQUIRE(d[3])).writeAsStringAsync(path, payload);
+        let (f_app, b_app, p_app) = b.add_func(
+            gcid,
+            "app_factory",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            abi,
+            7,
+        );
+        {
+            let undef = b.const_undef(b_app);
+            let d0 = b.load_idx(b_app, p_app[7], 0);
+            let d1 = b.load_idx(b_app, p_app[7], 1);
+            let d2 = b.load_idx(b_app, p_app[7], 2);
+            let d3 = b.load_idx(b_app, p_app[7], 3);
+
+            let interop_def = b.call(b_app, p_app[2], Some(undef), vec![d0]);
+            let interop_wild = b.call(b_app, p_app[2], Some(undef), vec![d1]);
+
+            let raw_rn = b.call(b_app, p_app[2], Some(undef), vec![d2]);
+            let wrapped_rn = b.call(b_app, interop_def, Some(undef), vec![raw_rn]);
+            let rn_default = b.load_prop(b_app, wrapped_rn, "default");
+            let linking = b.load_prop(b_app, rn_default, "Linking");
+
+            let raw_fs = b.call(b_app, p_app[2], Some(undef), vec![d3]);
+            let wrapped_fs = b.call(b_app, interop_wild, Some(undef), vec![raw_fs]);
+
+            let payload = if tainted {
+                let clip = b.get_global(b_app, "Clipboard");
+                b.call_method(b_app, clip, "getString", Vec::new())
+            } else {
+                b.const_str(b_app, "https://trusted.example")
+            };
+            let _ = b.call_method(b_app, linking, "openURL", vec![payload]);
+            let pth = b.const_str(b_app, "file:///cache/out.txt");
+            let _ = b.call_method(b_app, wrapped_fs, "writeAsStringAsync", vec![pth, payload]);
+            b.ret(b_app, None);
+        }
+
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+        let c0 = b.define_func(b_global, f_app, 7);
+        let id0 = b.const_i32(b_global, 0);
+        let dm0 = b.const_u32_array(b_global, &[1, 2, 3, 4]);
+        let vn0 = b.const_str(b_global, "src/App.js");
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0, vn0]);
+
+        for (idx, (fid, vname)) in empty_factories
+            .into_iter()
+            .zip([
+                "@babel/runtime/helpers/interopRequireDefault.js",
+                "@babel/runtime/helpers/interopRequireWildcard.js",
+                "node_modules/react-native/index.js",
+                "node_modules/expo-file-system/build/index.js",
+            ])
+            .enumerate()
+        {
+            let cf = b.define_func(b_global, fid, 7);
+            let mid = b.const_i32(b_global, (idx + 1) as u32);
+            let dm = b.const_u32_array(b_global, &[]);
+            let vn = b.const_str(b_global, vname);
+            let _ = b.call(b_global, d_fn, Some(undef), vec![cf, mid, dm, vn]);
+        }
+        let r_fn = b.get_global(b_global, "__r");
+        let z = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, r_fn, Some(undef), vec![z]);
+        b.ret(b_global, None);
+
+        let stats = recover_metro_modules(&mut b.module);
+        assert_eq!(stats.modules_recovered, 5);
+        assert!(verify_module(&b.module).is_ok());
+        b.module
+    };
+
+    let report_pos = run_taint(&build(true), &rn_preset());
+    let sinks: Vec<&str> = report_pos.hits.iter().map(|h| h.sink.as_str()).collect();
+    assert!(sinks.contains(&"Linking.openURL"), "got: {sinks:?}");
+    assert!(
+        sinks.contains(&"expo-file-system.writeAsStringAsync"),
+        "got: {sinks:?}"
+    );
+    assert!(run_taint(&build(false), &rn_preset()).hits.is_empty());
+}

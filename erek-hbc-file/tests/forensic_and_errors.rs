@@ -269,11 +269,15 @@ fn rejects_string_aliasing_amplification_bomb_under_strict_and_forensic() {
         array_buffer_size: 0,
         obj_key_buffer_size: 0,
         obj_value_buffer_size: 0,
+        literal_value_buffer_size: 0,
+        obj_shape_table_count: 0,
+        num_string_switch_imms: 0,
         segment_id: 0,
         cjs_module_count: 0,
         function_source_count: 0,
         debug_info_offset: 0,
         options: BytecodeOptions::default(),
+        v98_variant: None,
     };
     body[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
     body.extend_from_slice(&[0u8; FOOTER_SIZE]);
@@ -423,11 +427,15 @@ fn streaming_hasm_bounds_sld_zero_width_rle_amplification() {
         array_buffer_size: array_buf.len() as u32,
         obj_key_buffer_size: 0,
         obj_value_buffer_size: obj_val_buf.len() as u32,
+        literal_value_buffer_size: 0,
+        obj_shape_table_count: 0,
+        num_string_switch_imms: 0,
         segment_id: 0,
         cjs_module_count: 0,
         function_source_count: 0,
         debug_info_offset: 0,
         options: BytecodeOptions::default(),
+        v98_variant: None,
     };
     body[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
     body.extend_from_slice(&[0u8; FOOTER_SIZE]);

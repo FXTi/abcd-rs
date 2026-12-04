@@ -1,6 +1,6 @@
 # Bytecode Container Layer (`erek-abc-file`, `erek-hbc-file`, `oracles/abc-cpp`)
 
-The file-format layer decodes and serializes both **OpenHarmony ArkCompiler `.abc` containers (`erek-abc-file`)** and **Meta Hermes Legacy `.hbc` `v84`–`v96` containers (`erek-hbc-file`)** in 100% pure Safe Rust (`#![forbid(unsafe_code)]`), alongside lossless `.pa` (`pandasm`) and streaming `.hasm` text disassembly.
+The file-format layer decodes and serializes both **OpenHarmony ArkCompiler `.abc` containers (`erek-abc-file`)** and **Meta Hermes `.hbc` `v84`–`v99` containers (`erek-hbc-file`)** in 100% pure Safe Rust (`#![forbid(unsafe_code)]`), alongside lossless `.pa` (`pandasm`) and streaming `.hasm` text disassembly.
 
 ---
 
@@ -48,11 +48,11 @@ The file-format layer decodes and serializes both **OpenHarmony ArkCompiler `.ab
 
 ---
 
-## 4. Hermes Legacy `.hbc` Container Reader, Disassembler & Test Builder (`erek-hbc-file`, `v84`–`v96`)
+## 4. Hermes Legacy & V1 `.hbc` Container Reader, `v99` Writer & Disassembler (`erek-hbc-file`, `v84`–`v99`)
 
-- **100% Safe Rust Bounded Container Reader (`HbcFile::decode`, `inspect_hbc_summary`)**:
-  - Parses 128-byte aligned headers across `v84`, `v85`, `v89`, `v90`, `v94`, and `v96` (including `BytecodeOptions` bitfields, `16B` `SmallFuncHeader` + overflow `FunctionHeader`, exception handler tables, dual ASCII/Latin-1 & UTF-16LE strings with Jenkins identifier hashes and unpaired-surrogate CESU-8 preservation, RLE `SLD` array/object literal buffers, `BigInt` 2's-complement pool, `RegExp` headers/bytecode, static/dynamic CommonJS module tables, `FunctionSourceEntry` tables, VLQ source-location & lexical-scope `DebugInfo`, and pure-Rust FIPS 180-4 20-byte SHA-1 footer verification).
-  - Enforces a cumulative `DecodeOptions::max_decoded_bytes` amplification budget (`clamp(input.len() * 16, 32 MiB, 1.5 GiB)` by default) across all decoded tables to defeat shared-offset memory-amplification bombs (`DecodeError::DecodeBudgetExceeded`), supporting both `DecodeMode::Strict` and `DecodeMode::Forensic`.
-- **Streaming `.hasm` Disassembler (`disassemble_hbc_to_writer`) & Programmatic `HbcBuilder`**:
-  - Streams `hbcdump`-compatible `.hasm` output directly to `impl Write` with bounded RLE SLD run compaction (`[Null x N]`) so `erek dis` runs in bounded memory (`standards.md` §3.3).
-  - Provides `HbcBuilder` for deterministic programmatic synthesis of valid SHA-1-signed `v84`–`v96` `.hbc` fixtures in L1/L2 tests (zero binary blobs in Git).
+- **100% Safe Rust Bounded Container Reader (`HbcFile::decode`, `inspect_summary`)**:
+  - Parses 128-byte aligned headers across Legacy (`v84`, `v85`, `v89`, `v90`, `v94`, `v96`) and Hermes V1 (`v98` with `O(1)` `V98Variant::{Early, Release}` auto-detection and `v99`), including `16B` Legacy & `12B` V1 `SmallFuncHeader` + `31B`/`37B`/`36B` overflow `FunctionHeader`, `FuncKind::{Normal, Generator, Async}`, exception handler tables, dual ASCII/Latin-1 & UTF-16LE strings with Jenkins identifier hashes and unpaired-surrogate CESU-8 preservation, unified V1 `literalValueBuffer` + `objKeyBuffer` + `8B` `ShapeTableEntry` & Legacy RLE `SLD` buffers, `BigInt` 2's-complement pool, `RegExp` headers/bytecode, static/dynamic CommonJS module tables, `FunctionSourceEntry` tables, `v84`–`v99` VLQ `DebugInfo`, and pure-Rust FIPS 180-4 20-byte SHA-1 footer verification.
+  - Enforces a cumulative `DecodeOptions::max_decoded_bytes` amplification budget (`clamp(input.len() * 16, 32 MiB, 1.5 GiB)` by default) across all decoded tables to defeat shared-offset memory-amplification bombs, supporting both `DecodeMode::Strict` and `DecodeMode::Forensic`.
+- **Streaming `.hasm` Disassembler (`disassemble_hbc_to_writer`) & Deterministic `v99` `HbcBuilder`**:
+  - Streams `hbcdump`-compatible `.hasm` output directly to `impl Write` across all `202` `HbcOp` variants with bounded RLE SLD run compaction (`[Null x N]`) so `erek dis` runs in bounded memory (`standards.md` §3.3).
+  - Provides deterministic (`N20`) `HbcBuilder` across `v84`–`v99` (including V1 `ShapeTable` deduplication, `V1_PROPERTY_CACHING_DISABLED = 0xFF` property-cache sizing, `StringSwitchImm` table-ID normalization, `DebugInfo` serialization, and SHA-1 footer signing), serving as the production binary emitter for `erek-hbc-lower` (`HbcVersion::V99`).

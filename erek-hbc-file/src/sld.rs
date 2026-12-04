@@ -1,12 +1,13 @@
 //! Serialized Literal Buffer (`SLD`) codec (`SerializedLiteralGenerator.h` /
-//! `SerializedLiteralParserBase.h`, `ADR-26` §2.2).
+//! `SerializedLiteralParserBase.h` / `SerializedLiteralParser.h`, `ADR-26` §2.2).
 //!
-//! Decodes and encodes variable-length RLE literal sequences backing
-//! `NewArrayWithBuffer[Long]` and `NewObjectWithBuffer[Long]`.
+//! Decodes and encodes variable-length RLE literal sequences across both Legacy HBC (`v84`–`v96`,
+//! where tag `6 << 4` is `ByteStringTag`) and Hermes V1 (`v98`–`v99`, where tag `6 << 4` is
+//! zero-width `UndefinedTag` and tag `0` in `v99` `objKeyBuffer` is zero-width `PrivateName`).
 
 use std::io::Write;
 
-use erek_hbc_isa::StringId;
+use erek_hbc_isa::{HbcVersion, StringId};
 
 use crate::error::Error;
 use crate::hasm_inst::format_f64_deterministic;
@@ -22,28 +23,33 @@ pub const MAX_SLD_DUMP_ITEMS: usize = 262_144;
 /// truncating with `... (truncated)`.
 pub const MAX_SLD_DISASM_ITEMS: usize = 65_536;
 
-const NULL_TAG: u8 = 0 << 4;
+const NULL_OR_PRIVATE_TAG: u8 = 0 << 4;
 const TRUE_TAG: u8 = 1 << 4;
 const FALSE_TAG: u8 = 2 << 4;
 const NUMBER_TAG: u8 = 3 << 4;
 const LONG_STRING_TAG: u8 = 4 << 4;
 const SHORT_STRING_TAG: u8 = 5 << 4;
-const BYTE_STRING_TAG: u8 = 6 << 4;
+const BYTE_STRING_OR_UNDEFINED_TAG: u8 = 6 << 4;
 const INTEGER_TAG: u8 = 7 << 4;
 const TAG_MASK: u8 = 0x70;
 
-/// Single decoded literal value from an `SLD` buffer (`arrayBuffer`, `objKeyBuffer`, `objValueBuffer`).
+/// Single decoded literal value from an `SLD` buffer (`arrayBuffer`, `literalValueBuffer`,
+/// `objKeyBuffer`, or `objValueBuffer`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SldValue {
-    /// `null` literal (`NullTag`).
+    /// `null` literal (`NullTag` in value/array buffers, or Legacy key buffers).
     Null,
+    /// `undefined` literal (`UndefinedTag` = `6 << 4`, Hermes V1 `v98`–`v99` value buffers).
+    Undefined,
+    /// Private-name key placeholder (`ValueNullOrKeyPrivateNameTag` = `0`, `v99+` key buffers).
+    PrivateName,
     /// `true` or `false` boolean literal (`TrueTag` / `FalseTag`).
     Bool(bool),
     /// 32-bit signed integer literal (`IntegerTag`).
     Integer(i32),
     /// IEEE-754 `f64` literal stored as exact `to_bits()` bit pattern (`NumberTag`, `N20`).
     Number(u64),
-    /// Global string table reference (`ByteStringTag` / `ShortStringTag` / `LongStringTag`).
+    /// Global string table reference (`ByteStringTag` in Legacy, `ShortStringTag` / `LongStringTag` in all versions).
     String(StringId),
 }
 
@@ -65,23 +71,100 @@ impl SldValue {
         }
     }
 
-    #[inline]
-    const fn wire_tag(self) -> u8 {
-        match self {
-            Self::Null => NULL_TAG,
-            Self::Bool(true) => TRUE_TAG,
-            Self::Bool(false) => FALSE_TAG,
-            Self::Number(_) => NUMBER_TAG,
-            Self::String(id) => {
-                if id.0 <= 0xFF {
-                    BYTE_STRING_TAG
-                } else if id.0 <= 0xFFFF {
-                    SHORT_STRING_TAG
-                } else {
-                    LONG_STRING_TAG
+    fn wire_tag_for(
+        self,
+        version: HbcVersion,
+        is_key_buffer: bool,
+        item_idx: usize,
+    ) -> Result<u8, Error> {
+        let is_v99_key = version >= HbcVersion::V99 && is_key_buffer;
+        if version.is_v1() {
+            match self {
+                Self::Null => {
+                    if is_v99_key {
+                        Err(Error::SldInvalidTagForBuffer {
+                            buffer_kind: "object key",
+                            tag: NULL_OR_PRIVATE_TAG,
+                            offset: item_idx,
+                        })
+                    } else {
+                        Ok(NULL_OR_PRIVATE_TAG)
+                    }
                 }
+                Self::PrivateName => {
+                    if is_v99_key {
+                        Ok(NULL_OR_PRIVATE_TAG)
+                    } else if version < HbcVersion::V99 {
+                        Err(Error::VersionFeatureUnsupported {
+                            version,
+                            feature: "PrivateName SLD key tag",
+                        })
+                    } else {
+                        Err(Error::SldInvalidTagForBuffer {
+                            buffer_kind: "literal value",
+                            tag: NULL_OR_PRIVATE_TAG,
+                            offset: item_idx,
+                        })
+                    }
+                }
+                Self::Undefined => {
+                    if is_v99_key {
+                        Err(Error::SldInvalidTagForBuffer {
+                            buffer_kind: "object key",
+                            tag: BYTE_STRING_OR_UNDEFINED_TAG,
+                            offset: item_idx,
+                        })
+                    } else {
+                        Ok(BYTE_STRING_OR_UNDEFINED_TAG)
+                    }
+                }
+                Self::Bool(b) => {
+                    let tag = if b { TRUE_TAG } else { FALSE_TAG };
+                    if is_v99_key {
+                        Err(Error::SldInvalidTagForBuffer {
+                            buffer_kind: "object key",
+                            tag,
+                            offset: item_idx,
+                        })
+                    } else {
+                        Ok(tag)
+                    }
+                }
+                Self::Number(_) => Ok(NUMBER_TAG),
+                Self::String(id) => {
+                    if id.0 <= 0xFFFF {
+                        Ok(SHORT_STRING_TAG)
+                    } else {
+                        Ok(LONG_STRING_TAG)
+                    }
+                }
+                Self::Integer(_) => Ok(INTEGER_TAG),
             }
-            Self::Integer(_) => INTEGER_TAG,
+        } else {
+            match self {
+                Self::Null => Ok(NULL_OR_PRIVATE_TAG),
+                Self::Undefined => Err(Error::VersionFeatureUnsupported {
+                    version,
+                    feature: "Undefined SLD tag",
+                }),
+                Self::PrivateName => Err(Error::VersionFeatureUnsupported {
+                    version,
+                    feature: "PrivateName SLD tag",
+                }),
+                Self::Bool(true) => Ok(TRUE_TAG),
+                Self::Bool(false) => Ok(FALSE_TAG),
+                Self::Number(_) => Ok(NUMBER_TAG),
+                Self::String(id) => {
+                    if id.0 <= 0xFF {
+                        Ok(BYTE_STRING_OR_UNDEFINED_TAG)
+                    } else if id.0 <= 0xFFFF {
+                        Ok(SHORT_STRING_TAG)
+                    } else {
+                        Ok(LONG_STRING_TAG)
+                    }
+                }
+                Self::Integer(_) => Ok(INTEGER_TAG),
+            }
         }
     }
 }
@@ -122,10 +205,16 @@ fn parse_tag_and_seq_len(
 }
 
 #[inline]
-const fn item_payload_width(tag: u8) -> usize {
+const fn item_payload_width(tag: u8, is_v1: bool) -> usize {
     match tag {
-        NULL_TAG | TRUE_TAG | FALSE_TAG => 0,
-        BYTE_STRING_TAG => 1,
+        NULL_OR_PRIVATE_TAG | TRUE_TAG | FALSE_TAG => 0,
+        BYTE_STRING_OR_UNDEFINED_TAG => {
+            if is_v1 {
+                0
+            } else {
+                1
+            }
+        }
         SHORT_STRING_TAG => 2,
         LONG_STRING_TAG | INTEGER_TAG => 4,
         NUMBER_TAG => 8,
@@ -139,8 +228,20 @@ fn read_one_item(
     tag: u8,
     buffer_kind: &'static str,
     string_count: u32,
+    version: HbcVersion,
+    is_key_buffer: bool,
 ) -> Result<(SldValue, usize), Error> {
-    let width = item_payload_width(tag);
+    let is_v1 = version.is_v1();
+    let is_v99_key = version >= HbcVersion::V99 && is_key_buffer;
+    if is_v99_key && matches!(tag, BYTE_STRING_OR_UNDEFINED_TAG | TRUE_TAG | FALSE_TAG) {
+        return Err(Error::SldInvalidTagForBuffer {
+            buffer_kind,
+            tag,
+            offset: cursor,
+        });
+    }
+
+    let width = item_payload_width(tag, is_v1);
     let available = buffer.len().saturating_sub(cursor);
     if available < width {
         return Err(Error::SldOutOfBounds {
@@ -152,22 +253,32 @@ fn read_one_item(
     }
     let s = &buffer[cursor..cursor + width];
     let val = match tag {
-        NULL_TAG => SldValue::Null,
+        NULL_OR_PRIVATE_TAG => {
+            if is_v99_key {
+                SldValue::PrivateName
+            } else {
+                SldValue::Null
+            }
+        }
         TRUE_TAG => SldValue::Bool(true),
         FALSE_TAG => SldValue::Bool(false),
         NUMBER_TAG => SldValue::Number(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ])),
-        BYTE_STRING_TAG => {
-            let id = u32::from(s[0]);
-            if id >= string_count {
-                return Err(Error::SldStringIdOutOfBounds {
-                    buffer_kind,
-                    string_id: id,
-                    string_count,
-                });
+        BYTE_STRING_OR_UNDEFINED_TAG => {
+            if is_v1 {
+                SldValue::Undefined
+            } else {
+                let id = u32::from(s[0]);
+                if id >= string_count {
+                    return Err(Error::SldStringIdOutOfBounds {
+                        buffer_kind,
+                        string_id: id,
+                        string_count,
+                    });
+                }
+                SldValue::String(StringId(id))
             }
-            SldValue::String(StringId(id))
         }
         SHORT_STRING_TAG => {
             let id = u32::from(u16::from_le_bytes([s[0], s[1]]));
@@ -197,17 +308,19 @@ fn read_one_item(
     Ok((val, cursor + width))
 }
 
-/// Decode `num_items` literal values starting at `byte_offset` in `buffer`.
+/// Version-aware `SLD` slice decoder (`v84`–`v99`), checking `StringId < string_count`.
 ///
-/// Matches `SerializedLiteralParserBase` (`ADR-26` §2.2), where a single RLE run at the end of a
-/// slice may hold more elements than `elemsLeft_` (when the compiler shares or coalesces runs);
-/// reading stops cleanly once `num_items` elements have been materialized.
-pub fn decode_sld_slice(
+/// Matches `SerializedLiteralParserBase` / `SerializedLiteralParser::parseImpl`, where a single
+/// RLE run at the end of a slice may hold more elements than `num_items`; reading stops cleanly
+/// once `num_items` elements have been materialized.
+pub fn decode_sld_slice_for(
     buffer: &[u8],
     byte_offset: u32,
     num_items: usize,
     buffer_kind: &'static str,
     string_count: u32,
+    version: HbcVersion,
+    is_key_buffer: bool,
 ) -> Result<Vec<SldValue>, Error> {
     if num_items == 0 {
         return Ok(Vec::new());
@@ -228,8 +341,6 @@ pub fn decode_sld_slice(
         });
     }
 
-    // Cap preallocation against remaining buffer length to avoid untrusted OOMs
-    // (even zero-payload Null/Bool runs encode at most 4095 items per 2-byte tag).
     let max_plausible = buffer.len().saturating_sub(start).saturating_mul(2048);
     let mut out = Vec::with_capacity(num_items.min(max_plausible));
     let mut cursor = start;
@@ -252,7 +363,15 @@ pub fn decode_sld_slice(
                 });
             }
         }
-        let (val, next) = read_one_item(buffer, cursor, cur_tag, buffer_kind, string_count)?;
+        let (val, next) = read_one_item(
+            buffer,
+            cursor,
+            cur_tag,
+            buffer_kind,
+            string_count,
+            version,
+            is_key_buffer,
+        )?;
         cursor = next;
         left_in_seq -= 1;
         elems_left -= 1;
@@ -262,12 +381,59 @@ pub fn decode_sld_slice(
     Ok(out)
 }
 
-/// Decode an entire `SLD` buffer (`0..buffer.len()`) sequentially (bounded by
-/// [`MAX_SLD_DUMP_ITEMS`] to prevent RLE amplification OOMs on zero-width tags).
-pub fn decode_entire_sld_buffer(
+/// Version-aware standalone `SLD` slice decoder (`v84`–`v99`) without an external `string_count` cap.
+pub fn decode_sld_elements_for(
+    buffer: &[u8],
+    byte_offset: u32,
+    count: usize,
+    version: HbcVersion,
+    is_key_buffer: bool,
+) -> Result<Vec<SldValue>, Error> {
+    let kind = if is_key_buffer {
+        "object key"
+    } else if version.is_v1() {
+        "literal value"
+    } else {
+        "array"
+    };
+    decode_sld_slice_for(
+        buffer,
+        byte_offset,
+        count,
+        kind,
+        u32::MAX,
+        version,
+        is_key_buffer,
+    )
+}
+
+/// Legacy (`v84`–`v96`) `SLD` slice decoder wrapper (`ByteStringTag` enabled, `!is_key_buffer`).
+pub fn decode_sld_slice(
+    buffer: &[u8],
+    byte_offset: u32,
+    num_items: usize,
+    buffer_kind: &'static str,
+    string_count: u32,
+) -> Result<Vec<SldValue>, Error> {
+    decode_sld_slice_for(
+        buffer,
+        byte_offset,
+        num_items,
+        buffer_kind,
+        string_count,
+        HbcVersion::V96,
+        false,
+    )
+}
+
+/// Decode an entire `SLD` buffer (`0..buffer.len()`) sequentially for `(version, is_key_buffer)`,
+/// bounded by [`MAX_SLD_DUMP_ITEMS`] to prevent RLE amplification OOMs on zero-width tags.
+pub fn decode_entire_sld_buffer_for(
     buffer: &[u8],
     buffer_kind: &'static str,
     string_count: u32,
+    version: HbcVersion,
+    is_key_buffer: bool,
 ) -> Result<Vec<SldValue>, Error> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -281,13 +447,30 @@ pub fn decode_entire_sld_buffer(
             });
         }
         for _ in 0..seq_len {
-            let (val, after) = read_one_item(buffer, next, tag, buffer_kind, string_count)?;
+            let (val, after) = read_one_item(
+                buffer,
+                next,
+                tag,
+                buffer_kind,
+                string_count,
+                version,
+                is_key_buffer,
+            )?;
             next = after;
             out.push(val);
         }
         cursor = next;
     }
     Ok(out)
+}
+
+/// Legacy (`v84`–`v96`) whole-buffer `SLD` decoder wrapper.
+pub fn decode_entire_sld_buffer(
+    buffer: &[u8],
+    buffer_kind: &'static str,
+    string_count: u32,
+) -> Result<Vec<SldValue>, Error> {
+    decode_entire_sld_buffer_for(buffer, buffer_kind, string_count, HbcVersion::V96, false)
 }
 
 /// Stream an `SLD` buffer directly to `.hasm` output without materializing `Vec<SldValue>`,
@@ -297,7 +480,11 @@ pub(crate) fn write_sld_buffer_hasm<W: Write>(
     buffer: &[u8],
     buffer_kind: &'static str,
     string_count: u32,
+    version: HbcVersion,
+    is_key_buffer: bool,
 ) -> std::io::Result<()> {
+    let is_v1 = version.is_v1();
+    let is_v99_key = version >= HbcVersion::V99 && is_key_buffer;
     let mut cursor = 0usize;
     let mut emitted_items = 0usize;
     let mut runs_seen = 0usize;
@@ -311,12 +498,17 @@ pub(crate) fn write_sld_buffer_hasm<W: Write>(
         else {
             break;
         };
-        if matches!(tag, NULL_TAG | TRUE_TAG | FALSE_TAG) && seq_len > 16 {
-            let label = match tag {
-                NULL_TAG => "Null",
-                TRUE_TAG => "true",
-                _ => "false",
-            };
+        let zero_width_label = match tag {
+            NULL_OR_PRIVATE_TAG if is_v99_key => Some("PrivateName"),
+            NULL_OR_PRIVATE_TAG => Some("Null"),
+            TRUE_TAG if !is_v99_key => Some("true"),
+            FALSE_TAG if !is_v99_key => Some("false"),
+            BYTE_STRING_OR_UNDEFINED_TAG if is_v1 && !is_v99_key => Some("Undefined"),
+            _ => None,
+        };
+        if let Some(label) = zero_width_label
+            && seq_len > 16
+        {
             writeln!(out, "[{label} x {seq_len}]")?;
             emitted_items = emitted_items.saturating_add(seq_len);
             cursor = next;
@@ -329,8 +521,15 @@ pub(crate) fn write_sld_buffer_hasm<W: Write>(
                 stop = true;
                 break;
             }
-            let Ok((val, after)) = read_one_item(buffer, next, tag, buffer_kind, string_count)
-            else {
+            let Ok((val, after)) = read_one_item(
+                buffer,
+                next,
+                tag,
+                buffer_kind,
+                string_count,
+                version,
+                is_key_buffer,
+            ) else {
                 stop = true;
                 break;
             };
@@ -338,6 +537,8 @@ pub(crate) fn write_sld_buffer_hasm<W: Write>(
             emitted_items += 1;
             match val {
                 SldValue::Null => out.write_all(b"null\n")?,
+                SldValue::Undefined => out.write_all(b"undefined\n")?,
+                SldValue::PrivateName => out.write_all(b"private\n")?,
                 SldValue::Bool(true) => out.write_all(b"true\n")?,
                 SldValue::Bool(false) => out.write_all(b"false\n")?,
                 SldValue::Integer(v) => writeln!(out, "[int {v}]")?,
@@ -355,20 +556,26 @@ pub(crate) fn write_sld_buffer_hasm<W: Write>(
     Ok(())
 }
 
-/// Serialize `items` into `out` using Hermes's RLE `SerializedLiteralGenerator` wire encoding,
-/// returning the starting byte offset inside `out`.
-pub fn append_sld_items(out: &mut Vec<u8>, items: &[SldValue]) -> Result<u32, Error> {
+/// Serialize `items` into `out` using Hermes's RLE `SerializedLiteralGenerator` wire encoding
+/// for `(version, is_key_buffer)`, returning the starting byte offset inside `out`.
+pub fn append_sld_items_for(
+    out: &mut Vec<u8>,
+    items: &[SldValue],
+    version: HbcVersion,
+    is_key_buffer: bool,
+) -> Result<u32, Error> {
     let start_offset = u32::try_from(out.len()).map_err(|_| Error::BuilderOverflow {
         context: "SLD buffer offset",
     })?;
     let mut i = 0usize;
     while i < items.len() {
-        let tag = items[i].wire_tag();
+        let tag = items[i].wire_tag_for(version, is_key_buffer, i)?;
         let mut run_len = 1usize;
-        while i + run_len < items.len()
-            && run_len < SLD_SEQUENCE_MAX
-            && items[i + run_len].wire_tag() == tag
-        {
+        while i + run_len < items.len() && run_len < SLD_SEQUENCE_MAX {
+            let next_tag = items[i + run_len].wire_tag_for(version, is_key_buffer, i + run_len)?;
+            if next_tag != tag {
+                break;
+            }
             run_len += 1;
         }
 
@@ -381,11 +588,14 @@ pub fn append_sld_items(out: &mut Vec<u8>, items: &[SldValue]) -> Result<u32, Er
 
         for item in &items[i..i + run_len] {
             match *item {
-                SldValue::Null | SldValue::Bool(_) => {}
+                SldValue::Null
+                | SldValue::Undefined
+                | SldValue::PrivateName
+                | SldValue::Bool(_) => {}
                 SldValue::Number(bits) => out.extend_from_slice(&bits.to_le_bytes()),
                 SldValue::Integer(v) => out.extend_from_slice(&v.to_le_bytes()),
                 SldValue::String(id) => match tag {
-                    BYTE_STRING_TAG => out.push(id.0 as u8),
+                    BYTE_STRING_OR_UNDEFINED_TAG => out.push(id.0 as u8),
                     SHORT_STRING_TAG => out.extend_from_slice(&(id.0 as u16).to_le_bytes()),
                     LONG_STRING_TAG => out.extend_from_slice(&id.0.to_le_bytes()),
                     _ => unreachable!(),
@@ -398,4 +608,20 @@ pub fn append_sld_items(out: &mut Vec<u8>, items: &[SldValue]) -> Result<u32, Er
         context: "SLD buffer size",
     })?;
     Ok(start_offset)
+}
+
+/// Encode `values` into a fresh `SLD` byte vector for `(version, is_key_buffer)`.
+pub fn encode_sld_elements_for(
+    values: &[SldValue],
+    version: HbcVersion,
+    is_key_buffer: bool,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    let _ = append_sld_items_for(&mut out, values, version, is_key_buffer)?;
+    Ok(out)
+}
+
+/// Legacy (`v84`–`v96`) `SLD` serializer wrapper (`ByteStringTag` enabled, `!is_key_buffer`).
+pub fn append_sld_items(out: &mut Vec<u8>, items: &[SldValue]) -> Result<u32, Error> {
+    append_sld_items_for(out, items, HbcVersion::V96, false)
 }

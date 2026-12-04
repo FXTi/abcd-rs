@@ -54,6 +54,16 @@ impl fmt::Display for RegExpId {
     }
 }
 
+/// Object shape table index (`UInt16` or `UInt32` on the wire, `v98+`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShapeId(pub u32);
+
+impl fmt::Display for ShapeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sh{}", self.0)
+    }
+}
+
 /// Resolved target instruction index (`0..insns.len()`) within a decoded/encoded function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Label(pub u32);
@@ -71,12 +81,13 @@ macro_rules! define_hbc_op {
             $variant:ident $( { $( $field:ident : $fty:ty = $fdoc:literal ),+ $(,)? } )?
         ),+ $(,)?
     ) => {
-        /// Width-erased semantic Meta Hermes bytecode instruction across `v84`–`v96`.
+        /// Width-erased semantic Meta Hermes bytecode instruction across `v84`–`v99`.
         ///
         /// Register-width (`Mov`/`MovLong`), pool-index-width (`*Short`/`*`/`*Long`/`*L`/`*LongIndex`),
         /// integer-width (`LoadConstUInt8`/`LoadConstInt`), and branch-displacement (`Addr8`/`Addr32`)
         /// opcode pairs collapse into single variants while [`DecodedInst::raw_mnemonic`] preserves
-        /// the exact wire mnemonic for lossless `.hasm` disassembly.
+        /// the exact wire mnemonic for lossless `.hasm` disassembly. Signature/semantic-changed
+        /// Hermes V1 (`v98`–`v99`) instructions carry explicit `*V98` variants (`ADR-26` §2.2).
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub enum HbcOp {
             $(
@@ -268,8 +279,8 @@ define_hbc_op! {
     Ret { value: Reg = "Returned register." },
     /// Catch landing pad writing the active exception into `dst`.
     Catch { dst: Reg = "Caught exception register." },
-    /// Direct `eval(eval_text)` (`is_strict` is `None` in `v84`–`v94` and `Some(bool)` in `v96`).
-    DirectEval { dst: Reg = "Return value register.", eval_text: Reg = "Source text argument.", is_strict: Option<bool> = "Explicit strict-caller flag (`v96` only)." },
+    /// Direct `eval(eval_text)` (`is_strict` is `None` in `v84`–`v94` and `Some(bool)` in `v96`+).
+    DirectEval { dst: Reg = "Return value register.", eval_text: Reg = "Source text argument.", is_strict: Option<bool> = "Explicit strict-caller flag (`v96`+)." },
     /// Throw `value` as an exception.
     Throw { value: Reg = "Exception value register." },
     /// Throw `ReferenceError` if `src` is `Empty` (TDZ), else `dst = src`.
@@ -405,6 +416,188 @@ define_hbc_op! {
     JStrictEqual { target: Label = "Target instruction label.", lhs: Reg = "Left operand.", rhs: Reg = "Right operand." },
     /// Branch to `target` if `lhs !== rhs` (`JStrictNotEqual[Long]`).
     JStrictNotEqual { target: Label = "Target instruction label.", lhs: Reg = "Left operand.", rhs: Reg = "Right operand." },
+
+    // ── Hermes V1 (`v98`–`v99`) version-suffixed & added instructions ───────
+    /// Allocate an object from a shape table entry and static value buffer (`NewObjectWithBuffer[Long]`, `v98`–`v99`).
+    NewObjectWithBufferV98 {
+        dst: Reg = "Destination register.",
+        shape_id: ShapeId = "Object shape table index.",
+        val_buf_idx: u32 = "Byte offset in the literal value buffer.",
+    },
+    /// Allocate an object with explicit `parent` prototype from shape and static value buffer (`v98`–`v99`).
+    NewObjectWithBufferAndParent {
+        dst: Reg = "Destination register.",
+        parent: Reg = "Prototype register.",
+        shape_id: ShapeId = "Object shape table index.",
+        val_buf_idx: u32 = "Byte offset in the literal value buffer.",
+    },
+    /// Allocate a typed class instance object from shape and static value buffer (`v99+`).
+    NewTypedObjectWithBuffer {
+        dst: Reg = "Destination register.",
+        parent: Reg = "Prototype register.",
+        shape_id: ShapeId = "Object shape table index.",
+        val_buf_idx: u32 = "Byte offset in the literal value buffer.",
+        non_enumerable: u8 = "Non-zero when properties are non-enumerable.",
+    },
+    /// Probe the new-object shape cache for constructor `this` initialization (`v98` only).
+    CacheNewObject {
+        dst: Reg = "Target `this` object register.",
+        constructor: Reg = "Constructor `new.target` register.",
+        keys_shape_id: ShapeId = "Object shape table index.",
+        cache_idx: u8 = "Function-local cache index.",
+    },
+    /// Allocate a typed `FastArray` of `size` capacity (`v98`–`v99`).
+    NewFastArray { dst: Reg = "Destination register.", size: u16 = "Initial capacity/size." },
+    /// Read the length of a `FastArray` (`v98`–`v99`).
+    FastArrayLength { dst: Reg = "Destination register.", array: Reg = "FastArray register." },
+    /// Load element `array[index]` from a `FastArray` (`v98`–`v99`).
+    FastArrayLoad { dst: Reg = "Destination register.", array: Reg = "FastArray register.", index: Reg = "Element index register." },
+    /// Store `value` into `array[index]` on a `FastArray` (`v98`–`v99`).
+    FastArrayStore { array: Reg = "FastArray register.", index: Reg = "Element index register.", value: Reg = "Value register." },
+    /// Push `value` onto the end of `array` (`FastArray`, `v98`–`v99`).
+    FastArrayPush { array: Reg = "FastArray register.", value: Reg = "Element value register." },
+    /// Append all elements of `src_array` onto `dst_array` (`FastArray`, `v98`–`v99`).
+    FastArrayAppend { dst_array: Reg = "Destination FastArray register.", src_array: Reg = "Source FastArray register." },
+    /// Trusted string concatenation (`dst = lhs + rhs`, skips string check, `v98`–`v99`).
+    AddS { dst: Reg = "Destination register.", lhs: Reg = "Left string operand.", rhs: Reg = "Right string operand." },
+    /// Convert `src` to unsigned 32-bit integer (`dst = src >>> 0`, `v99+`).
+    ToUint32 { dst: Reg = "Destination register.", src: Reg = "Operand register." },
+    /// Convert `src` to property key (`dst = ToPropertyKey(src)`, `v98`–`v99`).
+    ToPropertyKey { dst: Reg = "Destination register.", src: Reg = "Operand register." },
+    /// Test whether `typeof src` matches bitmask `types_mask` (`TypeOfIsTypes`, `v98`–`v99`).
+    TypeOfIs { dst: Reg = "Boolean result register.", src: Reg = "Tested value register.", types_mask: u16 = "Bitmask of `TypeOfIsTypes`." },
+    /// Fetch lexical environment `level` hops above the function's enclosing environment (`v98`–`v99`).
+    GetParentEnvironment { dst: Reg = "Destination register.", level: u8 = "Parent scope chain hops (`0` = closure env)." },
+    /// Traverse `level` hops up the scope chain starting from explicit `env` (`GetEnvironment`, `v98`–`v99`).
+    GetEnvironmentV98 { dst: Reg = "Destination register.", env: Reg = "Starting environment register.", level: u8 = "Scope chain hops." },
+    /// Read the captured lexical environment directly from `closure` (`v98`–`v99`).
+    GetClosureEnvironment { dst: Reg = "Destination register.", closure: Reg = "Closure register." },
+    /// Create a function lexical environment of `size` slots parented to the enclosing closure env (`v98`–`v99`).
+    CreateFunctionEnvironment { dst: Reg = "Destination register.", size: u8 = "Number of environment slots." },
+    /// Create a top-level lexical environment of `size` slots with no parent (`v98`–`v99`).
+    CreateTopLevelEnvironment { dst: Reg = "Destination register.", size: u32 = "Number of environment slots." },
+    /// Create a lexical environment of `size` slots with explicit `parent_env` (`CreateEnvironment`, `v98`–`v99`).
+    CreateEnvironmentV98 { dst: Reg = "Destination register.", parent_env: Reg = "Parent environment register.", size: u32 = "Number of environment slots." },
+    /// Read prototype parent of `obj` (`object` or `null`) without proxy traps (`v98`–`v99`).
+    LoadParentNoTraps { dst: Reg = "Destination register.", obj: Reg = "Target object register." },
+    /// Read prototype parent of known typed object `obj` (`v98`–`v99`).
+    TypedLoadParent { dst: Reg = "Destination register.", obj: Reg = "Typed object register." },
+    /// Named property read with explicit `receiver` (`GetByIdWithReceiverLong`, `v98`–`v99`).
+    GetByIdWithReceiver {
+        dst: Reg = "Destination register.",
+        obj: Reg = "Lookup start object.",
+        cache_idx: u8 = "Inline cache slot.",
+        receiver: Reg = "Getter `this` receiver.",
+        name_id: StringId = "Property name string ID.",
+    },
+    /// Loose-mode named property write (`PutByIdLoose[Long]`, `v98`–`v99`).
+    PutByIdLoose { obj: Reg = "Receiver object.", value: Reg = "Value to store.", cache_idx: u8 = "Inline cache slot.", name_id: StringId = "Property name string ID." },
+    /// Strict-mode named property write (`PutByIdStrict[Long]`, `v98`–`v99`).
+    PutByIdStrict { obj: Reg = "Receiver object.", value: Reg = "Value to store.", cache_idx: u8 = "Inline cache slot.", name_id: StringId = "Property name string ID." },
+    /// Loose-mode global named property write throwing `ReferenceError` if undeclared (`TryPutByIdLoose[Long]`, `v98`–`v99`).
+    TryPutByIdLoose { obj: Reg = "Global/receiver object.", value: Reg = "Value to store.", cache_idx: u8 = "Inline cache slot.", name_id: StringId = "Property name string ID." },
+    /// Strict-mode global named property write throwing `ReferenceError` if undeclared (`TryPutByIdStrict[Long]`, `v98`–`v99`).
+    TryPutByIdStrict { obj: Reg = "Global/receiver object.", value: Reg = "Value to store.", cache_idx: u8 = "Inline cache slot.", name_id: StringId = "Property name string ID." },
+    /// Write existing own property at hidden-class `slot_idx` (`PutOwnBySlotIdx[Long]`, `v98`–`v99`).
+    PutOwnBySlotIdx { obj: Reg = "Target object.", value: Reg = "Value to store.", slot_idx: u32 = "Hidden-class slot index." },
+    /// Read existing own property at hidden-class `slot_idx` (`GetOwnBySlotIdx[Long]`, `v98`–`v99`).
+    GetOwnBySlotIdx { dst: Reg = "Destination register.", obj: Reg = "Target object.", slot_idx: u32 = "Hidden-class slot index." },
+    /// Define own named property (`DefineOwnById[Long]`, `v98`–`v99`).
+    DefineOwnById { obj: Reg = "Target object.", value: Reg = "Property value.", cache_idx: u8 = "Inline cache slot.", name_id: StringId = "Property name string ID." },
+    /// Define enumerable own integer-indexed property (`DefineOwnByIndex[L]`, `v98`–`v99`).
+    DefineOwnByIndex { obj: Reg = "Target object.", value: Reg = "Element value.", index: u32 = "Constant integer index." },
+    /// Define own element in a pre-sized dense JS array (`DefineOwnInDenseArray[L]`, `v98`–`v99`).
+    DefineOwnInDenseArray { array: Reg = "Target dense array.", value: Reg = "Element value.", index: u16 = "Dense array index." },
+    /// Define own computed property (`DefineOwnByVal`, `v98`–`v99`).
+    DefineOwnByVal { obj: Reg = "Target object.", value: Reg = "Property value.", key: Reg = "Property key.", enumerable: u8 = "Non-zero if enumerable." },
+    /// Read property at constant `u8` index (`dst = obj[index]`, `v98`–`v99`).
+    GetByIndex { dst: Reg = "Destination register.", obj: Reg = "Receiver object.", index: u8 = "Constant `u8` property index." },
+    /// Computed property read with explicit `receiver` (`v98`–`v99`).
+    GetByValWithReceiver { dst: Reg = "Destination register.", obj: Reg = "Lookup start object.", key: Reg = "Property key.", receiver: Reg = "Getter `this` receiver." },
+    /// Loose-mode computed property write (`obj[key] = value`, `v98`–`v99`).
+    PutByValLoose { obj: Reg = "Receiver object.", key: Reg = "Property key.", value: Reg = "Value to store." },
+    /// Strict-mode computed property write (`obj[key] = value`, `v98`–`v99`).
+    PutByValStrict { obj: Reg = "Receiver object.", key: Reg = "Property key.", value: Reg = "Value to store." },
+    /// Computed property write with explicit `receiver` and strictness flag (`v98`–`v99`).
+    PutByValWithReceiver { obj: Reg = "Lookup start object.", key: Reg = "Property key.", value: Reg = "Value to store.", receiver: Reg = "Setter `this` receiver.", is_strict: u8 = "Non-zero for strict mode." },
+    /// Computed property delete with explicit strictness flag (`DelByVal`, `v98`–`v99`).
+    DelByValV98 { dst: Reg = "Boolean result.", obj: Reg = "Target object.", key: Reg = "Property key.", is_strict: u8 = "Non-zero for strict mode." },
+    /// Allocate a fresh private-name `SymbolID` with description `desc_id` (`v98`–`v99`).
+    CreatePrivateName { dst: Reg = "Destination symbol register.", desc_id: StringId = "Private name description string ID." },
+    /// Brand-check own private symbol `sym in obj` using private-name IC `cache_idx` (`v98`–`v99`).
+    PrivateIsIn { dst: Reg = "Boolean result.", sym: Reg = "Private symbol register.", obj: Reg = "Target object.", cache_idx: u8 = "Private-name inline cache slot." },
+    /// Define a new own private field `obj[sym] = value` (`v98`–`v99`).
+    AddOwnPrivateBySym { obj: Reg = "Target object.", value: Reg = "Field value.", sym: Reg = "Private symbol register." },
+    /// Read own private field `obj[sym]` via private-name IC `cache_idx` (`v98`–`v99`).
+    GetOwnPrivateBySym { dst: Reg = "Destination register.", obj: Reg = "Target object.", cache_idx: u8 = "Private-name inline cache slot.", sym: Reg = "Private symbol register." },
+    /// Write own private field `obj[sym] = value` via private-name IC `cache_idx` (`v98`–`v99`).
+    PutOwnPrivateBySym { obj: Reg = "Target object.", value: Reg = "Field value.", cache_idx: u8 = "Private-name inline cache slot.", sym: Reg = "Private symbol register." },
+    /// Define own getter/setter accessor pair by computed key (`v98`–`v99`).
+    DefineOwnGetterSetterByVal {
+        obj: Reg = "Target object.",
+        key: Reg = "Property key.",
+        getter: Reg = "Getter closure or undefined.",
+        setter: Reg = "Setter closure or undefined.",
+        enumerable: u8 = "Non-zero if enumerable.",
+    },
+    /// Create a base ES6 class constructor closure and `.prototype` home object (`CreateBaseClass[LongIndex]`, `v98`–`v99`).
+    CreateBaseClass {
+        dst_closure: Reg = "Output constructor closure register.",
+        dst_home_obj: Reg = "Output `.prototype` home object register.",
+        env: Reg = "Captured lexical environment.",
+        func_id: FunctionId = "Constructor function ID.",
+    },
+    /// Create a derived ES6 class constructor closure and `.prototype` home object (`CreateDerivedClass[LongIndex]`, `v98`–`v99`).
+    CreateDerivedClass {
+        dst_closure: Reg = "Output constructor closure register.",
+        dst_home_obj: Reg = "Output `.prototype` home object register.",
+        env: Reg = "Captured lexical environment.",
+        super_class: Reg = "Superclass constructor register.",
+        func_id: FunctionId = "Constructor function ID.",
+    },
+    /// Allocate uninitialized `this` object for `new closure(...)` (`v98`–`v99`).
+    CreateThisForNew { dst: Reg = "Destination register.", closure: Reg = "Constructor callable.", cache_idx: u8 = "Prototype lookup IC slot." },
+    /// Allocate uninitialized `this` object for `super(...)` with `new_target` (`v98`–`v99`).
+    CreateThisForSuper { dst: Reg = "Destination register.", super_ctor: Reg = "Super constructor callable.", new_target: Reg = "`new.target` callable.", cache_idx: u8 = "Prototype lookup IC slot." },
+    /// Call `callee` with explicit `new_target` and `argc` frame-tail arguments (`v98`–`v99`).
+    CallWithNewTarget { dst: Reg = "Return value register.", callee: Reg = "Callable register.", new_target: Reg = "`new.target` register.", argc: u8 = "Argument count including `this`." },
+    /// Call `callee` with explicit `new_target` and register-held `argc_reg` (`v98`–`v99`).
+    CallWithNewTargetLong { dst: Reg = "Return value register.", callee: Reg = "Callable register.", new_target: Reg = "`new.target` register.", argc_reg: Reg = "Register holding argument count." },
+    /// Invoke Metro `require` closure for static module index `mod_idx` (`v98`–`v99`).
+    CallRequire { dst: Reg = "Return value register.", callee: Reg = "Require closure register.", mod_idx: u32 = "Static module index." },
+    /// Throw `ReferenceError` if `src === undefined`, else `dst = src` (`v98`–`v99`).
+    ThrowIfUndefined { dst: Reg = "Destination register.", src: Reg = "Checked register." },
+    /// Throw `ReferenceError` if derived constructor `checked_this` is already initialized (not `Empty`, `v98`–`v99`).
+    ThrowIfThisInitialized { checked_this: Reg = "Checked `this` register." },
+    /// Loose-mode `arguments[index]` read via lazy arguments register (`v98`–`v99`).
+    GetArgumentsPropByValLoose { dst: Reg = "Destination register.", index: Reg = "Element index/key.", lazy_reg: Reg = "In/out lazy `arguments` register." },
+    /// Strict-mode `arguments[index]` read via lazy arguments register (`v98`–`v99`).
+    GetArgumentsPropByValStrict { dst: Reg = "Destination register.", index: Reg = "Element index/key.", lazy_reg: Reg = "In/out lazy `arguments` register." },
+    /// Materialize strict-mode lazy `arguments` object into `lazy_reg` (`v98`–`v99`).
+    ReifyArgumentsStrict { lazy_reg: Reg = "In/out lazy `arguments` register." },
+    /// Materialize loose-mode lazy `arguments` object into `lazy_reg` (`v98`–`v99`).
+    ReifyArgumentsLoose { lazy_reg: Reg = "In/out lazy `arguments` register." },
+    /// Dense unsigned integer jump-table switch (`UIntSwitchImm`, `v98`–`v99`).
+    UIntSwitchImm {
+        val: Reg = "Discriminant value register.",
+        default_target: Label = "Resolved `default` target instruction label.",
+        min: u32 = "Minimum dense unsigned case value.",
+        max: u32 = "Maximum dense unsigned case value (`min <= max`).",
+        cases: Vec<(u32, Label)> = "Dense `(case_value, target_label)` entries for `min..=max`.",
+    },
+    /// String-literal table switch (`StringSwitchImm`, `v98`–`v99`).
+    StringSwitchImm {
+        val: Reg = "Discriminant value register.",
+        table_id: u32 = "Global `StringSwitchImm` table identifier in the bytecode file.",
+        default_target: Label = "Resolved `default` target instruction label.",
+        cases: Vec<(StringId, Label)> = "Ordered `(case_string_id, target_label)` switch entries.",
+    },
+    /// Fixed `Addr32` branch to `target` when `typeof cond` matches `types_mask` (`v98`–`v99`).
+    JmpTypeOfIs { target: Label = "Target instruction label.", cond: Reg = "Tested value register.", types_mask: u16 = "Bitmask of `TypeOfIsTypes`." },
+    /// Branch to `target` if `cond` equals Hermes builtin `builtin_idx` (`JmpBuiltinIs[Long]`, `v98`–`v99`).
+    JmpBuiltinIs { target: Label = "Target instruction label.", builtin_idx: u8 = "Version-specific builtin index.", cond: Reg = "Tested callable/value register." },
+    /// Branch to `target` if `cond` does not equal Hermes builtin `builtin_idx` (`JmpBuiltinIsNot[Long]`, `v98`–`v99`).
+    JmpBuiltinIsNot { target: Label = "Target instruction label.", builtin_idx: u8 = "Version-specific builtin index.", cond: Reg = "Tested callable/value register." },
 }
 
 impl HbcOp {
@@ -454,7 +647,7 @@ impl HbcOp {
         }
     }
 
-    /// Visit every resolved [`Label`] referenced by this instruction (`Jmp*`, `SaveGenerator`, `SwitchImm`).
+    /// Visit every resolved [`Label`] referenced by this instruction (`Jmp*`, `SaveGenerator`, `*SwitchImm`).
     pub fn for_each_label(&self, mut f: impl FnMut(Label)) {
         match self {
             Self::Jmp { target }
@@ -481,8 +674,26 @@ impl HbcOp {
             | Self::JEqual { target, .. }
             | Self::JNotEqual { target, .. }
             | Self::JStrictEqual { target, .. }
-            | Self::JStrictNotEqual { target, .. } => f(*target),
+            | Self::JStrictNotEqual { target, .. }
+            | Self::JmpTypeOfIs { target, .. }
+            | Self::JmpBuiltinIs { target, .. }
+            | Self::JmpBuiltinIsNot { target, .. } => f(*target),
             Self::SwitchImm {
+                default_target,
+                cases,
+                ..
+            }
+            | Self::UIntSwitchImm {
+                default_target,
+                cases,
+                ..
+            } => {
+                f(*default_target);
+                for &(_, lbl) in cases {
+                    f(lbl);
+                }
+            }
+            Self::StringSwitchImm {
                 default_target,
                 cases,
                 ..
@@ -496,7 +707,7 @@ impl HbcOp {
         }
     }
 
-    /// Whether this instruction ends straight-line fallthrough (`Unreachable`, `Ret`, `Throw`, `Jmp`, `SwitchImm`, or conditional `J*`).
+    /// Whether this instruction ends straight-line fallthrough (`Unreachable`, `Ret`, `Throw`, `Jmp*`, `*SwitchImm`, or conditional `J*`).
     ///
     /// Note: `SaveGenerator` records a generator resume PC and falls through to `Ret`, so it is **not** a block terminator.
     #[must_use]
@@ -507,6 +718,8 @@ impl HbcOp {
                 | Self::Ret { .. }
                 | Self::Throw { .. }
                 | Self::SwitchImm { .. }
+                | Self::UIntSwitchImm { .. }
+                | Self::StringSwitchImm { .. }
                 | Self::Jmp { .. }
                 | Self::JmpTrue { .. }
                 | Self::JmpFalse { .. }
@@ -531,6 +744,9 @@ impl HbcOp {
                 | Self::JNotEqual { .. }
                 | Self::JStrictEqual { .. }
                 | Self::JStrictNotEqual { .. }
+                | Self::JmpTypeOfIs { .. }
+                | Self::JmpBuiltinIs { .. }
+                | Self::JmpBuiltinIsNot { .. }
         )
     }
 }

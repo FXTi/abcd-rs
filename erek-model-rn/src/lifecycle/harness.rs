@@ -255,8 +255,30 @@ pub fn synthesize_rn_harness(
     plan_rn_entry_model(module, links, manifest_json).append(module)
 }
 
+#[inline]
+fn is_hermes_func(fd: &erek_ir::function::FunctionData) -> bool {
+    fd.dialect == erek_ir::module::Dialect::DynamicEcma
+        && fd.frame_abi == erek_ir::frame::FrameAbi::HERMES_DEFAULT
+}
+
 fn compute_rn_init_funcs(module: &Module, links: &ModuleLinkTable) -> Vec<FuncId> {
-    let mut init_funcs = links.init_order().to_vec();
+    let has_hermes_funcs = module
+        .functions
+        .iter()
+        .any(|fd| !fd.is_external && !fd.blocks.is_empty() && is_hermes_func(fd));
+
+    let mut init_funcs: Vec<FuncId> = links
+        .init_order()
+        .iter()
+        .copied()
+        .filter(|&fid| {
+            module.func(fid).is_some_and(|fd| {
+                fd.dialect == erek_ir::module::Dialect::DynamicEcma
+                    && (!has_hermes_funcs || is_hermes_func(fd))
+            })
+        })
+        .collect();
+
     let mut record_entries: BTreeSet<FuncId> = BTreeSet::new();
     for rec in &module.module_records {
         if let Some(efid) = rec.entry_func {
@@ -264,15 +286,31 @@ fn compute_rn_init_funcs(module: &Module, links: &ModuleLinkTable) -> Vec<FuncId
         }
     }
 
-    let f0 = FuncId::new(0);
-    if let Some(fd0) = module.func(f0)
-        && !fd0.is_external
-        && !fd0.blocks.is_empty()
-        && fd0.role != FuncRole::SyntheticHarness
-        && !record_entries.contains(&f0)
-        && !init_funcs.contains(&f0)
-    {
-        init_funcs.insert(0, f0);
+    let mut global_inits: Vec<FuncId> = Vec::new();
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let fid = FuncId::new(fi as u32);
+        if fd.is_external
+            || fd.blocks.is_empty()
+            || fd.dialect != erek_ir::module::Dialect::DynamicEcma
+            || record_entries.contains(&fid)
+            || init_funcs.contains(&fid)
+        {
+            continue;
+        }
+        let schedule = if has_hermes_funcs {
+            is_hermes_func(fd)
+                && (fd.role == FuncRole::ModuleInit
+                    || (fid == FuncId::new(0) && fd.role != FuncRole::SyntheticHarness))
+        } else {
+            fd.role == FuncRole::ModuleInit
+        };
+        if schedule {
+            global_inits.push(fid);
+        }
+    }
+    if !global_inits.is_empty() {
+        global_inits.append(&mut init_funcs);
+        init_funcs = global_inits;
     }
 
     let mut required_fids: BTreeSet<FuncId> = BTreeSet::new();
@@ -308,6 +346,7 @@ fn compute_rn_init_funcs(module: &Module, links: &ModuleLinkTable) -> Vec<FuncId
         if let Some(efd) = module.func(efid)
             && !efd.is_external
             && !efd.blocks.is_empty()
+            && efd.dialect == erek_ir::module::Dialect::DynamicEcma
             && !required_fids.contains(&efid)
             && !init_funcs.contains(&efid)
         {
@@ -316,4 +355,112 @@ fn compute_rn_init_funcs(module: &Module, links: &ModuleLinkTable) -> Vec<FuncId
     }
 
     init_funcs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::specifier::RN_SPECIFIER_POLICY;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, FunctionData, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, ValueId};
+    use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind};
+    use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
+
+    fn push_ret_func(
+        module: &mut Module,
+        cid: ClassId,
+        name: &str,
+        dialect: Dialect,
+        abi: FrameAbi,
+        role: FuncRole,
+    ) -> FuncId {
+        let sym = module.sym.intern(name);
+        let fid = FuncId::new(module.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect(cid, sym, FunctionKind::Function, dialect);
+        fd.frame_abi = abi;
+        fd.role = role;
+        let implicit = abi.slots.implicit_count();
+        for i in 0..implicit {
+            let vid = ValueId::new(module.values.len() as u32);
+            module.values.push(Value {
+                def: ValueDef::Param(i as u16),
+                ty: Ty::Any,
+            });
+            fd.params.push(vid);
+        }
+        let bid = BlockId::new(module.blocks.len() as u32);
+        let iid = erek_ir::id::InstId::new(module.insts.len() as u32);
+        module.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        module.blocks.push(Block {
+            insts: vec![iid],
+            preds: Vec::new(),
+        });
+        fd.blocks.push(bid);
+        module.functions.push(fd);
+        module.classes[cid.index()].methods.push(fid);
+        fid
+    }
+
+    #[test]
+    fn rnoh_merged_module_schedules_hermes_module_init_and_skips_ark_func0() {
+        for (ark_dialect, ark_abi, ark_role) in [
+            (
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                FuncRole::Normal,
+            ),
+            (
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                FuncRole::ModuleInit,
+            ),
+            (
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                FuncRole::Normal,
+            ),
+        ] {
+            let mut m = Module::new();
+            let ark_desc = m.sym.intern("LEntryAbility;");
+            let ark_name = m.sym.intern("EntryAbility");
+            m.classes.push(ClassData::new(ark_desc, ark_name));
+            let hbc_desc = m.sym.intern("L_GLOBAL;");
+            let hbc_name = m.sym.intern("_GLOBAL");
+            let mut hbc_cls = ClassData::new(hbc_desc, hbc_name);
+            hbc_cls.role = ClassRole::Global;
+            m.classes.push(hbc_cls);
+
+            let f_ark = push_ret_func(
+                &mut m,
+                ClassId::new(0),
+                "onCreate",
+                ark_dialect,
+                ark_abi,
+                ark_role,
+            );
+            let f_hermes = push_ret_func(
+                &mut m,
+                ClassId::new(1),
+                "global",
+                Dialect::DynamicEcma,
+                FrameAbi::HERMES_DEFAULT,
+                FuncRole::ModuleInit,
+            );
+            assert_eq!(f_ark, FuncId::new(0));
+            assert_eq!(f_hermes, FuncId::new(1));
+            assert!(verify_module(&m).is_ok());
+
+            let links = ModuleLinkTable::build_with_policy(&m, None, RN_SPECIFIER_POLICY);
+            assert_eq!(compute_rn_init_funcs(&m, &links), vec![f_hermes]);
+            let plan = plan_rn_entry_model(&m, &links, None);
+            assert_eq!(plan.init_funcs(), &[f_hermes]);
+        }
+    }
 }

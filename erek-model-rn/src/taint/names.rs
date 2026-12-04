@@ -280,6 +280,7 @@ fn strip_js_ext(path: &str) -> &str {
 pub fn rn_canonical_import_alias(norm_spec: &str, binding: &str) -> Option<&'static str> {
     match (norm_spec, binding) {
         ("react-native" | "ReactNative", m) => match m {
+            "default" => Some("react-native"),
             "Linking" => Some("Linking"),
             "AsyncStorage" => Some("AsyncStorage"),
             "NativeModules" => Some("NativeModules"),
@@ -297,6 +298,31 @@ pub fn rn_canonical_import_alias(norm_spec: &str, binding: &str) -> Option<&'sta
             "LogBox" => Some("LogBox"),
             _ => None,
         },
+        ("Linking", "default" | "Linking") => Some("Linking"),
+        ("NativeModules", "default" | "NativeModules") => Some("NativeModules"),
+        ("BatchedBridge", "default" | "BatchedBridge") => Some("BatchedBridge"),
+        ("TurboModuleRegistry", "default" | "TurboModuleRegistry") => Some("TurboModuleRegistry"),
+        (
+            "DeviceEventEmitter" | "RCTDeviceEventEmitter",
+            "default" | "DeviceEventEmitter" | "RCTDeviceEventEmitter",
+        ) => Some("DeviceEventEmitter"),
+        ("NativeEventEmitter", "default" | "NativeEventEmitter") => Some("NativeEventEmitter"),
+        ("AppRegistry", "default" | "AppRegistry") => Some("AppRegistry"),
+        ("Clipboard", "default" | "Clipboard") => Some("Clipboard"),
+        ("Share", "default" | "Share") => Some("Share"),
+        ("PermissionsAndroid", "default" | "PermissionsAndroid") => Some("PermissionsAndroid"),
+        ("AppState", "default" | "AppState") => Some("AppState"),
+        ("AsyncStorage", "default" | "AsyncStorage") => Some("AsyncStorage"),
+        ("MMKV", "default" | "MMKV") => Some("MMKV"),
+        ("WebView", "default" | "WebView") => Some("WebView"),
+        ("Systrace", "default" | "Systrace") => Some("Systrace"),
+        ("LogBox", "default" | "LogBox") => Some("LogBox"),
+        ("expo-linking", "default") => Some("expo-linking"),
+        ("expo-secure-store", "default") => Some("expo-secure-store"),
+        ("expo-file-system", "default") => Some("expo-file-system"),
+        ("react-native-fs", "default") => Some("react-native-fs"),
+        ("react-native-device-info", "default") => Some("react-native-device-info"),
+        ("axios", "default") => Some("axios"),
         ("@react-native-async-storage/async-storage", "default" | "AsyncStorage") => {
             Some("AsyncStorage")
         }

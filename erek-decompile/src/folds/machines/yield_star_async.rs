@@ -143,6 +143,7 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
             for l in drun {
                 match l {
                     Leaf::Raw(Stmt::Elided { op, .. }) if *op == "ThrowIfNotObject" => {}
+                    Leaf::Raw(Stmt::ThrowIfNotObject { .. }) => {}
                     l if ys_skip_plumbing_leaf(l) => {}
                     Leaf::Raw(Stmt::Declare {
                         value, value_id, ..
@@ -206,6 +207,7 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
             for l in done_leaves {
                 match l {
                     Leaf::Raw(Stmt::Elided { op, .. }) if *op == "ThrowIfNotObject" => {}
+                    Leaf::Raw(Stmt::ThrowIfNotObject { .. }) => {}
                     l if ys_skip_plumbing_leaf(l) => {}
                     Leaf::Raw(Stmt::Declare {
                         value, value_id, ..

@@ -9,8 +9,8 @@
 #   ./scripts/fetch-corpus.sh corpus      # 5,517 compiled ABC/PA fixtures -> exports/corpus/
 #   ./scripts/fetch-corpus.sh wild        # 156 Apache-2.0 OHOS rk3568 HAPs -> exports/corpus/wild/
 #   ./scripts/fetch-corpus.sh both        # both public ABC datasets (default)
-#   ./scripts/fetch-corpus.sh hbc         # 4,016 compiled HBC + RN APK/IPA fixtures -> exports/hbc-corpus/
-#   ./scripts/fetch-corpus.sh hermes-cli  # Linux x64 Hermes v84/v89/v96 CLI binaries -> exports/hermes-cli/
+#   ./scripts/fetch-corpus.sh hbc         # compiled HBC (v84..v99) + RN APK/IPA fixtures -> exports/hbc-corpus/
+#   ./scripts/fetch-corpus.sh hermes-cli  # Linux x64 Hermes v84/v89/v96/v98/v99 CLI binaries -> exports/hermes-cli/
 #   ./scripts/fetch-corpus.sh hbc-all     # hbc + hermes-cli
 #   ./scripts/fetch-corpus.sh private     # private modules.abc from erek-rs/erek-private-bench (requires gh auth)
 set -euo pipefail

@@ -601,6 +601,10 @@ pub fn build_ohos_reactive_index_with_lex_env(
         .map(|iid| (iid, ChannelDomain::DOMAIN_1))
         .collect();
 
+    let has_any_dyn_channel_read = sdk_and_storage.has_any_dyn_storage_read;
+    let channel_write_site_count = sdk_and_storage.storage_write_site_count;
+    let dyn_channel_write_site_count = sdk_and_storage.dyn_storage_write_site_count;
+
     let mut model = ReactiveModelIndex {
         reactive_view_classes: view_class_sites,
         sdk_lifecycle_classes: sdk_and_storage.sdk_lifecycle_class_sites,
@@ -633,9 +637,9 @@ pub fn build_ohos_reactive_index_with_lex_env(
                 .map(|(k, v)| (k, v.into_boxed_slice()))
                 .collect()
         }),
-        has_any_dyn_channel_read: sdk_and_storage.has_any_dyn_storage_read,
-        channel_write_site_count: sdk_and_storage.storage_write_site_count,
-        dyn_channel_write_site_count: sdk_and_storage.dyn_storage_write_site_count,
+        has_any_dyn_channel_read,
+        channel_write_site_count,
+        dyn_channel_write_site_count,
         sdk_super_method_loads: sdk_and_storage.sdk_super_method_loads,
         sdk_super_calls: sdk_and_storage.sdk_super_method_calls,
         provide_calls_by_inst,
@@ -669,5 +673,8 @@ pub fn build_ohos_reactive_index_with_lex_env(
         const_strings: sdk_and_storage.const_strings,
     };
     model.rebuild_derived_tables();
+    model.has_any_dyn_channel_read = has_any_dyn_channel_read;
+    model.channel_write_site_count = channel_write_site_count;
+    model.dyn_channel_write_site_count = dyn_channel_write_site_count;
     model
 }

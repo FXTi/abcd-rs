@@ -44,7 +44,7 @@ jobs:
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
-          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|erek-(abc|hbc)-(isa|file|lift)/|erek-lift-core/|erek-model-(ohos|rn)/|erek-pkg/|erek-cli/|bindings/|scripts/|Cargo\.toml|\.github/workflows/ci\.yml)'; then
+          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|erek-(abc|hbc)-(isa|file|lift|lower)/|erek-lift-core/|erek-model-(ohos|rn|rnoh)/|erek-pkg/|erek-cli/|bindings/|scripts/|Cargo\.toml|\.github/workflows/ci\.yml)'; then
             echo "deep_gates=true" >> "$GITHUB_OUTPUT"
           else
             echo "deep_gates=false" >> "$GITHUB_OUTPUT"
@@ -122,9 +122,11 @@ jobs:
           assert erek.classify_payload(b"not-bytecode")["kind"] == "unknown"
           ops = erek.decode_abc_bytecode(bytes([0x65]))
           assert len(ops) == 1 and ops[0]["mnemonic"] == "returnundefined", ops
-          # Hermes v96: Mov r0, r1 (0x08, 0x00, 0x01), Unreachable (0x00)
-          hops = erek.decode_hbc_bytecode(bytes([0x08, 0x00, 0x01, 0x00]), version=96)
+          # Hermes v96 (default) and v99:
+          hops = erek.decode_hbc_bytecode(bytes([0x08, 0x00, 0x01, 0x00]))
           assert len(hops) == 2 and hops[0]["mnemonic"] == "Mov" and hops[1]["mnemonic"] == "Unreachable", hops
+          hops99 = erek.decode_hbc_bytecode(bytes([0x00]), version=99)
+          assert len(hops99) == 1 and hops99[0]["mnemonic"] == "Unreachable", hops99
           zbuf = io.BytesIO()
           with zipfile.ZipFile(zbuf, "w") as zf:
               zf.writestr("AndroidManifest.xml", b"<manifest/>")
@@ -239,8 +241,8 @@ jobs:
           cargo test --locked --target armv7-unknown-linux-gnueabihf
           -p erek-workspace -p erek -p erek-abc-isa
           -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file
-          -p erek-pkg -p erek-ir -p erek-lift-core -p erek-hbc-lift
-          -p erek-model-rn -p erek-cli
+          -p erek-pkg -p erek-ir -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower
+          -p erek-model-rn -p erek-model-rnoh -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
@@ -410,7 +412,7 @@ jobs:
           if-no-files-found: ignore
 
   hbc-oracle:
-    name: hbc-oracle (v84/v89/v96 corpus + hermesc/hermes test262 Dream Gate, zero Docker)
+    name: hbc-oracle (v84/v89/v96/v98/v99 corpus + Dream Gate + v99 rewrite, zero Docker)
     needs: [corpus-build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -422,13 +424,13 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           name: tier3-nextest-archive
-      - name: Hydrate HBC corpus + Hermes v84/v89/v96 CLI over HTTPS (zero Docker)
+      - name: Hydrate HBC corpus + Hermes v84/v89/v96/v98/v99 CLI over HTTPS (zero Docker)
         run: ./scripts/fetch-corpus.sh hbc-all
-      - name: Run hbc-pipeline offline corpus & test262 Dream Gate
+      - name: Run hbc-pipeline offline corpus, Dream Gate & v99 VM rewrite oracle
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -E '(package(erek-workspace) & binary(hbc-pipeline)) | (package(erek-hbc-file) & binary(hermes_cli_oracle)) | (package(erek-hbc-lift) & binary(hermes_cli_lift_oracle))'
+          -E '(package(erek-workspace) & binary(hbc-pipeline)) | (package(erek-hbc-file) & binary(hermes_cli_oracle)) | (package(erek-hbc-lift) & binary(hermes_cli_lift_oracle)) | (package(erek-hbc-lower) & binary(hermes_v99_vm_oracle))'
       - name: Upload HBC Dream Gate report
         if: always()
         uses: actions/upload-artifact@v7
@@ -469,7 +471,7 @@ jobs:
           cargo llvm-cov --no-report --release --locked \
             -p erek-pkg -p erek-abc-isa -p erek-abc-file \
             -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core \
-            -p erek-abc-lift -p erek-hbc-lift -p erek-abc-lower \
+            -p erek-abc-lift -p erek-hbc-lift -p erek-abc-lower -p erek-hbc-lower \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \
@@ -483,15 +485,16 @@ jobs:
             --skip n72_args_array \
             --skip n73_segv \
             --skip merge_abc_docker_oracle \
-            --skip hbc_dream_gate
+            --skip hbc_dream_gate \
+            --skip hbc_v99_rewrite_vm_gate
           cargo llvm-cov report --release --lcov --output-path lcov-front.info
-      - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos + model-rn)"
+      - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos + model-rn + model-rnoh)"
         if: matrix.lane == 'middle'
         run: |
           set -euo pipefail
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --release --locked \
-            -p erek-ir -p erek-opt -p erek-analysis -p erek-taint -p erek-model-rn \
+            -p erek-ir -p erek-opt -p erek-analysis -p erek-taint -p erek-model-rn -p erek-model-rnoh \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-model-ohos --features decompile \
@@ -574,7 +577,7 @@ jobs:
             export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes -C link-arg=-fsanitize=undefined -C link-arg=-Wl,--allow-multiple-definition"
           fi
           cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
           cargo test --locked -p erek-workspace --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
           cargo test --locked -p erek-workspace --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
           cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
@@ -604,5 +607,5 @@ jobs:
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           export RUSTFLAGS="-Zsanitizer=thread"
           cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
           cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv

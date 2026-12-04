@@ -15,8 +15,7 @@ use erek_ir::{ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use crate::names::resolve_namespace_classes_cached;
 use crate::oracle::Oracle;
 use crate::reactive::{
-    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, is_context_sym, is_domain_0_sym,
-    is_domain_1_sym,
+    CONTEXT_ANY_SYM, ChannelDomain, channel_any_sym, channel_domain_of_sym, is_context_sym,
 };
 use crate::summary::Endpoint;
 
@@ -120,8 +119,7 @@ struct CorridorIterCtx<'a, 'm> {
     t_has_dyn_global_read: bool,
     t_has_any_regular_global_read: bool,
     t_has_context_read: bool,
-    t_has_domain_0_read: bool,
-    t_has_domain_1_read: bool,
+    t_has_domain_read: [bool; ChannelDomain::COUNT],
     t_harness_alloc_sites: HashSet<InstId>,
     t_has_imprecise_lex: bool,
     t_has_unk_deref: bool,
@@ -142,8 +140,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             t_has_dyn_global_read: false,
             t_has_any_regular_global_read: false,
             t_has_context_read: false,
-            t_has_domain_0_read: false,
-            t_has_domain_1_read: false,
+            t_has_domain_read: [false; ChannelDomain::COUNT],
             t_harness_alloc_sites: HashSet::new(),
             t_has_imprecise_lex: false,
             t_has_unk_deref: false,
@@ -292,10 +289,8 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 self.t_globals.insert(psym);
                 if is_context_sym(psym) {
                     self.t_has_context_read = true;
-                } else if is_domain_0_sym(psym) {
-                    self.t_has_domain_0_read = true;
-                } else if is_domain_1_sym(psym) {
-                    self.t_has_domain_1_read = true;
+                } else if let Some(dom) = channel_domain_of_sym(psym) {
+                    self.t_has_domain_read[dom.idx()] = true;
                 }
             }
         }
@@ -305,16 +300,12 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 self.t_has_context_read = true;
             }
         }
-        for &rfid in p.reactive.dynamic_domain_0_reader_funcs() {
-            if self.t_cone.get(rfid.index()) {
-                self.t_globals.insert(DOMAIN_0_ANY_SYM);
-                self.t_has_domain_0_read = true;
-            }
-        }
-        for &rfid in p.reactive.dynamic_domain_1_reader_funcs() {
-            if self.t_cone.get(rfid.index()) {
-                self.t_globals.insert(DOMAIN_1_ANY_SYM);
-                self.t_has_domain_1_read = true;
+        for dom in ChannelDomain::ALL {
+            for &rfid in p.reactive.dynamic_reader_funcs(dom) {
+                if self.t_cone.get(rfid.index()) {
+                    self.t_globals.insert(channel_any_sym(dom));
+                    self.t_has_domain_read[dom.idx()] = true;
+                }
             }
         }
 
@@ -354,14 +345,11 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             self.t_globals.contains(&sym)
                 || self.t_globals.contains(&CONTEXT_ANY_SYM)
                 || (sym == CONTEXT_ANY_SYM && self.t_has_context_read)
-        } else if is_domain_0_sym(sym) {
+        } else if let Some(dom) = channel_domain_of_sym(sym) {
+            let any = channel_any_sym(dom);
             self.t_globals.contains(&sym)
-                || self.t_globals.contains(&DOMAIN_0_ANY_SYM)
-                || (sym == DOMAIN_0_ANY_SYM && self.t_has_domain_0_read)
-        } else if is_domain_1_sym(sym) {
-            self.t_globals.contains(&sym)
-                || self.t_globals.contains(&DOMAIN_1_ANY_SYM)
-                || (sym == DOMAIN_1_ANY_SYM && self.t_has_domain_1_read)
+                || self.t_globals.contains(&any)
+                || (sym == any && self.t_has_domain_read[dom.idx()])
         } else if sym == DYN_GLOBAL_ANY_SYM {
             self.t_has_any_regular_global_read || self.t_has_dyn_global_read
         } else {
@@ -712,14 +700,10 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             | Op::ArraySpread { dst, .. }
             | Op::DefineMethod { object: dst, .. } => self.dst_reaches_t(fid, *dst, iid),
             Op::Call { this, args, .. } => {
-                if let Some((dom, _)) = p.reactive.handle_new_init_at(iid) {
-                    let has_read = match dom {
-                        crate::reactive::ChannelDomain::Domain0 => self.t_has_domain_0_read,
-                        crate::reactive::ChannelDomain::Domain1 => self.t_has_domain_1_read,
-                    };
-                    if has_read {
-                        return true;
-                    }
+                if let Some((dom, _)) = p.reactive.handle_new_init_at(iid)
+                    && self.t_has_domain_read[dom.idx()]
+                {
+                    return true;
                 }
                 if p.reactive
                     .channel_write_calls_at(iid)
@@ -808,7 +792,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 if p.reactive.is_non_storing_view_call(iid)
                     || p.reactive.is_specialized_thin_channel_call(iid)
                     || ((p.reactive.is_modeled_reactive_call(iid)
-                        || p.reactive.is_domain_1_handle_new_call(iid))
+                        || p.reactive.is_scoped_handle_new_call(iid))
                         && !p.call_has_body_callee(iid))
                 {
                     return false;

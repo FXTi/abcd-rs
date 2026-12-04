@@ -1,15 +1,18 @@
 //! React Native `AppRegistry`, `Linking.getInitialURL().then(...)`, React class
-//! & navigation components, `BatchedBridge`, `DeviceEventEmitter` (`DOMAIN_0`),
-//! and `MMKV` (`DOMAIN_1`) end-to-end taint & key-isolation tests.
+//! & navigation components, `BatchedBridge`, `DeviceEventEmitter` (`DOMAIN_2`),
+//! and `MMKV` (`DOMAIN_3`) end-to-end taint & key-isolation tests.
 
 mod common;
 
 use common::IrTestBuilder;
+use erek_analysis::callgraph::ChannelDomain;
+use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{FuncRole, FunctionKind};
 use erek_ir::verify_module;
 use erek_model_rn::{
-    RN_HARNESS_FUNC, attach_rn_model, recover_metro_modules, rn_preset, synthesize_rn_harness,
+    RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, attach_rn_model, build_rn_reactive_index,
+    recover_metro_modules, rn_preset, synthesize_rn_harness,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
 
@@ -443,6 +446,25 @@ fn build_device_event_emitter_cross_module(listen_event_name: &str) -> erek_ir::
 #[test]
 fn device_event_emitter_cross_module_matching_key_flows_to_webview_sink() {
     let m = build_device_event_emitter_cross_module("auth_token");
+    let links = ModuleLinkTable::build_with_policy(&m, None, RN_SPECIFIER_POLICY);
+    let idx = build_rn_reactive_index(&m, &links);
+    assert_eq!(
+        idx.channel_write_site_count[ChannelDomain::DOMAIN_0.idx()],
+        0
+    );
+    assert_eq!(
+        idx.channel_write_site_count[ChannelDomain::DOMAIN_1.idx()],
+        0
+    );
+    assert_eq!(
+        idx.channel_write_site_count[ChannelDomain::DOMAIN_2.idx()],
+        1
+    );
+    assert_eq!(
+        idx.channel_write_site_count[ChannelDomain::DOMAIN_3.idx()],
+        0
+    );
+
     let report = run_taint(&m, &rn_preset());
     assert_eq!(
         report.hits.len(),
@@ -465,7 +487,7 @@ fn device_event_emitter_cross_module_mismatched_key_produces_zero_findings() {
 }
 
 #[test]
-fn mmkv_domain_1_channel_propagates_matching_key_and_isolates_other_keys() {
+fn mmkv_domain_3_channel_propagates_matching_key_and_isolates_other_keys() {
     let run_case = |read_key: &str| -> usize {
         let mut b = IrTestBuilder::new();
         let gcid = b.global_cid;
@@ -498,7 +520,26 @@ fn mmkv_domain_1_channel_propagates_matching_key_and_isolates_other_keys() {
 
         assert!(verify_module(&b.module).is_ok());
 
-        // Test pure `DOMAIN_1` channel flow with `Clipboard.getString` as the sole source.
+        let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+        let idx = build_rn_reactive_index(&b.module, &links);
+        assert_eq!(
+            idx.channel_write_site_count[ChannelDomain::DOMAIN_0.idx()],
+            0
+        );
+        assert_eq!(
+            idx.channel_write_site_count[ChannelDomain::DOMAIN_1.idx()],
+            0
+        );
+        assert_eq!(
+            idx.channel_write_site_count[ChannelDomain::DOMAIN_2.idx()],
+            0
+        );
+        assert_eq!(
+            idx.channel_write_site_count[ChannelDomain::DOMAIN_3.idx()],
+            1
+        );
+
+        // Test pure `DOMAIN_3` channel flow with `Clipboard.getString` as the sole source.
         let mut cfg = TaintConfig::default();
         attach_rn_model(&mut cfg);
         cfg.sources.push(SourceSpec::CallReturn {
@@ -519,5 +560,102 @@ fn mmkv_domain_1_channel_propagates_matching_key_and_isolates_other_keys() {
         run_case("ui_theme"),
         0,
         "distinct MMKV key must not pollute reader"
+    );
+}
+
+#[test]
+fn merged_ark_func0_is_not_scheduled_while_hermes_func1_module_init_runs() {
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+
+    // `FuncId(0)`: ArkTS `.abc` method (`DYNAMIC_DEFAULT`, `FuncRole::Normal`).
+    let (f_ark0, b_ark0, p_ark0) = b.add_func(
+        gcid,
+        "ark_ability_method",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        FrameAbi::DYNAMIC_DEFAULT,
+        1,
+    );
+    {
+        let lnk = b.get_global(b_ark0, "Linking");
+        let _ = b.call_method(b_ark0, lnk, "openURL", vec![p_ark0[3]]);
+        b.ret(b_ark0, None);
+    }
+
+    // `FuncId(1)`: Hermes `.hbc` global entry (`HERMES_DEFAULT`, `FuncRole::ModuleInit`)
+    // registering `AppRegistry.registerComponent("Main", () => App)` where `App(props)`
+    // forwards `props.launchUrl` (`__rn_initial_props__`) into `fetch`.
+    let (f_hermes1, b_hermes1, _) = b.add_func(
+        gcid,
+        "hermes_global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        FrameAbi::HERMES_DEFAULT,
+        0,
+    );
+    let (f_app, b_app, p_app) = b.add_func(
+        gcid,
+        "App",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        FrameAbi::HERMES_DEFAULT,
+        1,
+    );
+    let (f_prov, b_prov, _) = b.add_func(
+        gcid,
+        "prov",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        FrameAbi::HERMES_DEFAULT,
+        0,
+    );
+    {
+        let url = b.load_prop(b_app, p_app[1], "launchUrl");
+        let fetch_fn = b.get_global(b_app, "fetch");
+        let undef = b.const_undef(b_app);
+        let _ = b.call(b_app, fetch_fn, Some(undef), vec![url]);
+        b.ret(b_app, None);
+
+        let app_cls = b.define_func(b_prov, f_app, 1);
+        b.ret(b_prov, Some(app_cls));
+
+        let app_reg = b.get_global(b_hermes1, "AppRegistry");
+        let key = b.const_str(b_hermes1, "Main");
+        let prov_cls = b.define_func(b_hermes1, f_prov, 0);
+        let _ = b.call_method(b_hermes1, app_reg, "registerComponent", vec![key, prov_cls]);
+        b.ret(b_hermes1, None);
+    }
+
+    assert_eq!(f_ark0, erek_ir::FuncId::new(0));
+    assert_eq!(f_hermes1, erek_ir::FuncId::new(1));
+    assert!(verify_module(&b.module).is_ok());
+
+    let mut m_h = b.module.clone();
+    let links = ModuleLinkTable::build_with_policy(&m_h, None, RN_SPECIFIER_POLICY);
+    let plan = erek_model_rn::plan_rn_entry_model(&m_h, &links, None);
+    assert_eq!(plan.init_funcs(), &[f_hermes1]);
+
+    let h = synthesize_rn_harness(&mut m_h, &links, None);
+    let hfid = h.func.expect("RN harness must be synthesized");
+    assert!(verify_module(&m_h).is_ok());
+    for &hb in &m_h.functions[hfid.index()].blocks {
+        for &iid in &m_h.blocks[hb.index()].insts {
+            if let Some(erek_ir::Op::LoadConst(cid)) = m_h.inst(iid).map(|i| &i.op)
+                && let Some(erek_ir::Const::MethodRef { func, .. }) = m_h.consts.get(*cid)
+            {
+                assert_ne!(
+                    *func, f_ark0,
+                    "RN harness must never schedule Ark FuncId(0)"
+                );
+            }
+        }
+    }
+
+    let report = run_taint(&b.module, &rn_preset());
+    let sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    assert!(
+        !sinks.is_empty() && sinks.iter().all(|&s| s == "fetch"),
+        "expected only fetch hits from Hermes FuncId(1), got: {sinks:?}"
     );
 }

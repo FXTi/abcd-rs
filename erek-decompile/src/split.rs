@@ -599,6 +599,7 @@ where
                     batch_orphans.entry(cid).or_default().extend(orphans);
                 }
             }
+            crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
 
             for chunk in extra_orphan_fids.chunks(ORPHAN_SCAN_BATCH) {
                 let extra: Vec<(ClassId, BTreeSet<String>)> = chunk
@@ -1045,6 +1046,7 @@ fn emit_single_record(
                 })
                 .collect();
             em.prepared = prepared_batch.into_iter().collect();
+            crate::folds::desugar_hbc_v1_coroutines(module, &mut em.prepared);
 
             for &f in chunk {
                 if let Some(ext) = opts.extension.as_deref() {

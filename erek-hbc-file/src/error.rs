@@ -183,7 +183,7 @@ pub enum DecodeDiagnostic {
         /// Reason description.
         reason: String,
     },
-    /// `BigInt`, `CJS`, or `FunctionSource` entry referenced an out-of-bounds offset or ID.
+    /// `BigInt`, `ShapeTable`, `CJS`, or `FunctionSource` entry referenced an out-of-bounds offset or ID.
     TableEntryOutOfBounds {
         /// Table name.
         table: &'static str,
@@ -224,8 +224,8 @@ pub enum Error {
         version: u32,
     },
 
-    /// Wire format version is outside supported Legacy HBC versions (`84, 85, 89, 90, 94, 96`).
-    #[error("unsupported HBC bytecode version {0} (supported: 84, 85, 89, 90, 94, 96)")]
+    /// Wire format version is outside supported HBC versions (`84, 85, 89, 90, 94, 96, 98, 99`).
+    #[error("unsupported HBC bytecode version {0} (supported: 84, 85, 89, 90, 94, 96, 98, 99)")]
     UnsupportedVersion(u32),
 
     /// `header.file_length` is smaller than `HEADER_SIZE + FOOTER_SIZE` (`148` bytes).
@@ -351,10 +351,19 @@ pub enum Error {
     FunctionHeaderOutOfBounds {
         /// Function ID.
         func_id: u32,
-        /// Offset of the 31-byte `FunctionHeader`.
+        /// Offset of the large `FunctionHeader`.
         large_offset: u32,
         /// Container payload byte limit.
         limit: usize,
+    },
+
+    /// Invalid `FunctionHeaderFlag` bits (such as `FuncKind` bit pattern `3` in `v98`–`v99`).
+    #[error("function fn{func_id} carries invalid FunctionHeaderFlag byte {raw_flags:#04x}")]
+    InvalidFunctionHeaderFlags {
+        /// Function ID.
+        func_id: u32,
+        /// Raw flags byte.
+        raw_flags: u8,
     },
 
     /// Function `functionName` string ID exceeded `header.string_count`.
@@ -496,12 +505,36 @@ pub enum Error {
         count: u32,
     },
 
+    /// Requested `ShapeId` does not exist in `HbcFile::obj_shape_table`.
+    #[error("ShapeId({shape_id}) out of bounds (objShapeTableCount = {shape_count})")]
+    ShapeIdOutOfBounds {
+        /// Requested shape table index.
+        shape_id: u32,
+        /// Total shapes in `objShapeTable`.
+        shape_count: u32,
+    },
+
+    /// `ShapeTableEntry` pointed past `objKeyBuffer`.
+    #[error(
+        "ShapeTableEntry sh{shape_id} keyBufferOffset {key_buffer_offset} (numProps = {num_props}) exceeds objKeyBuffer ({buffer_len} bytes)"
+    )]
+    ShapeKeyOffsetOutOfBounds {
+        /// Shape index.
+        shape_id: u32,
+        /// Declared `keyBufferOffset`.
+        key_buffer_offset: u32,
+        /// Declared `numProps`.
+        num_props: u32,
+        /// Total `objKeyBuffer` byte length.
+        buffer_len: usize,
+    },
+
     /// Serialized literal buffer (`SLD`) read exceeded buffer bounds.
     #[error(
         "SLD {buffer_kind} buffer truncated at offset {offset}: needed {needed} bytes, available {available}"
     )]
     SldOutOfBounds {
-        /// `"array"`, `"object key"`, or `"object value"`.
+        /// `"array"`, `"literal value"`, `"object key"`, or `"object value"`.
         buffer_kind: &'static str,
         /// Byte offset inside the SLD buffer.
         offset: usize,
@@ -514,7 +547,7 @@ pub enum Error {
     /// Serialized literal buffer referenced an out-of-bounds `StringId`.
     #[error("SLD {buffer_kind} StringId({string_id}) out of bounds (stringCount = {string_count})")]
     SldStringIdOutOfBounds {
-        /// `"array"`, `"object key"`, or `"object value"`.
+        /// `"array"`, `"literal value"`, `"object key"`, or `"object value"`.
         buffer_kind: &'static str,
         /// Decoded `StringId`.
         string_id: u32,
@@ -522,7 +555,18 @@ pub enum Error {
         string_count: u32,
     },
 
-    /// `append_object_sld` received mismatched key and value slice lengths.
+    /// Serialized literal buffer carried a tag disallowed in the target buffer kind / version.
+    #[error("invalid SLD tag {tag:#04x} in {buffer_kind} buffer at offset {offset}")]
+    SldInvalidTagForBuffer {
+        /// Buffer kind description.
+        buffer_kind: &'static str,
+        /// Masked SLD tag (`0x00..=0x70`).
+        tag: u8,
+        /// Byte offset or item index where invalid tag occurred.
+        offset: usize,
+    },
+
+    /// `append_object_sld` / `add_v1_object_literal` received mismatched key and value slice lengths.
     #[error("object SLD key count ({keys}) does not match value count ({values})")]
     SldKeyValueLengthMismatch {
         /// Number of keys.
@@ -595,3 +639,6 @@ pub enum Error {
         limit: usize,
     },
 }
+
+/// Canonical container format error alias (`Error`).
+pub type HbcFormatError = Error;

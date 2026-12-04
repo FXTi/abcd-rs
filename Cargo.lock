@@ -236,9 +236,11 @@ dependencies = [
  "erek-hbc-file",
  "erek-hbc-isa",
  "erek-hbc-lift",
+ "erek-hbc-lower",
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",
+ "erek-model-rnoh",
  "erek-opt",
  "erek-pkg",
  "erek-taint",
@@ -282,11 +284,24 @@ dependencies = [
 name = "erek-hbc-lift"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "erek-decompile",
  "erek-hbc-file",
  "erek-hbc-isa",
  "erek-ir",
  "erek-lift-core",
  "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "erek-hbc-lower"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-hbc-file",
+ "erek-hbc-isa",
+ "erek-hbc-lift",
+ "erek-ir",
+ "erek-opt",
  "thiserror",
 ]
 
@@ -326,6 +341,22 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "erek-analysis",
  "erek-ir",
+ "erek-taint",
+]
+
+[[package]]
+name = "erek-model-rnoh"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "erek-abc-file",
+ "erek-abc-lift",
+ "erek-analysis",
+ "erek-hbc-file",
+ "erek-hbc-lift",
+ "erek-ir",
+ "erek-model-ohos",
+ "erek-model-rn",
+ "erek-pkg",
  "erek-taint",
 ]
 
@@ -373,10 +404,12 @@ dependencies = [
  "erek-hbc-file",
  "erek-hbc-isa",
  "erek-hbc-lift",
+ "erek-hbc-lower",
  "erek-ir",
  "erek-lift-core",
  "erek-model-ohos",
  "erek-model-rn",
+ "erek-model-rnoh",
  "erek-opt",
  "erek-pkg",
  "erek-taint",

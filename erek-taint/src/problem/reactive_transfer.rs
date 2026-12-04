@@ -11,8 +11,8 @@ use erek_ir::{FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId};
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::reactive::{
-    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, channel_any_sym, channel_sym,
-    is_context_sym, is_domain_0_sym, is_domain_1_sym, matches_channel_sym,
+    CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, channel_sym, is_context_sym,
+    is_domain_sym, matches_channel_sym,
 };
 
 use super::TaintProblem;
@@ -92,28 +92,24 @@ impl<'m> TaintProblem<'m> {
                     self.collect_raw_channel_write_sites(s, &mut out);
                 }
             }
-        } else if want == DOMAIN_0_ANY_SYM {
-            for &s in self.reactive.channel_writes_by_sym.keys() {
-                if is_domain_0_sym(s) {
-                    self.collect_raw_channel_write_sites(s, &mut out);
+        } else if let Some(dom) = channel_domain_of_sym(want) {
+            let any = channel_any_sym(dom);
+            if want == any {
+                for &s in self.reactive.channel_writes_by_sym.keys() {
+                    if is_domain_sym(dom, s) {
+                        self.collect_raw_channel_write_sites(s, &mut out);
+                    }
                 }
-            }
-        } else if want == DOMAIN_1_ANY_SYM {
-            for &s in self.reactive.channel_writes_by_sym.keys() {
-                if is_domain_1_sym(s) {
-                    self.collect_raw_channel_write_sites(s, &mut out);
+            } else {
+                self.collect_raw_channel_write_sites(want, &mut out);
+                if self.reactive.has_dynamic_writer(dom) {
+                    self.collect_raw_channel_write_sites(any, &mut out);
                 }
             }
         } else {
             self.collect_raw_channel_write_sites(want, &mut out);
             if is_context_sym(want) && self.reactive.has_dynamic_context_writer {
                 self.collect_raw_channel_write_sites(CONTEXT_ANY_SYM, &mut out);
-            }
-            if is_domain_0_sym(want) && self.reactive.has_dynamic_domain_0_writer {
-                self.collect_raw_channel_write_sites(DOMAIN_0_ANY_SYM, &mut out);
-            }
-            if is_domain_1_sym(want) && self.reactive.has_dynamic_domain_1_writer {
-                self.collect_raw_channel_write_sites(DOMAIN_1_ANY_SYM, &mut out);
             }
         }
         out.sort_unstable();
@@ -145,31 +141,23 @@ impl<'m> TaintProblem<'m> {
                         .copied()
                         .filter(|&s| is_context_sym(s))
                         .any(check_sym)
-                } else if want == DOMAIN_0_ANY_SYM {
-                    self.reactive
-                        .channel_writes_by_sym
-                        .keys()
-                        .copied()
-                        .filter(|&s| is_domain_0_sym(s))
-                        .any(check_sym)
-                } else if want == DOMAIN_1_ANY_SYM {
-                    self.reactive
-                        .channel_writes_by_sym
-                        .keys()
-                        .copied()
-                        .filter(|&s| is_domain_1_sym(s))
-                        .any(check_sym)
+                } else if let Some(dom) = channel_domain_of_sym(want) {
+                    let any = channel_any_sym(dom);
+                    if want == any {
+                        self.reactive
+                            .channel_writes_by_sym
+                            .keys()
+                            .copied()
+                            .filter(|&s| is_domain_sym(dom, s))
+                            .any(check_sym)
+                    } else {
+                        check_sym(want) || (self.reactive.has_dynamic_writer(dom) && check_sym(any))
+                    }
                 } else {
                     check_sym(want)
                         || (is_context_sym(want)
                             && self.reactive.has_dynamic_context_writer
                             && check_sym(CONTEXT_ANY_SYM))
-                        || (is_domain_0_sym(want)
-                            && self.reactive.has_dynamic_domain_0_writer
-                            && check_sym(DOMAIN_0_ANY_SYM))
-                        || (is_domain_1_sym(want)
-                            && self.reactive.has_dynamic_domain_1_writer
-                            && check_sym(DOMAIN_1_ANY_SYM))
                 }
             }
             _ => false,

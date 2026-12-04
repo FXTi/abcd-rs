@@ -268,6 +268,7 @@ fn leaf_exprs_mut(leaf: &mut Leaf) -> Vec<&mut Expr> {
             | Stmt::ModuleStore { value, .. }
             | Stmt::Expr(value)
             | Stmt::Throw(value)
+            | Stmt::ThrowIfNotObject { value, .. }
             | Stmt::Return(Some(value))
             | Stmt::CondBranch { cond: value, .. } => vec![value],
             Stmt::StoreProp { object, value, .. }

@@ -166,7 +166,7 @@ fn scan_leaf_inline_funcs(
     }
 }
 
-fn scan_nodes_inline_funcs(
+pub(in crate::emit) fn scan_nodes_inline_funcs(
     method_refs: &crate::consts::ConstMethodRefCache,
     nodes: &[SNode],
     out: &mut Vec<FuncId>,
@@ -658,7 +658,16 @@ impl<'m> Emitter<'m> {
                     func,
                     attrs,
                 } => {
-                    self.step_emit_class_method(&pad, indent, &name, func, attrs, &mut tasks, out);
+                    self.step_emit_class_method(
+                        &pad,
+                        indent,
+                        &name,
+                        func,
+                        attrs,
+                        &inline_pool,
+                        &mut tasks,
+                        out,
+                    );
                 }
                 PrintTask::CloseClass { pad } => {
                     self.class_depth -= 1;
@@ -1257,6 +1266,39 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Raw(";\n"));
                 tasks.push(PrintTask::Expr { expr: v, prec: 0 });
             }
+            Stmt::ThrowIfNotObject { value, .. } => {
+                let single_eval =
+                    matches!(value, Expr::Ident(_) | Expr::Temp { .. } | Expr::Lit(_));
+                if single_eval {
+                    out.push_str(&format!("{pad}if ((typeof "));
+                    tasks.push(PrintTask::Raw(
+                        " === null) { throw new TypeError(\"Object expected\"); }\n",
+                    ));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 11,
+                    });
+                    tasks.push(PrintTask::Raw(" !== \"function\") || "));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 16,
+                    });
+                    tasks.push(PrintTask::Raw(" !== \"object\" && typeof "));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 16,
+                    });
+                } else {
+                    out.push_str(&format!("{pad}{{ const $obj = "));
+                    tasks.push(PrintTask::Raw(
+                        "; if ((typeof $obj !== \"object\" && typeof $obj !== \"function\") || $obj === null) { throw new TypeError(\"Object expected\"); } }\n",
+                    ));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 0,
+                    });
+                }
+            }
             Stmt::Return(v) => match v {
                 Some(v) => {
                     out.push_str(&format!("{pad}return "));
@@ -1448,7 +1490,7 @@ pub fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
         Stmt::LexStore { value, .. }
         | Stmt::GlobalStore { value, .. }
         | Stmt::ModuleStore { value, .. } => vec![value],
-        Stmt::Throw(e) => vec![e],
+        Stmt::Throw(e) | Stmt::ThrowIfNotObject { value: e, .. } => vec![e],
         Stmt::Return(Some(e)) => vec![e],
         Stmt::CondBranch { cond, .. } => vec![cond],
         Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
@@ -1472,7 +1514,7 @@ pub fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
 /// (d-P4 dream gate: sibling `try` blocks aliasing to the same scope
 /// path hid destructuring's `next` escape — "next is not defined";
 /// and an earlier leaf-level model broke do-while's in-scope cond.)
-pub(in crate::emit) fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
+pub(crate) fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
     /// A position: scope path + node index within it + leaf index.
     type Pos = (Vec<usize>, usize, usize);
     enum EscapeFrame<'a> {

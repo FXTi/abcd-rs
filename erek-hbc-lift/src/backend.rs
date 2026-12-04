@@ -25,29 +25,74 @@ pub(crate) struct WellKnownSyms {
     pub global: Sym,
     pub eval: Sym,
     pub object_ctor: Sym,
+    pub function_ctor: Sym,
+    pub symbol_ctor: Sym,
+    pub reflect_ctor: Sym,
+    pub weak_map_ctor: Sym,
     pub create: Sym,
     pub define_property: Sym,
+    pub get_prototype_of: Sym,
     pub type_error: Sym,
+    pub reference_error: Sym,
     pub array_ctor: Sym,
     pub prototype: Sym,
+    pub constructor: Sym,
     pub slice: Sym,
     pub call: Sym,
+    pub apply: Sym,
+    pub push: Sym,
+    pub get: Sym,
+    pub set: Sym,
+    pub has: Sym,
+    pub construct: Sym,
     pub length: Sym,
     pub value: Sym,
+    pub name: Sym,
+    pub description: Sym,
     pub writable: Sym,
     pub enumerable: Sym,
     pub configurable: Sym,
     pub next: Sym,
     pub done: Sym,
     pub return_method: Sym,
+    pub throw_method: Sym,
+    pub iterator: Sym,
+    pub async_iterator: Sym,
+    pub then: Sym,
     pub default_prop: Sym,
     pub typeof_object: Sym,
+    pub typeof_string: Sym,
+    pub typeof_symbol: Sym,
+    pub typeof_boolean: Sym,
+    pub typeof_number: Sym,
+    pub typeof_bigint: Sym,
     pub typeof_function: Sym,
     pub groups: Sym,
     pub tdz_binding: Sym,
     pub helper_spawn_async: Sym,
+    pub helper_spawn_async_exec: Sym,
+    pub helper_spawn_async_step: Sym,
+    pub helper_spawn_async_ok: Sym,
+    pub helper_spawn_async_err: Sym,
     pub helper_export_all: Sym,
     pub helper_copy_props: Sym,
+    pub helper_create_gen: Sym,
+    pub helper_create_gen_next: Sym,
+    pub helper_create_gen_throw: Sym,
+    pub helper_create_gen_return: Sym,
+    pub helper_create_gen_iter: Sym,
+    pub helper_init_derived: Sym,
+    pub helper_private_in: Sym,
+    pub helper_get_private: Sym,
+    pub helper_put_private: Sym,
+    pub helper_put_with_receiver: Sym,
+    pub helper_set_fn_name: Sym,
+    pub helper_make_async_iter: Sym,
+    pub helper_async_sync_next: Sym,
+    pub helper_async_sync_wrap: Sym,
+    pub helper_await_async_gen: Sym,
+    pub helper_throw_if_undef: Sym,
+    pub helper_check_this_uninit: Sym,
     pub promise_ctor: Sym,
     pub resolve: Sym,
 }
@@ -58,29 +103,74 @@ impl WellKnownSyms {
             global: sym.intern("global"),
             eval: sym.intern("eval"),
             object_ctor: sym.intern("Object"),
+            function_ctor: sym.intern("Function"),
+            symbol_ctor: sym.intern("Symbol"),
+            reflect_ctor: sym.intern("Reflect"),
+            weak_map_ctor: sym.intern("WeakMap"),
             create: sym.intern("create"),
             define_property: sym.intern("defineProperty"),
+            get_prototype_of: sym.intern("getPrototypeOf"),
             type_error: sym.intern("TypeError"),
+            reference_error: sym.intern("ReferenceError"),
             array_ctor: sym.intern("Array"),
             prototype: sym.intern("prototype"),
+            constructor: sym.intern("constructor"),
             slice: sym.intern("slice"),
             call: sym.intern("call"),
+            apply: sym.intern("apply"),
+            push: sym.intern("push"),
+            get: sym.intern("get"),
+            set: sym.intern("set"),
+            has: sym.intern("has"),
+            construct: sym.intern("construct"),
             length: sym.intern("length"),
             value: sym.intern("value"),
+            name: sym.intern("name"),
+            description: sym.intern("description"),
             writable: sym.intern("writable"),
             enumerable: sym.intern("enumerable"),
             configurable: sym.intern("configurable"),
             next: sym.intern("next"),
             done: sym.intern("done"),
             return_method: sym.intern("return"),
+            throw_method: sym.intern("throw"),
+            iterator: sym.intern("iterator"),
+            async_iterator: sym.intern("asyncIterator"),
+            then: sym.intern("then"),
             default_prop: sym.intern("default"),
             typeof_object: sym.intern("object"),
+            typeof_string: sym.intern("string"),
+            typeof_symbol: sym.intern("symbol"),
+            typeof_boolean: sym.intern("boolean"),
+            typeof_number: sym.intern("number"),
+            typeof_bigint: sym.intern("bigint"),
             typeof_function: sym.intern("function"),
             groups: sym.intern("groups"),
             tdz_binding: sym.intern("let/const"),
             helper_spawn_async: sym.intern("__erek_hbc_spawn_async"),
+            helper_spawn_async_exec: sym.intern("__erek_hbc_spawn_async_exec"),
+            helper_spawn_async_step: sym.intern("__erek_hbc_spawn_async_step"),
+            helper_spawn_async_ok: sym.intern("__erek_hbc_spawn_async_ok"),
+            helper_spawn_async_err: sym.intern("__erek_hbc_spawn_async_err"),
             helper_export_all: sym.intern("__erek_hbc_export_all"),
             helper_copy_props: sym.intern("__erek_hbc_copy_data_props"),
+            helper_create_gen: sym.intern("__erek_hbc_create_generator"),
+            helper_create_gen_next: sym.intern("__erek_hbc_gen_next"),
+            helper_create_gen_throw: sym.intern("__erek_hbc_gen_throw"),
+            helper_create_gen_return: sym.intern("__erek_hbc_gen_return"),
+            helper_create_gen_iter: sym.intern("__erek_hbc_gen_iter"),
+            helper_init_derived: sym.intern("__erek_hbc_init_derived_class"),
+            helper_private_in: sym.intern("__erek_hbc_private_in"),
+            helper_get_private: sym.intern("__erek_hbc_get_private"),
+            helper_put_private: sym.intern("__erek_hbc_put_private"),
+            helper_put_with_receiver: sym.intern("__erek_hbc_put_with_receiver"),
+            helper_set_fn_name: sym.intern("__erek_hbc_set_function_name"),
+            helper_make_async_iter: sym.intern("__erek_hbc_make_async_iterator"),
+            helper_async_sync_next: sym.intern("__erek_hbc_async_sync_next"),
+            helper_async_sync_wrap: sym.intern("__erek_hbc_async_sync_wrap"),
+            helper_await_async_gen: sym.intern("__erek_hbc_await_async_generator"),
+            helper_throw_if_undef: sym.intern("__erek_hbc_throw_if_undef"),
+            helper_check_this_uninit: sym.intern("__erek_hbc_check_this_uninit"),
             promise_ctor: sym.intern("Promise"),
             resolve: sym.intern("resolve"),
         }
@@ -96,9 +186,13 @@ pub(crate) struct CommonConsts {
     pub bool_false: ConstId,
     pub bool_true: ConstId,
     pub int_zero: ConstId,
+    pub int_one: ConstId,
+    pub int_two: ConstId,
     pub empty_str: ConstId,
     pub empty_obj_shape: ConstId,
     pub non_enum_desc_shape: ConstId,
+    pub frozen_proto_desc_shape: ConstId,
+    pub fn_name_desc_shape: ConstId,
 }
 
 impl CommonConsts {
@@ -109,6 +203,8 @@ impl CommonConsts {
         let bool_false = consts.intern(Const::Bool(false));
         let bool_true = consts.intern(Const::Bool(true));
         let int_zero = consts.intern(Const::Int32(0));
+        let int_one = consts.intern(Const::Int32(1));
+        let int_two = consts.intern(Const::Int32(2));
         let empty_sym = sym.intern("");
         let empty_str = consts.intern(Const::String(empty_sym));
         let empty_obj_shape = consts.intern(Const::ObjectLiteral {
@@ -122,6 +218,14 @@ impl CommonConsts {
             keys: vec![k_writable, k_enumerable, k_configurable],
             values: vec![bool_true, bool_false, bool_true],
         });
+        let frozen_proto_desc_shape = consts.intern(Const::ObjectLiteral {
+            keys: vec![k_writable, k_enumerable, k_configurable],
+            values: vec![bool_false, bool_false, bool_false],
+        });
+        let fn_name_desc_shape = consts.intern(Const::ObjectLiteral {
+            keys: vec![k_writable, k_enumerable, k_configurable],
+            values: vec![bool_false, bool_false, bool_true],
+        });
         Self {
             undefined,
             hole,
@@ -129,9 +233,13 @@ impl CommonConsts {
             bool_false,
             bool_true,
             int_zero,
+            int_one,
+            int_two,
             empty_str,
             empty_obj_shape,
             non_enum_desc_shape,
+            frozen_proto_desc_shape,
+            fn_name_desc_shape,
         }
     }
 }
@@ -240,6 +348,7 @@ pub(crate) trait HbcLiftBackend {
     fn intern_sld_value(&mut self, val: SldValue) -> Result<ConstId, LiftError> {
         let cid = match val {
             SldValue::Null => self.base().common.null,
+            SldValue::Undefined | SldValue::PrivateName => self.base().common.undefined,
             SldValue::Bool(false) => self.base().common.bool_false,
             SldValue::Bool(true) => self.base().common.bool_true,
             SldValue::Integer(i) => self.intern_const(Const::Int32(i as u32)),
@@ -279,16 +388,20 @@ pub(crate) trait HbcLiftBackend {
     }
 
     fn const_u16_of(&self, val: ValueId) -> Option<u16> {
+        self.const_u32_of(val).and_then(|v| u16::try_from(v).ok())
+    }
+
+    fn const_u32_of(&self, val: ValueId) -> Option<u32> {
         match self.const_of_value(val)? {
             Const::Int32(raw) => {
                 let signed = *raw as i32;
-                u16::try_from(signed).ok()
+                u32::try_from(signed).ok()
             }
-            Const::Int8(b) => Some(u16::from(*b)),
+            Const::Int8(b) => Some(u32::from(*b)),
             Const::Number(bits) => {
                 let f = f64::from_bits(*bits);
-                if f.is_finite() && f >= 0.0 && f <= f64::from(u16::MAX) && f.fract() == 0.0 {
-                    Some(f as u16)
+                if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
+                    Some(f as u32)
                 } else {
                     None
                 }

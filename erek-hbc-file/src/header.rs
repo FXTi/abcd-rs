@@ -1,5 +1,5 @@
-//! `BytecodeFileHeader` (`128B`), `BytecodeOptions`, `BytecodeFileFooter` (`20B`),
-//! and lightweight `inspect_summary` helpers (`v84`–`v96`).
+//! `BytecodeFileHeader` (`128B`), `V98Variant`, `BytecodeOptions`, `BytecodeFileFooter` (`20B`),
+//! and lightweight `inspect_summary` helpers (`v84`–`v99`).
 
 use erek_hbc_isa::HbcVersion;
 
@@ -12,7 +12,7 @@ pub const HBC_MAGIC: u64 = 0x1F19_03C1_03BC_1FC6;
 /// Delta-prepped Hermes Bytecode magic (`!HBC_MAGIC`, non-executable binary-diff form).
 pub const HBC_DELTA_MAGIC: u64 = !HBC_MAGIC;
 
-/// Fixed byte size of `BytecodeFileHeader` across `v84`–`v96`.
+/// Fixed byte size of `BytecodeFileHeader` across `v84`–`v99`.
 pub const HEADER_SIZE: usize = 128;
 
 /// Fixed byte size of `BytecodeFileFooter` (20-byte SHA-1 digest).
@@ -34,6 +34,15 @@ pub const fn align4(offset: usize) -> Option<usize> {
     }
 }
 
+/// Sub-version layout variant of Hermes `v98` (`BytecodeFileHeader` & `DebugInfoHeader`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum V98Variant {
+    /// Release `v98` (`hermes-v250829098.0.19+`, includes `numStringSwitchImms` and `16B` `DebugInfoHeader`).
+    Release,
+    /// Early `v98` (pre-May-2025 `static_h` before `numStringSwitchImms`, with `20B` `DebugInfoHeader`).
+    Early,
+}
+
 /// 1-byte `BytecodeOptions` bitfield stored in `BytecodeFileHeader`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BytecodeOptions {
@@ -41,14 +50,14 @@ pub struct BytecodeOptions {
     pub static_builtins: bool,
     /// CommonJS modules statically resolved to numeric IDs (bit 1).
     pub cjs_modules_statically_resolved: bool,
-    /// Bundle contains at least one `async` function (bit 2).
+    /// Bundle contains at least one `async` function (bit 2 in `v84`–`v96`; removed and `false` in `v98`+).
     pub has_async: bool,
-    /// Any additional raw flag bits (`bits 3..8`) preserved round-trip.
+    /// Any additional raw flag bits preserved round-trip.
     pub extra_bits: u8,
 }
 
 impl BytecodeOptions {
-    /// Decode 1-byte `BytecodeOptions` flags from little-endian bitfield order.
+    /// Decode 1-byte Legacy (`v84`–`v96`) `BytecodeOptions` flags from little-endian bitfield order.
     #[must_use]
     #[inline]
     pub const fn from_u8(raw: u8) -> Self {
@@ -60,7 +69,23 @@ impl BytecodeOptions {
         }
     }
 
-    /// Encode `BytecodeOptions` back into its wire byte.
+    /// Decode 1-byte `BytecodeOptions` flags for `version` (`has_async` was removed in `v98`+).
+    #[must_use]
+    #[inline]
+    pub const fn from_u8_for(version: HbcVersion, raw: u8) -> Self {
+        if version.is_v1() {
+            Self {
+                static_builtins: (raw & (1 << 0)) != 0,
+                cjs_modules_statically_resolved: (raw & (1 << 1)) != 0,
+                has_async: false,
+                extra_bits: raw & !0x03,
+            }
+        } else {
+            Self::from_u8(raw)
+        }
+    }
+
+    /// Encode Legacy (`v84`–`v96`) `BytecodeOptions` back into its wire byte.
     #[must_use]
     #[inline]
     pub const fn to_u8(self) -> u8 {
@@ -76,15 +101,39 @@ impl BytecodeOptions {
         }
         out
     }
+
+    /// Encode `BytecodeOptions` into its wire byte for `version`.
+    #[must_use]
+    #[inline]
+    pub const fn to_u8_for(self, version: HbcVersion) -> u8 {
+        if version.is_v1() {
+            let mut out = self.extra_bits & !0x03;
+            if self.static_builtins {
+                out |= 1 << 0;
+            }
+            if self.cjs_modules_statically_resolved {
+                out |= 1 << 1;
+            }
+            out
+        } else {
+            self.to_u8()
+        }
+    }
 }
 
-/// Parsed 128-byte `BytecodeFileHeader` normalized across `v84`–`v96`.
+/// Parsed 128-byte `BytecodeFileHeader` normalized across `v84`–`v99`.
 ///
-/// In `v84` and `v85` (`!version.has_bigint_table()`), `bigIntCount` and `bigIntStorageSize`
-/// are absent on disk (`padding` is `27` bytes instead of `19` bytes) and normalize to `0`.
+/// - In `v84` and `v85` (`!version.has_bigint_table()`), `bigIntCount` and `bigIntStorageSize`
+///   are absent on disk (`padding` is `27` bytes) and normalize to `0`.
+/// - In `v89`–`v96`, `padding` is `19` bytes and separate `arrayBuffer` / `objValueBuffer`
+///   sizes are stored.
+/// - In Hermes V1 (`v98`–`v99`), `literalValueBufferSize` replaces `arrayBufferSize` +
+///   `objValueBufferSize` (`array_buffer_size` mirrors `literal_value_buffer_size` and
+///   `obj_value_buffer_size` is `0`), accompanied by `objShapeTableCount` and (in Release `v98`
+///   and `v99`) `numStringSwitchImms`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BytecodeFileHeader {
-    /// Validated bytecode format version (`84, 85, 89, 90, 94, 96`).
+    /// Validated bytecode format version (`84, 85, 89, 90, 94, 96, 98, 99`).
     pub version: HbcVersion,
     /// 20-byte SHA-1 hash of the input JS source text (or `[0; 20]`).
     pub source_hash: [u8; 20],
@@ -112,12 +161,18 @@ pub struct BytecodeFileHeader {
     pub regexp_count: u32,
     /// Byte length of `regExpStorage`.
     pub regexp_storage_size: u32,
-    /// Byte length of `arrayBuffer` (SLD array literals).
+    /// Byte length of `arrayBuffer` in `v84`–`v96`, or `literalValueBuffer` in `v98`–`v99`.
     pub array_buffer_size: u32,
     /// Byte length of `objKeyBuffer` (SLD object literal keys).
     pub obj_key_buffer_size: u32,
-    /// Byte length of `objValueBuffer` (SLD object literal values).
+    /// Byte length of `objValueBuffer` in `v84`–`v96` (`0` in `v98`–`v99`).
     pub obj_value_buffer_size: u32,
+    /// Byte length of unified `literalValueBuffer` in `v98`–`v99` (`0` in `v84`–`v96`).
+    pub literal_value_buffer_size: u32,
+    /// Number of 8-byte `ShapeTableEntry` records in `objShapeTable` (`v98`–`v99`; `0` in `v84`–`v96`).
+    pub obj_shape_table_count: u32,
+    /// Number of `StringSwitchImm` instructions in the module (Release `v98` & `v99`; `0` otherwise).
+    pub num_string_switch_imms: u32,
     /// Split-bundle segment ID (`0` for main bundle).
     pub segment_id: u32,
     /// Number of CommonJS module entries in `cjsModuleTable`.
@@ -128,6 +183,8 @@ pub struct BytecodeFileHeader {
     pub debug_info_offset: u32,
     /// Runtime bytecode options bitfield.
     pub options: BytecodeOptions,
+    /// Sniffed `v98` layout sub-variant (`Some(Release | Early)` when `version == V98`, else `None`).
+    pub v98_variant: Option<V98Variant>,
 }
 
 #[inline]
@@ -178,6 +235,84 @@ impl BytecodeFileHeader {
         let string_count = read_u32_le(bytes, 52);
         let overflow_string_count = read_u32_le(bytes, 56);
         let string_storage_size = read_u32_le(bytes, 60);
+
+        if version.is_v1() {
+            let bigint_count = read_u32_le(bytes, 64);
+            let bigint_storage_size = read_u32_le(bytes, 68);
+            let regexp_count = read_u32_le(bytes, 72);
+            let regexp_storage_size = read_u32_le(bytes, 76);
+            let literal_value_buffer_size = read_u32_le(bytes, 80);
+            let obj_key_buffer_size = read_u32_le(bytes, 84);
+            let obj_shape_table_count = read_u32_le(bytes, 88);
+
+            let v98_variant = if version == HbcVersion::V98 {
+                let u104 = read_u32_le(bytes, 104);
+                let u108 = read_u32_le(bytes, 108);
+                if u108 < HEADER_SIZE as u32 && u104 >= HEADER_SIZE as u32 {
+                    Some(V98Variant::Early)
+                } else {
+                    Some(V98Variant::Release)
+                }
+            } else {
+                None
+            };
+
+            let (
+                num_string_switch_imms,
+                segment_id,
+                cjs_module_count,
+                function_source_count,
+                debug_info_offset,
+                options,
+            ) = if v98_variant == Some(V98Variant::Early) {
+                (
+                    0,
+                    read_u32_le(bytes, 92),
+                    read_u32_le(bytes, 96),
+                    read_u32_le(bytes, 100),
+                    read_u32_le(bytes, 104),
+                    BytecodeOptions::from_u8_for(version, bytes[108]),
+                )
+            } else {
+                (
+                    read_u32_le(bytes, 92),
+                    read_u32_le(bytes, 96),
+                    read_u32_le(bytes, 100),
+                    read_u32_le(bytes, 104),
+                    read_u32_le(bytes, 108),
+                    BytecodeOptions::from_u8_for(version, bytes[112]),
+                )
+            };
+
+            return Ok(Self {
+                version,
+                source_hash,
+                file_length,
+                global_code_index,
+                function_count,
+                string_kind_count,
+                identifier_count,
+                string_count,
+                overflow_string_count,
+                string_storage_size,
+                bigint_count,
+                bigint_storage_size,
+                regexp_count,
+                regexp_storage_size,
+                array_buffer_size: literal_value_buffer_size,
+                obj_key_buffer_size,
+                obj_value_buffer_size: 0,
+                literal_value_buffer_size,
+                obj_shape_table_count,
+                num_string_switch_imms,
+                segment_id,
+                cjs_module_count,
+                function_source_count,
+                debug_info_offset,
+                options,
+                v98_variant,
+            });
+        }
 
         let (
             bigint_count,
@@ -242,11 +377,15 @@ impl BytecodeFileHeader {
             array_buffer_size,
             obj_key_buffer_size,
             obj_value_buffer_size,
+            literal_value_buffer_size: 0,
+            obj_shape_table_count: 0,
+            num_string_switch_imms: 0,
             segment_id,
             cjs_module_count,
             function_source_count,
             debug_info_offset,
             options,
+            v98_variant: None,
         })
     }
 
@@ -272,6 +411,31 @@ impl BytecodeFileHeader {
         push_u32(self.string_count);
         push_u32(self.overflow_string_count);
         push_u32(self.string_storage_size);
+
+        if self.version.is_v1() {
+            let lit_val_sz = if self.literal_value_buffer_size != 0 {
+                self.literal_value_buffer_size
+            } else {
+                self.array_buffer_size
+            };
+            push_u32(self.bigint_count);
+            push_u32(self.bigint_storage_size);
+            push_u32(self.regexp_count);
+            push_u32(self.regexp_storage_size);
+            push_u32(lit_val_sz);
+            push_u32(self.obj_key_buffer_size);
+            push_u32(self.obj_shape_table_count);
+            if !(self.version == HbcVersion::V98 && self.v98_variant == Some(V98Variant::Early)) {
+                push_u32(self.num_string_switch_imms);
+            }
+            push_u32(self.segment_id);
+            push_u32(self.cjs_module_count);
+            push_u32(self.function_source_count);
+            push_u32(self.debug_info_offset);
+            out[cursor] = self.options.to_u8_for(self.version);
+            return out;
+        }
+
         if self.version.has_bigint_table() {
             push_u32(self.bigint_count);
             push_u32(self.bigint_storage_size);
@@ -287,7 +451,6 @@ impl BytecodeFileHeader {
         push_u32(self.debug_info_offset);
 
         out[cursor] = self.options.to_u8();
-        // Trailing padding bytes (`19` bytes in v89+, `27` bytes in v84..v85) remain zeroed.
         out
     }
 }

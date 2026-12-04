@@ -11,6 +11,7 @@ mod golden_module;
 mod golden_split_extension;
 mod golden_structure;
 mod golden_template;
+mod hbc_v1_wave4;
 mod issue95_remediations;
 mod regions_crafted;
 mod round5_wave1;

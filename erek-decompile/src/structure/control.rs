@@ -199,6 +199,34 @@ impl<'m> Ctx<'m> {
         1 + arm.len()
     }
 
+    fn prefix_targets_alternates(&mut self, prefix: &[RegionId], alt_id: RegionId) -> bool {
+        let arm_entries: BTreeSet<BlockId> = match self.f().node(alt_id) {
+            RegionNode::Alternates(arms) => arms
+                .iter()
+                .filter_map(|&a| match self.f().node(a) {
+                    RegionNode::Labeled { label, .. } => Some(*label),
+                    _ => None,
+                })
+                .collect(),
+            _ => return false,
+        };
+        if arm_entries.is_empty() {
+            return false;
+        }
+        for &cid in prefix {
+            let blocks = self.f_mut().node_blocks(cid);
+            for b in blocks {
+                if block_succs(self.module, b)
+                    .into_iter()
+                    .any(|s| arm_entries.contains(&s))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Sequence emission step with [`RegionNode::Alternates`] pre-registration.
     pub(in crate::structure) fn step_seq(
         &mut self,
@@ -223,87 +251,98 @@ impl<'m> Ctx<'m> {
                 while j < children.len() && self.f_mut().cov(children[j]) == Cov::Uniform(Some(p)) {
                     j += 1;
                 }
-                if !self.is_suppressed(p) {
-                    if j < children.len() && self.f_mut().cov(children[j]) == Cov::Mixed {
-                        let after_fl = if j + 1 < children.len() {
-                            self.entry_of(children[j + 1])
-                        } else {
-                            follow
-                        };
-                        if (i > 0 || j + 1 < children.len())
-                            && let Some(plan) = self.plan_cut_try_slice(&children[i..=j], p, active)
+                let cross_try_alt = self.f().cut_defer.is_none()
+                    && (j..children.len()).any(|alt_j| {
+                        matches!(self.f().node(children[alt_j]), RegionNode::Alternates(_))
+                            && self.prefix_targets_alternates(&children[i..alt_j], children[alt_j])
+                    });
+                if !cross_try_alt {
+                    if !self.is_suppressed(p) {
+                        if j < children.len() && self.f_mut().cov(children[j]) == Cov::Mixed {
+                            let after_fl = if j + 1 < children.len() {
+                                self.entry_of(children[j + 1])
+                            } else {
+                                follow
+                            };
+                            if (i > 0 || j + 1 < children.len())
+                                && let Some(plan) =
+                                    self.plan_cut_try_slice(&children[i..=j], p, active)
+                            {
+                                let slice = children[i..=j].to_vec();
+                                ts.tasks.push(StructTask::SeqStep {
+                                    children,
+                                    idx: j + 1,
+                                    active,
+                                    follow,
+                                });
+                                self.start_cut_try(
+                                    plan,
+                                    CutTryInput::Slice(slice),
+                                    p,
+                                    active,
+                                    after_fl,
+                                    ts,
+                                );
+                                return;
+                            }
+                            if let RegionNode::If { head, .. } = *self.f().node(children[j])
+                                && self.f_mut().plan_of(head) == Some(p)
+                                && !self.can_cut_try(children[j], p, active)
+                            {
+                                j += 1;
+                            }
+                        }
+                        if let Some((core_start, core_end, core_p, prologues)) =
+                            self.try_telescope_prologues(&children, i, j, p)
                         {
-                            let slice = children[i..=j].to_vec();
+                            let fl = if core_end < children.len() {
+                                self.entry_of(children[core_end])
+                            } else {
+                                follow
+                            };
+                            let core_ids = children[core_start..core_end].to_vec();
                             ts.tasks.push(StructTask::SeqStep {
                                 children,
-                                idx: j + 1,
+                                idx: core_end,
                                 active,
                                 follow,
                             });
-                            self.start_cut_try(
-                                plan,
-                                CutTryInput::Slice(slice),
-                                p,
-                                active,
-                                after_fl,
-                                ts,
-                            );
+                            ts.tasks.push(StructTask::WrapTryRun {
+                                ids: core_ids,
+                                p: core_p,
+                                prologues,
+                                follow: fl,
+                            });
                             return;
                         }
-                        if let RegionNode::If { head, .. } = *self.f().node(children[j])
-                            && self.f_mut().plan_of(head) == Some(p)
-                            && !self.can_cut_try(children[j], p, active)
-                        {
-                            j += 1;
-                        }
                     }
-                    if let Some((core_start, core_end, core_p, prologues)) =
-                        self.try_telescope_prologues(&children, i, j, p)
-                    {
-                        let fl = if core_end < children.len() {
-                            self.entry_of(children[core_end])
-                        } else {
-                            follow
-                        };
-                        let core_ids = children[core_start..core_end].to_vec();
-                        ts.tasks.push(StructTask::SeqStep {
-                            children,
-                            idx: core_end,
-                            active,
-                            follow,
-                        });
-                        ts.tasks.push(StructTask::WrapTryRun {
-                            ids: core_ids,
-                            p: core_p,
-                            prologues,
-                            follow: fl,
-                        });
-                        return;
-                    }
+                    let fl = if j < children.len() {
+                        self.entry_of(children[j])
+                    } else {
+                        follow
+                    };
+                    let run_ids = children[i..j].to_vec();
+                    ts.tasks.push(StructTask::SeqStep {
+                        children,
+                        idx: j,
+                        active,
+                        follow,
+                    });
+                    ts.tasks.push(StructTask::WrapTryRun {
+                        ids: run_ids,
+                        p,
+                        prologues: Vec::new(),
+                        follow: fl,
+                    });
+                    return;
                 }
-                let fl = if j < children.len() {
-                    self.entry_of(children[j])
-                } else {
-                    follow
-                };
-                let run_ids = children[i..j].to_vec();
-                ts.tasks.push(StructTask::SeqStep {
-                    children,
-                    idx: j,
-                    active,
-                    follow,
-                });
-                ts.tasks.push(StructTask::WrapTryRun {
-                    ids: run_ids,
-                    p,
-                    prologues: Vec::new(),
-                    follow: fl,
-                });
-                return;
             }
             let next_alt = (i..children.len()).find(|&j| {
                 matches!(self.f().node(children[j]), RegionNode::Alternates(_))
-                    && self.f_mut().cov(children[j]) == Cov::Uniform(active)
+                    && (self.f_mut().cov(children[j]) == Cov::Uniform(active)
+                        || (j > i
+                            && self.f().cut_defer.is_none()
+                            && self.prefix_targets_alternates(&children[i..j], children[j])))
             });
             let Some(j) = next_alt else {
                 let consumed = if let Some(mut sink) = ts.sinks.pop() {
@@ -360,6 +399,21 @@ impl<'m> Ctx<'m> {
                 });
                 return;
             };
+            if j == i {
+                let alt_id = children[i];
+                ts.tasks.push(StructTask::SeqAfterAlt {
+                    children,
+                    next_idx: i + 1,
+                    active,
+                    follow,
+                });
+                ts.tasks.push(StructTask::AlternatesStart {
+                    id: alt_id,
+                    prefix: Vec::new(),
+                    active,
+                });
+                return;
+            }
             let scopes: Vec<ArmScope> = match self.f().node(children[j]) {
                 RegionNode::Alternates(arms) => arms
                     .iter()
@@ -375,20 +429,24 @@ impl<'m> Ctx<'m> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let popped = match self.f().node(children[j]) {
-                RegionNode::Alternates(arms) => arms.len(),
-                _ => 0,
-            };
+            let popped = scopes.len();
             for s in scopes {
                 self.f_mut().arm_scopes.push(s);
             }
-            ts.tasks.push(StructTask::SeqAltPrefixStep {
+            let prefix_slice = children[i..j].to_vec();
+            ts.sinks.push(Vec::new());
+            ts.tasks.push(StructTask::SeqAfterAltPrefix {
                 children,
-                idx: i,
                 alt_idx: j,
                 popped,
                 active,
                 follow,
+            });
+            ts.tasks.push(StructTask::SeqStep {
+                children: prefix_slice,
+                idx: 0,
+                active,
+                follow: Follow::Unknown,
             });
             return;
         }
@@ -557,11 +615,14 @@ impl<'m> Ctx<'m> {
                     let act = self.edge_action_with_follow(b, target, follow);
                     let no_act = act.is_empty();
                     arm_body.extend(act);
-                    if no_act
-                        && Follow::Entry(target) != follow
-                        && let Some((tail, _)) = self.shim_tail_dup(target)
-                    {
-                        arm_body.extend(tail);
+                    if no_act && Follow::Entry(target) != follow {
+                        if self.f().cross_arm.contains(&(b, target))
+                            && let Some(dup) = self.try_cross_arm_fold(b, target, follow)
+                        {
+                            arm_body.extend(dup);
+                        } else if let Some((tail, _)) = self.shim_tail_dup(target) {
+                            arm_body.extend(tail);
+                        }
                     }
                     if !arm_body.last().is_some_and(is_terminal_node) {
                         arm_body.push(SNode::Break { label: None });
@@ -577,11 +638,14 @@ impl<'m> Ctx<'m> {
                 let def_act = self.edge_action_with_follow(b, default_dest, follow);
                 let def_no_act = def_act.is_empty();
                 def_body.extend(def_act);
-                if def_no_act
-                    && Follow::Entry(default_dest) != follow
-                    && let Some((tail, _)) = self.shim_tail_dup(default_dest)
-                {
-                    def_body.extend(tail);
+                if def_no_act && Follow::Entry(default_dest) != follow {
+                    if self.f().cross_arm.contains(&(b, default_dest))
+                        && let Some(dup) = self.try_cross_arm_fold(b, default_dest, follow)
+                    {
+                        def_body.extend(dup);
+                    } else if let Some((tail, _)) = self.shim_tail_dup(default_dest) {
+                        def_body.extend(tail);
+                    }
                 }
                 if !def_body.is_empty() {
                     built_cases.push(SwitchCase {

@@ -57,7 +57,7 @@ pub enum Command {
     Asm(AsmArgs),
     /// Decompile bytecode to JavaScript / TypeScript / ArkTS.
     Decompile(DecompileArgs),
-    /// Rewrite .abc bytecode through the lift→[opt]→lower pipeline.
+    /// Rewrite .abc or .hbc (v84–v99 -> v99) bytecode through the lift→[opt]→lower pipeline.
     Rewrite(RewriteArgs),
     /// Static analysis report (call graph, dominators, pointer analysis).
     Analyze(AnalyzeArgs),
@@ -158,14 +158,16 @@ fn parse_version(s: &str) -> Result<erek_abc_file::Version, String> {
     ))
 }
 
-/// `erek rewrite <input> [-o out.abc] [--opt] [--check]`.
+/// `erek rewrite <input> [-o out.abc|out.hbc] [--opt] [--check]`.
 #[derive(Debug, Args)]
 pub struct RewriteArgs {
-    /// Input file: bare .abc or a container (.hap/.hsp/.app/.hqf).
+    /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
+    /// .abc inputs are rewritten in-place onto their container; .hbc inputs (v84–v99)
+    /// are lowered into Hermes V1 v99 bytecode.
     pub input: PathBuf,
-    /// Output path. With a single module this is the .abc file (stdout if
+    /// Output path. With a single module this is the .abc/.hbc file (stdout if
     /// omitted); with --all this is a directory receiving
-    /// <module-name>.abc per module and is required.
+    /// <module-name>.abc / <module-name>.hbc per module and is required.
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
     /// Run the erek-opt optimization pipeline between lift and lower.
@@ -226,7 +228,7 @@ pub struct TaintArgs {
     /// TOML config.
     #[arg(long, value_name = "PATH", required_unless_present = "preset")]
     pub config: Option<PathBuf>,
-    /// Built-in taint rule preset (`ohos` for OpenHarmony or `rn` for React Native / Metro).
+    /// Built-in taint rule preset (`ohos` for OpenHarmony, `rn` for React Native / Metro, or `rnoh` for hybrid RNOH).
     #[arg(long, value_name = "NAME")]
     pub preset: Option<String>,
     /// Link all selected container modules (`--all`) into a single unified IR

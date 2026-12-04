@@ -1,0 +1,25 @@
+[package]
+name = "erek-model-rnoh"
+description = "React Native for OpenHarmony (RNOH .hbc <-> .abc) cross-bridge taint & call-graph model pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+erek-ir = { workspace = true }
+erek-analysis = { workspace = true }
+erek-taint = { workspace = true }
+erek-model-ohos = { workspace = true }
+erek-model-rn = { workspace = true }
+erek-pkg = { workspace = true }
+
+[dev-dependencies]
+erek-abc-file = { workspace = true }
+erek-abc-lift = { workspace = true }
+erek-hbc-file = { workspace = true }
+erek-hbc-lift = { workspace = true }

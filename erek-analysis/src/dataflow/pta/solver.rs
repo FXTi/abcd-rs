@@ -16,6 +16,7 @@ use crate::dataflow::ifds::CallGraphOracle;
 use crate::dataflow::lex_env::StaticLexEnvIndex;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
+use super::channel_canary::StorageCanaryGroup;
 use super::env::EnvState;
 use super::escape::{PureBuiltinGuard, compute_seal_internal_esm_exports};
 use super::graph::{DetHashMap, DetHashSet, HybridBitSet, ObjId, PtaGraph};
@@ -132,43 +133,45 @@ pub(super) struct Pta<'m> {
     pub(super) has_named_main_or_harness: bool,
     /// Precomputed receiver-class `this` filter index for polymorphic instance method calls.
     pub(super) this_filter: ThisFilterIndex,
-    /// Confirmed channel domain 1 instance `ObjLoc`s (`GetShared`, `new channel handle`, `this.storage`).
+    /// Confirmed storage-handle instance `ObjLoc`s (`SharedHandle`, `NewHandle`, `view_channel_handle_loads`).
     pub(super) channel_handle_locs: DetHashMap<ObjLoc, ChannelDomain>,
     /// Two-way storage channel wrapper locations → `(channel, key, is_recorded)`.
     pub(super) storage_link_wrappers:
         DetHashMap<ObjLoc, BTreeSet<(ChannelDomain, Option<Sym>, bool)>>,
     /// Per-channel flag indicating whether `ObjLoc::WildcardChannel(ch, _)` uses the thresholded canary model.
-    pub(super) mega_dyn_storage_channel: [bool; 2],
+    pub(super) mega_dyn_storage_channel: [bool; ChannelDomain::COUNT],
     /// Per-channel `[false, true]` flags indicating whether `ObjLoc::WildcardChannel(ch, _)` canary has been seeded.
-    pub(super) mega_dyn_canary_seeded: [[bool; 2]; 2],
+    pub(super) mega_dyn_canary_seeded: [[bool; 2]; ChannelDomain::COUNT],
     /// Per-channel flag indicating whether `ObjLoc::ChannelCatchAll(ch, _)` is active.
-    pub(super) dyn_storage_read_active: [bool; 2],
+    pub(super) dyn_storage_read_active: [bool; ChannelDomain::COUNT],
     /// Buffered non-mega `(val_ptr, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
-    pub(super) pending_storage_all_edges: [Vec<(Ptr, bool)>; 2],
-    pub(super) pending_storage_all_edges_seen: [DetHashSet<(Ptr, bool)>; 2],
+    pub(super) pending_storage_all_edges: [Vec<(Ptr, bool)>; ChannelDomain::COUNT],
+    pub(super) pending_storage_all_edges_seen: [DetHashSet<(Ptr, bool)>; ChannelDomain::COUNT],
     /// Buffered non-mega direct `(obj, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
-    pub(super) pending_storage_all_objs: [Vec<(Obj, bool)>; 2],
-    pub(super) pending_storage_all_objs_seen: [DetHashSet<(Obj, bool)>; 2],
-    /// Mega-canary (`All(App)`, `All(Local)`, `Dyn(App)`, `Dyn(Local)`) write pointers (`0..4`).
-    pub(super) mega_storage_write_ptrs: [Vec<Ptr>; 4],
-    pub(super) mega_storage_write_ptrs_seen: [DetHashSet<Ptr>; 4],
-    pub(super) mega_storage_write_handlers_seen: [DetHashSet<(Ptr, bool)>; 4],
-    /// Mega-canary direct `Obj` writes per canary group (`0..4`).
-    pub(super) mega_storage_direct_objs: [Vec<Obj>; 4],
-    pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; 4],
-    /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..8`).
-    pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; 8],
-    /// Reverse 8-bit membership mask (`1 << view_idx`) for `O(1)` bucket/accessor re-arming.
-    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u8>,
-    pub(super) mega_storage_has_global_this: [bool; 8],
-    pub(super) mega_storage_downstream_views: [u8; 8],
-    pub(super) mega_storage_upstream_groups: [u8; 4],
-    pub(super) mega_storage_wrappers: [BTreeSet<ObjLoc>; 8],
-    pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; 8],
-    pub(super) mega_storage_named_loads: [BTreeMap<Sym, BTreeSet<(u32, Ptr)>>; 8],
-    pub(super) mega_storage_index_loads: [BTreeSet<Ptr>; 8],
-    pub(super) mega_storage_tainted: [bool; 4],
-    pub(super) mega_storage_activated: [bool; 4],
+    pub(super) pending_storage_all_objs: [Vec<(Obj, bool)>; ChannelDomain::COUNT],
+    pub(super) pending_storage_all_objs_seen: [DetHashSet<(Obj, bool)>; ChannelDomain::COUNT],
+    /// Mega-canary (`All(Domain0..Domain3)`, `Dyn(Domain0..Domain3)`) write pointers (`0..8`).
+    pub(super) mega_storage_write_ptrs: [Vec<Ptr>; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_write_ptrs_seen: [DetHashSet<Ptr>; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_write_handlers_seen:
+        [DetHashSet<(Ptr, bool)>; StorageCanaryGroup::COUNT],
+    /// Mega-canary direct `Obj` writes per canary group (`0..8`).
+    pub(super) mega_storage_direct_objs: [Vec<Obj>; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; StorageCanaryGroup::COUNT],
+    /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..16`).
+    pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; StorageCanaryGroup::VIEW_COUNT],
+    /// Reverse 16-bit membership mask (`1 << view_idx`) for `O(1)` bucket/accessor re-arming.
+    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u16>,
+    pub(super) mega_storage_has_global_this: [bool; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_downstream_views: [u16; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_upstream_groups: [u8; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_wrappers: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_named_loads:
+        [BTreeMap<Sym, BTreeSet<(u32, Ptr)>>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_index_loads: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_tainted: [bool; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_activated: [bool; StorageCanaryGroup::COUNT],
     /// Incremental `JSON.stringify` hook summary over scanned functions (for `O(1)` mega-canary handling).
     pub(super) stringify_scanned_funcs: DetHashSet<FuncId>,
     pub(super) stringify_hook_funcs: BTreeSet<FuncId>,
@@ -176,7 +179,7 @@ pub(super) struct Pta<'m> {
     pub(super) stringify_has_static_open_hazard: bool,
     pub(super) stringify_sliced_all_checked: bool,
     pub(super) dyn_slot_callables: BTreeSet<FuncId>,
-    pub(super) mega_stringify_active: [Option<(InstId, u32)>; 4],
+    pub(super) mega_stringify_active: [Option<(InstId, u32)>; StorageCanaryGroup::COUNT],
     pub(super) stringify_to_json_wired: DetHashSet<(u32, ObjLoc)>,
     pub(super) stringify_dyn_to_json_wired: DetHashSet<(u32, ObjLoc)>,
     /// Active `(class_site, class_ctx)` pairs per constructor `FuncId`.
@@ -695,10 +698,8 @@ impl<'m> Pta<'m> {
                 || reactive.dyn_channel_write_pressure(ch, base)
                     > config.canary_policy.max_exact_wildcard_writes
         });
-        let dyn_storage_read_active = [
-            reactive.has_any_dyn_channel_read(ChannelDomain::DOMAIN_0),
-            reactive.has_any_dyn_channel_read(ChannelDomain::DOMAIN_1),
-        ];
+        let dyn_storage_read_active =
+            ChannelDomain::ALL.map(|ch| reactive.has_any_dyn_channel_read(ch));
         let stringify_has_static_open_hazard = pure_builtins.has_proxy_mention;
 
         Pta {
@@ -748,7 +749,7 @@ impl<'m> Pta<'m> {
             channel_handle_locs: DetHashMap::default(),
             storage_link_wrappers: DetHashMap::default(),
             mega_dyn_storage_channel,
-            mega_dyn_canary_seeded: [[false; 2]; 2],
+            mega_dyn_canary_seeded: [[false; 2]; ChannelDomain::COUNT],
             dyn_storage_read_active,
             pending_storage_all_edges: std::array::from_fn(|_| Vec::new()),
             pending_storage_all_edges_seen: std::array::from_fn(|_| DetHashSet::default()),
@@ -761,22 +762,22 @@ impl<'m> Pta<'m> {
             mega_storage_direct_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
             mega_storage_locs: std::array::from_fn(|_| BTreeMap::new()),
             mega_loc_membership: DetHashMap::default(),
-            mega_storage_has_global_this: [false; 8],
-            mega_storage_downstream_views: [0; 8],
-            mega_storage_upstream_groups: [0; 4],
+            mega_storage_has_global_this: [false; StorageCanaryGroup::VIEW_COUNT],
+            mega_storage_downstream_views: [0; StorageCanaryGroup::VIEW_COUNT],
+            mega_storage_upstream_groups: [0; StorageCanaryGroup::COUNT],
             mega_storage_wrappers: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_wrapper_gets: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_named_loads: std::array::from_fn(|_| BTreeMap::new()),
             mega_storage_index_loads: std::array::from_fn(|_| BTreeSet::new()),
-            mega_storage_tainted: [false; 4],
-            mega_storage_activated: [false; 4],
+            mega_storage_tainted: [false; StorageCanaryGroup::COUNT],
+            mega_storage_activated: [false; StorageCanaryGroup::COUNT],
             stringify_scanned_funcs: DetHashSet::default(),
             stringify_hook_funcs: BTreeSet::new(),
             stringify_to_json_getter_funcs: DetHashSet::default(),
             stringify_has_static_open_hazard,
             stringify_sliced_all_checked: false,
             dyn_slot_callables: BTreeSet::new(),
-            mega_stringify_active: [None; 4],
+            mega_stringify_active: [None; StorageCanaryGroup::COUNT],
             stringify_to_json_wired: DetHashSet::default(),
             stringify_dyn_to_json_wired: DetHashSet::default(),
             ctor_class_activations: DetHashMap::default(),

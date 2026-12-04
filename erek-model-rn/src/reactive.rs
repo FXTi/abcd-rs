@@ -1,5 +1,6 @@
-//! React Native `DeviceEventEmitter` (`ChannelDomain::DOMAIN_0`) and synchronous
-//! `MMKV` (`ChannelDomain::DOMAIN_1`) [`ReactiveModelIndex`] builder (`ADR-26` §3, `#110`).
+//! React Native `DeviceEventEmitter` / `NativeEventEmitter` (`ChannelDomain::DOMAIN_2`)
+//! and synchronous `MMKV` (`ChannelDomain::DOMAIN_3`) [`ReactiveModelIndex`] builder
+//! (`ADR-26` §3, `#110`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -17,8 +18,9 @@ use erek_ir::op::{CallKind, LexEnvKind, Op};
 use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name};
 use crate::metro::sym_str;
 
-/// React Native `DeviceEventEmitter` (`DOMAIN_0`) and `MMKV` (`DOMAIN_1`) canary
-/// thresholds for Rung-2 pointer analysis (`64` catch-all writes, `8` dynamic-key writes).
+/// React Native `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV`
+/// (`DOMAIN_3`) canary thresholds for Rung-2 pointer analysis (`64` catch-all writes,
+/// `8` dynamic-key writes).
 pub const RN_CHANNEL_CANARY_POLICY: ChannelCanaryPolicy = ChannelCanaryPolicy {
     max_exact_catchall_writes: 64,
     max_exact_wildcard_writes: 8,
@@ -74,14 +76,16 @@ pub fn build_rn_reactive_index_with_lex_env(
     let mmkv_vals =
         collect_mmkv_handle_values(module, links, lex_env, &mut model.channel_api_calls);
 
-    // 3. Classify `DeviceEventEmitter` (`DOMAIN_0`) and `MMKV` (`DOMAIN_1`) API calls.
-    let mut writer_sets: [BTreeSet<FuncId>; 2] = [BTreeSet::new(), BTreeSet::new()];
-    let mut dyn_writer_sets: [BTreeSet<FuncId>; 2] = [BTreeSet::new(), BTreeSet::new()];
-    let mut writers_by_key: [BTreeMap<Sym, BTreeSet<FuncId>>; 2] =
-        [BTreeMap::new(), BTreeMap::new()];
-    let mut has_dyn_read = [false; 2];
-    let mut write_counts = [0usize; 2];
-    let mut dyn_write_counts = [0usize; 2];
+    // 3. Classify `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV` (`DOMAIN_3`) API calls.
+    let mut writer_sets: [BTreeSet<FuncId>; ChannelDomain::COUNT] =
+        std::array::from_fn(|_| BTreeSet::new());
+    let mut dyn_writer_sets: [BTreeSet<FuncId>; ChannelDomain::COUNT] =
+        std::array::from_fn(|_| BTreeSet::new());
+    let mut writers_by_key: [BTreeMap<Sym, BTreeSet<FuncId>>; ChannelDomain::COUNT] =
+        std::array::from_fn(|_| BTreeMap::new());
+    let mut has_dyn_read = [false; ChannelDomain::COUNT];
+    let mut write_counts = [0usize; ChannelDomain::COUNT];
+    let mut dyn_write_counts = [0usize; ChannelDomain::COUNT];
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.is_external || fd.blocks.is_empty() {
@@ -113,10 +117,13 @@ pub fn build_rn_reactive_index_with_lex_env(
                         .or_else(|| model.const_strings.const_string_sym(module, kv))
                 };
 
-                // Direct or imported `DeviceEventEmitter` / static `MMKV` calls.
+                // Direct or imported `DeviceEventEmitter` / `NativeEventEmitter` / static `MMKV` calls.
                 if let Some(cname) = resolve_rn_callee_name(module, links, fid, *callee) {
                     match cname.as_str() {
-                        "DeviceEventEmitter.emit" | "RCTDeviceEventEmitter.emit" => {
+                        "DeviceEventEmitter.emit"
+                        | "RCTDeviceEventEmitter.emit"
+                        | "NativeEventEmitter.emit"
+                        | "EventEmitter.emit" => {
                             if let (Some(&kv), Some(&val)) = (args.first(), args.get(1)) {
                                 let key = resolve_key(kv);
                                 record_write(
@@ -128,7 +135,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_0,
+                                    ChannelDomain::DOMAIN_2,
                                     key,
                                     val,
                                 );
@@ -138,7 +145,10 @@ pub fn build_rn_reactive_index_with_lex_env(
                         "DeviceEventEmitter.removeAllListeners"
                         | "DeviceEventEmitter.listenerCount"
                         | "DeviceEventEmitter.removeSubscription"
-                        | "RCTDeviceEventEmitter.removeAllListeners" => {
+                        | "RCTDeviceEventEmitter.removeAllListeners"
+                        | "NativeEventEmitter.removeAllListeners"
+                        | "NativeEventEmitter.listenerCount"
+                        | "EventEmitter.removeAllListeners" => {
                             model
                                 .channel_api_calls
                                 .insert(iid, ChannelApiCall::PrimitiveNoop);
@@ -156,7 +166,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_1,
+                                    ChannelDomain::DOMAIN_3,
                                     key,
                                     val,
                                 );
@@ -168,12 +178,12 @@ pub fn build_rn_reactive_index_with_lex_env(
                             if let Some(&kv) = args.first() {
                                 let key = resolve_key(kv);
                                 if key.is_none() {
-                                    has_dyn_read[ChannelDomain::DOMAIN_1.idx()] = true;
+                                    has_dyn_read[ChannelDomain::DOMAIN_3.idx()] = true;
                                 }
                                 model.channel_api_calls.insert(
                                     iid,
                                     ChannelApiCall::Read {
-                                        domain: ChannelDomain::DOMAIN_1,
+                                        domain: ChannelDomain::DOMAIN_3,
                                         key,
                                     },
                                 );
@@ -223,7 +233,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_1,
+                                    ChannelDomain::DOMAIN_3,
                                     key,
                                     val,
                                 );
@@ -233,12 +243,12 @@ pub fn build_rn_reactive_index_with_lex_env(
                             if let Some(&kv) = args.first() {
                                 let key = resolve_key(kv);
                                 if key.is_none() {
-                                    has_dyn_read[ChannelDomain::DOMAIN_1.idx()] = true;
+                                    has_dyn_read[ChannelDomain::DOMAIN_3.idx()] = true;
                                 }
                                 model.channel_api_calls.insert(
                                     iid,
                                     ChannelApiCall::Read {
-                                        domain: ChannelDomain::DOMAIN_1,
+                                        domain: ChannelDomain::DOMAIN_3,
                                         key,
                                     },
                                 );
@@ -278,7 +288,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                         iid,
                         CandChannelHandleCall {
                             func: fid,
-                            domain: ChannelDomain::DOMAIN_1,
+                            domain: ChannelDomain::DOMAIN_3,
                             load_inst: load_iid,
                             recv,
                             method_sym: *name,
@@ -329,11 +339,11 @@ pub fn build_rn_reactive_index_with_lex_env(
 )]
 fn record_write(
     api_calls: &mut BTreeMap<InstId, ChannelApiCall>,
-    writer_sets: &mut [BTreeSet<FuncId>; 2],
-    dyn_writer_sets: &mut [BTreeSet<FuncId>; 2],
-    writers_by_key: &mut [BTreeMap<Sym, BTreeSet<FuncId>>; 2],
-    write_counts: &mut [usize; 2],
-    dyn_write_counts: &mut [usize; 2],
+    writer_sets: &mut [BTreeSet<FuncId>; ChannelDomain::COUNT],
+    dyn_writer_sets: &mut [BTreeSet<FuncId>; ChannelDomain::COUNT],
+    writers_by_key: &mut [BTreeMap<Sym, BTreeSet<FuncId>>; ChannelDomain::COUNT],
+    write_counts: &mut [usize; ChannelDomain::COUNT],
+    dyn_write_counts: &mut [usize; ChannelDomain::COUNT],
     iid: InstId,
     fid: FuncId,
     domain: ChannelDomain,
@@ -397,7 +407,7 @@ pub(crate) fn collect_mmkv_handle_values(
                             channel_api_calls.insert(
                                 iid,
                                 ChannelApiCall::NewHandle {
-                                    domain: ChannelDomain::DOMAIN_1,
+                                    domain: ChannelDomain::DOMAIN_3,
                                     init_obj: None,
                                 },
                             );

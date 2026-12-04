@@ -1,13 +1,14 @@
 //! Constants, frame/receiver loaders, arithmetic/bitwise/comparison ops,
-//! `arguments` accessors, `RegExp` allocation, `SwitchImm`, and `NaN`-preserving
+//! `arguments` accessors, `RegExp` allocation, `SwitchImm` / `UIntSwitchImm` /
+//! `StringSwitchImm`, V1 `TypeOfIs` / `JmpTypeOfIs`, and `NaN`-preserving
 //! conditional branches (`JLess*` / `JNotLess*`).
 
 use erek_hbc_isa::{HbcOp, Label, Reg};
-use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, SwitchData, UnOp};
+use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, SwitchData, UnOp, ValueId};
 use erek_lift_core::{IrArenas, emit_inst};
 
 use crate::backend::HbcLiftBackend;
-use crate::diamond::PendingDiamond;
+use crate::diamond::{PendingDiamond, TypeOfClause, decompose_typeof_mask};
 use crate::error::LiftError;
 
 use super::FnLiftCtx;
@@ -130,20 +131,40 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
             ctx.write_reg(dst, v);
         }
 
-        // ── Unary Operators & Coercions ─────────────────────────────────────
+        // ── Unary Operators, Coercions & V1 `TypeOfIs` ──────────────────────
         HbcOp::Negate { dst, src } => emit_unary(ctx, dst, src, UnOp::Minus),
         HbcOp::Not { dst, src } => emit_unary(ctx, dst, src, UnOp::LogicalNot),
         HbcOp::BitNot { dst, src } => emit_unary(ctx, dst, src, UnOp::BitNot),
         HbcOp::TypeOf { dst, src } => emit_unary(ctx, dst, src, UnOp::TypeOf),
+        HbcOp::TypeOfIs {
+            dst,
+            src,
+            types_mask,
+        } => {
+            let src_v = ctx.read_reg(src);
+            let res = emit_typeof_is_bool(ctx, src_v, types_mask);
+            ctx.write_reg(dst, res);
+        }
         HbcOp::Inc { dst, src } => emit_unary(ctx, dst, src, UnOp::Inc),
         HbcOp::Dec { dst, src } => emit_unary(ctx, dst, src, UnOp::Dec),
         HbcOp::ToNumber { dst, src } => emit_unary(ctx, dst, src, UnOp::ToNumber),
         HbcOp::ToNumeric { dst, src } => emit_unary(ctx, dst, src, UnOp::ToNumeric),
+        HbcOp::ToPropertyKey { dst, src } => emit_unary(ctx, dst, src, UnOp::ToPropertyKey),
         HbcOp::ToInt32 { dst, src } => {
             let lhs = ctx.read_reg(src);
             let zero = ctx.emit_const_val(common.int_zero);
             let res = ctx.emit_val(Op::BinaryOp {
                 op: BinOp::BitOr,
+                lhs,
+                rhs: zero,
+            });
+            ctx.write_reg(dst, res);
+        }
+        HbcOp::ToUint32 { dst, src } => {
+            let lhs = ctx.read_reg(src);
+            let zero = ctx.emit_const_val(common.int_zero);
+            let res = ctx.emit_val(Op::BinaryOp {
+                op: BinOp::Shr,
                 lhs,
                 rhs: zero,
             });
@@ -161,7 +182,9 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
         }
 
         // ── Binary Operators & Relational / Brand Comparisons ───────────────
-        HbcOp::Add { dst, lhs, rhs } | HbcOp::AddN { dst, lhs, rhs } => {
+        HbcOp::Add { dst, lhs, rhs }
+        | HbcOp::AddN { dst, lhs, rhs }
+        | HbcOp::AddS { dst, lhs, rhs } => {
             emit_binary(ctx, dst, lhs, rhs, BinOp::Add);
         }
         HbcOp::Sub { dst, lhs, rhs } | HbcOp::SubN { dst, lhs, rhs } => {
@@ -193,7 +216,9 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
         HbcOp::IsIn { dst, lhs, rhs } => emit_cmp(ctx, dst, lhs, rhs, CmpOp::In),
 
         // ── `arguments` Exotic Object ───────────────────────────────────────
-        HbcOp::ReifyArguments { lazy_reg } => {
+        HbcOp::ReifyArguments { lazy_reg }
+        | HbcOp::ReifyArgumentsLoose { lazy_reg }
+        | HbcOp::ReifyArgumentsStrict { lazy_reg } => {
             let _ = ctx.read_reg(lazy_reg);
             let args = ctx.emit_val(Op::GetUnmappedArgs);
             ctx.write_reg(lazy_reg, args);
@@ -211,6 +236,16 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
             dst,
             index,
             lazy_reg,
+        }
+        | HbcOp::GetArgumentsPropByValLoose {
+            dst,
+            index,
+            lazy_reg,
+        }
+        | HbcOp::GetArgumentsPropByValStrict {
+            dst,
+            index,
+            lazy_reg,
         } => {
             let idx_v = ctx.read_reg(index);
             let _ = ctx.read_reg(lazy_reg);
@@ -219,8 +254,8 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                 object: args,
                 key: idx_v,
             });
-            ctx.write_reg(dst, elem);
             ctx.write_reg(lazy_reg, args);
+            ctx.write_reg(dst, elem);
         }
 
         // ── Exceptions, Return, Debugger & No-Op Hooks ──────────────────────
@@ -270,6 +305,16 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
             });
             ctx.write_reg(dst, val);
         }
+        HbcOp::ThrowIfUndefined { dst, src } => {
+            let val = ctx.read_reg(src);
+            let fid = ctx
+                .prescan
+                .helpers
+                .throw_if_undef
+                .expect("throw_if_undef helper reserved in prescan");
+            let res = ctx.emit_helper_call(fid, 1, vec![val]);
+            ctx.write_reg(dst, res);
+        }
         HbcOp::Throw { value } => {
             let val = ctx.read_reg(value);
             ctx.emit(Op::Throw { value: val });
@@ -284,8 +329,14 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
         }
         HbcOp::AsyncBreakCheck | HbcOp::ProfilePoint { .. } => {}
 
-        // ── `SwitchImm` & Conditional / Unconditional Branches ──────────────
+        // ── `*SwitchImm` & Conditional / Unconditional Branches ─────────────
         HbcOp::SwitchImm {
+            val,
+            default_target,
+            ref cases,
+            ..
+        }
+        | HbcOp::UIntSwitchImm {
             val,
             default_target,
             ref cases,
@@ -301,6 +352,26 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                     ctx.backend
                         .intern_const(Const::Number(f64::from(case_u32).to_bits()))
                 };
+                ir_cases.push((cid, ctx.target_block(lbl)));
+            }
+            ctx.emit(Op::Switch(Box::new(SwitchData {
+                discriminant,
+                cases: ir_cases,
+                default_dest,
+            })));
+        }
+        HbcOp::StringSwitchImm {
+            val,
+            default_target,
+            ref cases,
+            ..
+        } => {
+            let discriminant = ctx.read_reg(val);
+            let default_dest = ctx.target_block(default_target);
+            let mut ir_cases = Vec::with_capacity(cases.len());
+            for &(str_id, lbl) in cases {
+                let sym = ctx.backend.base().sym_of_str_id(str_id)?;
+                let cid = ctx.backend.intern_const(Const::String(sym));
                 ir_cases.push((cid, ctx.target_block(lbl)));
             }
             ctx.emit(Op::Switch(Box::new(SwitchData {
@@ -361,6 +432,21 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                 false_dest,
             });
         }
+        HbcOp::JmpTypeOfIs {
+            target,
+            cond,
+            types_mask,
+        } => {
+            let cond_v = ctx.read_reg(cond);
+            let true_dest = ctx.target_block(target);
+            let false_dest = ctx.fallthrough_block();
+            let b = emit_typeof_is_bool(ctx, cond_v, types_mask);
+            ctx.emit(Op::CondBranch {
+                cond: b,
+                true_dest,
+                false_dest,
+            });
+        }
 
         // Positive relational & equality branches (`cmp ? target : fallthrough`).
         HbcOp::JLess { target, lhs, rhs } | HbcOp::JLessN { target, lhs, rhs } => {
@@ -408,6 +494,72 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
     }
 
     Ok(())
+}
+
+/// Emit a pure (`may_throw == false`) boolean `ValueId` evaluating `Typeof.h` `types_mask`.
+fn emit_typeof_is_bool<B: HbcLiftBackend>(
+    ctx: &mut FnLiftCtx<'_, B>,
+    src_v: ValueId,
+    types_mask: u16,
+) -> ValueId {
+    let common = ctx.backend.base().common;
+    let wk = ctx.backend.base().wk;
+    let m = types_mask & 0x1FF;
+    if m == 0 {
+        return ctx.emit_const_val(common.bool_false);
+    }
+    if m == 0x1FF {
+        return ctx.emit_const_val(common.bool_true);
+    }
+    let (clauses, invert) = decompose_typeof_mask(m, &wk);
+    if clauses.len() == 1 {
+        let cmp_op = if invert {
+            CmpOp::StrictNotEq
+        } else {
+            CmpOp::StrictEq
+        };
+        match clauses[0] {
+            TypeOfClause::IsUndefined => {
+                let u_v = ctx.emit_const_val(common.undefined);
+                return ctx.emit_val(Op::Compare {
+                    op: cmp_op,
+                    lhs: src_v,
+                    rhs: u_v,
+                });
+            }
+            TypeOfClause::IsNull => {
+                let n_v = ctx.emit_const_val(common.null);
+                return ctx.emit_val(Op::Compare {
+                    op: cmp_op,
+                    lhs: src_v,
+                    rhs: n_v,
+                });
+            }
+            TypeOfClause::TypeOfEq(sym) => {
+                let t_v = ctx.emit_val(Op::UnaryOp {
+                    op: UnOp::TypeOf,
+                    operand: src_v,
+                });
+                let s_cid = ctx.backend.intern_const(Const::String(sym));
+                let s_v = ctx.emit_const_val(s_cid);
+                return ctx.emit_val(Op::Compare {
+                    op: cmp_op,
+                    lhs: t_v,
+                    rhs: s_v,
+                });
+            }
+            TypeOfClause::IsNonNullObject => {}
+        }
+    }
+
+    let (marker_dst, marker_v) = ctx.emit_diamond_marker();
+    ctx.pending_diamonds.push(PendingDiamond::TypeOfIs {
+        marker_dst,
+        src: src_v,
+        mask: m,
+        loc: ctx.cur_loc,
+    });
+    marker_v
 }
 
 #[inline]

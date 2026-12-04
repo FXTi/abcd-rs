@@ -15,7 +15,7 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 | **Quick** | `./scripts/test-local.sh quick` | `cargo fmt --check`, `cargo clippy --workspace --all-targets`, and hermetic L1 workspace tests (`< 5s` incremental) |
 | **Full (L1)** | `./scripts/test-local.sh full` | `fmt`, `clippy --all-targets`, `cargo doc -D warnings`, `vendor-gen.py verify` + `hermes_codegen.py --check` (pure Python, zero Ruby), and all synthetic workspace tests (`< 15s`) |
 | **Oracle (`.abc`)** | `./scripts/test-local.sh oracle` | Optional C++17 differential reader/writer/ISA oracle workspace (`oracles/abc-cpp`) + corpus-wide C++ validation |
-| **Oracle (`.hbc`)** | `./scripts/test-local.sh hbc-oracle` | Host-native Hermes CLI (`v84`/`v89`/`v96` `hermesc`, `hermes`, `hbcdump`) reader, lifter, and `3,539`-row Dream Gate (`4,016` `.hbc` fixtures, zero Docker) |
+| **Oracle (`.hbc`)** | `./scripts/test-local.sh hbc-oracle` | Host-native Hermes CLI (`v84`/`v89`/`v96`/`v98`/`v99` `hermesc`, `hermes`, `hbcdump`) reader, lifter, `6,833`-row Dream Gate, and `v99` VM rewrite oracle (`7,706` `.hbc` fixtures, zero Docker) |
 | **Corpus (L2)** | `./scripts/test-local.sh corpus` | Host-native `#[ignore]` corpus suites (`file-isa`, `hap-file`, `file-lift`, `lift-analysis`, `lift-taint`, `merge-abc`, `lift-lower`, `lift-decompile`, and `hbc-pipeline` offline gates) |
 | **All** | `./scripts/test-local.sh all` | `full` + `corpus` |
 
@@ -23,7 +23,7 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 
 ## 2. External Oracles & Lock Discipline
 
-- **`oracles.lock.toml`**: Single root lockfile pinning the `ghcr.io/erek-rs/oracle-abc@sha256:...` container digest and SHA-256 checksums of `corpus-abc-*.tar.zst`, `wild-haps-*.tar.zst`, `hermes-cli-linux-x64-*.tar.zst` (`toolchain-hermes-v1`), and `corpus-hbc-*.tar.zst` (`corpus-hbc-v1`) published on `erek-rs/erek-oracles` GitHub Releases. Unpinned `:latest` tags are banned.
+- **`oracles.lock.toml`**: Single root lockfile pinning the `ghcr.io/erek-rs/oracle-abc@sha256:...` container digest and SHA-256 checksums of `corpus-abc-*.tar.zst`, `wild-haps-*.tar.zst`, `hermes-cli-linux-x64-*.tar.zst` (`toolchain-hermes-v2`), and `corpus-hbc-*.tar.zst` (`corpus-hbc-v2`) published on `erek-rs/erek-oracles` GitHub Releases. Unpinned `:latest` tags are banned.
 - **Co-located Probe Sources**: Taint probe JS sources (`tests/lift-taint/probes_src/`) and `yield*` fixtures (`tests/lift-decompile/yield_star_src/`) live in-repo alongside `probes_annotations.json`, verified in L1 by `probe_sources_match_annotations_lines`.
 - **Private Commercial Benchmarks (`erek-rs/erek-private-bench`)**: Closed-source commercial bundles (`modules.abc`) live strictly in private Release assets and execute in private scheduled/dispatched workflows so proprietary symbols never appear in public CI logs, while `wild_haps_public_ohos_taint_scale_gate` enforces multi-megabyte `--merge-abc` PTA/IFDS scale on every public PR.
 
@@ -46,10 +46,10 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 - **`abc-analysis`** *(HTTPS tarballs, zero Docker)*: `lift-analysis`, `lift-taint` compiled & OHOS probes, and `wild_haps_public_ohos_taint_scale_gate`.
 - **`abc-vm`** *(Docker `oracle-abc`)*: `--merge-abc` e2e oracle (`12.0.6.0`–`24.0.0.0`), `v2lift`/`v2opt`/`v2inline` `ark_js_vm` behavioral equivalence (`1,149/1,149`), and `test262` VM rewrite oracle (`2,685` rows).
 - **`abc-dream`** *(Docker `oracle-abc` + `.config/nextest.toml` group isolation)*: Core-25 `wild-gate`, `1,149/1,149` corpus dream gate, `2,685` `test262` dream gate, Stage A/B gates, and Node runtime evidence.
-- **`hbc-oracle`** *(HTTPS `toolchain-hermes-v1` + `corpus-hbc-v1`, zero Docker)*: `hermes_cli_oracle`, `hermes_cli_lift_oracle`, `4,016`-fixture `hbc_corpus_offline_gate`, and `3,539`-row live `hermesc`/`hermes` `hbc_dream_gate` across `v84`, `v89`, and `v96`.
+- **`hbc-oracle`** *(HTTPS `toolchain-hermes-v2` + `corpus-hbc-v2`, zero Docker)*: `hermes_cli_oracle`, `hermes_cli_lift_oracle`, `hermes_v99_vm_oracle`, `7,706`-fixture `hbc_corpus_offline_gate`, `hbc_v99_rewrite_vm_gate`, and `6,833`-row live `hermesc`/`hermes` `hbc_dream_gate` across `v84`, `v89`, `v96`, `v98`, and `v99`.
 
 ### Tier 4 — 3-Way Parallel Coverage & Sanitizers (`main` / nightly / FFI-path PRs / `ci:full` label)
-- **`coverage` (`3` parallel Codecov-flagged lanes)**: `front` (`pkg` + `abc/hbc isa` + `abc/hbc file` + `lift-core` + `abc/hbc lift` + `abc-lower`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn`), and `decompile-cli` (`decompile` + `cli` + `erek`), compiling and running concurrently in ~4 minutes and merging automatically via Codecov `flags`.
+- **`coverage` (`3` parallel Codecov-flagged lanes)**: `front` (`pkg` + `abc/hbc isa` + `abc/hbc file` + `lift-core` + `abc/hbc lift` + `abc/hbc lower`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn` + `model-rnoh`), and `decompile-cli` (`decompile` + `cli` + `erek`), compiling and running concurrently in ~4 minutes and merging automatically via Codecov `flags`.
 - **`asan-ubsan` & `tsan`**: Nightly Clang + Rust `-Zbuild-std` Address/UB sanitizers across FFI/codec/corpus surfaces, and ThreadSanitizer focused on FFI boundaries and multi-threaded Rayon pipelines.
 
 ### Dependency Caching Policy

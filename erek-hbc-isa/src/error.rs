@@ -34,65 +34,65 @@ pub enum IsaError {
         remaining: usize,
     },
 
-    /// A relative branch (`Addr8`/`Addr32`) or `SwitchImm` target did not land on a valid
-    /// decoded instruction boundary in `0..code.len()`.
+    /// A relative branch (`Addr8`/`Addr32`) or switch (`SwitchImm`/`UIntSwitchImm`/`StringSwitchImm`)
+    /// target did not land on a valid decoded instruction boundary in `0..code.len()`.
     #[error("jump at byte offset {offset} targets invalid byte offset {target}")]
     InvalidJumpTarget {
-        /// Byte offset of the jump or `SwitchImm` instruction in `code`.
+        /// Byte offset of the jump or switch instruction in `code`.
         offset: u32,
         /// Computed target byte offset relative to `code[0]`.
         target: i64,
     },
 
-    /// `SwitchImm` bounds violated `min <= max`, exceeded [`MAX_SWITCH_CASES`](crate::MAX_SWITCH_CASES),
-    /// or overflowed table byte size arithmetic.
+    /// `SwitchImm`, `UIntSwitchImm`, or `StringSwitchImm` bounds violated `min <= max`,
+    /// exceeded [`MAX_SWITCH_CASES`](crate::MAX_SWITCH_CASES), or overflowed table byte size arithmetic.
     #[error("invalid SwitchImm bounds at byte offset {offset}: min={min}, max={max}")]
     InvalidSwitchBounds {
-        /// Byte offset of the `SwitchImm` instruction in `code`.
+        /// Byte offset of the switch instruction in `code`.
         offset: u32,
-        /// Decoded unsigned `min` case value.
+        /// Decoded unsigned `min` case value (or `0` for `StringSwitchImm`).
         min: u32,
-        /// Decoded unsigned `max` case value.
+        /// Decoded unsigned `max` case value (or `num_cases` for `StringSwitchImm`).
         max: u32,
     },
 
-    /// Cumulative `SwitchImm` case count across a single function exceeded
+    /// Cumulative switch case count across a single function exceeded
     /// [`MAX_FUNC_SWITCH_CASES`](crate::MAX_FUNC_SWITCH_CASES).
     #[error(
         "SwitchImm case budget exceeded at byte offset {offset}: accumulated {accumulated} cases (limit {limit})"
     )]
     SwitchBudgetExceeded {
-        /// Byte offset of the `SwitchImm` instruction that exceeded the per-function budget.
+        /// Byte offset of the switch instruction that exceeded the per-function budget.
         offset: u32,
-        /// Cumulative `SwitchImm` cases decoded across the function including this instruction.
+        /// Cumulative switch cases decoded across the function including this instruction.
         accumulated: usize,
-        /// Maximum permitted cumulative `SwitchImm` cases per function.
+        /// Maximum permitted cumulative switch cases per function.
         limit: usize,
     },
 
-    /// A 4-byte-aligned `SwitchImm` jump table extended past `code || tail`.
+    /// A 4-byte-aligned switch jump/string table extended past `code || tail`.
     #[error(
         "truncated SwitchImm jump table for instruction at byte offset {offset} (aligned start {aligned_offset}, required end {required_end}, available {available_len})"
     )]
     TruncatedSwitchTable {
-        /// Byte offset of the `SwitchImm` instruction in `code`.
+        /// Byte offset of the switch instruction in `code`.
         offset: u32,
         /// Computed 4-byte-aligned table byte offset from `code[0]`.
         aligned_offset: usize,
-        /// Required virtual slice end (`aligned_offset + count * 4`).
+        /// Required virtual slice end (`aligned_offset + entry_bytes`).
         required_end: usize,
         /// Total available bytes in `code.len() + tail.len()`.
         available_len: usize,
     },
 
-    /// Encoding `HbcOp::SwitchImm` received malformed or non-dense `(case_value, label)` pairs.
+    /// Encoding `SwitchImm`, `UIntSwitchImm`, or `StringSwitchImm` received malformed or oversized cases.
     #[error(
         "invalid SwitchImm case list for range {min}..={max} (got {cases_len} cases; expected dense ascending entries)"
     )]
     InvalidSwitchCases {
-        /// Minimum case value specified on `HbcOp::SwitchImm`.
+        /// Minimum case value specified on the switch instruction (`0` for `StringSwitchImm`).
         min: u32,
-        /// Maximum case value specified on `HbcOp::SwitchImm`.
+        /// Maximum case value specified on the switch instruction (`cases_len` for `StringSwitchImm`).
         max: u32,
         /// Actual length of `cases`.
         cases_len: usize,
