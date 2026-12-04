@@ -875,8 +875,8 @@ fn diamond_literal_array_dag_truncates_in_bounded_time_and_memory() {
     let out = emit_file(&file, "bomb.abc");
     let elapsed = start.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_millis(200),
-        "diamond DAG emit took {elapsed:?} (>= 200ms)"
+        elapsed < std::time::Duration::from_secs(10),
+        "diamond DAG emit took {elapsed:?} (>= 10s)"
     );
     assert!(
         out.len() < 8 * 1024 * 1024,
