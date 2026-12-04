@@ -127,7 +127,7 @@ fn modules_abc_decodes_fully_with_v24_table() {
 fn exported_corpus_method_bytecodes_roundtrip_through_isa() {
     let root = exported_corpus_root();
     let rows = manifest_select(&root, SELECT_ABC);
-    assert_eq!(rows.len(), 5517, "expected the full 5517-fixture corpus");
+    assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     let methods: usize = rows
         .par_iter()
         .map(|rel| {
@@ -478,7 +478,7 @@ fn rewritten_corpus_module_request_phase_cases() {
 fn exported_corpus_decode_lazy_matches_eager_pandasm() {
     let root = exported_corpus_root();
     let rows = manifest_select(&root, SELECT_ABC);
-    assert_eq!(rows.len(), 5517, "expected the full 5517-fixture corpus");
+    assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     rows.par_iter().for_each(|rel| {
         let path = root.join(rel);
         let data = std::fs::read(&path)
@@ -509,7 +509,7 @@ fn exported_corpus_decode_lazy_matches_eager_pandasm() {
 fn exported_corpus_parallel_lift_matches_sequential_structurally() {
     let root = exported_corpus_root();
     let rows = manifest_select(&root, SELECT_ABC);
-    assert_eq!(rows.len(), 5517, "expected the full 5517-fixture corpus");
+    assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     rows.par_iter().for_each(|rel| {
         let path = root.join(rel);
         let data = std::fs::read(&path)
@@ -585,4 +585,133 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
     .expect("parallel lift modules.abc");
     erek_ir::modules_structurally_eq(&m_seq, &m_par)
         .expect("modules.abc parallel vs sequential Module must be 100% structurally identical");
+}
+
+/// Across all 128 exported upstream `.pa` assembly & verifier-tests inputs
+/// (`runtime_core/tests/{checked,regression}`, `disassembler/tests`, and
+/// `tests/verifier-tests` — including malformed/boundary verifier `.pa`
+/// programs from `#113`), verify that `erek_abc_file::pandasm::parse_file`
+/// and binary `encode`/`decode` handle every input honestly with zero panics.
+#[test]
+#[ignore = "requires exported GHCR corpus"]
+fn exported_corpus_pandasm_and_verifier_suites_zero_panic() {
+    let root = exported_corpus_root();
+    let pa_root = root.join("pandasm");
+    let index_path = pa_root.join("index.json");
+    let index_text = std::fs::read_to_string(&index_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", index_path.display()));
+    let index_json: serde_json::Value =
+        serde_json::from_str(&index_text).expect("valid pandasm/index.json");
+    let files = index_json["files"]
+        .as_array()
+        .expect("pandasm/index.json files array");
+    assert_eq!(
+        files.len(),
+        128,
+        "expected 128 upstream pandasm + verifier-tests .pa files"
+    );
+
+    let mut raw_parsed_ok = 0usize;
+    let mut wrapped_parsed_ok = 0usize;
+    let mut wrapped_encoded_ok = 0usize;
+    let mut verifier_count = 0usize;
+    for entry in files {
+        let rel = entry["path"].as_str().expect("pandasm relative path");
+        let category = entry["category"].as_str().unwrap_or("unknown");
+        if category == "verifier-tests" {
+            verifier_count += 1;
+        }
+        let path = pa_root.join(rel);
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
+        match erek_abc_file::pandasm::parse_file(&bytes) {
+            Ok(parsed) => {
+                raw_parsed_ok += 1;
+                if let Ok(enc) = encode(&parsed) {
+                    let decoded = decode(&enc).unwrap_or_else(|e| {
+                        panic!("{rel}: encoded bytes failed decode round-trip: {e:?}")
+                    });
+                    let _ = erek_abc_lift::lift_file(&decoded);
+                }
+            }
+            Err(err) => {
+                assert!(
+                    !err.message.is_empty(),
+                    "{rel}: typed ParseError must carry a non-empty message"
+                );
+            }
+        }
+
+        // 118 of the 128 static-core / verifier-tests `.pa` files omit
+        // `ark_disasm`'s 4 section banners (`# LITERALS` / `# RECORDS` /
+        // `# METHODS` / `# STRING`). Wrap bannerless files into a synthetic
+        // 4-banner `ark_disasm` frame so `parse_records` + `parse_methods` +
+        // `encode` + `decode` + `lift_file` are exercised deeply past
+        // `scan_sections` with zero panics.
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains("# ====================\n# LITERALS") {
+            let mut rec_section = String::new();
+            let mut fn_section = String::new();
+            let mut in_fn = false;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with('#') || trimmed.starts_with("//!") {
+                    continue;
+                }
+                if trimmed.starts_with(".function ") {
+                    in_fn = true;
+                    fn_section.push_str(".language ECMAScript\n");
+                } else if trimmed.starts_with(".record ") {
+                    in_fn = false;
+                    rec_section.push_str(".language ECMAScript\n");
+                }
+                let dst = if in_fn {
+                    &mut fn_section
+                } else {
+                    &mut rec_section
+                };
+                dst.push_str(line);
+                dst.push('\n');
+            }
+            let wrapped = format!(
+                "# source binary: synthetic.abc\n\n\
+                 # ====================\n# LITERALS\n\n\
+                 # ====================\n# RECORDS\n\n\
+                 {rec_section}\n\
+                 # ====================\n# METHODS\n\n\
+                 {fn_section}\n\
+                 # ====================\n# STRING\n"
+            );
+            if let Ok(parsed) = erek_abc_file::pandasm::parse_file(wrapped.as_bytes()) {
+                wrapped_parsed_ok += 1;
+                if let Ok(enc) = encode(&parsed) {
+                    wrapped_encoded_ok += 1;
+                    let decoded = decode(&enc).unwrap_or_else(|e| {
+                        panic!("{rel} (wrapped): encoded bytes failed decode round-trip: {e:?}")
+                    });
+                    let _ = erek_abc_lift::lift_file(&decoded);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        verifier_count, 62,
+        "expected all 62 runtime_core/tests/verifier-tests/*.pa files"
+    );
+    assert_eq!(
+        wrapped_parsed_ok, 10,
+        "expected 10 ECMAScript-compatible static-core .pa files to parse cleanly under 4-banner wrapper"
+    );
+    assert_eq!(
+        wrapped_encoded_ok, 9,
+        "expected 9 parsed static-core .pa files to encode + decode round-trip cleanly (1 negative verifier-test hits typed EncodeError)"
+    );
+    eprintln!(
+        "pandasm+verifier-tests gate: total={} verifier={} raw_parsed_ok={} wrapped_parsed_ok={} wrapped_encoded_ok={}",
+        files.len(),
+        verifier_count,
+        raw_parsed_ok,
+        wrapped_parsed_ok,
+        wrapped_encoded_ok
+    );
 }

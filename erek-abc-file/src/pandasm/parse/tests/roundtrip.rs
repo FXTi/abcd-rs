@@ -1007,3 +1007,148 @@ fn multiline_embedded_quotes_and_80_lines_round_trip() {
         "decode -> emit -> parse -> emit must be byte-exact"
     );
 }
+
+#[test]
+fn annotation_exact_descriptors_typed_arrays_and_record_field_defaults_roundtrip() {
+    let records = b".language ECMAScript\n.record Config {\n\tu1 flag = 1\n\tf64 infVal = inf\n\tpanda.String expr = \"a = b\"\n\tf64[] nums = [13, -inf, 2.5]\n\tf64[] emptyNums = []\n\tu1[][] bits = [[1, 0], []]\n\tpanda.String[] tags = [\"Hello, world\", \"x = [1]\", \"\"]\n}\n\n.language ECMAScript\n.record input.MyAnno <external>\n\n.language ECMAScript\n.record modules.ApiControl.CallSiteReplacement {\n}\n\n.language ECMAScript\n.record panda.String <external>\n\n";
+    let methods = b"Linput.MyAnno:\n\tf64[] b { [13, 10] }\n\tu1[][][] a { [[[1, 0]], [[]]] }\n\tpanda.String[] s { [\"Hello\", \"world\"] }\n\tpanda.String[] empty { [] }\nLmodules/ApiControl.CallSiteReplacement:\n\tpanda.String target { \"ok\" }\n.language ECMAScript\n.function any f() <static> {\n\treturnundefined\n}\n\n";
+    let input = doc(b"\n", records, methods, b"");
+
+    let file = parse_file(&input).expect("typed arrays and annotation descriptors parse");
+    assert!(
+        file.class_by_str("Lmodules/ApiControl.CallSiteReplacement;")
+            .is_some(),
+        "defined record reconciled to exact annotation descriptor"
+    );
+    assert!(
+        file.class_by_str("Lmodules/ApiControl/CallSiteReplacement;")
+            .is_none(),
+        "no leftover slash-mangled duplicate class"
+    );
+    assert!(
+        file.class_by_str("Linput.MyAnno;")
+            .is_some_and(|c| c.is_external),
+        "external record reconciled to exact annotation descriptor"
+    );
+    assert!(file.class_by_str("Linput/MyAnno;").is_none());
+
+    let emitted = crate::pandasm::emit_file(&file, "t.abc");
+    assert_eq!(
+        String::from_utf8_lossy(&emitted),
+        String::from_utf8_lossy(&input),
+        "parse -> emit is byte-exact"
+    );
+
+    let encoded = crate::encode(&file).expect("encodes cleanly");
+    let decoded = crate::decode(&encoded).expect("decodes cleanly");
+    assert_eq!(
+        crate::pandasm::emit_file(&decoded, "t.abc"),
+        emitted,
+        "encode -> decode -> emit is byte-exact"
+    );
+}
+
+#[test]
+fn deep_typed_literal_array_parses_within_256k_stack() {
+    let rank = 300usize;
+    let mut ty = String::from("u1");
+    let mut open = String::new();
+    let mut close = String::new();
+    for _ in 0..rank {
+        ty.push_str("[]");
+        open.push('[');
+        close.push(']');
+    }
+    let methods = format!(
+        "LAnno:\n\t{ty} deep {{ {open}1, 0{close} }}\n.language ECMAScript\n.function any f() <static> {{\n\treturnundefined\n}}\n"
+    );
+    let input = doc(b"", b".record Anno <external>\n", methods.as_bytes(), b"");
+
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let file = parse_file(&input).expect("rank-300 typed literal array parses");
+            assert_eq!(file.literal_arrays.len(), rank - 1);
+            crate::pandasm::emit_file(&file, "t.abc")
+        })
+        .expect("spawn 256 KiB thread");
+    let out = handle
+        .join()
+        .expect("256 KiB thread completed without stack overflow");
+    assert!(!out.is_empty());
+}
+
+#[test]
+fn literal_only_multiline_and_raw_quote_strings_round_trip_without_string_section() {
+    let quoted_zh = "\"你好\"";
+    let multiline_quote = "Line1\nLine2\t\"Quote\"\\Backslash";
+    let json_nested = "{\"a\":[\"x\"]}";
+    let lit0 = format!(
+        "{{ 4 [ string:\"{quoted_zh}\", string:\"{multiline_quote}\", string:\"{json_nested}\", string:\"\n\", ]}}"
+    );
+    let literals = format!("0 0x10 {lit0}\n");
+    let methods = format!(
+        ".language ECMAScript\n.function any f() <static> {{\n\tcreatearraywithbuffer 0x0, {lit0}\n\treturnundefined\n}}\n"
+    );
+    // Empty `# STRING`: `ark_disasm` omits strings referenced solely in `# LITERALS`.
+    let input = doc(literals.as_bytes(), b"", methods.as_bytes(), b"");
+
+    let file = parse_file_with_version(&input, Version::new(12, 0, 6, 0))
+        .expect("literal-only multiline and raw-quote strings must parse without # STRING");
+    let (_, la) = file.literal_array_by_offset(0x10).expect("literal 0x10");
+    let expected: Vec<LiteralValue> = [quoted_zh, multiline_quote, json_nested, "\n"]
+        .into_iter()
+        .map(|s| LiteralValue::String(file.strings.get(s).expect("interned literal string")))
+        .collect();
+    assert_eq!(la.values, expected);
+
+    let emitted = crate::pandasm::emit_file(&file, "t.abc");
+    let reparsed = parse_file_with_version(&emitted, Version::new(12, 0, 6, 0))
+        .expect("re-parse emitted pandasm with empty # STRING");
+    assert_eq!(crate::pandasm::emit_file(&reparsed, "t.abc"), emitted);
+
+    let encoded = crate::encode(&file).expect("encodes");
+    let decoded = crate::decode(&encoded).expect("decodes");
+    let bin_emitted = crate::pandasm::emit_file(&decoded, "t.abc");
+    let bin_reparsed = parse_file_with_version(&bin_emitted, decoded.version)
+        .expect("binary round-trip pandasm must re-parse");
+    assert_eq!(
+        crate::pandasm::emit_file(&bin_reparsed, "t.abc"),
+        bin_emitted,
+        "decode -> emit -> parse -> emit must be byte-exact"
+    );
+}
+
+#[test]
+fn high_rank_typed_literal_arrays_parse_in_linear_time() {
+    let rank_u1 = 5_000usize;
+    let ty_u1 = format!("u1{}", "[]".repeat(rank_u1));
+    let val_u1 = format!("{}1{}", "[".repeat(rank_u1), "]".repeat(rank_u1));
+
+    let rank_str = 2_000usize;
+    let ty_str = format!("panda.String{}", "[]".repeat(rank_str));
+    let val_str = format!(
+        "{}\"hello\", \"a]b\"{}",
+        "[".repeat(rank_str),
+        "]".repeat(rank_str)
+    );
+
+    let records = format!(".record Anno <external>\n.record R {{\n\t{ty_u1} bits = {val_u1}\n}}\n");
+    let methods = format!(
+        "LAnno:\n\t{ty_str} strs {{ {val_str} }}\n.language ECMAScript\n.function any f() <static> {{\n\treturnundefined\n}}\n"
+    );
+    let input = doc(b"", records.as_bytes(), methods.as_bytes(), b"");
+
+    let start = std::time::Instant::now();
+    let file = parse_file(&input).expect("rank-5000 u1 and rank-2000 panda.String parse");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "nested typed literal array parse took {elapsed:?} (>= 200ms)"
+    );
+    // Field default registers `rank_u1` LiteralArrays (including root); method annotation
+    // registers `rank_str - 1` child LiteralArrays and stores the root inline.
+    assert_eq!(file.literal_arrays.len(), rank_u1 + (rank_str - 1));
+    assert!(file.strings.get("hello").is_some());
+    assert!(file.strings.get("a]b").is_some());
+}

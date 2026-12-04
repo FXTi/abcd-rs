@@ -11,7 +11,7 @@ runner's rule: match the error constructor name, ignore message text,
 paths, stack frames, and addresses).
 
 Performance architecture: instead of spawning thousands of separate
-`docker run --rm` containers (and re-parsing the 5,517-row baked
+`docker run --rm` containers (and re-parsing the 7,435-row baked
 `index.jsonl` thousands of times), all candidate checks execute inside a
 SINGLE `--network none` container that imports `/opt/arkcompiler-test/arktest.py`
 once, indexes the baked manifest once in memory, and fans out across

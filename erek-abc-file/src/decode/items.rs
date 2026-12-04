@@ -803,7 +803,23 @@ pub(super) fn decode_field_item(
         (TypeId::F64, Some(rv)) => Ok(Some(FieldValue::F64(rv.as_f64()))),
         (TypeId::Reference, Some(rv)) => {
             let offset = rv.as_u32();
-            if offset == 0 {
+            let is_array_ref = match field_type {
+                Type::Reference(type_sid) => strings
+                    .to_mutf8_bytes(type_sid)
+                    .is_some_and(|b| b.starts_with(b"[")),
+                _ => false,
+            };
+            if is_array_ref {
+                if offset == 0 || reader.get_span(offset).is_none() {
+                    Err(Error::InvalidOffset(offset))
+                } else {
+                    scope_names_offsets.insert(offset);
+                    Ok(Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(offset),
+                        source_offset: Some(offset),
+                    }))
+                }
+            } else if offset == 0 {
                 Err(Error::InvalidString(0))
             } else {
                 str_cache

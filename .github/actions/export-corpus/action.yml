@@ -6,7 +6,7 @@ inputs:
     required: false
     default: ""
   mode:
-    description: "'corpus' (5517 fixtures), 'wild' (156 OHOS haps), or 'both'"
+    description: "'corpus' (7435 fixtures), 'wild' (156 OHOS haps), or 'both'"
     required: false
     default: corpus
   pull-image:

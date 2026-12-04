@@ -57,7 +57,7 @@ pub(crate) use scan::parse_literal_key;
 use scan::{
     LiteralCompleteScanner, Oracle, compute_oracle_hash, insn_ops_parse_ext,
     is_quote_followed_by_separator, parse_catch_line, parse_language, parse_module_record,
-    parse_operand_token, split_operands, split_sections, step_oracle_hash,
+    parse_operand_token, split_literal_items, split_operands, split_sections, step_oracle_hash,
 };
 
 /// A structured parse failure: 1-based line number plus context.
@@ -160,6 +160,23 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+pub(super) fn parse_f64_token(raw: &[u8], line: usize, ctx: &str) -> Result<f64, ParseError> {
+    let text = std::str::from_utf8(raw).map_err(|_| ParseError {
+        line,
+        message: format!("{ctx} value is not ASCII"),
+    })?;
+    match text {
+        "inf" | "+inf" => Ok(f64::INFINITY),
+        "-inf" => Ok(f64::NEG_INFINITY),
+        "nan" | "+nan" => Ok(f64::from_bits(0x7ff8_0000_0000_0000)),
+        "-nan" => Ok(f64::from_bits(0xfff8_0000_0000_0000)),
+        _ => text.parse::<f64>().map_err(|_| ParseError {
+            line,
+            message: format!("{ctx} `{text}` does not parse"),
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Syntactic (unresolved) parse tree
 // ---------------------------------------------------------------------------
@@ -258,14 +275,58 @@ struct PaRecord {
     fields: Vec<PaField>,
 }
 
-/// An annotation element as parsed; string values still carry raw bytes
-/// (interned at build time).
+/// Element base type of an inline pandasm typed literal array (`f64[]`, `u1[][]`, `panda.String[]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TypedArrayBase {
+    F64,
+    U1,
+    PandaString,
+}
+
+impl TypedArrayBase {
+    pub(super) const fn builtin_type_index(self) -> u8 {
+        match self {
+            Self::F64 => 0,
+            Self::U1 => 1,
+            Self::PandaString => 2,
+        }
+    }
+}
+
+/// Parse `<base>(?:[])+` where `<base>` is `f64`, `u1`, or `panda.String`.
+pub(super) fn parse_typed_array_tag(ty: &[u8]) -> Option<(TypedArrayBase, usize)> {
+    let mut rank = 0usize;
+    let mut base = ty;
+    while let Some(prefix) = base.strip_suffix(b"[]") {
+        rank += 1;
+        base = prefix;
+    }
+    if rank == 0 {
+        return None;
+    }
+    let kind = match base {
+        b"f64" => TypedArrayBase::F64,
+        b"u1" => TypedArrayBase::U1,
+        b"panda.String" => TypedArrayBase::PandaString,
+        _ => return None,
+    };
+    Some((kind, rank))
+}
+
+/// An annotation element as parsed; string and typed-array values carry raw
+/// bytes resolved at build time.
 #[derive(Clone, Debug)]
 enum PaElemValue {
     U32(u32),
     Bool(bool),
     F64(f64),
     Str(Vec<u8>),
+    TypedArray {
+        base: TypedArrayBase,
+        rank: usize,
+        raw: Vec<u8>,
+        line: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -559,11 +620,10 @@ impl Parser {
             return err(line, "literal array missing `]}`");
         }
         let items_text = &value[open + 1..value.len() - 2];
-        let (tokens, _, _) =
-            split_operands(items_text, &self.oracle).ok_or_else(|| ParseError {
-                line,
-                message: "unterminated string in literal array".to_owned(),
-            })?;
+        let tokens = split_literal_items(items_text, &self.oracle).ok_or_else(|| ParseError {
+            line,
+            message: "unterminated string in literal array".to_owned(),
+        })?;
         let mut items = Vec::with_capacity(tokens.len());
         for token in tokens {
             items.push(self.parse_literal_item(&token, line)?);
@@ -959,10 +1019,18 @@ impl Parser {
         };
         let ty = line[..sp].to_vec();
         let rest = &line[sp + 1..];
-        let (name, value) = match rest.windows(3).rposition(|w| w == b" = ") {
+        let introducer = if ty == b"panda.String" {
+            rest.windows(4).position(|w| w == b" = \"")
+        } else if parse_typed_array_tag(&ty).is_some() {
+            rest.windows(4).position(|w| w == b" = [")
+        } else {
+            None
+        }
+        .or_else(|| rest.windows(3).rposition(|w| w == b" = "));
+        let (name, value) = match introducer {
             Some(eq) => (
                 trim_end(&rest[..eq]).to_vec(),
-                Some(trim_start(&rest[eq + 3..]).to_vec()),
+                Some(trim(&rest[eq + 3..]).to_vec()),
             ),
             None => (trim_end(rest).to_vec(), None),
         };
@@ -1185,14 +1253,7 @@ impl Parser {
                 PaElemValue::U32(v)
             }
             b"u1" => PaElemValue::Bool(value == b"1"),
-            b"f64" => {
-                let text = std::str::from_utf8(value).unwrap_or("");
-                let v = text.parse::<f64>().map_err(|_| ParseError {
-                    line: line_no,
-                    message: format!("annotation f64 `{text}` does not parse"),
-                })?;
-                PaElemValue::F64(v)
-            }
+            b"f64" => PaElemValue::F64(parse_f64_token(value, line_no, "annotation f64")?),
             b"panda.String" => {
                 if value.len() < 2 || value[0] != b'"' || value[value.len() - 1] != b'"' {
                     return err(line_no, "annotation string is not quoted");
@@ -1200,13 +1261,22 @@ impl Parser {
                 PaElemValue::Str(value[1..value.len() - 1].to_vec())
             }
             other => {
-                return err(
-                    line_no,
-                    format!(
-                        "unknown annotation element tag `{}`",
-                        String::from_utf8_lossy(other)
-                    ),
-                );
+                if let Some((base, rank)) = parse_typed_array_tag(other) {
+                    PaElemValue::TypedArray {
+                        base,
+                        rank,
+                        raw: value.to_vec(),
+                        line: line_no,
+                    }
+                } else {
+                    return err(
+                        line_no,
+                        format!(
+                            "unknown annotation element tag `{}`",
+                            String::from_utf8_lossy(other)
+                        ),
+                    );
+                }
             }
         };
         Ok((name, parsed))

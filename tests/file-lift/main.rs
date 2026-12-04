@@ -183,18 +183,16 @@ fn exported_corpus_lifts_and_verifies_v2() {
     // 5487 exported rows (2802 project/upstream/local incl. the 40
     // local/probes + 5 local/yield-star + 2685 test262 compiled rows)
     // + 30 gen-opcode fixtures = 5517 (the c-P3 image switch).
-    assert_eq!(fixtures, 5517);
-    assert_eq!(fixtures_test262, 2685, "test262 split (origin.kind)");
+    assert_eq!(fixtures, 7435);
+    assert_eq!(fixtures_test262, 3533, "test262 split (origin.kind)");
     assert_eq!(
         fixtures - fixtures_test262,
-        2832,
+        3902,
         "non-test262 split (origin.kind)"
     );
-    // Function-count pin: 12,996 on the pre-test262 2787-row corpus
-    // (v2-P2c parity close-out); rebaselined to 45,592 at c-P3 with the
-    // 5517-row corpus (measured; cross-checked against the pandasm
-    // suite's method count — they agree).
-    assert_eq!(functions, 45592);
+    // Function-count pin: 45,592 on the 5,517-row v1 corpus; rebaselined
+    // to 81,609 on the 7,435-row corpus-abc-v2 (#113).
+    assert_eq!(functions, 81609);
     assert_eq!(
         lift_failures, 0,
         "lift failures outside the pending register"

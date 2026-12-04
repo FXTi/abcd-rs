@@ -18,8 +18,8 @@ use crate::{LiteralArrayIdx, LiteralValue, StringId};
 use super::super::insn_ctor;
 use super::{
     LAST_HEADER_LITERAL_VERSION, PaElemValue, PaField, PaFunction, PaItem, PaLiteral, PaModule,
-    PaModuleRecord, PaOp, PaRecord, ParseError, Parser, RawOperand, SYNTHETIC_OFFSET_BASE, err,
-    lossy,
+    PaModuleRecord, PaOp, PaRecord, ParseError, Parser, RawOperand, SYNTHETIC_OFFSET_BASE,
+    TypedArrayBase, err, lossy, parse_f64_token, parse_typed_array_tag, trim,
 };
 
 // Instruction operand spec (runtime-discovered from the vendored ISA)
@@ -138,8 +138,8 @@ impl Parser {
         let mut class_fields: BTreeMap<StringId, Vec<Field>> = BTreeMap::new();
         for (rec, &desc_sid) in records.iter().zip(&record_classes) {
             let mut fields = Vec::new();
-            for pf in &rec.fields {
-                fields.push(self.build_field(rec, desc_sid, pf, &mut b)?);
+            for (field_idx, pf) in rec.fields.iter().enumerate() {
+                fields.push(self.build_field(rec, desc_sid, field_idx, pf, &mut b)?);
             }
             class_fields.insert(desc_sid, fields);
         }
@@ -212,7 +212,8 @@ impl Parser {
                 name_sid: b.method_shells[idx].name_sid,
                 offset: b.method_shells[idx].offset,
             };
-            let method = self.build_method(fun, &shell, &mut b)?;
+            let method_idx = methods_by_owner.get(&shell.owner).map_or(0, Vec::len);
+            let method = self.build_method(fun, &shell, method_idx, &mut b)?;
             methods_by_owner
                 .entry(shell.owner)
                 .or_default()
@@ -271,6 +272,38 @@ impl Parser {
                         }
                     }
                 }
+            }
+        }
+        for pending in std::mem::take(&mut b.pending_field_arrays) {
+            let root_vals = self.materialize_typed_literal_array(
+                pending.base,
+                pending.rank,
+                &pending.raw,
+                pending.line,
+                &mut literal_arrays,
+            )?;
+            let root_idx = LiteralArrayIdx(literal_arrays.len() as u32);
+            literal_arrays.push(LiteralArray::new(root_vals));
+            if let Some(fields) = class_fields.get_mut(&pending.class_sid)
+                && let Some(field) = fields.get_mut(pending.field_idx)
+            {
+                field.initial_value = Some(FieldValue::literal_array_ref(root_idx));
+            }
+        }
+        for pending in std::mem::take(&mut b.pending_ann_arrays) {
+            let root_vals = self.materialize_typed_literal_array(
+                pending.base,
+                pending.rank,
+                &pending.raw,
+                pending.line,
+                &mut literal_arrays,
+            )?;
+            if let Some(methods) = methods_by_owner.get_mut(&pending.owner_sid)
+                && let Some(method) = methods.get_mut(pending.method_idx)
+                && let Some(ann) = method.annotations.compile_time.get_mut(pending.ann_idx)
+                && let Some(elem) = ann.elements.get_mut(pending.elem_idx)
+            {
+                elem.value = AnnotationValue::LiteralArray(root_vals);
             }
         }
 
@@ -356,6 +389,31 @@ impl Parser {
             });
         }
 
+        // Reconcile `.record` slash descriptors (`Lfoo/Bar;`) with method
+        // annotation exact descriptors (`L<raw>;` where `raw.contains('.')`).
+        for fun in &functions {
+            for pa in &fun.annotations {
+                let exact = pa.descriptor.as_slice();
+                if let Some(raw) = exact.strip_prefix(b"L").and_then(|s| s.strip_suffix(b";"))
+                    && raw.contains(&b'.')
+                {
+                    let slash = record_descriptor(raw);
+                    if slash != exact
+                        && let Some(&slash_id) = b.class_by_descriptor.get(&slash)
+                    {
+                        let exact_id = self.intern(exact)?;
+                        if !classes.contains_key(&exact_id)
+                            && let Some(mut cls) = classes.remove(&slash_id)
+                        {
+                            cls.descriptor = exact_id;
+                            cls.name = exact_id;
+                            classes.insert(exact_id, cls);
+                        }
+                    }
+                }
+            }
+        }
+
         // 13.x/24.x: sort per-class methods BEFORE computing final dense
         // `MethodIdx` positions so `MethodIdx` reflects the final method order.
         if self.version > LAST_HEADER_LITERAL_VERSION && !self.key_index_to_offset.is_empty() {
@@ -408,6 +466,7 @@ impl Parser {
         &mut self,
         rec: &PaRecord,
         desc_sid: StringId,
+        field_idx: usize,
         pf: &PaField,
         b: &mut BuildCtx,
     ) -> Result<Field, ParseError> {
@@ -508,18 +567,41 @@ impl Parser {
                             let v = parse_hex_u32(text)?;
                             Some(FieldValue::I32(v as i32))
                         }
-                        Type::F64 => {
-                            let text = std::str::from_utf8(text).map_err(|_| ParseError {
-                                line: pf.line,
-                                message: "field f64 value is not ASCII".to_owned(),
-                            })?;
-                            let v = text.parse::<f64>().map_err(|_| ParseError {
-                                line: pf.line,
-                                message: format!("field f64 `{text}` does not parse"),
-                            })?;
-                            Some(FieldValue::F64(v))
+                        Type::F64 => Some(FieldValue::F64(parse_f64_token(
+                            text,
+                            pf.line,
+                            "field f64",
+                        )?)),
+                        Type::Reference(_) => {
+                            if pf.ty == b"panda.String" {
+                                if text.len() < 2 || text[0] != b'"' || text[text.len() - 1] != b'"'
+                                {
+                                    return err(
+                                        pf.line,
+                                        "field string value is not quoted".to_owned(),
+                                    );
+                                }
+                                let sid = self.intern(&text[1..text.len() - 1])?;
+                                Some(FieldValue::String(sid))
+                            } else if let Some((base, rank)) = parse_typed_array_tag(&pf.ty) {
+                                b.pending_field_arrays.push(PendingFieldArray {
+                                    class_sid: desc_sid,
+                                    field_idx,
+                                    base,
+                                    rank,
+                                    raw: text.to_vec(),
+                                    line: pf.line,
+                                });
+                                Some(FieldValue::literal_array_ref(LiteralArrayIdx(u32::MAX)))
+                            } else {
+                                return err(
+                                    pf.line,
+                                    "field initial value on a type the emitter never prints"
+                                        .to_owned(),
+                                );
+                            }
                         }
-                        // The emitter only prints U32/U8/F64/Bool values.
+                        // The emitter only prints U32/U8/F64/Bool/panda.String/typed-array values.
                         _ => {
                             return err(
                                 pf.line,
@@ -706,6 +788,7 @@ impl Parser {
         &mut self,
         fun: &PaFunction,
         shell: &MethodShell,
+        method_idx: usize,
         b: &mut BuildCtx,
     ) -> Result<Method, ParseError> {
         // Access flags: the corpus prints `static` only; ctor/cctor carry
@@ -717,7 +800,7 @@ impl Parser {
 
         let num_args = fun.params.len().saturating_sub(usize::from(!fun.is_static)) as u32;
 
-        let annotations = self.build_annotations(fun)?;
+        let annotations = self.build_annotations(fun, shell.owner, method_idx, b)?;
 
         let body = if fun.has_body && !fun.is_external {
             Some(self.build_body(fun, b)?)
@@ -757,18 +840,42 @@ impl Parser {
         })
     }
 
-    fn build_annotations(&mut self, fun: &PaFunction) -> Result<Annotations, ParseError> {
+    fn build_annotations(
+        &mut self,
+        fun: &PaFunction,
+        owner_sid: StringId,
+        method_idx: usize,
+        b: &mut BuildCtx,
+    ) -> Result<Annotations, ParseError> {
         let mut compile_time = Vec::new();
-        for pa in &fun.annotations {
+        for (ann_idx, pa) in fun.annotations.iter().enumerate() {
             let descriptor = self.intern(&pa.descriptor)?;
             let mut elements = Vec::new();
-            for (name, value) in &pa.elements {
+            for (elem_idx, (name, value)) in pa.elements.iter().enumerate() {
                 let name = self.intern(name)?;
                 let value = match value {
                     PaElemValue::U32(v) => AnnotationValue::U32(*v),
                     PaElemValue::Bool(v) => AnnotationValue::Bool(*v),
                     PaElemValue::F64(v) => AnnotationValue::F64(*v),
                     PaElemValue::Str(raw) => AnnotationValue::String(self.intern(raw)?),
+                    PaElemValue::TypedArray {
+                        base,
+                        rank,
+                        raw,
+                        line,
+                    } => {
+                        b.pending_ann_arrays.push(PendingAnnArray {
+                            owner_sid,
+                            method_idx,
+                            ann_idx,
+                            elem_idx,
+                            base: *base,
+                            rank: *rank,
+                            raw: raw.clone(),
+                            line: *line,
+                        });
+                        AnnotationValue::LiteralArray(Vec::new())
+                    }
                 };
                 elements.push(AnnotationElem { name, value });
             }
@@ -1090,10 +1197,336 @@ impl Parser {
         }
         Ok(blocks)
     }
+
+    /// Iteratively parse an inline typed literal array `[...]` of `(base, total_rank)`
+    /// using an explicit heap workstack (zero recursion). Nested `rank >= 2` child
+    /// arrays push `LiteralArray::new(child_vals)` onto `literal_arrays`, returning
+    /// the root `Vec<LiteralValue>`.
+    fn materialize_typed_literal_array(
+        &mut self,
+        base: TypedArrayBase,
+        total_rank: usize,
+        root_raw: &[u8],
+        line: usize,
+        literal_arrays: &mut Vec<LiteralArray>,
+    ) -> Result<Vec<LiteralValue>, ParseError> {
+        let raw = trim(root_raw);
+        if raw.len() < 2 || raw[0] != b'[' || raw[raw.len() - 1] != b']' {
+            return err(line, "expected `[...]` literal array".to_owned());
+        }
+        if total_rank <= 1 {
+            let inner = trim(&raw[1..raw.len() - 1]);
+            if inner.is_empty() {
+                return Ok(vec![LiteralValue::BuiltinTypeIndex(
+                    base.builtin_type_index(),
+                )]);
+            }
+            return self.parse_typed_array_leaves(base, inner, line);
+        }
+
+        let close_of_open = precompute_child_brackets(raw, line)?;
+
+        enum Frame {
+            Enter {
+                start: usize,
+                end: usize,
+                rank: usize,
+            },
+            AssembleParent {
+                count: usize,
+            },
+        }
+
+        let mut work = vec![Frame::Enter {
+            start: 0,
+            end: raw.len(),
+            rank: total_rank,
+        }];
+        let mut results: Vec<Vec<LiteralValue>> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Enter { start, end, rank } => {
+                    let (tstart, tend) = trim_range(raw, start, end);
+                    if tend.saturating_sub(tstart) < 2
+                        || raw[tstart] != b'['
+                        || raw[tend - 1] != b']'
+                    {
+                        return err(line, "expected `[...]` literal array".to_owned());
+                    }
+                    let (istart, iend) = trim_range(raw, tstart + 1, tend - 1);
+                    if istart == iend {
+                        results.push(vec![LiteralValue::BuiltinTypeIndex(
+                            base.builtin_type_index(),
+                        )]);
+                    } else if rank <= 1 {
+                        results.push(self.parse_typed_array_leaves(
+                            base,
+                            &raw[istart..iend],
+                            line,
+                        )?);
+                    } else {
+                        let children = split_child_typed_arrays_indexed(
+                            raw,
+                            istart,
+                            iend,
+                            &close_of_open,
+                            line,
+                        )?;
+                        work.push(Frame::AssembleParent {
+                            count: children.len(),
+                        });
+                        for (cstart, cend) in children.into_iter().rev() {
+                            work.push(Frame::Enter {
+                                start: cstart,
+                                end: cend,
+                                rank: rank - 1,
+                            });
+                        }
+                    }
+                }
+                Frame::AssembleParent { count } => {
+                    let split_at = results.len().saturating_sub(count);
+                    let mut parent = Vec::with_capacity(count);
+                    for child_vals in results.drain(split_at..) {
+                        let child_idx = LiteralArrayIdx(literal_arrays.len() as u32);
+                        literal_arrays.push(LiteralArray::new(child_vals));
+                        parent.push(LiteralValue::LiteralArray(child_idx));
+                    }
+                    results.push(parent);
+                }
+            }
+        }
+
+        results.pop().ok_or_else(|| ParseError {
+            line,
+            message: "empty typed literal array result stack".to_owned(),
+        })
+    }
+
+    fn parse_typed_array_leaves(
+        &mut self,
+        base: TypedArrayBase,
+        inner: &[u8],
+        line: usize,
+    ) -> Result<Vec<LiteralValue>, ParseError> {
+        match base {
+            TypedArrayBase::F64 => {
+                let mut out = Vec::new();
+                for part in inner.split(|&b| b == b',') {
+                    let tok = trim(part);
+                    if tok.is_empty() {
+                        return err(line, "empty element in f64[] literal array".to_owned());
+                    }
+                    out.push(LiteralValue::Double(parse_f64_token(
+                        tok,
+                        line,
+                        "literal array f64",
+                    )?));
+                }
+                Ok(out)
+            }
+            TypedArrayBase::U1 => {
+                let mut out = Vec::new();
+                for part in inner.split(|&b| b == b',') {
+                    let tok = trim(part);
+                    let bval = match tok {
+                        b"0" => false,
+                        b"1" => true,
+                        _ => return err(line, format!("invalid u1 literal `{}`", lossy(tok))),
+                    };
+                    out.push(LiteralValue::Bool(bval));
+                }
+                Ok(out)
+            }
+            TypedArrayBase::PandaString => {
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                while pos < inner.len() {
+                    while pos < inner.len() && inner[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos >= inner.len() || inner[pos] != b'"' {
+                        return err(line, "expected quoted string in panda.String[]".to_owned());
+                    }
+                    let Some(close) = scan_typed_string_close(inner, pos, false) else {
+                        return err(line, "unterminated string in panda.String[]".to_owned());
+                    };
+                    let sid = self.intern(&inner[pos + 1..close])?;
+                    out.push(LiteralValue::String(sid));
+                    pos = close + 1;
+                    while pos < inner.len() && inner[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos == inner.len() {
+                        break;
+                    }
+                    if inner[pos] != b',' {
+                        return err(
+                            line,
+                            "expected `,` after string in panda.String[]".to_owned(),
+                        );
+                    }
+                    pos += 1;
+                    while pos < inner.len() && inner[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos == inner.len() {
+                        return err(line, "trailing `,` in panda.String[]".to_owned());
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn scan_typed_string_close(buf: &[u8], open: usize, allow_bracket_close: bool) -> Option<usize> {
+    let mut q = open + 1;
+    while q < buf.len() {
+        if buf[q] == b'"' {
+            let mut k = q + 1;
+            while k < buf.len() && buf[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let comma_next_quote = buf.get(k) == Some(&b',') && {
+                let mut m = k + 1;
+                while m < buf.len() && buf[m].is_ascii_whitespace() {
+                    m += 1;
+                }
+                buf.get(m) == Some(&b'"')
+            };
+            let valid = if allow_bracket_close {
+                comma_next_quote
+                    || (buf.get(k) == Some(&b']') && {
+                        let mut m = k;
+                        while m < buf.len() && (buf[m] == b']' || buf[m].is_ascii_whitespace()) {
+                            m += 1;
+                        }
+                        m == buf.len() || buf[m] == b','
+                    })
+            } else {
+                k == buf.len() || comma_next_quote
+            };
+            if valid {
+                return Some(q);
+            }
+        }
+        q += 1;
+    }
+    None
+}
+
+#[inline]
+fn trim_range(buf: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && buf[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && buf[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Precompute `open_pos -> close_pos` for every matched `[`..`]` inside
+/// `raw[1..raw.len() - 1]` in a single `O(|raw|)` pass.
+fn precompute_child_brackets(raw: &[u8], line: usize) -> Result<Vec<usize>, ParseError> {
+    let inner_end = raw.len() - 1;
+    let body = &raw[..inner_end];
+    let mut close_of_open = vec![usize::MAX; raw.len()];
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut pos = 1usize;
+    while pos < inner_end {
+        match body[pos] {
+            b'"' => {
+                let Some(close) = scan_typed_string_close(body, pos, true) else {
+                    return err(line, "unterminated string in literal array".to_owned());
+                };
+                pos = close + 1;
+            }
+            b'[' => {
+                open_stack.push(pos);
+                pos += 1;
+            }
+            b']' => {
+                if let Some(open) = open_stack.pop() {
+                    close_of_open[open] = pos;
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    Ok(close_of_open)
+}
+
+fn split_child_typed_arrays_indexed(
+    raw: &[u8],
+    istart: usize,
+    iend: usize,
+    close_of_open: &[usize],
+    line: usize,
+) -> Result<Vec<(usize, usize)>, ParseError> {
+    let mut children = Vec::new();
+    let mut pos = istart;
+    while pos < iend {
+        while pos < iend && raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= iend || raw[pos] != b'[' {
+            return err(line, "expected nested `[...]` element".to_owned());
+        }
+        let close = close_of_open[pos];
+        if close >= iend {
+            return err(line, "unterminated `[` in literal array".to_owned());
+        }
+        children.push((pos, close + 1));
+        pos = close + 1;
+        while pos < iend && raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == iend {
+            break;
+        }
+        if raw[pos] != b',' {
+            return err(
+                line,
+                "expected `,` between nested literal arrays".to_owned(),
+            );
+        }
+        pos += 1;
+        while pos < iend && raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == iend {
+            return err(line, "trailing `,` in literal array".to_owned());
+        }
+    }
+    Ok(children)
 }
 
 // Build-time state
 // ---------------------------------------------------------------------------
+
+struct PendingFieldArray {
+    class_sid: StringId,
+    field_idx: usize,
+    base: TypedArrayBase,
+    rank: usize,
+    raw: Vec<u8>,
+    line: usize,
+}
+
+struct PendingAnnArray {
+    owner_sid: StringId,
+    method_idx: usize,
+    ann_idx: usize,
+    elem_idx: usize,
+    base: TypedArrayBase,
+    rank: usize,
+    raw: Vec<u8>,
+    line: usize,
+}
 
 #[derive(Default)]
 struct BuildCtx {
@@ -1108,6 +1541,8 @@ struct BuildCtx {
     /// Bare method name → synthetic method offset (literal method refs).
     method_by_name: HashMap<Vec<u8>, u32>,
     method_shells: Vec<MethodShell>,
+    pending_field_arrays: Vec<PendingFieldArray>,
+    pending_ann_arrays: Vec<PendingAnnArray>,
     next_offset: u32,
 }
 

@@ -13,7 +13,7 @@ For binding architectural rules and historical design rulings, read:
 
 - **Stateless Cloud Host & GitHub-Only Persistence**: Development hosts (such as `refmon3`) are **stateless compute**. Never leave architectural decisions, investigation context, benchmark baselines, or custom test fixtures only in local files, stashes, unpushed branches, or session memory. Every persistent artifact belongs in one of the three `erek-rs` GitHub repositories:
   - **`erek-rs/erek`** *(public monorepo)* — All Rust crates, Python bindings (`bindings/erek-py`), active specifications (`design/*.md`), `AGENTS.md`, `oracles.lock.toml`, and GitHub Issues / PRs.
-  - **`erek-rs/erek-oracles`** *(public oracle & corpus factory)* — Reproducible OpenHarmony/ArkCompiler & Hermes toolchains, public `.abc`/`.hap` Release tarballs (`corpus-abc-v1`), and `ghcr.io/erek-rs/oracle-abc` CI images.
+  - **`erek-rs/erek-oracles`** *(public oracle & corpus factory)* — Reproducible OpenHarmony/ArkCompiler & Hermes toolchains, public `.abc`/`.hap` Release tarballs (`corpus-abc-v2`), and `ghcr.io/erek-rs/oracle-abc` CI images.
   - **`erek-rs/erek-private-bench`** *(private commercial scale gate)* — Proprietary large-bundle regression fixtures (`modules.abc` `fixtures-v1`) and isolated cloud scale benchmarks.
 - **Design & Guidance Only**: Only active architecture specifications (`design/*.md`), engineering standards (`AGENTS.md`, `design/standards.md`, `design/decisions.md`), and concise crate guides (`*/README.md`) belong in `erek-rs/erek`.
 - **No Dev Diaries or External Notes**: Never commit phase logs, investigation scratchpads, or third-party engine study notes into the repository. Record investigation context, alternatives considered, and benchmark deltas in **GitHub Issues** and **Commit Messages**.
@@ -67,7 +67,7 @@ For binding architectural rules and historical design rulings, read:
 - **Standard Cloud Bootstrap & Gate Runners**:
   ```sh
   ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + 32G erek.slice + pre-commit guard + corpus hydration + full L1 gate
-  ./scripts/fetch-corpus.sh both       # hydrate 5,517 .abc + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
+  ./scripts/fetch-corpus.sh both       # hydrate 7,435 .abc + 128 .pa + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
   ./scripts/fetch-corpus.sh hbc-all    # hydrate 4,016 .hbc/RN fixtures + Hermes v84/v89/v96 CLI over HTTPS
   ./scripts/run-capped.sh <cmd...>     # run any ad-hoc cargo/python/CLI command inside shared 32 GiB erek.slice
   ./scripts/test-local.sh quick        # fmt + clippy + fast unit tests (<5s incremental)

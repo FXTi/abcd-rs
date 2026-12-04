@@ -735,12 +735,116 @@ fn try_region_multiple_entries_is_an_error() {
     );
 }
 
+/// `es2abc --opt-level 2` ends `.catchall` right before a loop's trailing
+/// unconditional `jmp loop_header` (`forin/forin/optimized/input.abc`, `#113`):
+/// `entry -> pre -> hdr -> {out | backedge_jmp}; backedge_jmp -> hdr` with
+/// `tr.protected = [pre, hdr]`. Absorbing the pure `Branch` back-edge block
+/// keeps a single surface entry (`pre`), avoids `TryMultipleEntries`, and
+/// covers the whole `Loop` node (`cuts_structured_region == false`).
+#[test]
+fn try_region_absorbs_empty_backedge_branch_outside_try_end() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let entry = entry_of(&m, f);
+    let pre = add_block(&mut m, f);
+    let hdr = add_block(&mut m, f);
+    let backedge = add_block(&mut m, f);
+    let out = add_block(&mut m, f);
+    let handler = add_block(&mut m, f);
+    branch(&mut m, entry, pre);
+    emit_void(&mut m, pre, Op::Debugger);
+    branch(&mut m, pre, hdr);
+    cond_branch(&mut m, hdr, out, backedge);
+    branch(&mut m, backedge, hdr);
+    ret(&mut m, out);
+    ret(&mut m, handler);
+    for (u, v) in [
+        (entry, pre),
+        (pre, hdr),
+        (hdr, out),
+        (hdr, backedge),
+        (backedge, hdr),
+    ] {
+        link(&mut m, u, v);
+    }
+    let exc = add_exception_param(&mut m, handler);
+    add_try(&mut m, f, vec![pre, hdr], handler, exc);
+
+    let tree = structure_regions(&m, f);
+    assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+    assert_eq!(tree.try_plans.len(), 1);
+    assert_eq!(tree.try_plans[0].entry, Some(pre));
+    assert_eq!(tree.try_plans[0].protected, vec![pre, hdr, backedge]);
+    assert!(
+        !tree.try_plans[0].cuts_structured_region,
+        "absorbed empty back-edge completes the Loop node: {:?}",
+        tree.try_plans[0]
+    );
+}
+
+/// A pure `Branch` trampoline `t` (`latch -> t -> hdr`) that already belongs
+/// to a disjoint sibling `TryRegion` `R2 = [t, x]` must NOT be absorbed into
+/// `R1 = [hdr, latch]`, preserving pairwise laminarity (`LOW-1`), whereas an
+/// enclosing superset `TryRegion` `R_outer = [hdr, latch, t, out]` still lets
+/// `R1` absorb `t`.
+#[test]
+fn try_region_does_not_absorb_trampoline_owned_by_disjoint_sibling_try() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let entry = entry_of(&m, f);
+    let hdr = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let t = add_block(&mut m, f);
+    let out = add_block(&mut m, f);
+    let x = add_block(&mut m, f);
+    let h1 = add_block(&mut m, f);
+    let h2 = add_block(&mut m, f);
+    branch(&mut m, entry, hdr);
+    cond_branch(&mut m, hdr, out, latch);
+    emit_void(&mut m, latch, Op::Debugger);
+    branch(&mut m, latch, t);
+    branch(&mut m, t, hdr);
+    ret(&mut m, out);
+    ret(&mut m, x);
+    ret(&mut m, h1);
+    ret(&mut m, h2);
+    for (u, v) in [(entry, hdr), (hdr, out), (hdr, latch), (latch, t), (t, hdr)] {
+        link(&mut m, u, v);
+    }
+    let e1 = add_exception_param(&mut m, h1);
+    let e2 = add_exception_param(&mut m, h2);
+    add_try(&mut m, f, vec![hdr, latch], h1, e1);
+    add_try(&mut m, f, vec![t, x], h2, e2);
+
+    let tree = structure_regions(&m, f);
+    assert!(
+        tree.errors.is_empty(),
+        "must not introduce InterleavedTryRegions: {:?}",
+        tree.errors
+    );
+    assert_eq!(tree.try_plans[0].protected, vec![hdr, latch]);
+    assert_eq!(tree.try_plans[1].protected, vec![t, x]);
+
+    // Replace disjoint sibling `R2` with an enclosing superset `R_outer`: `R1`
+    // now absorbs `t` cleanly while remaining laminar inside `R_outer`.
+    m.func_mut(f).unwrap().try_regions.pop();
+    let h_outer = add_block(&mut m, f);
+    ret(&mut m, h_outer);
+    let e_outer = add_exception_param(&mut m, h_outer);
+    add_try(&mut m, f, vec![hdr, latch, t, out], h_outer, e_outer);
+
+    let tree = structure_regions(&m, f);
+    assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+    assert_eq!(tree.try_plans[0].protected, vec![hdr, latch, t]);
+    assert!(!tree.try_plans[0].cuts_structured_region);
+}
+
 /// The tree-projection walk descends Loop / If / Irreducible nodes:
 /// a protected set partially covering a Loop or Irreducible node sets
 /// `cuts_structured_region`; one inside an If records the If as span.
 #[test]
 fn try_projection_walks_loop_if_and_irreducible_nodes() {
-    // (a) Loop cut: protect the header but not the latch.
+    // (a) Loop cut: protect the header but not a non-empty latch.
     let mut m = mk_module();
     let f = add_func_named(&mut m, "f");
     let entry = entry_of(&m, f);
@@ -750,6 +854,7 @@ fn try_projection_walks_loop_if_and_irreducible_nodes() {
     let handler = add_block(&mut m, f);
     branch(&mut m, entry, h);
     cond_branch(&mut m, h, b, out);
+    emit_void(&mut m, b, Op::Debugger);
     branch(&mut m, b, h);
     ret(&mut m, out);
     ret(&mut m, handler);

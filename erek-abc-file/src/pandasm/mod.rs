@@ -625,6 +625,10 @@ struct PaRecord {
 
 type LiteralTables<'f> = (BTreeMap<Vec<u8>, u32>, BTreeMap<Vec<u8>, &'f ModuleData>);
 
+const MAX_INLINE_LITERAL_CALL_STEPS: usize = 65_536;
+const MIN_INLINE_LITERAL_FILE_STEPS: usize = 131_072;
+const MAX_INLINE_LITERAL_FILE_STEPS: usize = 262_144;
+
 struct Emitter<'f> {
     file: &'f File,
     /// STRING section: offset → raw bytes (upstream `string_offset_to_name_`,
@@ -645,6 +649,9 @@ struct Emitter<'f> {
     /// Pre-indexed `md.source_offset → &ModuleData` (first match in
     /// class/field iteration order).
     module_data_by_offset: HashMap<u32, &'f ModuleData>,
+    /// Remaining inline literal-array expansion steps across the whole file
+    /// (bounds exponential blowup on shared diamond literal-array DAGs).
+    inline_literal_budget: std::cell::Cell<usize>,
 }
 
 impl<'f> Emitter<'f> {
@@ -660,11 +667,16 @@ impl<'f> Emitter<'f> {
         }
         let mut literal_offsets = Vec::with_capacity(file.literal_arrays.len());
         let mut literal_by_offset = HashMap::with_capacity(file.literal_arrays.len());
+        let mut total_literal_items = 0usize;
         for (idx, la) in file.literal_arrays.iter().enumerate() {
             let off = la.source_offset.unwrap_or(0x2000_0000 + (idx as u32) * 4);
             literal_offsets.push(off);
             literal_by_offset.entry(off).or_insert(idx);
+            total_literal_items = total_literal_items.saturating_add(la.values.len());
         }
+        let file_budget = total_literal_items
+            .saturating_mul(4)
+            .clamp(MIN_INLINE_LITERAL_FILE_STEPS, MAX_INLINE_LITERAL_FILE_STEPS);
         Emitter {
             file,
             strings: BTreeMap::new(),
@@ -675,6 +687,7 @@ impl<'f> Emitter<'f> {
             literal_offsets,
             literal_by_offset,
             module_data_by_offset,
+            inline_literal_budget: std::cell::Cell::new(file_budget),
         }
     }
 
@@ -841,6 +854,18 @@ impl<'f> Emitter<'f> {
                     l.extend_from_slice(b" { \"");
                     l.extend_from_slice(&self.str_bytes(*sid));
                     l.extend_from_slice(b"\" }");
+                    l
+                }
+                AnnotationValue::LiteralArray(values) => {
+                    let type_name = self.literal_array_type_name(values);
+                    let mut l = Vec::new();
+                    l.push(b'\t');
+                    l.extend_from_slice(type_name.as_bytes());
+                    l.push(b' ');
+                    l.extend_from_slice(&elem_name);
+                    l.extend_from_slice(b" { ");
+                    self.dump_literal_array_values(values, None, &mut l);
+                    l.extend_from_slice(b" }");
                     l
                 }
                 // Upstream handles only U1/U32/F64/STRING/LITERALARRAY
@@ -1262,6 +1287,182 @@ impl<'f> Emitter<'f> {
         }
     }
 
+    fn literal_slice_for(&self, idx: LiteralArrayIdx, offset: u32) -> &'f [LiteralValue] {
+        self.file
+            .literal_arrays
+            .get(idx.index())
+            .or_else(|| {
+                self.literal_by_offset
+                    .get(&offset)
+                    .and_then(|&i| self.file.literal_arrays.get(i))
+            })
+            .map_or(&[], |la| la.values.as_slice())
+    }
+
+    fn dump_literal_array_by_ref(
+        &self,
+        idx: LiteralArrayIdx,
+        source_offset: Option<u32>,
+        out: &mut Vec<u8>,
+    ) {
+        let offset = source_offset.unwrap_or_else(|| self.literal_offset_of(idx));
+        let slice = self.literal_slice_for(idx, offset);
+        self.dump_literal_array_values(slice, Some(offset), out);
+    }
+
+    /// Iterative `Disassembler::DumpLiteralArrayByOffset` / `DumpLiteralArrayContent`.
+    fn dump_literal_array_values(
+        &self,
+        root_values: &[LiteralValue],
+        root_offset: Option<u32>,
+        out: &mut Vec<u8>,
+    ) {
+        enum Frame<'a> {
+            CloseBracket(Option<u32>),
+            Items {
+                slice: &'a [LiteralValue],
+                next_idx: usize,
+                first_item: bool,
+            },
+        }
+        let avail = self.inline_literal_budget.get();
+        let mut steps_left = avail.min(MAX_INLINE_LITERAL_CALL_STEPS);
+        let initial_steps = steps_left;
+        let mut visiting: HashSet<u32> = HashSet::new();
+        if let Some(off) = root_offset {
+            visiting.insert(off);
+        }
+        out.push(b'[');
+        let mut stack = vec![
+            Frame::CloseBracket(root_offset),
+            Frame::Items {
+                slice: root_values,
+                next_idx: 0,
+                first_item: true,
+            },
+        ];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::CloseBracket(unvisit) => {
+                    out.push(b']');
+                    if let Some(off) = unvisit {
+                        visiting.remove(&off);
+                    }
+                }
+                Frame::Items {
+                    slice,
+                    mut next_idx,
+                    mut first_item,
+                } => {
+                    while next_idx < slice.len() {
+                        let item = &slice[next_idx];
+                        next_idx += 1;
+                        if matches!(item, LiteralValue::Integer8(_)) {
+                            continue;
+                        }
+                        if steps_left == 0 {
+                            if !first_item {
+                                out.extend_from_slice(b", ");
+                            }
+                            out.extend_from_slice(b"\"<truncated literal array>\"");
+                            while let Some(rem) = stack.pop() {
+                                if let Frame::CloseBracket(unvisit) = rem {
+                                    out.push(b']');
+                                    if let Some(off) = unvisit {
+                                        visiting.remove(&off);
+                                    }
+                                }
+                            }
+                            self.inline_literal_budget
+                                .set(avail.saturating_sub(initial_steps));
+                            return;
+                        }
+                        steps_left -= 1;
+                        if !first_item {
+                            out.extend_from_slice(b", ");
+                        } else {
+                            first_item = false;
+                        }
+                        match item {
+                            LiteralValue::Double(v) => {
+                                out.extend_from_slice(format_g6(*v).as_bytes());
+                            }
+                            LiteralValue::Bool(v) => out.push(if *v { b'1' } else { b'0' }),
+                            LiteralValue::String(sid) => {
+                                out.push(b'"');
+                                out.extend_from_slice(&self.str_bytes(*sid));
+                                out.push(b'"');
+                            }
+                            LiteralValue::BuiltinTypeIndex(_) => {}
+                            LiteralValue::LiteralArray(child_idx) => {
+                                let child_off = self.literal_offset_of(*child_idx);
+                                if !visiting.insert(child_off) {
+                                    let _ = write!(
+                                        out,
+                                        "\"<recursive literal array 0x{child_off:x}>\""
+                                    );
+                                } else {
+                                    let child_slice = self.literal_slice_for(*child_idx, child_off);
+                                    if next_idx < slice.len() {
+                                        stack.push(Frame::Items {
+                                            slice,
+                                            next_idx,
+                                            first_item,
+                                        });
+                                    }
+                                    stack.push(Frame::CloseBracket(Some(child_off)));
+                                    out.push(b'[');
+                                    stack.push(Frame::Items {
+                                        slice: child_slice,
+                                        next_idx: 0,
+                                        first_item: true,
+                                    });
+                                    break;
+                                }
+                            }
+                            other => self.serialize_literal_item(other, out),
+                        }
+                    }
+                }
+            }
+        }
+        let used = initial_steps - steps_left;
+        self.inline_literal_budget.set(avail.saturating_sub(used));
+    }
+
+    /// Iterative `Disassembler::getLiteralArrayTypeByOffset` / `getLiteralArrayTypeContent`.
+    fn literal_array_type_name(&self, root_values: &[LiteralValue]) -> String {
+        let mut visiting: HashSet<u32> = HashSet::new();
+        let mut cur = root_values;
+        let mut extra_dims = 0usize;
+        let base = loop {
+            let first = cur.iter().find(|v| !matches!(v, LiteralValue::Integer8(_)));
+            match first {
+                Some(LiteralValue::Double(_)) => break "f64[]",
+                Some(LiteralValue::Bool(_)) => break "u1[]",
+                Some(LiteralValue::String(_)) => break "panda.String[]",
+                Some(LiteralValue::BuiltinTypeIndex(0)) => break "f64[]",
+                Some(LiteralValue::BuiltinTypeIndex(1)) => break "u1[]",
+                Some(LiteralValue::BuiltinTypeIndex(2)) => break "panda.String[]",
+                Some(LiteralValue::LiteralArray(child_idx)) => {
+                    let child_off = self.literal_offset_of(*child_idx);
+                    extra_dims += 1;
+                    if !visiting.insert(child_off) {
+                        break "any[]";
+                    }
+                    cur = self.literal_slice_for(*child_idx, child_off);
+                }
+                _ => break "any[]",
+            }
+        };
+        let mut out = String::with_capacity(base.len() + extra_dims * 2);
+        out.push_str(base);
+        for _ in 0..extra_dims {
+            out.push_str("[]");
+        }
+        out
+    }
+
     // -- literal table collection (upstream GetLiteralArrays) ---------------
 
     /// Field-scan side effects of `GetMetadataFieldValue` (module/phase
@@ -1424,6 +1625,9 @@ impl<'f> Emitter<'f> {
             let class_matches =
                 class_raw == b"_ESModuleRecord;" || class_raw == b"_ESScopeNamesRecord";
             for field in &class.fields {
+                if field.field_type != Type::U32 {
+                    continue;
+                }
                 let name = self.file.strings.resolve(field.name).unwrap_or("");
                 if !(class_matches
                     || name == crate::SCOPE_NAMES_FIELD
@@ -1572,7 +1776,14 @@ impl<'f> Emitter<'f> {
         records: &mut BTreeMap<Vec<u8>, PaRecord>,
         functions: &mut BTreeMap<Vec<u8>, (StringId, &'f Class, &'f Method)>,
     ) {
-        for (&desc, class) in &self.file.classes {
+        let mut sorted_classes: Vec<(Vec<u8>, StringId, &'f Class)> = self
+            .file
+            .classes
+            .iter()
+            .map(|(&desc, class)| (self.str_bytes(desc), desc, class))
+            .collect();
+        sorted_classes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, desc, class) in sorted_classes {
             let record_name = self.class_name(desc);
             // GetRecord processes methods even for duplicate record names;
             // only the record TABLE insert is first-wins.
@@ -1648,6 +1859,25 @@ impl<'f> Emitter<'f> {
             Type::Bool => {
                 if let Some(FieldValue::I32(v)) = &field.initial_value {
                     let _ = write!(line, " = {}", i32::from(*v != 0));
+                }
+            }
+            Type::Reference(sid) => {
+                let desc_bytes = self.str_bytes(sid);
+                if desc_bytes.starts_with(b"[") {
+                    if let Some(FieldValue::LiteralArrayRef {
+                        index,
+                        source_offset,
+                    }) = &field.initial_value
+                    {
+                        line.extend_from_slice(b" = ");
+                        self.dump_literal_array_by_ref(*index, *source_offset, line);
+                    }
+                } else if record_pandasm_name(&desc_bytes) == b"panda.String"
+                    && let Some(FieldValue::String(v)) = &field.initial_value
+                {
+                    line.extend_from_slice(b" = \"");
+                    line.extend_from_slice(&self.str_bytes(*v));
+                    line.push(b'"');
                 }
             }
             _ => {}

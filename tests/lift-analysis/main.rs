@@ -24,7 +24,7 @@ use rayon::prelude::*;
 fn corpus_analysis_gates() {
     let root = common::corpus_root();
     let paths = common::manifest_paths(&root);
-    assert_eq!(paths.len(), 5517, "expected the full 5517-fixture corpus");
+    assert_eq!(paths.len(), 7435, "expected the full 7435-fixture corpus");
 
     let per_fixture: Vec<(
         corpus_dom_agreement::DomCounts,

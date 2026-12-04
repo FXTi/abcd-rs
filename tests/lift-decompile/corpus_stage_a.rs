@@ -61,12 +61,12 @@ const OUTCOME_NAMES: [&str; 5] = ["expressed", "plumbing", "elided", "fallback",
 #[ignore = "requires exported GHCR corpus and python3"]
 fn corpus_stage_a_gate() {
     let root = common::corpus_root();
-    // Scoped to the 2832 non-test262 corpus rows (`dream_gate_t262` covers test262).
+    // Scoped to the 3902 non-test262 corpus rows (`dream_gate_t262` covers test262).
     let paths = common::project_manifest_paths(&root);
     assert_eq!(
         paths.len(),
-        2832,
-        "expected the 2832-fixture non-test262 corpus"
+        3902,
+        "expected the 3902-fixture non-test262 corpus"
     );
 
     // Representative 65-fixture stride across all versions/profiles/local suites:

@@ -1209,7 +1209,15 @@ fn inspect_field_item(
         && let Some(rv) = raw_f.raw_value
     {
         let offset = rv.as_u32();
-        if offset == 0 || !strings.intern_offset_lossy(reader, offset) {
+        let is_array_ref = reader
+            .raw_cstr_at(raw_f.type_off)
+            .is_some_and(|b| b.starts_with(b"["));
+        if is_array_ref {
+            if offset == 0 || reader.get_span(offset).is_none() {
+                return Err(Error::InvalidOffset(offset));
+            }
+            scope_names_offsets.insert(offset);
+        } else if offset == 0 || !strings.intern_offset_lossy(reader, offset) {
             return Err(Error::InvalidString(offset));
         }
     }

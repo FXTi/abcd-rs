@@ -75,7 +75,7 @@ def compile_one(row):
     out = Path("/work/abc") / rel
     out.parent.mkdir(parents=True, exist_ok=True)
     out.unlink(missing_ok=True)
-    mode = "module" if row.get("module") else "script"
+    mode = row.get("mode") or ("module" if row.get("module") else "script")
     try:
         arktest.compile_one(src.resolve(), out, row["version"], row["profile"], mode)
         if out.is_file():
@@ -159,6 +159,7 @@ def compile_batch(rows, jobs: int):
                     "version": r["version"],
                     "profile": r["profile"],
                     "module": bool(r["module"]),
+                    "mode": r.get("mode") or ("module" if r["module"] else "script"),
                 }
                 for r in rows
             ],

@@ -15,7 +15,7 @@
 #   scripts/test-local.sh crate <pkg>     # targeted single-crate unit + integration + clippy
 #   scripts/test-local.sh oracle          # Optional C++17 differential oracle workspace (oracles/abc-cpp)
 #   scripts/test-local.sh hbc-oracle      # Hermes .hbc offline corpus + hermesc/hermes test262 Dream Gate
-#   scripts/test-local.sh corpus          # L2: offline 5,517 ABC + 4,016 HBC + 156 wild .hap + modules.abc
+#   scripts/test-local.sh corpus          # L2: offline 7,435 ABC + 128 PA + 4,016 HBC + 156 wild .hap + modules.abc
 #   scripts/test-local.sh all             # full + L2 offline corpus
 set -euo pipefail
 

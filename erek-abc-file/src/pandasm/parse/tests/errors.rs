@@ -232,10 +232,17 @@ fn malformed_documents_fail_with_structured_errors() {
             doc(b"", b"", &one_function(b"\tcreatearraywithbuffer 0x0, { 1 [ i32:1 }\n"), b""),
             "literal array missing `]}`".to_owned(),
         ),
-        // A multi-line string not in the oracle: complete by the
-        // section scanner's fallback, unsplittable per-line.
+        // An inline literal string whose quote is followed by bare characters
+        // rather than a `, <tag>:` / `, ]}` item boundary: `split_operands`
+        // hands the `{ ... ]}` operand to `parse_literal_value`, which rejects
+        // the unterminated literal string.
         (
-            doc(b"0 0x10 { 1 [ string:\"ab\ncd\", ]}\n", b"", b"", b""),
+            doc(
+                b"",
+                b"",
+                &one_function(b"\tcreatearraywithbuffer 0x0, { 1 [ string:\"ab\"cd, ]}\n"),
+                b"",
+            ),
             "unterminated string in literal array".to_owned(),
         ),
         // Literal items.
