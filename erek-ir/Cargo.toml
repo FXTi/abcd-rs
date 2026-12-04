@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["ssa", "ir", "compiler", "bytecode", "ecmascript"]
 categories = ["compilers"]
 
+[lib]
+doctest = false
+
 # DELIBERATE INVARIANT (design/ir.md):
 # this crate must NEVER depend on erek-abc-file, erek-abc-isa, erek-abc-file-sys, or
 # erek-abc-isa-sys. The IR describes a *program*, never a *file*; all container/

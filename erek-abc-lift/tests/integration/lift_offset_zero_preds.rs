@@ -1,22 +1,19 @@
-//! #32 regression tests: on-demand pre-entry trampoline synthesis when
-//! bytecode offset `0` (`leader 0`) carries incoming edges (loop
-//! back-edges, self-loops at 0, or catch handlers at 0), Sendable class
-//! member-attribute extraction across trailing field-layout buffers, and
-//! full `lift_file` + `verify_module` validation on the commercial
-//! `modules.abc` corpus when present locally.
+//! On-demand pre-entry trampoline synthesis when bytecode offset `0`
+//! (`leader 0`) carries incoming edges (loop back-edges, self-loops at 0, or
+//! catch handlers at 0), and Sendable class member-attribute extraction across
+//! trailing field-layout buffers (`#32`).
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use erek_abc_file::{
     AccessFlags, CatchBlock, FileType, FunctionKind as FileFunctionKind, LiteralArrayIdx,
-    LiteralValue, MethodBody, SourceLang as FileSourceLang, TryBlock, Version, decode,
+    LiteralValue, MethodBody, SourceLang as FileSourceLang, TryBlock, Version,
 };
 use erek_abc_isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg};
 use erek_abc_lift::lift_file;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::MemberAttrs;
-use erek_ir::{Edge, EdgeKind, FuncId, Module, Op, ValueDef};
+use erek_ir::{Edge, EdgeKind, Module, Op, ValueDef};
 
 fn verify_clean(m: &Module) {
     let report = erek_ir::verify_module(m);
@@ -457,59 +454,4 @@ fn sendable_class_with_trailing_field_layout_lifts_member_attrs() {
             },
         ]
     );
-}
-
-#[test]
-#[ignore = "requires local-only modules.abc (gitignored)"]
-fn commercial_modules_abc_lifts_and_verifies_zero_errors() {
-    let abc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../modules.abc");
-    if !abc_path.exists() {
-        return;
-    }
-
-    let bytes = std::fs::read(&abc_path).expect("read modules.abc");
-    let file = decode(&bytes).expect("decode modules.abc");
-    let module = lift_file(&file).expect("lift modules.abc");
-
-    assert_eq!(module.functions.len(), 58_699, "commercial function count");
-    verify_clean(&module);
-
-    // Explicitly verify the 5 offset-0 back-edge functions that previously
-    // triggered EntryHasPred now start with a pure 0-pred pre-entry block.
-    for raw_fid in [27_285u32, 46_771, 55_058, 55_421, 56_759] {
-        let f = &module.functions[FuncId::new(raw_fid).index()];
-        assert!(
-            f.blocks.len() >= 2,
-            "FuncId({raw_fid}) has pre_entry + body"
-        );
-        let pre_entry = f.blocks[0];
-        let header0 = f.blocks[1];
-        assert!(
-            module.blocks[pre_entry.index()].preds.is_empty(),
-            "FuncId({raw_fid}) entry block must have zero predecessors"
-        );
-        assert!(
-            matches!(
-                module.insts[module.blocks[pre_entry.index()].insts[0].index()].op,
-                Op::Branch { dest } if dest == header0
-            ),
-            "FuncId({raw_fid}) pre_entry must branch directly to header0"
-        );
-        assert!(
-            module.blocks[header0.index()].preds.len() >= 2,
-            "FuncId({raw_fid}) header0 joins pre_entry + loop back-edge"
-        );
-    }
-
-    // Verify all 6 commercial DefineSendableClass sites lift cleanly and the
-    // 4 method-bearing sendable classes recover their exact member_attrs.
-    let sendable_attrs: Vec<usize> = module
-        .insts
-        .iter()
-        .filter_map(|i| match &i.op {
-            Op::DefineSendableClass(data) => Some(data.member_attrs.len()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sendable_attrs, vec![4, 0, 16, 8, 1, 0]);
 }

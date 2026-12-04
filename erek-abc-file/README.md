@@ -74,13 +74,13 @@ assert_eq!(decode(&built_bytes)?.classes.len(), 1);
 
 ## Verification
 
-Run pure-Rust unit/integration tests, lint, documentation, optional corpus checks, and the isolated `oracles/abc-cpp/` C++ differential oracle without Docker:
+Run pure-Rust unit/integration tests, lint, documentation, workspace corpus suites, and the isolated `oracles/abc-cpp/` C++ differential oracle without Docker:
 
 ```sh
-cargo fmt --check -p erek-abc-file
-cargo clippy -p erek-abc-file --all-targets -- -D warnings
-EREK_CORPUS_ROOT=/nonexistent cargo test -p erek-abc-file
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p erek-abc-file
-cargo test -p erek-abc-file --release -- --ignored
+./scripts/run-capped.sh cargo fmt -p erek-abc-file -- --check
+./scripts/run-capped.sh cargo clippy -p erek-abc-file --all-targets -- -D warnings
+./scripts/run-capped.sh cargo test -p erek-abc-file
+RUSTDOCFLAGS="-D warnings" ./scripts/run-capped.sh cargo doc --no-deps -p erek-abc-file
+./scripts/test-local.sh corpus
 ./scripts/test-local.sh oracle
 ```

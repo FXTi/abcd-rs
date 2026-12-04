@@ -8,6 +8,9 @@ repository.workspace = true
 version.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 [features]
 default = []
 decompile = ["dep:erek-decompile"]

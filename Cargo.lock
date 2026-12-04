@@ -174,7 +174,6 @@ dependencies = [
  "bitflags",
  "erek-abc-isa",
  "hashbrown",
- "serde_json",
  "thiserror",
 ]
 
@@ -255,9 +254,6 @@ dependencies = [
 name = "erek-decompile"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
  "erek-analysis",
  "erek-ir",
  "rayon",
@@ -301,7 +297,6 @@ dependencies = [
  "erek-hbc-isa",
  "erek-hbc-lift",
  "erek-ir",
- "erek-opt",
  "thiserror",
 ]
 

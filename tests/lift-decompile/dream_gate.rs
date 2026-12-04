@@ -45,50 +45,41 @@ fn gate_root() -> std::path::PathBuf {
         .join("dream-gate")
 }
 
-/// Manifest rows as tab-separated records (python3 does the JSON
-/// parsing, like [`common::manifest_paths`]):
-/// `abc<TAB>case<TAB>version<TAB>profile<TAB>runtime-status<TAB>compile-mode`.
+/// Manifest rows parsed directly in Rust (`abc, case, version, profile, runtime_status, compile_mode`).
 fn manifest_rows(root: &Path) -> Vec<(String, String, String, String, String, String)> {
-    let output = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        cmd = row.get("compile", {}).get("command", [])
-        cmode = "commonjs" if "--commonjs" in cmd else ("module" if "--module" in cmd else "script")
-        fields = [row["abc"], row["case"], row["version"], row["profile"],
-                  row["runtime"]["status"], cmode]
-        assert not any("\t" in f or "\n" in f for f in fields)
-        print("\t".join(fields))
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 manifest")
-        .lines()
-        .map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!(f.len(), 6, "bad manifest row: {l}");
-            (
-                f[0].to_string(),
-                f[1].to_string(),
-                f[2].to_string(),
-                f[3].to_string(),
-                f[4].to_string(),
-                f[5].to_string(),
-            )
-        })
-        .collect()
+    use std::io::{BufRead, BufReader};
+    let index_file = std::fs::File::open(root.join("index.jsonl")).expect("open index.jsonl");
+    let mut out = Vec::new();
+    for line_res in BufReader::new(index_file).lines() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(trimmed).expect("valid index JSON");
+        let cmd_arr = row["compile"]["command"].as_array();
+        let has_flag =
+            |flag: &str| cmd_arr.is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(flag)));
+        let cmode = if has_flag("--commonjs") {
+            "commonjs"
+        } else if has_flag("--module") {
+            "module"
+        } else {
+            "script"
+        };
+        out.push((
+            row["abc"].as_str().expect("abc").to_owned(),
+            row["case"].as_str().expect("case").to_owned(),
+            row["version"].as_str().expect("version").to_owned(),
+            row["profile"].as_str().expect("profile").to_owned(),
+            row["runtime"]["status"]
+                .as_str()
+                .expect("status")
+                .to_owned(),
+            cmode.to_owned(),
+        ));
+    }
+    out
 }
 
 /// The fitness-class-H (hard-7) fallback ops relevant to the gate's

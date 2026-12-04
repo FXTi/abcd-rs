@@ -1627,57 +1627,85 @@ impl<'m> Recover<'m> {
                 }
             }
 
+            // Precompute per-instruction effects and static elision/statement flags
+            // once per block (invariant across eviction iterations).
+            let mut eff_of: Vec<erek_ir::Effects> = Vec::with_capacity(block_len);
+            let mut static_skip: Vec<bool> = vec![false; block_len];
+            let mut static_stmt_exec: Vec<bool> = vec![false; block_len];
+            for (pos, &iid) in inst_ids.iter().enumerate() {
+                let Some(inst) = self.module.inst(iid) else {
+                    eff_of.push(erek_ir::Effects::PURE);
+                    static_skip[pos] = true;
+                    continue;
+                };
+                eff_of.push(inst.op.effects_in(self.module));
+
+                let is_elided = elision_reason(&inst.op).is_some()
+                    && !matches!(
+                        &inst.op,
+                        Op::ThrowConstAssignment { .. } | Op::ThrowIfNotObject { .. }
+                    )
+                    && !matches!(
+                        &inst.op,
+                        Op::ThrowUndefinedIfHoleWithName { value, .. }
+                            | Op::ThrowUndefinedIfHole { value, .. }
+                            if provably_hole_in_func(self.module, self.func, *value)
+                    );
+                if is_elided {
+                    static_skip[pos] = true;
+                    continue;
+                }
+                if is_statement_op(&inst.op) || inst.op.is_phi() {
+                    if !matches!(
+                        &inst.op,
+                        Op::Phi { .. }
+                            | Op::NewLexEnv { .. }
+                            | Op::NewLexEnvWithName { .. }
+                            | Op::PopLexEnv
+                            | Op::CreatePrivateNames { .. }
+                    ) {
+                        static_stmt_exec[pos] = true;
+                    } else {
+                        static_skip[pos] = true;
+                    }
+                    continue;
+                }
+                if let Some(cur_val) = inst.result
+                    && matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
+                    && self.is_env_only_value(cur_val)
+                {
+                    static_skip[pos] = true;
+                }
+            }
+
+            let mut exec_pos: Vec<Option<usize>> = vec![None; block_len];
+            let mut chained_root_pos: Vec<Option<usize>> = vec![None; block_len];
+            let mut absorbed_mask: Vec<bool> = vec![false; block_len];
+
             loop {
                 let mut evicted = false;
 
                 // Precompute effective JS execution position of every instruction
-                // in `b`: `None` when elided/dead-pure; `Some(root_pos)` otherwise.
-                let mut exec_pos: Vec<Option<usize>> = vec![None; block_len];
-                let mut eff_of: Vec<erek_ir::Effects> = Vec::with_capacity(block_len);
-                for (pos, &iid) in inst_ids.iter().enumerate() {
-                    let Some(inst) = self.module.inst(iid) else {
-                        eff_of.push(erek_ir::Effects::PURE);
+                // in `b` in reverse order, caching resolved forward inline roots in
+                // `chained_root_pos` so straight-line same-block inline chains reuse
+                // their consumer's cached root without re-chasing the chain.
+                exec_pos.fill(None);
+                chained_root_pos.fill(None);
+                for pos in (0..block_len).rev() {
+                    if static_skip[pos] {
+                        continue;
+                    }
+                    if static_stmt_exec[pos] {
+                        exec_pos[pos] = Some(pos);
+                        continue;
+                    }
+                    let Some(inst) = self.module.inst(inst_ids[pos]) else {
                         continue;
                     };
-                    let eff = inst.op.effects_in(self.module);
-                    eff_of.push(eff);
-
-                    let is_elided = elision_reason(&inst.op).is_some()
-                        && !matches!(
-                            &inst.op,
-                            Op::ThrowConstAssignment { .. } | Op::ThrowIfNotObject { .. }
-                        )
-                        && !matches!(
-                            &inst.op,
-                            Op::ThrowUndefinedIfHoleWithName { value, .. }
-                                | Op::ThrowUndefinedIfHole { value, .. }
-                                if provably_hole_in_func(self.module, self.func, *value)
-                        );
-                    if is_elided {
-                        continue;
-                    }
-                    if is_statement_op(&inst.op) || inst.op.is_phi() {
-                        if !matches!(
-                            &inst.op,
-                            Op::Phi { .. }
-                                | Op::NewLexEnv { .. }
-                                | Op::NewLexEnvWithName { .. }
-                                | Op::PopLexEnv
-                                | Op::CreatePrivateNames { .. }
-                        ) {
-                            exec_pos[pos] = Some(pos);
-                        }
-                        continue;
-                    }
                     let Some(mut cur_val) = inst.result else {
                         exec_pos[pos] = Some(pos);
                         continue;
                     };
-                    if matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
-                        && self.is_env_only_value(cur_val)
-                    {
-                        continue;
-                    }
                     if !self.inline.contains(&cur_val) && !self.alias.contains_key(&cur_val) {
                         let dead_pure = self.chains.all_users(cur_val).is_empty()
                             && inst.op.effects().is_removable_if_unused()
@@ -1687,7 +1715,31 @@ impl<'m> Recover<'m> {
                         }
                         continue;
                     }
-                    // Chase `inline`/`alias` chain to its root consumer in `b`.
+                    // Fast path: single-use forward `inline` edge in `b` reuses
+                    // `chained_root_pos[upos]` directly whenever the consumer is
+                    // neither a statement op nor an `alias` passthrough.
+                    if !self.alias.contains_key(&cur_val)
+                        && self.inline.contains(&cur_val)
+                        && let Some(&use_iid) = self.chains.users_of(cur_val).first()
+                        && let Some(&(ub, upos)) = self.inst_pos.get(&use_iid)
+                        && ub == b
+                        && upos > pos
+                        && self.module.inst(use_iid).is_some_and(|u| {
+                            !is_statement_op(&u.op)
+                                && u.result.is_none_or(|ures| !self.alias.contains_key(&ures))
+                        })
+                    {
+                        let rpos = if let Some(cached) = chained_root_pos[upos] {
+                            Some(cached)
+                        } else {
+                            Some(upos)
+                        };
+                        exec_pos[pos] = rpos;
+                        chained_root_pos[pos] = rpos;
+                        continue;
+                    }
+                    // General fallback for alias passthroughs, statement-op consumers,
+                    // and phi-edge users.
                     let mut root_pos = Some(pos);
                     for _ in 0..block_len + 2 {
                         if let Some(&aliased) = self.alias.get(&cur_val) {
@@ -1713,10 +1765,31 @@ impl<'m> Recover<'m> {
                             if let Some(&(ub, upos)) = self.inst_pos.get(&use_iid)
                                 && ub == b
                             {
-                                root_pos = Some(upos);
-                                if let Some(uinst) = self.module.inst(use_iid)
-                                    && let Some(ures) = uinst.result
+                                let Some(uinst) = self.module.inst(use_iid) else {
+                                    root_pos = Some(upos);
+                                    break;
+                                };
+                                // Statement ops (including `DefineMethod` and
+                                // `DefineGetterSetterByValue`, whose results carry
+                                // `self.alias` entries back to their `func`/`obj`
+                                // operands) are already root statement consumers at
+                                // `upos` — stop here without chasing `uinst.result`
+                                // into an alias cycle.
+                                if is_statement_op(&uinst.op) {
+                                    root_pos = Some(upos);
+                                    break;
+                                }
+                                if upos > pos
+                                    && uinst
+                                        .result
+                                        .is_none_or(|ures| !self.alias.contains_key(&ures))
+                                    && let Some(cached) = chained_root_pos[upos]
                                 {
+                                    root_pos = Some(cached);
+                                    break;
+                                }
+                                root_pos = Some(upos);
+                                if let Some(ures) = uinst.result {
                                     cur_val = ures;
                                     continue;
                                 }
@@ -1730,11 +1803,14 @@ impl<'m> Recover<'m> {
                         }
                     }
                     exec_pos[pos] = root_pos;
+                    chained_root_pos[pos] = root_pos;
                 }
 
                 // Helper closure: validate one root consumer at `use_pos` with
-                // ordered root operand `ValueId`s.
-                let check_root =
+                // ordered root operand `ValueId`s (using a dense `absorbed_mask`
+                // plus sorted `partition_point` binary search for Check 1, and a
+                // linear monotonicity check + `suffix_min` pruning for Check 2).
+                let mut check_root =
                     |this: &mut Self, use_pos: usize, root_operands: &[ValueId]| -> bool {
                         // Explicit post-order traversal of inlined expression tree.
                         let mut eval_seq: Vec<(ValueId, usize)> = Vec::new();
@@ -1783,43 +1859,75 @@ impl<'m> Recover<'m> {
                             return false;
                         }
 
-                        let absorbed_pos: HashSet<usize> =
-                            eval_seq.iter().map(|&(_, pos)| pos).collect();
+                        let mut min_pos = usize::MAX;
+                        for &(_, pos) in &eval_seq {
+                            absorbed_mask[pos] = true;
+                            if pos < min_pos {
+                                min_pos = pos;
+                            }
+                        }
+
+                        let mut unabsorbed_reordered: Vec<usize> = Vec::new();
+                        for pos_m in (min_pos + 1)..block_len {
+                            if absorbed_mask[pos_m] || pos_m == use_pos {
+                                continue;
+                            }
+                            if let Some(ep_m) = exec_pos[pos_m]
+                                && (ep_m < use_pos || (ep_m == use_pos && use_pos == block_len))
+                            {
+                                unabsorbed_reordered.push(pos_m);
+                            }
+                        }
+                        for &(_, pos) in &eval_seq {
+                            absorbed_mask[pos] = false;
+                        }
 
                         // Check 1: moving `a` from `pos_a` to `use_pos` must commute
                         // with every un-absorbed live instruction `m` (`pos_m > pos_a`)
                         // that executes before (or on another phi edge at) `use_pos`.
-                        for &(vid_a, pos_a) in &eval_seq {
-                            let eff_a = eff_of[pos_a];
-                            for pos_m in (pos_a + 1)..block_len {
-                                if absorbed_pos.contains(&pos_m) || pos_m == use_pos {
+                        if !unabsorbed_reordered.is_empty() {
+                            for &(vid_a, pos_a) in &eval_seq {
+                                let eff_a = eff_of[pos_a];
+                                if eff_a.is_pure() {
                                     continue;
                                 }
-                                let Some(ep_m) = exec_pos[pos_m] else {
-                                    continue;
-                                };
-                                let reordered =
-                                    ep_m < use_pos || (ep_m == use_pos && use_pos == block_len);
-                                if reordered && effects_conflict(eff_a, eff_of[pos_m]) {
-                                    this.inline.remove(&vid_a);
-                                    return true;
+                                let start_idx =
+                                    unabsorbed_reordered.partition_point(|&pos_m| pos_m <= pos_a);
+                                for &pos_m in &unabsorbed_reordered[start_idx..] {
+                                    if effects_conflict(eff_a, eff_of[pos_m]) {
+                                        this.inline.remove(&vid_a);
+                                        return true;
+                                    }
                                 }
                             }
                         }
 
                         // Check 2: pairwise evaluation-order monotonicity inside `eval_seq`.
-                        for i in 0..eval_seq.len() {
-                            let (vid_i, pos_i) = eval_seq[i];
-                            let eff_i = eff_of[pos_i];
-                            for &(_vid_j, pos_j) in &eval_seq[(i + 1)..] {
-                                if pos_i > pos_j && effects_conflict(eff_i, eff_of[pos_j]) {
-                                    let victim = eval_seq[(i + 1)..]
-                                        .iter()
-                                        .find(|&&(_, p)| p == pos_j)
-                                        .map(|&(v, _)| v)
-                                        .unwrap_or(vid_i);
-                                    this.inline.remove(&victim);
-                                    return true;
+                        if eval_seq.windows(2).any(|w| w[0].1 > w[1].1) {
+                            let len = eval_seq.len();
+                            let mut suffix_min = vec![usize::MAX; len];
+                            let mut cur_min = usize::MAX;
+                            for k in (0..len).rev() {
+                                suffix_min[k] = cur_min;
+                                if eval_seq[k].1 < cur_min {
+                                    cur_min = eval_seq[k].1;
+                                }
+                            }
+                            for i in 0..len {
+                                let (vid_i, pos_i) = eval_seq[i];
+                                if pos_i <= suffix_min[i] {
+                                    continue;
+                                }
+                                let eff_i = eff_of[pos_i];
+                                if eff_i.is_pure() {
+                                    continue;
+                                }
+                                for &(vid_j, pos_j) in &eval_seq[(i + 1)..] {
+                                    if pos_i > pos_j && effects_conflict(eff_i, eff_of[pos_j]) {
+                                        let _ = vid_i;
+                                        this.inline.remove(&vid_j);
+                                        return true;
+                                    }
                                 }
                             }
                         }

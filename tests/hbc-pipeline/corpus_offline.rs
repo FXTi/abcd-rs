@@ -10,9 +10,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use erek_decompile::{EmitOptions, SplitPathPolicy, decompile_module, decompile_module_split};
-use erek_hbc_file::{HbcFile, disassemble_hbc};
+use erek_hbc_file::{HbcFile, disassemble_hbc, validate_footer_hash};
 use erek_hbc_lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
-use erek_ir::verify_module;
+use erek_ir::{modules_structurally_eq, verify_module};
 use erek_model_rn::{
     is_rn_external_sdk, peel_rn_logical_path, recover_metro_modules, strip_rn_descriptor,
 };
@@ -108,17 +108,32 @@ fn hbc_corpus_offline_gate() {
             root.display()
         );
     }
+    let v1_count = rows.iter().filter(|r| r.bytecode_version >= 98).count();
+    assert!(
+        v1_count >= 3690,
+        "expected >= 3,690 Hermes V1 (v98/v99) fixtures, found {v1_count}"
+    );
 
     let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none()
         && std::env::var_os("EREK_SKIP_DOUBLE_DECOMPILE").is_none();
 
     let failures: Vec<String> = rows
         .par_iter()
-        .filter_map(|row| {
+        .enumerate()
+        .filter_map(|(idx, row)| {
             let p = root.join(&row.hbc);
             let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
                 let raw = fs::read(&p).map_err(|e| format!("read: {e}"))?;
+                if !validate_footer_hash(&raw).unwrap_or(false) {
+                    return Err("SHA-1 footer mismatch".to_owned());
+                }
                 let file = HbcFile::decode(&raw).map_err(|e| format!("decode: {e}"))?;
+                if !file.diagnostics.is_empty() {
+                    return Err(format!(
+                        "strict decode emitted diagnostics: {:?}",
+                        file.diagnostics
+                    ));
+                }
                 if file.header.version.as_u32() != row.bytecode_version {
                     return Err(format!(
                         "version mismatch: got {}, expected {}",
@@ -127,8 +142,8 @@ fn hbc_corpus_offline_gate() {
                     ));
                 }
                 let hasm = disassemble_hbc(&file);
-                if hasm.is_empty() {
-                    return Err("empty .hasm disassembly".to_owned());
+                if !hasm.starts_with("Bytecode File Information:") {
+                    return Err("empty or malformed .hasm disassembly".to_owned());
                 }
 
                 let module = lift_hbc_with_options(
@@ -143,6 +158,20 @@ fn hbc_corpus_offline_gate() {
                 let vr = verify_module(&module);
                 if !vr.is_ok() {
                     return Err(format!("post-lift verify failed: {:?}", vr.errors));
+                }
+                if idx.is_multiple_of(50) {
+                    let mod_par = lift_hbc_with_options(
+                        &file,
+                        LiftOptions {
+                            retain_tail_capacity: false,
+                            parallel: true,
+                            ..LiftOptions::default()
+                        },
+                    )
+                    .map_err(|e| format!("parallel lift: {e}"))?;
+                    if let Err(diff) = modules_structurally_eq(&mod_par, &module) {
+                        return Err(format!("N20 parallel vs sequential lift mismatch: {diff}"));
+                    }
                 }
 
                 let opts = EmitOptions {

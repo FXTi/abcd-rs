@@ -7,6 +7,9 @@ license.workspace = true
 version.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 # Crate-graph invariant (design/ir.md, design/analysis.md):
 # analysis infra is strictly format-independent and never depends on erek-abc-file /
 # erek-abc-isa / erek-abc-lift / erek-abc-lower / erek-opt. The LIBRARY consumes only

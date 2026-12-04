@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# test-local.sh — fast, zero-Docker / zero-OrbStack local test runner (#37, #108).
+# test-local.sh — fast, zero-Docker / zero-OrbStack local test runner (#37, #108, #122).
 #
 # Policy:
 #   - Local OrbStack / Docker is strictly prohibited on dev hosts; all
-#     container-backed (`es2abc` / `ark_js_vm`) and cross-OS/arch gates run in CI.
+#     container-backed (`es2abc` / `ark_js_vm`) and extended cross-OS/arch gates run in CI.
 #   - On shared Linux / PVE hosts (such as `refmon3`), every invocation self-wraps
 #     into `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`) via
 #     `scripts/run-capped.sh` so EREK never starves co-located CI runners.
@@ -14,8 +14,8 @@
 #   scripts/test-local.sh full            # fmt + clippy + rustdoc + vendor-verify + L1 workspace tests
 #   scripts/test-local.sh crate <pkg>     # targeted single-crate unit + integration + clippy
 #   scripts/test-local.sh oracle          # Optional C++17 differential oracle workspace (oracles/abc-cpp)
-#   scripts/test-local.sh hbc-oracle      # Hermes .hbc offline corpus + hermesc/hermes test262 Dream Gate
-#   scripts/test-local.sh corpus          # L2: offline 7,435 ABC + 128 PA + 4,016 HBC + 156 wild .hap + modules.abc
+#   scripts/test-local.sh hbc-oracle      # Hermes .hbc offline corpus + hermesc/hermes Dream Gate & v99 VM oracle
+#   scripts/test-local.sh corpus          # L2: offline 7,435 ABC + 128 PA + 7,706 HBC + 156 wild .hap + modules.abc
 #   scripts/test-local.sh all             # full + L2 offline corpus
 set -euo pipefail
 
@@ -33,15 +33,37 @@ fi
 export DOCKER_HOST="unix:///nonexistent/orbstack-disabled-by-local-policy.sock"
 export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
 
+HAVE_NEXTEST=0
+if command -v cargo-nextest >/dev/null 2>&1; then
+    HAVE_NEXTEST=1
+fi
+
 mode="${1:-fast}"
 
 run_fast() {
     echo "==> [L1] Workspace unit & synthetic integration tests (zero ArkCompiler C++, zero external fixtures)"
-    EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
-    EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
-    EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
-    EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
-        cargo test --workspace
+    if [ "${HAVE_NEXTEST}" = "1" ]; then
+        EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
+            cargo nextest run --workspace
+    else
+        EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
+            cargo test --workspace
+    fi
+}
+
+run_doctests() {
+    cargo test --doc \
+        -p erek-abc-isa \
+        -p erek-abc-file \
+        -p erek-hbc-isa \
+        -p erek-hbc-file \
+        -p erek-pkg
 }
 
 run_crate() {
@@ -51,8 +73,8 @@ run_crate() {
     EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
     EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
     EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
-        cargo test -p "${pkg}" --lib --tests
-    cargo clippy -p "${pkg}" --no-deps --all-targets -- -D warnings
+        cargo test -p "${pkg}" --all-features --lib --tests
+    cargo clippy -p "${pkg}" --all-features --no-deps --all-targets -- -D warnings
 }
 
 run_oracle() {
@@ -64,9 +86,7 @@ run_oracle() {
         cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace
     if [ -f "exports/corpus/index.jsonl" ]; then
         echo "==> [Oracle] Corpus-wide Pure-Rust vs. C++ reader/writer differential sweep"
-        cargo test --manifest-path oracles/abc-cpp/Cargo.toml -p abc-cpp-oracle --release -- --ignored \
-            --skip ancient_opcode_probe \
-            --skip ancient_files_decode_green
+        cargo test --manifest-path oracles/abc-cpp/Cargo.toml -p abc-cpp-oracle --release -- --ignored
     fi
 }
 
@@ -75,15 +95,8 @@ run_hbc_oracle() {
         echo "error: exports/hbc-corpus/index.jsonl not found; run ./scripts/fetch-corpus.sh hbc-all first" >&2
         exit 1
     fi
-    echo "==> [HBC Oracle] Hermes v84/v89/v96/v98/v99 offline corpus + hermesc/hermes test262 Dream Gate & v99 rewrite parity"
+    echo "==> [HBC Oracle] Hermes v84/v89/v96/v98/v99 offline corpus + live CLI/VM Dream Gate & v99 rewrite parity"
     EREK_REQUIRE_FIXTURES=1 cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored --nocapture
-    if [ -f "exports/hermes-cli/v96/hermesc" ]; then
-        cargo test -p erek-hbc-file --test hermes_cli_oracle --release -- --ignored
-        cargo test -p erek-hbc-lift --test hermes_cli_lift_oracle --release -- --ignored
-    fi
-    if [ -f "exports/hermes-cli/v99/hermes" ]; then
-        cargo test -p erek-hbc-lower --test hermes_v99_vm_oracle --release -- --ignored
-    fi
 }
 
 run_corpus() {
@@ -92,16 +105,12 @@ run_corpus() {
         exit 1
     fi
     echo "==> [L2] Offline corpus + wild .hap + Node gates (--release, zero Docker/OrbStack)"
-    cargo test -p erek-decompile --test integration --release -- --ignored
     cargo test -p erek-workspace \
         --test file-isa \
         --test hap-file \
-        --test file-lift \
         --test lift-analysis \
         --release -- --ignored
 
-    # Public + prepared PTA taint gates (uncapped private 58k-func IFDS sweep requires
-    # explicit EREK_RUN_PRIVATE_TAINT=1 while #97-#100 180s convergence is in progress).
     if [ "${EREK_RUN_PRIVATE_TAINT:-0}" = "1" ]; then
         cargo test -p erek-workspace --test lift-taint --release -- --ignored
     else
@@ -113,13 +122,11 @@ run_corpus() {
     cargo test -p erek-workspace --test merge-abc --release -- --ignored \
         --skip merge_abc_docker_oracle
 
-    # Offline rewrite + opt + inline determinism + N53 sendable class (skipping Docker VM compare tests)
+    # Offline rewrite + opt + inline determinism + sendable class (skipping Docker test262 VM compare)
     cargo test -p erek-workspace --test lift-lower --release -- --ignored \
-        --skip test262_vm \
-        --skip n72_args_array \
-        --skip n73_segv
+        --skip test262_vm
 
-    # Offline Stage A/B/C decompile + core-25 wild ledger + --split-modules/--arkui + test262 generate + Node checks
+    # Offline Stage A/B decompile + core-25 wild ledger + --split-modules/--arkui + batched Node checks
     cargo test -p erek-workspace --test lift-decompile --release -- --ignored \
         --skip dream_gate_oracle \
         --skip dream_gate_t262_oracle \
@@ -129,8 +136,7 @@ run_corpus() {
     if [ -f "exports/hbc-corpus/index.jsonl" ]; then
         echo "==> [L2] Hermes .hbc offline corpus sweep"
         cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored \
-            --skip hbc_dream_gate \
-            --skip hbc_v99_rewrite_vm_gate
+            hbc_corpus_offline_gate
     fi
 }
 
@@ -146,6 +152,9 @@ run_full() {
     EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test -p erek-model-ohos --no-default-features
     run_fast
+    if [ "${HAVE_NEXTEST}" = "1" ]; then
+        run_doctests
+    fi
 }
 
 case "${mode}" in

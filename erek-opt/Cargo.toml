@@ -7,6 +7,9 @@ license.workspace = true
 version.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 # DELIBERATE INVARIANT (design/ir.md, design/decisions.md,
 # same enforcement mechanism as erek-ir): layering is lift = decode→IR,
 # opt = IR→IR, lower = IR→file. The passes are FORMAT-INDEPENDENT — they

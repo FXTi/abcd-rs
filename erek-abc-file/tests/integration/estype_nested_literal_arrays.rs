@@ -4,9 +4,6 @@
 //! explicit iterative workstacks (deep nesting without stack growth), and cycle /
 //! dangling-offset loud errors.
 
-use std::path::Path;
-use std::process::Command;
-
 use erek_abc_file::{
     AccessFlags, Annotation, AnnotationElem, AnnotationElemDefEx, AnnotationElemValue,
     AnnotationValue, Builder, Error, LiteralArray, LiteralArrayIdx, LiteralValue, SourceLang, Type,
@@ -590,87 +587,4 @@ fn estype_pandasm_emit_preserves_lit_offset() {
         !pa2.contains("lit_offset:0x0,") && !pa2.contains("lit_offset:0x1,"),
         "re-encoded lit_offset must reverse table index to real file offset: {pa2}"
     );
-}
-
-/// Read-only empirical verification against the wild OpenHarmony 4.0 Release
-/// `Settings.hap` (`ets/modules.abc`, 3.8 MB) reported in `#32-File`.
-/// Ignored by default so `cargo test` stays fast and hermetic when the local
-/// wild corpus is absent; run explicitly with `-- --ignored`.
-#[test]
-#[ignore = "local wild corpus verification; run with --ignored"]
-fn wild_ohos40_settings_hap_estype_roundtrip() {
-    let hap_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .join("exports/corpus/wild/wild-haps/OpenHarmony-4.0-Release/Settings.hap");
-    assert!(
-        hap_path.exists(),
-        "Settings.hap not found at {}",
-        hap_path.display()
-    );
-
-    let out = Command::new("/usr/bin/unzip")
-        .arg("-p")
-        .arg(&hap_path)
-        .arg("ets/modules.abc")
-        .output()
-        .expect("spawn unzip -p");
-    assert!(out.status.success(), "unzip -p failed");
-    let abc_bytes = out.stdout;
-
-    let file1 = decode(&abc_bytes).expect("decode Settings.hap ets/modules.abc");
-
-    let find_on_create_typeof = |file: &erek_abc_file::File| -> String {
-        let cls = file
-            .classes
-            .values()
-            .find(|c| {
-                file.strings.resolve(c.descriptor)
-                    == Some("Lcom.ohos.settings/phone/ets/Application/AbilityStage;")
-            })
-            .expect("AbilityStage class in Settings.hap");
-        let m = cls
-            .methods
-            .iter()
-            .find(|m| file.strings.resolve(m.name) == Some("onCreate"))
-            .expect("onCreate method in AbilityStage");
-        let ann = m
-            .annotations
-            .compile_time
-            .iter()
-            .chain(m.annotations.runtime.iter())
-            .find(|a| file.strings.resolve(a.class_descriptor) == Some("L_ESTypeAnnotation;"))
-            .expect("L_ESTypeAnnotation; on AbilityStage::onCreate");
-        let elem = ann
-            .elements
-            .iter()
-            .find(|e| file.strings.resolve(e.name) == Some("_TypeOfInstruction"))
-            .expect("_TypeOfInstruction element");
-        let AnnotationValue::LiteralArray(vals) = &elem.value else {
-            panic!("expected AnnotationValue::LiteralArray");
-        };
-        canon_lit_values(file, vals)
-    };
-
-    let before_on_create = find_on_create_typeof(&file1);
-    assert!(!before_on_create.is_empty());
-
-    let count_typeof = |file: &erek_abc_file::File| -> usize {
-        file.all_methods()
-            .flat_map(|(_, m)| {
-                m.annotations
-                    .compile_time
-                    .iter()
-                    .chain(m.annotations.runtime.iter())
-            })
-            .filter(|a| file.strings.resolve(a.class_descriptor) == Some("L_ESTypeAnnotation;"))
-            .count()
-    };
-    let estype_count_1 = count_typeof(&file1);
-    assert!(estype_count_1 > 0);
-
-    let reencoded = encode(&file1).expect("encode unmodified Settings.hap directly");
-    let file2 = decode(&reencoded).expect("decode reencoded Settings.hap");
-    assert_eq!(count_typeof(&file2), estype_count_1);
-    assert_eq!(find_on_create_typeof(&file2), before_on_create);
 }

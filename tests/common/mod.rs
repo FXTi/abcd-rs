@@ -32,11 +32,62 @@ pub mod decompile_scaffold;
 pub mod taint_scaffold;
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use erek_analysis::control::Dominators;
 use erek_ir::{BlockId, EdgeKind, FuncId, Module};
+
+/// Minimal manifest row deserialized directly in Rust (`zero python3 subprocess`).
+#[derive(serde::Deserialize)]
+pub struct ManifestRow {
+    pub abc: String,
+    #[serde(default)]
+    pub pandasm: String,
+    #[serde(default)]
+    pub case: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub profile: String,
+    pub origin: ManifestOrigin,
+    pub runtime: ManifestRuntime,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ManifestOrigin {
+    pub kind: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ManifestRuntime {
+    pub status: String,
+}
+
+/// Stream and parse `exports/corpus/index.jsonl` directly in Rust.
+pub fn read_manifest_rows(root: &Path) -> Vec<ManifestRow> {
+    let index_path = root.join("index.jsonl");
+    let file = std::fs::File::open(&index_path)
+        .unwrap_or_else(|e| panic!("missing corpus manifest {}: {e}", index_path.display()));
+    let reader = BufReader::new(file);
+    let mut rows = Vec::new();
+    for (lineno, line_res) in reader.lines().enumerate() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: ManifestRow = serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("invalid JSON at index.jsonl:{}: {e}", lineno + 1));
+        assert!(
+            !row.abc.contains('\n') && !row.abc.contains('\t'),
+            "unexpected control char in abc path: {:?}",
+            row.abc
+        );
+        rows.push(row);
+    }
+    rows
+}
 
 /// The corpus root: `$EREK_CORPUS_ROOT` or `exports/corpus` (the root
 /// package's manifest dir is the repo root).
@@ -46,108 +97,40 @@ pub fn corpus_root() -> PathBuf {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"))
 }
 
-/// Every fixture path in the manifest (all 5517 rows, sorted for
-/// determinism), parsed with python3's standard JSON library.
+/// Every fixture path in the manifest (`7,435` rows, sorted for determinism).
 pub fn manifest_paths(root: &Path) -> Vec<String> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-paths = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        assert "\n" not in row["abc"] and "\t" not in row["abc"]
-        paths.append(row["abc"])
-for path in sorted(paths):
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 fixture paths")
-        .lines()
-        .map(str::to_string)
-        .collect()
+    let mut paths: Vec<String> = read_manifest_rows(root)
+        .into_iter()
+        .map(|r| r.abc)
+        .collect();
+    paths.sort();
+    paths
 }
 
-/// The non-test262 fixture paths (2832 rows: the project + upstream
-/// corpus plus the gen-opcode fixtures, sorted for determinism).
+/// The non-test262 fixture paths (`3,902` rows: project + upstream + local/gen-opcode,
+/// sorted for determinism).
 ///
 /// The Stage-A/Stage-B decompile corpus gates are scoped to this set
-/// (`dream_gate_t262` covers the 2685 compiled test262 rows separately).
+/// (`dream_gate_t262` covers the `3,533` compiled test262 rows separately).
 pub fn project_manifest_paths(root: &Path) -> Vec<String> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-paths = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        assert "\n" not in row["abc"] and "\t" not in row["abc"]
-        if row["origin"]["kind"] == "test262":
-            continue
-        paths.append(row["abc"])
-for path in sorted(paths):
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 fixture paths")
-        .lines()
-        .map(str::to_string)
-        .collect()
+    let mut paths: Vec<String> = read_manifest_rows(root)
+        .into_iter()
+        .filter(|r| r.origin.kind != "test262")
+        .map(|r| r.abc)
+        .collect();
+    paths.sort();
+    paths
 }
 
-/// The 1149 runtime-passed fixture paths (sorted for determinism),
-/// parsed with python3's standard JSON library.
+/// Runtime-passed fixture paths (sorted for determinism).
 pub fn runtime_passed_paths(root: &Path) -> Vec<String> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-paths = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        if row["runtime"]["status"] == "passed":
-            paths.append(row["abc"])
-for path in sorted(paths):
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 fixture paths")
-        .lines()
-        .map(str::to_string)
-        .collect()
+    let mut paths: Vec<String> = read_manifest_rows(root)
+        .into_iter()
+        .filter(|r| r.runtime.status == "passed")
+        .map(|r| r.abc)
+        .collect();
+    paths.sort();
+    paths
 }
 
 /// Decode + lift one corpus fixture to a module.

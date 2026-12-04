@@ -1,5 +1,5 @@
 //! Rung-matrix + driver arm coverage: the `EREK_TAINT_RUNG`
-//! env only feeds `#[ignore]`d root-package suites, so the rung-0/1
+//! env only feeds corpus-gated root-package suites, so the rung-0/1
 //! oracle arms are covered IN-CRATE by constructing
 //! `TaintConfig { alias_rung: 0/1/2, .. }` directly and running
 //! mechanism fixtures through `run_taint`/`run_taint_full`. Also: the

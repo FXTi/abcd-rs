@@ -7,7 +7,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion SSA [`erek_ir::Module
 `erek-hbc-lower` is the outbound converter from container-independent `erek-ir` SSA modules—lifted from Hermes `.hbc` (`v84`–`v99`), OpenHarmony/ArkCompiler `.abc`, or constructed programmatically—into deterministic (`N20`) Hermes V1 (`v99`) `.hbc` binaries accepted by upstream `hermes` and `hbcdump`:
 
 - **Allowed workspace dependencies**: `erek-ir` (semantic SSA IR, `DomTree`, `ExceptionHandlerMap`), `erek-hbc-file` (`.hbc` container model & `HbcBuilder`), and `erek-hbc-isa` (`v99` bytecode encoding, switch tables, and `SHLocals` call-frame ABI).
-- **Strict non-dependencies**: `erek-hbc-lower` **never** depends on `erek-analysis`, `erek-hbc-lift`, or `erek-opt` in `[dependencies]` (`erek-hbc-lift` and `erek-opt` appear only in `[dev-dependencies]` for roundtrip and live-VM oracle tests).
+- **Strict non-dependencies**: `erek-hbc-lower` **never** depends on `erek-analysis`, `erek-hbc-lift`, or `erek-opt` in `[dependencies]` (`erek-hbc-lift` appears only in `[dev-dependencies]` for L1 `v99` roundtrip tests; cross-crate and live-VM corpus oracle suites live in `erek-workspace`'s `hbc-pipeline` target).
 - **Three lowering entrypoints**:
   - `lower_to_hbc_v99(&Module) -> Result<Vec<u8>, LowerError>`: one-call `v99` `.hbc` synthesis with default options.
   - `lower_to_hbc_v99_with_options(&Module, &LowerOptions) -> Result<(Vec<u8>, LowerStats), LowerError>`: configurable `DebugInfo` emission plus lowering telemetry (`LowerStats`).
@@ -72,6 +72,6 @@ fn emit_v99_bundle(module: &Module) -> Result<Vec<u8>, LowerError> {
 ./scripts/run-capped.sh cargo fmt -p erek-hbc-lower -- --check
 ./scripts/run-capped.sh cargo clippy -p erek-hbc-lower --all-targets -- -D warnings
 ./scripts/run-capped.sh env RUSTDOCFLAGS="-D warnings" cargo doc -p erek-hbc-lower --no-deps
-./scripts/run-capped.sh ./scripts/test-local.sh crate erek-hbc-lower
-./scripts/run-capped.sh cargo test -p erek-hbc-lower --test hermes_v99_vm_oracle --release -- --ignored --nocapture
+./scripts/run-capped.sh cargo test -p erek-hbc-lower
+./scripts/run-capped.sh cargo test -p erek-workspace --test hbc-pipeline hermes_lower_oracle --release -- --ignored --nocapture
 ```

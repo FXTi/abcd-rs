@@ -2,6 +2,8 @@
 
 mod common;
 
+mod closures_and_scopes_fidelity;
+mod folds_and_esm_conformance;
 mod golden_async;
 mod golden_async_generator;
 mod golden_class;
@@ -11,9 +13,9 @@ mod golden_module;
 mod golden_split_extension;
 mod golden_structure;
 mod golden_template;
-mod hbc_v1_wave4;
-mod issue95_remediations;
+mod hermes_v1_emission;
 mod regions_crafted;
-mod round5_wave1;
-mod round5_wave2;
-mod structure_w8;
+mod split_module_records;
+mod stack_and_scale_safety;
+mod structure_cuts;
+mod surface_and_surrogates;

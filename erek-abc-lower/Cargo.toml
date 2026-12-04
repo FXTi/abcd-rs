@@ -7,6 +7,9 @@ license.workspace = true
 version.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 # Crate-graph invariant (design/ir.md §1, §5): layering is lift =
 # decode→IR, opt = IR→IR, lower = IR→file. The lower pipeline is the ONLY
 # IR consumer allowed to see the format layer. The LIBRARY may depend on

@@ -7,6 +7,9 @@ version.workspace = true
 license.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 [dependencies]
 erek-abc-file.workspace = true
 erek-abc-isa.workspace = true

@@ -133,7 +133,7 @@
 //!   getters are pure map lookups that answer `""` for missing entries
 //!   (debug_info_extractor.cpp GetSourceFile/GetSourceCode); only the
 //!   constructor throws (N55 — the hard `Error::DebugInfoExtraction` at
-//!   open, pinned by debug_n55_decode.rs). The per-method nulls are FFI
+//!   open, pinned by debug_lnp_decode.rs). The per-method nulls are FFI
 //!   defense, unreachable for immutable bytes.
 
 use erek_abc_file::{

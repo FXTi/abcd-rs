@@ -1,20 +1,14 @@
 //! Shared helpers for `erek-decompile` tests.
 //!
-//! - Hand-built module scaffolding (mirrors `erek-analysis`'s testutil:
-//!   blocks get terminators, results are wired to `ValueDef::Inst`, CFG
-//!   edges are recorded on the successor side).
-//! - Corpus harness (`corpus_root` / `manifest_paths`): the exported
-//!   GHCR corpus + python3 manifest pattern of
-//!   `erek-abc-lift/tests/corpus_lift_verify.rs`.
+//! Hand-built module scaffolding (mirrors `erek-analysis`'s testutil:
+//! blocks get terminators, results are wired to `ValueDef::Inst`, CFG
+//! edges are recorded on the successor side).
 
-// Each test binary uses a different subset.
+// Each test module uses a different subset.
 #![allow(
     dead_code,
     reason = "shared integration test harness helpers used selectively across test modules"
 )]
-
-use std::path::PathBuf;
-use std::process::Command;
 
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
@@ -211,49 +205,4 @@ pub fn add(m: &mut Module, b: BlockId, l: ValueId, r: ValueId) -> ValueId {
 /// Intern a name.
 pub fn intern(m: &mut Module, s: &str) -> Sym {
     m.sym.intern(s)
-}
-
-/// The corpus root: `$EREK_CORPUS_ROOT` or `exports/corpus`.
-pub fn corpus_root() -> PathBuf {
-    std::env::var_os("EREK_CORPUS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("exports")
-                .join("corpus")
-        })
-}
-
-/// Every fixture path in the manifest (all 5517 rows, sorted for
-/// determinism), parsed with python3's standard JSON library.
-pub fn manifest_paths(root: &std::path::Path) -> Vec<String> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-paths = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        assert "\n" not in row["abc"] and "\t" not in row["abc"]
-        paths.append(row["abc"])
-for path in sorted(paths):
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 fixture paths")
-        .lines()
-        .map(str::to_string)
-        .collect()
 }

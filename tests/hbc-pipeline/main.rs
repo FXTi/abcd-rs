@@ -22,6 +22,9 @@ use std::path::PathBuf;
 mod corpus_offline;
 mod dream_gate;
 mod e2e_synthetic;
+mod hermes_file_oracle;
+mod hermes_lift_oracle;
+mod hermes_lower_oracle;
 mod rnoh_e2e;
 mod v99_rewrite_gate;
 

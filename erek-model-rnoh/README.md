@@ -30,6 +30,8 @@ React Native for OpenHarmony (`RNOH`, `.abc` ArkTS ↔ `.hbc` React Native JS) c
 
 ## Verification
 
+Domain-organized L1 integration and `256 KiB`-stack tests live in [`tests/integration/`](tests/integration/main.rs) (`rnoh_cross_bridge`, `rnoh_hap_determinism`, `rnoh_bridge_soundness`):
+
 ```sh
-./scripts/run-capped.sh ./scripts/test-local.sh crate erek-model-rnoh
+./scripts/run-capped.sh cargo test -p erek-model-rnoh
 ```

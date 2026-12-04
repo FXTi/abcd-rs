@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
@@ -18,4 +21,3 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 erek-hbc-lift = { workspace = true }
-erek-opt = { workspace = true }

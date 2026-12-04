@@ -89,7 +89,7 @@ fn first_diff(rel: &str, ours: &[u8], reference: &[u8]) -> String {
 #[ignore = "requires exported GHCR corpus"]
 fn exported_corpus_pandasm_byte_identical() {
     let root = crate::exported_corpus_root();
-    let rows = crate::manifest_select(&root, crate::SELECT_ABC_PANDASM);
+    let rows = crate::manifest_abc_pandasm_rows(&root);
     let filter = std::env::var("EREK_PANDASM_DIS_FILTER").ok();
     let ledger = load_ledger();
     // Reverse index: path → divergence class (double-listing is red).
@@ -102,15 +102,12 @@ fn exported_corpus_pandasm_byte_identical() {
             );
         }
     }
-    let seen: BTreeSet<&str> = rows
-        .iter()
-        .map(|line| line.split_once('\t').expect("manifest paths").0)
-        .collect();
+    let seen: BTreeSet<&str> = rows.iter().map(|(abc, _)| abc.as_str()).collect();
 
     // In-scope rows, in manifest order (the filter preserves order).
     let scoped: Vec<(&str, &str)> = rows
         .iter()
-        .map(|line| line.split_once('\t').expect("manifest paths"))
+        .map(|(abc, pa)| (abc.as_str(), pa.as_str()))
         .filter(|(rel, _)| filter.as_ref().is_none_or(|f| rel.contains(f.as_str())))
         .collect();
 

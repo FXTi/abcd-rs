@@ -13,10 +13,11 @@
 //! - Entity & `--merge-abc` metadata identity rewrites (`arithmetic`,
 //!   `moduleRecordIdx`, `scopeNames`, `moduleRequestPhaseIdx`).
 
-use erek_abc_file::{decode, encode};
+use erek_abc_file::{FileSummary, LiteralValue, VerifySummary, decode, encode, inspect_summary};
 use erek_abc_isa::{Version, decode as decode_isa, encode as encode_isa};
 use rayon::prelude::*;
-use std::process::Command;
+use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader};
 
 mod pandasm_asm;
 mod pandasm_dis;
@@ -42,42 +43,111 @@ fn assert_private_fixture_optional(path: &std::path::Path) {
     );
 }
 
-/// Parse the corpus manifest with Python's standard JSON parser.
-pub(crate) fn manifest_select(root: &std::path::Path, select: &str) -> Vec<String> {
-    let program = format!(
-        r#"
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-{select}
-"#
-    );
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(program)
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "manifest selection failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 manifest selection")
-        .lines()
-        .map(str::to_owned)
+#[derive(serde::Deserialize)]
+struct ManifestEntry {
+    abc: String,
+    pandasm: String,
+    case: String,
+}
+
+fn read_manifest_entries(root: &std::path::Path) -> Vec<ManifestEntry> {
+    let index_path = root.join("index.jsonl");
+    let file = std::fs::File::open(&index_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", index_path.display()));
+    let mut out = Vec::new();
+    for (lineno, line_res) in BufReader::new(file).lines().enumerate() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: ManifestEntry = serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("invalid JSON at index.jsonl:{}: {e}", lineno + 1));
+        assert!(
+            !entry.abc.contains('\n')
+                && !entry.abc.contains('\t')
+                && !entry.pandasm.contains('\n')
+                && !entry.pandasm.contains('\t'),
+            "unexpected control character in manifest paths: {:?}",
+            entry.abc
+        );
+        out.push(entry);
+    }
+    out
+}
+
+pub(crate) fn manifest_abc_paths(root: &std::path::Path) -> Vec<String> {
+    read_manifest_entries(root)
+        .into_iter()
+        .map(|e| e.abc)
         .collect()
 }
 
-/// Every row, as its `abc` path.
-const SELECT_ABC: &str = r#"        assert "\n" not in row["abc"] and "\t" not in row["abc"]
-        print(row["abc"])"#;
+pub(crate) fn manifest_abc_pandasm_rows(root: &std::path::Path) -> Vec<(String, String)> {
+    read_manifest_entries(root)
+        .into_iter()
+        .map(|e| (e.abc, e.pandasm))
+        .collect()
+}
 
-/// Every row, as `abc<TAB>pandasm`.
-pub(crate) const SELECT_ABC_PANDASM: &str = r#"        assert all("\n" not in row[key] and "\t" not in row[key] for key in ("abc", "pandasm"))
-        print(row["abc"] + "\t" + row["pandasm"])"#;
+fn summary_from_decoded(
+    file: &erek_abc_file::File,
+    entity_index_entries: usize,
+    verify: bool,
+) -> FileSummary {
+    let methods: Vec<_> = file.all_methods().collect();
+    let methods_with_body = methods.iter().filter(|(_, m)| m.body.is_some()).count();
+    let debug_infos = methods.iter().filter(|(_, m)| m.debug.is_some()).count();
+    let verify_summary = verify.then(|| {
+        let instructions_decoded = methods
+            .iter()
+            .filter_map(|(_, m)| m.body.as_ref())
+            .map(|b| b.insn_count())
+            .sum();
+        VerifySummary {
+            methods_checked: methods_with_body,
+            instructions_decoded,
+        }
+    });
+    FileSummary {
+        version: file.version,
+        checksum: file.checksum,
+        size: file.size,
+        file_type: file.file_type,
+        strings: file.strings.len(),
+        lossy_strings: file.strings.lossy_count(),
+        classes: file.classes.len(),
+        external_classes: file.classes.values().filter(|c| c.is_external).count(),
+        methods: methods.len(),
+        methods_with_body,
+        fields: file.classes.values().map(|c| c.fields.len()).sum(),
+        literal_arrays: file.literal_arrays.len(),
+        entity_index_entries,
+        debug_infos,
+        verify: verify_summary,
+    }
+}
+
+fn assert_summary_matches_decoded(bytes: &[u8], file: &erek_abc_file::File, ctx: &str) {
+    let fast = inspect_summary(bytes, false)
+        .unwrap_or_else(|e| panic!("inspect_summary(false) failed on {ctx}: {e}"));
+    let verified = inspect_summary(bytes, true)
+        .unwrap_or_else(|e| panic!("inspect_summary(true) failed on {ctx}: {e}"));
+    assert_eq!(
+        fast.entity_index_entries, verified.entity_index_entries,
+        "{ctx}"
+    );
+    assert_eq!(
+        fast,
+        summary_from_decoded(file, fast.entity_index_entries, false),
+        "fast summary mismatch on {ctx}"
+    );
+    assert_eq!(
+        verified,
+        summary_from_decoded(file, verified.entity_index_entries, true),
+        "verified summary mismatch on {ctx}"
+    );
+}
 
 /// The whole production file decodes with the vendored 24.0.0.0 opcode
 /// table (see `design/isa-compat.md`: 12.0.6.0 is a strict subset of 24).
@@ -98,6 +168,7 @@ fn modules_abc_decodes_fully_with_v24_table() {
     let mut methods = 0usize;
     let mut instructions = 0usize;
     let mut proto_shorty = 0usize;
+    let mut multi_row_debug = 0usize;
     for c in file.classes.values() {
         classes += 1;
         for m in &c.methods {
@@ -108,6 +179,9 @@ fn modules_abc_decodes_fully_with_v24_table() {
             if let Some(body) = &m.body {
                 instructions += body.insn_count();
             }
+            if m.debug.as_ref().is_some_and(|d| d.line_table.len() > 1) {
+                multi_row_debug += 1;
+            }
         }
     }
 
@@ -115,18 +189,23 @@ fn modules_abc_decodes_fully_with_v24_table() {
     assert!(classes >= 2000, "expected >=2000 classes, got {classes}");
     assert!(methods >= 12000, "expected >=12000 methods, got {methods}");
     assert!(
+        multi_row_debug > 0,
+        "expected multi-row DWARF/LNP line_table methods in modules.abc"
+    );
+    assert!(
         instructions > 2_000_000,
         "expected >2,000,000 decoded instructions, got {instructions}"
     );
+    assert_summary_matches_decoded(&data, &file, "modules.abc");
 }
 
-/// Exercise the ISA encode/decode layer for every decoded method body across
-/// all 5,517 corpus fixtures, including version-header agreement.
+/// Exercise the ISA encode/decode layer, nested literal-array resolution, and
+/// `inspect_summary(false/true)` parity across all `7,435` corpus fixtures.
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn exported_corpus_method_bytecodes_roundtrip_through_isa() {
     let root = exported_corpus_root();
-    let rows = manifest_select(&root, SELECT_ABC);
+    let rows = manifest_abc_paths(&root);
     assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     let methods: usize = rows
         .par_iter()
@@ -152,6 +231,24 @@ fn exported_corpus_method_bytecodes_roundtrip_through_isa() {
                 "version mismatch at {}",
                 path.display()
             );
+
+            // Guard against unresolved raw file-offset slots in nested literal arrays (`v2-P1a`).
+            let num_la = file.literal_arrays.len() as u32;
+            for array in &file.literal_arrays {
+                for val in &array.values {
+                    if let LiteralValue::LiteralArray(la_idx) = val {
+                        assert!(
+                            la_idx.0 < num_la,
+                            "{rel}: unresolved nested literal-array reference {:#x} (table len {num_la})",
+                            la_idx.0
+                        );
+                    }
+                }
+            }
+
+            // Verify `inspect_summary(false/true)` parity across all 7,435 fixtures.
+            assert_summary_matches_decoded(&data, &file, rel);
+
             let mut methods = 0usize;
             for class in file.classes.values() {
                 for method in &class.methods {
@@ -469,7 +566,7 @@ fn rewritten_corpus_module_request_phase_cases() {
     );
 }
 
-/// Across all 5,517 exported corpus fixtures, verify that lazy zero-copy
+/// Across all `7,435` exported corpus fixtures, verify that lazy zero-copy
 /// decoding (`erek_abc_file::decode_lazy`, `#49`) produces byte-identical `pandasm`
 /// disassembly to eager `erek_abc_file::decode` and keeps every method body in
 /// `MethodCode::Span` form without upfront `Vec<Bytecode>` materialization.
@@ -477,7 +574,7 @@ fn rewritten_corpus_module_request_phase_cases() {
 #[ignore = "requires exported GHCR corpus"]
 fn exported_corpus_decode_lazy_matches_eager_pandasm() {
     let root = exported_corpus_root();
-    let rows = manifest_select(&root, SELECT_ABC);
+    let rows = manifest_abc_paths(&root);
     assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     rows.par_iter().for_each(|rel| {
         let path = root.join(rel);
@@ -501,14 +598,14 @@ fn exported_corpus_decode_lazy_matches_eager_pandasm() {
     });
 }
 
-/// Across all 5,517 exported corpus fixtures, verify that parallel lifting
+/// Across all `7,435` exported corpus fixtures, verify that parallel lifting
 /// (`LiftOptions { parallel: true }`, `#84`) produces a 100% structurally
 /// identical `erek_ir::Module` to sequential lifting (`parallel: false`).
 #[test]
 #[ignore = "requires exported GHCR corpus"]
 fn exported_corpus_parallel_lift_matches_sequential_structurally() {
     let root = exported_corpus_root();
-    let rows = manifest_select(&root, SELECT_ABC);
+    let rows = manifest_abc_paths(&root);
     assert_eq!(rows.len(), 7435, "expected the full 7435-fixture corpus");
     rows.par_iter().for_each(|rel| {
         let path = root.join(rel);
@@ -554,8 +651,147 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
     });
 }
 
+/// Render one literal array offset-independently using an explicit workstack.
+fn render_literal_array_structural(file: &erek_abc_file::File, root_index: u32) -> String {
+    enum Step<'a> {
+        EnterArray(u32),
+        ExitArray(u32),
+        Slice(&'a [LiteralValue], usize),
+        Val(&'a LiteralValue),
+    }
+    let mut visiting = HashSet::new();
+    let mut out = String::new();
+    let mut stack = vec![Step::EnterArray(root_index)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::EnterArray(index) => {
+                if !visiting.insert(index) {
+                    out.push_str("cycle");
+                    continue;
+                }
+                let Some(array) = file.literal_arrays.get(index as usize) else {
+                    visiting.remove(&index);
+                    out.push_str(&format!("oob:{index}"));
+                    continue;
+                };
+                out.push('[');
+                stack.push(Step::ExitArray(index));
+                stack.push(Step::Slice(&array.values, 0));
+            }
+            Step::ExitArray(index) => {
+                visiting.remove(&index);
+                out.push(']');
+            }
+            Step::Slice(slice, idx) => {
+                if idx < slice.len() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    stack.push(Step::Slice(slice, idx + 1));
+                    stack.push(Step::Val(&slice[idx]));
+                }
+            }
+            Step::Val(value) => match value {
+                LiteralValue::String(sid) | LiteralValue::EtsImplements(sid) => {
+                    out.push_str(&format!("s:{}", file.strings.resolve(*sid).unwrap_or("?")));
+                }
+                LiteralValue::Method(midx)
+                | LiteralValue::GeneratorMethod(midx)
+                | LiteralValue::AsyncGeneratorMethod(midx)
+                | LiteralValue::Getter(midx)
+                | LiteralValue::Setter(midx) => {
+                    let name = file
+                        .method_by_idx(*midx)
+                        .and_then(|(_, _, m)| file.strings.resolve(m.name))
+                        .unwrap_or("?");
+                    out.push_str(&format!("m:{name}"));
+                }
+                LiteralValue::LiteralArray(idx) => stack.push(Step::EnterArray(idx.0)),
+                LiteralValue::ArrayF32(v) => out.push_str(&format!(
+                    "typed:f32:n{}:{:?}",
+                    v.len(),
+                    v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                )),
+                LiteralValue::ArrayF64(v) => out.push_str(&format!(
+                    "typed:f64:n{}:{:?}",
+                    v.len(),
+                    v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                )),
+                LiteralValue::ArrayString(v) => out.push_str(&format!(
+                    "typed:string:n{}:{:?}",
+                    v.len(),
+                    v.iter()
+                        .map(|&s| file.strings.resolve(s).unwrap_or("?"))
+                        .collect::<Vec<_>>()
+                )),
+                other => out.push_str(&format!("{other:?}")),
+            },
+        }
+    }
+    out
+}
+
+fn literal_snapshot(file: &erek_abc_file::File) -> BTreeSet<String> {
+    (0..file.literal_arrays.len() as u32)
+        .map(|i| render_literal_array_structural(file, i))
+        .collect()
+}
+
+/// Identity rewrite of every sendable-case fixture (`v2-P1a`): decode -> encode ->
+/// decode must succeed and preserve nested literal-array content (including
+/// `sendable-class-export-1`'s unregistered `[i32:0]` field-type array).
+#[test]
+#[ignore = "requires exported GHCR corpus"]
+fn rewritten_sendable_fixtures_preserve_literal_content() {
+    let root = exported_corpus_root();
+    let entries = read_manifest_entries(&root);
+    let sendables: Vec<&ManifestEntry> = entries
+        .iter()
+        .filter(|e| e.case.contains("sendable"))
+        .collect();
+    assert_eq!(
+        sendables.len(),
+        229,
+        "expected all 229 sendable corpus fixtures"
+    );
+
+    sendables.par_iter().for_each(|entry| {
+        let rel = entry.abc.as_str();
+        let data = std::fs::read(root.join(rel)).expect("fixture");
+        let file = decode(&data).unwrap_or_else(|e| panic!("decode {rel}: {e:?}"));
+        if entry.case == "upstream/bytecode/ts/api18/sendable-class-export-1" {
+            let version = rel.split('/').next().expect("version path");
+            if matches!(version, "13.0.1.0" | "24.0.0.0") {
+                let found = file.literal_arrays.iter().any(|array| {
+                    array.values.iter().any(|value| {
+                        matches!(
+                            value,
+                            LiteralValue::LiteralArray(idx)
+                                if file
+                                    .literal_arrays
+                                    .get(idx.0 as usize)
+                                    .is_some_and(|target| target.values == vec![LiteralValue::Integer(0)])
+                        )
+                    })
+                });
+                assert!(found, "{rel}: nested [i32:0] array must be decoded");
+            }
+        }
+        let expected = literal_snapshot(&file);
+        let output = encode(&file).unwrap_or_else(|e| panic!("encode {rel}: {e:?}"));
+        let rewritten = decode(&output).unwrap_or_else(|e| panic!("decode rewritten {rel}: {e:?}"));
+        assert_eq!(
+            literal_snapshot(&rewritten),
+            expected,
+            "{rel}: literal content must survive identity rewrite"
+        );
+    });
+}
+
 /// On local `modules.abc` (when present), verify that parallel lifting over a
-/// lazy-decoded container is 100% structurally identical to sequential lifting.
+/// lazy-decoded container is 100% structurally identical to sequential lifting,
+/// `verify_module` reports zero errors across all `58,699` functions, offset-0
+/// back-edge pre-entries hold, and `DefineSendableClass` `member_attrs` match.
 #[test]
 #[ignore = "requires local-only modules.abc (gitignored)"]
 fn modules_abc_parallel_lift_matches_sequential_structurally() {
@@ -585,6 +821,36 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
     .expect("parallel lift modules.abc");
     erek_ir::modules_structurally_eq(&m_seq, &m_par)
         .expect("modules.abc parallel vs sequential Module must be 100% structurally identical");
+
+    assert_eq!(m_seq.functions.len(), 58_699, "commercial function count");
+    let report = erek_ir::verify_module(&m_seq);
+    assert!(
+        report.errors.is_empty(),
+        "modules.abc verify_module errors: {:?}",
+        &report.errors[..report.errors.len().min(10)]
+    );
+
+    for raw_fid in [27_285u32, 46_771, 55_058, 55_421, 56_759] {
+        let f = &m_seq.functions[erek_ir::FuncId::new(raw_fid).index()];
+        let pre_entry = f.blocks[0];
+        let header0 = f.blocks[1];
+        assert!(m_seq.blocks[pre_entry.index()].preds.is_empty());
+        assert!(matches!(
+            m_seq.insts[m_seq.blocks[pre_entry.index()].insts[0].index()].op,
+            erek_ir::Op::Branch { dest } if dest == header0
+        ));
+        assert!(m_seq.blocks[header0.index()].preds.len() >= 2);
+    }
+
+    let sendable_attrs: Vec<usize> = m_seq
+        .insts
+        .iter()
+        .filter_map(|i| match &i.op {
+            erek_ir::Op::DefineSendableClass(d) => Some(d.member_attrs.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sendable_attrs, vec![4, 0, 16, 8, 1, 0]);
 }
 
 /// Across all 128 exported upstream `.pa` assembly & verifier-tests inputs

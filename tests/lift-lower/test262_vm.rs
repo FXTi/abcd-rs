@@ -69,8 +69,8 @@
 //!   (`rearrange_ic_slots` in erek-abc-lower/src/isel.rs): one-byte-slot
 //!   instructions re-allocate first from 0, sixteen-bit ones continue,
 //!   one-byte overflow degrades to the runtime's INVALID_IC_SLOT (0xFF)
-//!   no-cache sentinel. Regression-pinned by the `n71_ic_slots` suite
-//!   over the exact 24-row set.
+//!   no-cache sentinel. Regression-pinned by this full `test262-vm` oracle
+//!   (including the exact 24-row set) and `erek-abc-lower` L1 tests.
 //! - **behavior-exit-code (29 rows)**: candidate runs but exit_code
 //!   diverges from the baked record (exit 0 → 255, Test262Error×27 /
 //!   TypeError×2): genuine semantic divergences of the lift→lower
@@ -100,9 +100,9 @@
 //!   --image "$ARK_TEST_IMAGE" --jobs 4
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::Command;
 
 use erek_abc_lower::LowerOptions;
 use rayon::prelude::*;
@@ -131,47 +131,45 @@ fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
 
     // Selection: every row with origin.kind == "test262", optionally
     // restricted to the comma-separated cases in EREK_TEST262_VM_CASE.
-    // Paths are sorted so reports are deterministic. The same python
-    // invocation writes the FILTERED index (raw test262 JSONL lines,
-    // sorted by abc path) that the compare step consumes. (Same python3
-    // JSON pattern as corpus_lower_oracle.)
+    // Paths are sorted so reports are deterministic, and the filtered raw
+    // JSONL lines are written directly in Rust to `out_index`.
     std::fs::create_dir_all(&out_root).expect("create test262 VM output root");
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, os, sys
-cases = set(filter(None, (c.strip() for c in os.environ.get("EREK_TEST262_VM_CASE", "").split(","))))
-rows = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        if row["origin"]["kind"] != "test262":
-            continue
-        if cases and row["case"] not in cases:
-            continue
-        rows.append((row["abc"], line))
-rows.sort()
-with open(sys.argv[2], "w", encoding="utf-8") as filtered:
-    for _, line in rows:
-        filtered.write(line)
-for path, _ in rows:
-    assert "\n" not in path and "\t" not in path
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .arg(&out_index)
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let paths = String::from_utf8(output.stdout).expect("UTF-8 fixture paths");
-
     let case_filter = std::env::var("EREK_TEST262_VM_CASE").unwrap_or_default();
+    let cases_set: BTreeSet<&str> = case_filter
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let index_file = std::fs::File::open(root.join("index.jsonl")).expect("open index.jsonl");
+    let mut selected_rows: Vec<(String, String)> = Vec::new();
+    for line_res in BufReader::new(index_file).lines() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(trimmed).expect("valid index JSON");
+        if row["origin"]["kind"].as_str() != Some("test262") {
+            continue;
+        }
+        let case = row["case"].as_str().unwrap_or("");
+        if !cases_set.is_empty() && !cases_set.contains(case) {
+            continue;
+        }
+        let abc = row["abc"].as_str().expect("abc path").to_owned();
+        assert!(!abc.contains('\n') && !abc.contains('\t'));
+        selected_rows.push((abc, format!("{trimmed}\n")));
+    }
+    selected_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut filtered_jsonl = String::new();
+    let mut path_lines = Vec::with_capacity(selected_rows.len());
+    for (abc, raw_line) in selected_rows {
+        filtered_jsonl.push_str(&raw_line);
+        path_lines.push(abc);
+    }
+    std::fs::write(&out_index, filtered_jsonl).expect("write filtered test262 index.jsonl");
+    let paths = path_lines.join("\n");
+
     let full_run = case_filter.trim().is_empty();
 
     // Fresh output tree per run (same stale-file discipline as
