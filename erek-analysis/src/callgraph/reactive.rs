@@ -34,27 +34,40 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 pub const DYNAMIC_CONTEXT_CHANNEL_SYM: Sym = Sym::new(u32::MAX);
 
 /// Dense identifier for an application-level or instance-scoped key-value
-/// storage channel domain (`0` or `1`).
+/// storage or event channel domain (`0..4`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChannelDomain {
-    /// Primary singleton/global storage channel domain (`0`).
+    /// Primary singleton/global storage channel domain (`0`, e.g. OHOS `AppStorage`).
     Domain0 = 0,
-    /// Secondary handle/scoped storage channel domain (`1`).
+    /// Secondary handle/scoped storage channel domain (`1`, e.g. OHOS `LocalStorage`).
     Domain1 = 1,
+    /// Tertiary framework event/storage channel domain (`2`, e.g. RN `DeviceEventEmitter`).
+    Domain2 = 2,
+    /// Quaternary handle/scoped storage channel domain (`3`, e.g. RN `MMKV`).
+    Domain3 = 3,
 }
 
 impl ChannelDomain {
+    /// Total number of pre-indexed disjoint channel domains (`4`).
+    pub const COUNT: usize = 4;
+
     /// Primary singleton/global storage channel domain (`0`).
     pub const DOMAIN_0: Self = Self::Domain0;
 
     /// Secondary handle/scoped storage channel domain (`1`).
     pub const DOMAIN_1: Self = Self::Domain1;
 
-    /// Ordered array of both pre-indexed channel domains.
-    pub const ALL: [Self; 2] = [Self::Domain0, Self::Domain1];
+    /// Tertiary framework event/storage channel domain (`2`).
+    pub const DOMAIN_2: Self = Self::Domain2;
 
-    /// Zero-based dense array index (`0` or `1`).
+    /// Quaternary handle/scoped storage channel domain (`3`).
+    pub const DOMAIN_3: Self = Self::Domain3;
+
+    /// Ordered array of all pre-indexed channel domains.
+    pub const ALL: [Self; 4] = [Self::Domain0, Self::Domain1, Self::Domain2, Self::Domain3];
+
+    /// Zero-based dense array index (`0..ChannelDomain::COUNT`).
     #[must_use]
     #[inline]
     pub const fn idx(self) -> usize {
@@ -388,17 +401,17 @@ pub struct ReactiveModelIndex {
     /// `LoadProp` sites loading an instance-bound storage handle on a reactive view (`InstId -> ChannelDomain`).
     pub view_channel_handle_loads: HashMap<InstId, ChannelDomain>,
     /// Per-domain list of functions performing any write (static or dynamic key) to that domain.
-    pub all_channel_writer_funcs: [Box<[FuncId]>; 2],
+    pub all_channel_writer_funcs: [Box<[FuncId]>; ChannelDomain::COUNT],
     /// Per-domain list of functions performing dynamic-key writes to that domain.
-    pub dyn_channel_writer_funcs: [Box<[FuncId]>; 2],
+    pub dyn_channel_writer_funcs: [Box<[FuncId]>; ChannelDomain::COUNT],
     /// Per-domain map `key_sym -> writer functions` for constant-key channel writes.
-    pub channel_writer_funcs_by_key: [HashMap<Sym, Box<[FuncId]>>; 2],
+    pub channel_writer_funcs_by_key: [HashMap<Sym, Box<[FuncId]>>; ChannelDomain::COUNT],
     /// Per-domain flag indicating at least one dynamic/catch-all read exists in the module.
-    pub has_any_dyn_channel_read: [bool; 2],
+    pub has_any_dyn_channel_read: [bool; ChannelDomain::COUNT],
     /// Per-domain total static + dynamic write site count.
-    pub channel_write_site_count: [usize; 2],
+    pub channel_write_site_count: [usize; ChannelDomain::COUNT],
     /// Per-domain dynamic-key write site count.
-    pub dyn_channel_write_site_count: [usize; 2],
+    pub dyn_channel_write_site_count: [usize; ChannelDomain::COUNT],
     /// `Op::LoadSuper` instructions targeting known external SDK base methods.
     pub sdk_super_method_loads: HashSet<InstId>,
     /// `super.<method>(...)` call sites on known external SDK bases (`true` = returns `this`/primitive).
@@ -959,9 +972,12 @@ impl ReactiveModelIndex {
             }
         }
 
-        if self.channel_write_site_count == [0, 0]
-            && self.all_channel_writer_funcs[0].is_empty()
-            && self.all_channel_writer_funcs[1].is_empty()
+        let domain_needs_counts: [bool; ChannelDomain::COUNT] = std::array::from_fn(|di| {
+            self.channel_write_site_count[di] == 0
+                && self.dyn_channel_write_site_count[di] == 0
+                && self.all_channel_writer_funcs[di].is_empty()
+        });
+        if domain_needs_counts.into_iter().any(|b| b)
             && (!self.channel_api_calls.is_empty()
                 || !self.cand_channel_handle_calls.is_empty()
                 || !self.wrapper_calls.is_empty())
@@ -970,26 +986,37 @@ impl ReactiveModelIndex {
                 match call {
                     ChannelApiCall::Write { domain, key, .. } => {
                         let di = domain.idx();
-                        self.channel_write_site_count[di] += 1;
-                        if key.is_none() {
-                            self.dyn_channel_write_site_count[di] += 1;
+                        if domain_needs_counts[di] {
+                            self.channel_write_site_count[di] += 1;
+                            if key.is_none() {
+                                self.dyn_channel_write_site_count[di] += 1;
+                            }
                         }
                     }
                     ChannelApiCall::Read { domain, key: None } => {
-                        self.has_any_dyn_channel_read[domain.idx()] = true;
+                        let di = domain.idx();
+                        if domain_needs_counts[di] {
+                            self.has_any_dyn_channel_read[di] = true;
+                        }
                     }
                     ChannelApiCall::NewHandle {
                         domain,
                         init_obj: Some(_),
                     } => {
-                        self.channel_write_site_count[domain.idx()] += 1;
-                        self.dyn_channel_write_site_count[domain.idx()] += 1;
+                        let di = domain.idx();
+                        if domain_needs_counts[di] {
+                            self.channel_write_site_count[di] += 1;
+                            self.dyn_channel_write_site_count[di] += 1;
+                        }
                     }
                     _ => {}
                 }
             }
             for cand in self.cand_channel_handle_calls.values() {
                 let di = cand.domain.idx();
+                if !domain_needs_counts[di] {
+                    continue;
+                }
                 match cand.op {
                     CandChannelOp::Write { key, .. }
                     | CandChannelOp::Wrapper {
@@ -1012,6 +1039,9 @@ impl ReactiveModelIndex {
             for w in self.wrapper_calls.values() {
                 if let Some(dom) = w.channel_domain {
                     let di = dom.idx();
+                    if !domain_needs_counts[di] {
+                        continue;
+                    }
                     if w.init_arg.is_some() {
                         self.channel_write_site_count[di] += 1;
                         if w.channel_key.is_none() {
@@ -1034,21 +1064,27 @@ impl ReactiveModelIndex {
     /// `channel_api_calls` and `wrapper_calls` using `module` and `links`
     /// (matching the non-primitive writer semantics used by root-sliced PTA).
     pub fn rebuild_derived_tables_with_module(&mut self, module: &Module, links: &ModuleLinkTable) {
-        let had_explicit_counts =
-            self.channel_write_site_count != [0, 0] || self.dyn_channel_write_site_count != [0, 0];
+        let had_explicit_counts: [bool; ChannelDomain::COUNT] = std::array::from_fn(|di| {
+            self.channel_write_site_count[di] != 0 || self.dyn_channel_write_site_count[di] != 0
+        });
+        let domain_needs_writers: [bool; ChannelDomain::COUNT] =
+            std::array::from_fn(|di| self.all_channel_writer_funcs[di].is_empty());
         let pre_has_dyn_read = self.has_any_dyn_channel_read;
         self.rebuild_derived_tables();
 
-        if self.all_channel_writer_funcs[0].is_empty()
-            && self.all_channel_writer_funcs[1].is_empty()
+        if domain_needs_writers.into_iter().any(|b| b)
             && (!self.channel_api_calls.is_empty() || !self.wrapper_calls.is_empty())
         {
-            let mut all_writers: [Vec<FuncId>; 2] = [Vec::new(), Vec::new()];
-            let mut dyn_writers: [Vec<FuncId>; 2] = [Vec::new(), Vec::new()];
-            let mut by_key: [BTreeMap<Sym, Vec<FuncId>>; 2] = [BTreeMap::new(), BTreeMap::new()];
-            let mut write_counts = [0usize; 2];
-            let mut dyn_write_counts = [0usize; 2];
-            let mut has_dyn_read = [false; 2];
+            let mut all_writers: [Vec<FuncId>; ChannelDomain::COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut dyn_writers: [Vec<FuncId>; ChannelDomain::COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            let mut by_key: [BTreeMap<Sym, Vec<FuncId>>; ChannelDomain::COUNT] =
+                std::array::from_fn(|_| BTreeMap::new());
+            let mut write_counts = [0usize; ChannelDomain::COUNT];
+            let mut dyn_write_counts = [0usize; ChannelDomain::COUNT];
+            let mut has_dyn_read = [false; ChannelDomain::COUNT];
+            let mut saw_api_or_wrapper = [false; ChannelDomain::COUNT];
 
             let mut record_writer = |ch: ChannelDomain, fid: Option<FuncId>, key: Option<Sym>| {
                 let ci = ch.idx();
@@ -1079,6 +1115,7 @@ impl ReactiveModelIndex {
             for (&iid, &call) in &self.channel_api_calls {
                 match call {
                     ChannelApiCall::Write { domain, key, value } => {
+                        saw_api_or_wrapper[domain.idx()] = true;
                         if !is_definitely_pure_primitive_val(module, value) {
                             record_writer(domain, links.inst_func(module, iid), key);
                         }
@@ -1087,14 +1124,25 @@ impl ReactiveModelIndex {
                         domain,
                         init_obj: Some(val),
                     } => {
+                        saw_api_or_wrapper[domain.idx()] = true;
                         if !is_nullish_val(module, val)
                             && !is_definitely_pure_primitive_val(module, val)
                         {
                             record_writer(domain, links.inst_func(module, iid), None);
                         }
                     }
-                    ChannelApiCall::Read { domain, key: None } => {
-                        has_dyn_read[domain.idx()] = true;
+                    ChannelApiCall::Read { domain, key } => {
+                        saw_api_or_wrapper[domain.idx()] = true;
+                        if key.is_none() {
+                            has_dyn_read[domain.idx()] = true;
+                        }
+                    }
+                    ChannelApiCall::SharedHandle { domain }
+                    | ChannelApiCall::NewHandle {
+                        domain,
+                        init_obj: None,
+                    } => {
+                        saw_api_or_wrapper[domain.idx()] = true;
                     }
                     _ => {}
                 }
@@ -1102,6 +1150,7 @@ impl ReactiveModelIndex {
 
             for (&iid, w) in &self.wrapper_calls {
                 if let Some(ch) = w.channel_domain {
+                    saw_api_or_wrapper[ch.idx()] = true;
                     if w.channel_two_way
                         || w.init_arg
                             .is_some_and(|iv| !is_definitely_pure_primitive_val(module, iv))
@@ -1115,21 +1164,28 @@ impl ReactiveModelIndex {
                 }
             }
 
-            self.all_channel_writer_funcs = all_writers.map(Vec::into_boxed_slice);
-            self.dyn_channel_writer_funcs = dyn_writers.map(Vec::into_boxed_slice);
-            self.channel_writer_funcs_by_key = by_key.map(|m| {
-                m.into_iter()
+            for di in 0..ChannelDomain::COUNT {
+                if !domain_needs_writers[di] {
+                    continue;
+                }
+                self.all_channel_writer_funcs[di] =
+                    std::mem::take(&mut all_writers[di]).into_boxed_slice();
+                self.dyn_channel_writer_funcs[di] =
+                    std::mem::take(&mut dyn_writers[di]).into_boxed_slice();
+                self.channel_writer_funcs_by_key[di] = std::mem::take(&mut by_key[di])
+                    .into_iter()
                     .map(|(k, v)| (k, v.into_boxed_slice()))
-                    .collect()
-            });
-            if !had_explicit_counts {
-                self.channel_write_site_count = write_counts;
-                self.dyn_channel_write_site_count = dyn_write_counts;
+                    .collect();
+                if !had_explicit_counts[di] && saw_api_or_wrapper[di] {
+                    self.channel_write_site_count[di] = write_counts[di];
+                    self.dyn_channel_write_site_count[di] = dyn_write_counts[di];
+                }
+                if saw_api_or_wrapper[di] {
+                    self.has_any_dyn_channel_read[di] = self.has_any_dyn_channel_read[di]
+                        || pre_has_dyn_read[di]
+                        || has_dyn_read[di];
+                }
             }
-            self.has_any_dyn_channel_read = [
-                pre_has_dyn_read[0] || has_dyn_read[0],
-                pre_has_dyn_read[1] || has_dyn_read[1],
-            ];
         }
     }
 

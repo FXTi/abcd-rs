@@ -1,17 +1,20 @@
-//! `erek rewrite` — rewrite `.abc` through the full IR pipeline:
-//! `decode → lift → [opt] → lower → encode` (design/cli.md §2).
+//! `erek rewrite` — rewrite `.abc` or `.hbc` (`v84`–`v99` → `v99`) through the
+//! full IR pipeline: `decode → lift → [opt] → lower → encode` (design/cli.md §2).
 //!
-//! A writer command: the emitted bytes are a new `.abc` file. `--check`
-//! re-decodes the emitted bytes (a full structural decode — header, index
-//! regions, and every method body's instruction stream), re-lifts them to IR,
-//! and runs [`erek_ir::verify_module`] before they leave the process, so a
-//! pipeline bug surfaces as a tool error (exit 2) instead of a corrupt file on
-//! disk.
+//! A writer command: the emitted bytes are a new `.abc` or Hermes V1 (`v99`)
+//! `.hbc` file. `--check` re-decodes the emitted bytes (a full structural
+//! decode — header, index regions, and every method/function body's instruction
+//! stream), re-lifts them to IR, and runs [`erek_ir::verify_module`] before they
+//! leave the process, so a pipeline bug surfaces as a tool error (exit 2)
+//! instead of a corrupt file on disk.
 //!
-//! Whole-file lowering delegates to [`erek_abc_lower::rewrite_file_owned`]: the lifted
-//! module is verified ([`erek_ir::verify_module`]), optionally optimized, and
-//! lowered back onto the decoded [`File`] by value with synced constant/literal
-//! pools, IC slot sizing, and rebuilt per-method debug tables (`R3-H8`).
+//! For `.abc`, whole-file lowering delegates to
+//! [`erek_abc_lower::rewrite_file_owned`]: the lifted module is verified
+//! ([`erek_ir::verify_module`]), optionally optimized, and lowered back onto the
+//! decoded [`File`] by value with synced constant/literal pools, IC slot sizing,
+//! and rebuilt per-method debug tables (`R3-H8`). For `.hbc`, whole-module
+//! lowering delegates to [`erek_hbc_lower::lower_to_hbc_v99_with_options`],
+//! emitting deterministic (`N20`) Hermes V1 (`HbcVersion::V99`) bytecode.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,12 +56,14 @@ pub struct RewriteStats {
     pub optimized_changed: bool,
 }
 
-/// One rewritten module: the new `.abc` bytes plus provenance and stats.
+/// One rewritten module: the new `.abc` or `v99` `.hbc` bytes plus provenance and stats.
 #[derive(Clone, Debug)]
 pub struct RewrittenModule {
     /// Module name (from the input layer).
     pub name: String,
-    /// The rewritten `.abc` bytes.
+    /// Input/output bytecode container kind (`.abc` or `.hbc`).
+    pub kind: erek_pkg::BytecodeKind,
+    /// The rewritten `.abc` or `v99` `.hbc` bytes.
     pub abc: Vec<u8>,
     /// Human-readable provenance chain (from the input layer).
     pub provenance: String,
@@ -118,10 +123,16 @@ fn rewrite_core(
     opts: RewriteOptions,
     timings: bool,
 ) -> Result<RewrittenModule, CliError> {
-    if kind != erek_pkg::BytecodeKind::Abc {
-        return Err(CliError::User(format!(
-            "cannot rewrite {name} ({provenance}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)"
-        )));
+    match kind {
+        erek_pkg::BytecodeKind::HbcDelta => {
+            return Err(CliError::Tool(format!(
+                "rewrite {name} ({provenance}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
+            )));
+        }
+        erek_pkg::BytecodeKind::Hbc => {
+            return rewrite_hbc(name, kind, provenance, abc_in, opts, timings);
+        }
+        erek_pkg::BytecodeKind::Abc => {}
     }
     let ctx = || format!("rewrite {name} ({provenance})");
 
@@ -154,6 +165,16 @@ fn rewrite_core(
     // Stage 3 (optional): optimize.
     let t_rw = timings.then(Instant::now);
     let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut ir);
+    if optimized_changed {
+        let opt_report = verify_module(&ir);
+        if !opt_report.is_ok() {
+            return Err(CliError::Tool(format!(
+                "{}: post-optimize IR verify failed: {:?}",
+                ctx(),
+                opt_report.errors
+            )));
+        }
+    }
 
     // Stage 4: lower the IR back onto `file` by value via
     // `erek_abc_lower::rewrite_file_owned` (freeing replaced MethodSpan bodies
@@ -200,6 +221,7 @@ fn rewrite_core(
 
     Ok(RewrittenModule {
         name,
+        kind,
         abc,
         provenance,
         stats: RewriteStats {
@@ -210,6 +232,177 @@ fn rewrite_core(
             optimized_changed,
         },
     })
+}
+
+fn rewrite_hbc(
+    name: String,
+    kind: erek_pkg::BytecodeKind,
+    provenance: String,
+    hbc_in: Arc<[u8]>,
+    opts: RewriteOptions,
+    timings: bool,
+) -> Result<RewrittenModule, CliError> {
+    let ctx = || format!("rewrite {name} ({provenance})");
+    if erek_pkg::detect_bytecode_kind(&hbc_in) == Some(erek_pkg::BytecodeKind::HbcDelta) {
+        return Err(CliError::Tool(format!(
+            "{}: decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
+            ctx()
+        )));
+    }
+
+    // 1. Decode input `.hbc` (`v84`–`v99`) and drop raw backing bytes immediately.
+    let t_dec = timings.then(Instant::now);
+    let file = erek_hbc_file::HbcFile::decode(&hbc_in)
+        .map_err(|e| CliError::Tool(format!("{}: decode failed: {e}", ctx())))?;
+    drop(hbc_in);
+    let methods = file.functions.len();
+    let input_instructions: usize = file.functions.iter().map(|f| f.instructions.len()).sum();
+    let before_nonempty: Vec<bool> = if opts.check {
+        file.functions
+            .iter()
+            .map(|f| !f.instructions.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(start) = t_dec {
+        crate::log_timing(true, &name, "decode", start.elapsed());
+    }
+
+    // 2. Lift to SSA IR, drop decoded `HbcFile`, and run `verify_module`.
+    let t_lift = timings.then(Instant::now);
+    let mut ir = erek_hbc_lift::lift_hbc(&file)
+        .map_err(|e| CliError::Tool(format!("{}: lift failed: {e}", ctx())))?;
+    drop(file);
+    let report = verify_module(&ir);
+    if !report.is_ok() {
+        return Err(CliError::Tool(format!(
+            "{}: IR verify failed: {:?}",
+            ctx(),
+            report.errors
+        )));
+    }
+    if let Some(start) = t_lift {
+        crate::log_timing(true, &name, "lift", start.elapsed());
+    }
+
+    // 3. Optional IR optimization.
+    let t_rw = timings.then(Instant::now);
+    let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut ir);
+    if optimized_changed {
+        let opt_report = verify_module(&ir);
+        if !opt_report.is_ok() {
+            return Err(CliError::Tool(format!(
+                "{}: post-optimize IR verify failed: {:?}",
+                ctx(),
+                opt_report.errors
+            )));
+        }
+    }
+
+    // 4. Lower to Hermes V1 (`v99`) and drop `ir`.
+    let lowered = ir.functions.iter().filter(|f| !f.blocks.is_empty()).count();
+    let (out_bytes, _lower_stats) = erek_hbc_lower::lower_to_hbc_v99_with_options(
+        &ir,
+        &erek_hbc_lower::LowerOptions::default(),
+    )
+    .map_err(|e| CliError::Tool(format!("{}: lower failed: {e}", ctx())))?;
+    drop(ir);
+    if let Some(start) = t_rw {
+        crate::log_timing(true, &name, "rewrite", start.elapsed());
+    }
+
+    // 5. Re-decode emitted `v99` `.hbc` to measure output instruction count and,
+    //    under `--check`, assert `HbcVersion::V99`, function/body parity, + re-lift + `verify_module`.
+    let t_chk = (timings && opts.check).then(Instant::now);
+    let output_instructions =
+        check_or_count_emitted_hbc(&ctx, &out_bytes, opts.check, methods, &before_nonempty)?;
+    if let Some(start) = t_chk {
+        crate::log_timing(true, &name, "check", start.elapsed());
+    }
+
+    Ok(RewrittenModule {
+        name,
+        kind,
+        abc: out_bytes,
+        provenance,
+        stats: RewriteStats {
+            methods,
+            lowered,
+            input_instructions,
+            output_instructions,
+            optimized_changed,
+        },
+    })
+}
+
+fn check_or_count_emitted_hbc(
+    ctx: &dyn Fn() -> String,
+    hbc: &[u8],
+    check: bool,
+    expected_methods: usize,
+    before_nonempty: &[bool],
+) -> Result<usize, CliError> {
+    let redecoded = erek_hbc_file::HbcFile::decode(hbc).map_err(|e| {
+        if check {
+            CliError::Tool(format!(
+                "{}: --check: emitted bytes do not re-decode: {e}",
+                ctx()
+            ))
+        } else {
+            CliError::Tool(format!("{}: emitted .hbc failed to decode: {e}", ctx()))
+        }
+    })?;
+    let out_instructions: usize = redecoded
+        .functions
+        .iter()
+        .map(|f| f.instructions.len())
+        .sum();
+    if check {
+        if redecoded.header.version != erek_hbc_isa::HbcVersion::V99 {
+            return Err(CliError::Tool(format!(
+                "{}: --check: emitted .hbc version {:?} != HbcVersion::V99",
+                ctx(),
+                redecoded.header.version
+            )));
+        }
+        let out_methods = redecoded.functions.len();
+        if out_methods < expected_methods {
+            return Err(CliError::Tool(format!(
+                "{}: --check: function count shrank {expected_methods} -> {out_methods}",
+                ctx()
+            )));
+        }
+        for (idx, &was_nonempty) in before_nonempty.iter().enumerate() {
+            if was_nonempty
+                && redecoded
+                    .functions
+                    .get(idx)
+                    .is_none_or(|f| f.instructions.is_empty())
+            {
+                return Err(CliError::Tool(format!(
+                    "{}: --check: function {idx} body vanished after rewrite",
+                    ctx()
+                )));
+            }
+        }
+        let relifted = erek_hbc_lift::lift_hbc(&redecoded).map_err(|e| {
+            CliError::Tool(format!(
+                "{}: --check: emitted bytes failed to re-lift: {e}",
+                ctx()
+            ))
+        })?;
+        drop(redecoded);
+        let verify_report = verify_module(&relifted);
+        if !verify_report.is_ok() {
+            return Err(CliError::Tool(format!(
+                "{}: --check: re-lifted IR verify failed: {:?}",
+                ctx(),
+                verify_report.errors
+            )));
+        }
+    }
+    Ok(out_instructions)
 }
 
 /// Run the `--check` readback pipeline (`decode_lazy → parity → lift_file → verify_module`)
@@ -269,17 +462,23 @@ fn body_state(body: &Option<erek_abc_file::MethodBody>) -> &'static str {
     }
 }
 
-/// Rewrite every module and write one `<name>.abc` per module into
-/// `out_dir` (mirrors `dis::write_all`).
+fn output_ext(kind: erek_pkg::BytecodeKind) -> &'static str {
+    if kind.is_hbc() { "hbc" } else { "abc" }
+}
+
+/// Rewrite every module and write one `<name>.abc` or `<name>.hbc` per module
+/// into `out_dir` (mirrors `dis::write_all`).
 pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
     opts: RewriteOptions,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
     for m in modules {
-        if m.kind != erek_pkg::BytecodeKind::Abc {
-            return Err(CliError::User(format!(
-                "cannot rewrite {} ({}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)",
+        if m.kind == erek_pkg::BytecodeKind::HbcDelta
+            || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
+        {
+            return Err(CliError::Tool(format!(
+                "rewrite {} ({}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
                 m.name, m.provenance
             )));
         }
@@ -296,7 +495,8 @@ pub fn write_all(
         // anything is written, so a bad module aborts the batch rather
         // than leaving a corrupt file behind.
         let out = rewrite(m, opts)?;
-        let path = out_dir.join(format!("{}.abc", m.name));
+        let ext = output_ext(out.kind);
+        let path = out_dir.join(format!("{}.{ext}", m.name));
         std::fs::write(&path, &out.abc)
             .map_err(|e| CliError::Tool(format!("cannot write {}: {e}", path.display())))?;
         written.push((m.name.clone(), path, out.abc.len()));
@@ -311,9 +511,11 @@ pub(crate) fn write_all_owned(
     timings: bool,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
     for m in &modules {
-        if m.kind != erek_pkg::BytecodeKind::Abc {
-            return Err(CliError::User(format!(
-                "cannot rewrite {} ({}): .hbc binary rewriting (`erek-hbc-lower` targeting Hermes V1 v99) lands in Stage 3 (#111)",
+        if m.kind == erek_pkg::BytecodeKind::HbcDelta
+            || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
+        {
+            return Err(CliError::Tool(format!(
+                "rewrite {} ({}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
                 m.name, m.provenance
             )));
         }
@@ -327,7 +529,8 @@ pub(crate) fn write_all_owned(
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
         let out = rewrite_owned(m, opts, timings)?;
-        let path = out_dir.join(format!("{}.abc", out.name));
+        let ext = output_ext(out.kind);
+        let path = out_dir.join(format!("{}.{ext}", out.name));
         std::fs::write(&path, &out.abc)
             .map_err(|e| CliError::Tool(format!("cannot write {}: {e}", path.display())))?;
         let size = out.abc.len();
@@ -558,6 +761,60 @@ mod tests {
         assert!(
             err_relift.to_string().contains("failed to re-lift"),
             "{err_relift}"
+        );
+    }
+
+    #[test]
+    fn check_or_count_emitted_hbc_enforces_version_count_and_body_parity() {
+        use erek_hbc_file::{FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg};
+
+        let mut b99 = HbcBuilder::new(HbcVersion::V99);
+        let g99 = b99.add_string("global");
+        let empty99 = b99.add_string("empty");
+        b99.add_function(FunctionSpec::new(
+            g99,
+            1,
+            2,
+            vec![
+                HbcOp::LoadConstUndefined { dst: Reg(0) },
+                HbcOp::Ret { value: Reg(0) },
+            ],
+        ));
+        b99.add_function(FunctionSpec::new(empty99, 1, 1, Vec::new()));
+        let hbc_v99 = b99.build().unwrap();
+
+        let mut b96 = HbcBuilder::new(HbcVersion::V96);
+        let g96 = b96.add_string("global");
+        b96.add_function(FunctionSpec::new(
+            g96,
+            1,
+            2,
+            vec![
+                HbcOp::LoadConstUndefined { dst: Reg(0) },
+                HbcOp::Ret { value: Reg(0) },
+            ],
+        ));
+        let hbc_v96 = b96.build().unwrap();
+
+        let ctx = || "rewrite hbc_parity (parity.hbc)".to_string();
+        let err_ver = check_or_count_emitted_hbc(&ctx, &hbc_v96, true, 1, &[true]).unwrap_err();
+        assert_eq!(err_ver.exit_code(), 2);
+        assert!(err_ver.to_string().contains("HbcVersion::V99"), "{err_ver}");
+
+        let err_count =
+            check_or_count_emitted_hbc(&ctx, &hbc_v99, true, 3, &[true, false, true]).unwrap_err();
+        assert_eq!(err_count.exit_code(), 2);
+        assert!(
+            err_count.to_string().contains("function count shrank"),
+            "{err_count}"
+        );
+
+        let err_vanished =
+            check_or_count_emitted_hbc(&ctx, &hbc_v99, true, 2, &[true, true]).unwrap_err();
+        assert_eq!(err_vanished.exit_code(), 2);
+        assert!(
+            err_vanished.to_string().contains("body vanished"),
+            "{err_vanished}"
         );
     }
 }

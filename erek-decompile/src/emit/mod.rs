@@ -70,7 +70,8 @@ mod tests;
 
 use expr::fmt_loc;
 
-pub(in crate::emit) use stmt::{InlineHeaderStyle, PrintRoot, PrintTask, escaped_temps};
+pub(crate) use stmt::escaped_temps;
+pub(in crate::emit) use stmt::{InlineHeaderStyle, PrintRoot, PrintTask};
 pub use stmt::{lex_decls, stmt_exprs};
 
 /// Pluggable syntax-sugar extension for Stage-C emission and multi-module
@@ -565,6 +566,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
                 .collect();
             reused_batch.extend(prepared_batch);
         }
+        folds::desugar_hbc_v1_coroutines(module, &mut reused_batch);
         em.prepared = reused_batch;
 
         for &f in chunk {

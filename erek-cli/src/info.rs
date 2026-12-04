@@ -76,6 +76,13 @@ pub struct HbcCounts {
     pub cjs_modules: usize,
     /// Function source table entries (`functionSourceCount`).
     pub function_sources: usize,
+    /// Sniffed Hermes `v98` sub-variant (`"early"` or `"release"`), omitted on other versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v98_variant: Option<&'static str>,
+    /// Hermes V1 (`v98`–`v99`) object shape table entries (`objShapeTableCount`; `0` in `v84`–`v96`).
+    pub obj_shape_tables: usize,
+    /// Hermes V1 (`v98` Release / `v99`) `StringSwitchImm` table count (`numStringSwitchImms`; `0` otherwise).
+    pub string_switch_imms: usize,
     /// 20-byte `BytecodeFileFooter` SHA-1 digest as 40 lowercase hex characters.
     pub footer_sha1: String,
 }
@@ -118,7 +125,7 @@ pub fn report(module: &InputModule, verify: bool) -> Result<InfoReport, CliError
     }
 }
 
-/// Inspect a Meta Hermes `.hbc` byte buffer (`v84`–`v96`) and build its [`InfoReport`].
+/// Inspect a Meta Hermes `.hbc` byte buffer (`v84`–`v99`) and build its [`InfoReport`].
 pub fn report_hbc(
     name: &str,
     provenance: &str,
@@ -172,6 +179,12 @@ pub fn report_hbc(
                 bigints: hdr.bigint_count as usize,
                 cjs_modules: hdr.cjs_module_count as usize,
                 function_sources: hdr.function_source_count as usize,
+                v98_variant: hdr.v98_variant.map(|v| match v {
+                    erek_hbc_file::V98Variant::Early => "early",
+                    erek_hbc_file::V98Variant::Release => "release",
+                }),
+                obj_shape_tables: hdr.obj_shape_table_count as usize,
+                string_switch_imms: hdr.num_string_switch_imms as usize,
                 footer_sha1: crate::hbc_bridge::hex_lower_20(&summary.footer_hash),
             }),
         },
@@ -250,7 +263,7 @@ fn build_report(
 pub fn render_text(report: &InfoReport) -> String {
     let c = &report.counts;
     let mut out = if let Some(hbc) = &c.hbc {
-        format!(
+        let mut s = format!(
             "module:          {} ({})\n\
              input bytes:     {}\n\
              format version:  {}\n\
@@ -265,8 +278,7 @@ pub fn render_text(report: &InfoReport) -> String {
              hbc regexps:     {}\n\
              hbc bigints:     {}\n\
              hbc cjs modules: {}\n\
-             hbc fn sources:  {}\n\
-             footer sha1:     {}\n",
+             hbc fn sources:  {}\n",
             report.module,
             report.provenance,
             report.input_bytes,
@@ -285,8 +297,18 @@ pub fn render_text(report: &InfoReport) -> String {
             hbc.bigints,
             hbc.cjs_modules,
             hbc.function_sources,
-            hbc.footer_sha1,
-        )
+        );
+        if let Some(variant) = hbc.v98_variant {
+            s.push_str(&format!("hbc v98 variant: {variant}\n"));
+        }
+        if hbc.obj_shape_tables > 0 {
+            s.push_str(&format!("hbc shapes:      {}\n", hbc.obj_shape_tables));
+        }
+        if hbc.string_switch_imms > 0 {
+            s.push_str(&format!("hbc str switch:  {}\n", hbc.string_switch_imms));
+        }
+        s.push_str(&format!("footer sha1:     {}\n", hbc.footer_sha1));
+        s
     } else {
         format!(
             "module:          {} ({})\n\

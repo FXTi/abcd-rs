@@ -1,11 +1,11 @@
 //! Live `hermesc` + `hermes` VM Dream Gate (`hbc_dream_gate`) across `project`, `upstream`,
-//! and `test262` `.hbc` fixtures (`v84`, `v89`, `v96`).
+//! and `test262` `.hbc` fixtures (`v84`, `v89`, `v96`, `v98`, `v99`).
 //!
-//! Pipeline for each of the `3,539` runnable rows (`runtime.status == "recorded"`):
+//! Pipeline for each of the `6,833` runnable rows (`runtime.status == "recorded"`):
 //! 1. `HbcFile::decode` → `lift_hbc` → `verify_module` → `decompile_module(call_entry: true)`.
-//! 2. Recompile emitted JavaScript with that row's exact `hermesc` (`v84`, `v89`, or `v96`)
+//! 2. Recompile emitted JavaScript with that row's exact `hermesc` (`v84`, `v89`, `v96`, `v98`, or `v99`)
 //!    and verify the recompiled `.hbc` decodes cleanly.
-//! 3. Execute on Meta's `hermes` VM (`v89`/`v96` directly; `v84` via `v96` VM matching the
+//! 3. Execute on Meta's `hermes` VM (`v89`/`v96`/`v98`/`v99` directly; `v84` via `v96` VM matching the
 //!    recorded `runtime.vm` ground truth) and compare `(exit_code == 0, stdout, stderr_error_name)`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -336,7 +336,7 @@ fn run_capped_cmd(cmd: &mut Command, td: &Path, tag: &str, timeout: Duration) ->
 fn hbc_dream_gate() {
     let corpus_root = hbc_corpus_root();
     let cli_root = hermes_cli_root();
-    if !corpus_root.join("index.jsonl").is_file() || !cli_root.join("v96/hermes").is_file() {
+    if !corpus_root.join("index.jsonl").is_file() || !cli_root.join("v99/hermes").is_file() {
         assert!(
             !require_fixtures_strict(),
             "missing {} or {} while EREK_REQUIRE_FIXTURES=1",
@@ -360,8 +360,8 @@ fn hbc_dream_gate() {
         .filter(|r| r.runtime.status == "recorded")
         .collect();
     assert!(
-        runnable.len() >= 3500,
-        "expected >= 3,500 runnable Dream Gate rows, found {}",
+        runnable.len() >= 6800,
+        "expected >= 6,800 runnable Dream Gate rows, found {}",
         runnable.len()
     );
 

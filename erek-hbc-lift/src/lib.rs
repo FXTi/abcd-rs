@@ -1,21 +1,27 @@
-//! Meta Hermes Bytecode (`.hbc` `v84`–`v96`) → frontend-neutral [`erek_ir::Module`]
-//! SSA lifter (`ADR-26` §2, `#110`).
+//! Meta Hermes Bytecode (`.hbc` `v84`–`v99`) → frontend-neutral [`erek_ir::Module`]
+//! SSA lifter (`ADR-26` §2, `#110`, `#111`).
 //!
-//! Converts decoded [`erek_hbc_file::HbcFile`] containers across Hermes bytecode
-//! versions `v84`, `v85`, `v89`, `v90`, `v94`, and `v96` into verified
-//! [`erek_ir::Module`] graphs (`erek_ir::verify_module(&module).is_ok()`):
+//! Converts decoded [`erek_hbc_file::HbcFile`] containers across Legacy Hermes
+//! (`v84`, `v85`, `v89`, `v90`, `v94`, `v96`) and Hermes V1 (`v98`, `v99`) into
+//! verified [`erek_ir::Module`] graphs (`erek_ir::verify_module(&module).is_ok()`):
 //! - **Lossless `ADR-09` Strings & Literals**: preserves unpaired UTF-16 surrogates via
 //!   `SymbolTable::intern_raw_mutf8`, `HbcBigInt` arbitrary-precision literals, compiled
-//!   `RegExp` flags, and `SLD` object/array literal shapes.
+//!   `RegExp` flags, Legacy `SLD` buffers, and V1 `ShapeTable` + `PutOwnBySlotIdx` /
+//!   `GetOwnBySlotIdx` property recovery.
 //! - **CommonJS & Metro Module Records**: maps dynamic filename and static numeric
-//!   `CjsModuleEntry` tables into [`erek_ir::ModuleRecord`] + carrier [`erek_ir::ClassData`].
-//! - **Calling Convention & Environments**: lifts `FrameAbi::HERMES_DEFAULT` (`params[0]` = `this`,
-//!   `params[1..]` = explicit formals), outgoing frame-tail calls, `CreateThis` + `Construct` +
-//!   `SelectObject` (`CallKind::New`), and captured `entry_env` lexical scope chains (`ADR-26` §3).
+//!   `CjsModuleEntry` tables + V1 `CallRequire` into [`erek_ir::ModuleRecord`] + carrier
+//!   [`erek_ir::ClassData`].
+//! - **Calling Convention, Classes & Environments**: lifts `FrameAbi::HERMES_DEFAULT`
+//!   (`params[0]` = `this`, `params[1..]` = explicit formals), version-aware outgoing
+//!   frame-tail calls (`CallerExtraRegistersAtEnd = 6` on `v84`–`v96`, `7` on `v98`–`v99`),
+//!   `CreateThis` / `CreateThisForNew` + `Construct` / `CallWithNewTarget` + `SelectObject`,
+//!   V1 ES6 `CreateBaseClass` / `CreateDerivedClass` + `#private` WeakMap brand checks, and
+//!   captured lexical scope chains (`ADR-26` §3).
 //! - **Structured Control, Exceptions & Coroutines**: builds CFGs and Braun SSA via
 //!   [`erek_lift_core`], isolates `try`-protected register writes (`R2-D1`), preserves `NaN`
-//!   semantics on `JNotLess*` branches, expands `for..of` / `IteratorClose` micro-diamonds,
-//!   and classifies `function*` generators vs `spawnAsync` `async` functions.
+//!   semantics on `JNotLess*` branches, lifts `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm`
+//!   and `TypeOfIs` / `JmpTypeOfIs`, expands `for..of` / `IteratorClose` micro-diamonds, and
+//!   lifts both Legacy VM coroutines and V1 state-machine generators / `spawnAsync` `Promise`s.
 //! - **`N20` Parallel Determinism**: Rayon worker fragments replay encounter-ordered symbol and
 //!   constant events in `0..fn_count` order so `parallel: true` and `parallel: false` produce
 //!   bit-identical [`erek_ir::Module`] output (`modules_structurally_eq`).
@@ -81,13 +87,13 @@ impl Default for LiftOptions {
     }
 }
 
-/// Lift a decoded [`HbcFile`] (`v84`–`v96`) into an [`erek_ir::Module`] using
+/// Lift a decoded [`HbcFile`] (`v84`–`v99`) into an [`erek_ir::Module`] using
 /// [`LiftOptions::default`].
 pub fn lift_hbc(file: &HbcFile) -> Result<Module, LiftError> {
     lift_hbc_with_options(file, LiftOptions::default())
 }
 
-/// Lift a decoded [`HbcFile`] (`v84`–`v96`) into an [`erek_ir::Module`] with
+/// Lift a decoded [`HbcFile`] (`v84`–`v99`) into an [`erek_ir::Module`] with
 /// explicit [`LiftOptions`].
 pub fn lift_hbc_with_options(file: &HbcFile, options: LiftOptions) -> Result<Module, LiftError> {
     let mut module = Module::new();

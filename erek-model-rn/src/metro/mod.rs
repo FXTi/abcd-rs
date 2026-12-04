@@ -24,10 +24,14 @@ use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, FuncRole, Module, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{CallKind, Op};
 
-pub(crate) use self::rewrite::{const_string_from_val, peel_closure_func, sym_str};
 use self::rewrite::{
-    const_u32_from_const, const_u32_from_val, is_global_named_callee, rewrite_factory_requires,
+    InteropWrapperKind, classify_interop_wrapper_name, const_u32_from_const, const_u32_from_val,
+    fold_interop_require_calls, is_global_named_callee, rewrite_factory_requires,
     rewrite_global_r_calls,
+};
+pub(crate) use self::rewrite::{
+    classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
+    peel_closure_func, peel_interop_wrapper_val, sym_str,
 };
 use crate::specifier::strip_rn_descriptor;
 
@@ -90,8 +94,21 @@ pub fn recover_metro_modules(module: &mut Module) -> MetroRecoveryStats {
     if !already_has_metro {
         let discovered = discover_metro_defines(module);
         let mut all_factory_roots: BTreeSet<FuncId> = BTreeSet::new();
+        let mut interop_modules: BTreeMap<u32, InteropWrapperKind> = BTreeMap::new();
         for def in &discovered {
             all_factory_roots.insert(def.factory_fid);
+            let ik = def
+                .verbose_name
+                .as_deref()
+                .and_then(classify_interop_wrapper_name)
+                .or_else(|| {
+                    module
+                        .func(def.factory_fid)
+                        .and_then(|fd| classify_interop_wrapper_name(sym_str(module, fd.name)))
+                });
+            if let Some(kind) = ik {
+                interop_modules.insert(def.module_id, kind);
+            }
         }
 
         for def in discovered {
@@ -119,8 +136,13 @@ pub fn recover_metro_modules(module: &mut Module) -> MetroRecoveryStats {
                 },
             });
 
-            let rewritten =
-                rewrite_factory_requires(module, def.factory_fid, &subtree_fids, &def.dep_map);
+            let rewritten = rewrite_factory_requires(
+                module,
+                def.factory_fid,
+                &subtree_fids,
+                &def.dep_map,
+                &interop_modules,
+            );
             stats.modules_recovered += 1;
             stats.functions_rehomed += rehomed_count;
             stats.factory_requires_rewritten += rewritten;
@@ -136,6 +158,7 @@ pub fn recover_metro_modules(module: &mut Module) -> MetroRecoveryStats {
     }
 
     stats.global_requires_rewritten = rewrite_global_r_calls(module);
+    fold_interop_require_calls(module);
     stats
 }
 

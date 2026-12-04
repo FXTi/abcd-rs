@@ -1,4 +1,4 @@
-//! Pure-Rust `.hbc` container decoder (`BytecodeFileFields` + global pool tables, `v84`–`v96`).
+//! Pure-Rust `.hbc` container decoder (`BytecodeFileFields` + global pool tables, `v84`–`v99`).
 
 use erek_hbc_isa::{FunctionId, StringId};
 
@@ -6,7 +6,7 @@ use crate::debug::parse_debug_info_with_budget;
 use crate::error::{DecodeBudget, DecodeDiagnostic, DecodeMode, DecodeOptions, Error};
 use crate::func_decode::decode_functions;
 use crate::header::{BytecodeFileHeader, FOOTER_SIZE, HEADER_SIZE, MIN_FILE_SIZE, align4};
-use crate::model::{CjsModuleEntry, FunctionSourceEntry, HbcFile, HbcRegExp};
+use crate::model::{CjsModuleEntry, FunctionSourceEntry, HbcFile, HbcRegExp, ShapeTableEntry};
 use crate::regex::{BracketRange32, RegexInsn, RegexOp, parse_regex_bytecode};
 use crate::sha1::sha1;
 use crate::strings::{
@@ -69,6 +69,7 @@ fn take_aligned_section<'a>(
 pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile, Error> {
     let header = BytecodeFileHeader::parse(bytes)?;
     let version = header.version;
+    let is_v1 = version.is_v1();
     let strict = options.mode == DecodeMode::Strict;
     let mut diagnostics: Vec<DecodeDiagnostic> = Vec::new();
 
@@ -111,12 +112,13 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
     }
 
     let mut cursor = HEADER_SIZE;
+    let func_header_elem_size = if is_v1 { 12 } else { 16 };
     let raw_func_headers = take_aligned_section(
         bytes,
         &mut cursor,
         body_end,
         header.function_count,
-        16,
+        func_header_elem_size,
         "functionHeaders",
     )?;
     let raw_string_kinds = take_aligned_section(
@@ -159,30 +161,60 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
         1,
         "stringStorage",
     )?;
-    let raw_array_buf = take_aligned_section(
-        bytes,
-        &mut cursor,
-        body_end,
-        header.array_buffer_size,
-        1,
-        "arrayBuffer",
-    )?;
-    let raw_obj_key_buf = take_aligned_section(
-        bytes,
-        &mut cursor,
-        body_end,
-        header.obj_key_buffer_size,
-        1,
-        "objKeyBuffer",
-    )?;
-    let raw_obj_val_buf = take_aligned_section(
-        bytes,
-        &mut cursor,
-        body_end,
-        header.obj_value_buffer_size,
-        1,
-        "objValueBuffer",
-    )?;
+
+    let (raw_array_buf, raw_obj_key_buf, raw_obj_val_buf, raw_obj_shape_table) = if is_v1 {
+        let lit_val_buf = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.literal_value_buffer_size,
+            1,
+            "literalValueBuffer",
+        )?;
+        let obj_key_buf = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.obj_key_buffer_size,
+            1,
+            "objKeyBuffer",
+        )?;
+        let shape_tbl = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.obj_shape_table_count,
+            8,
+            "objShapeTable",
+        )?;
+        (lit_val_buf, obj_key_buf, &[][..], shape_tbl)
+    } else {
+        let arr_buf = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.array_buffer_size,
+            1,
+            "arrayBuffer",
+        )?;
+        let obj_key_buf = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.obj_key_buffer_size,
+            1,
+            "objKeyBuffer",
+        )?;
+        let obj_val_buf = take_aligned_section(
+            bytes,
+            &mut cursor,
+            body_end,
+            header.obj_value_buffer_size,
+            1,
+            "objValueBuffer",
+        )?;
+        (arr_buf, obj_key_buf, obj_val_buf, &[][..])
+    };
 
     let (raw_bigint_table, raw_bigint_storage) = if version.has_bigint_table() {
         let bit = take_aligned_section(
@@ -246,6 +278,15 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
             .saturating_add(raw_obj_key_buf.len())
             .saturating_add(raw_obj_val_buf.len())
             .saturating_add(bytes[file_len..].len()),
+    )?;
+
+    let obj_shape_table = decode_obj_shape_table(
+        header.obj_shape_table_count,
+        raw_obj_shape_table,
+        raw_obj_key_buf.len(),
+        strict,
+        &mut budget,
+        &mut diagnostics,
     )?;
 
     let str_tables = decode_string_tables(
@@ -316,7 +357,12 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
             });
             None
         } else {
-            match parse_debug_info_with_budget(version, &bytes[dbg_off..body_end], &mut budget) {
+            match parse_debug_info_with_budget(
+                version,
+                header.v98_variant,
+                &bytes[dbg_off..body_end],
+                &mut budget,
+            ) {
                 Ok(dbg) => Some(dbg),
                 Err(err @ Error::DecodeBudgetExceeded { .. }) => return Err(err),
                 Err(err) => {
@@ -344,6 +390,7 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
         array_buffer: raw_array_buf.to_vec(),
         obj_key_buffer: raw_obj_key_buf.to_vec(),
         obj_value_buffer: raw_obj_val_buf.to_vec(),
+        obj_shape_table,
         bigints,
         regexps,
         cjs_modules,
@@ -353,6 +400,42 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
         epilogue: bytes[file_len..].to_vec(),
         diagnostics,
     })
+}
+
+fn decode_obj_shape_table(
+    count: u32,
+    raw_table: &[u8],
+    key_buf_len: usize,
+    strict: bool,
+    budget: &mut DecodeBudget,
+    diagnostics: &mut Vec<DecodeDiagnostic>,
+) -> Result<Vec<ShapeTableEntry>, Error> {
+    let cap = count as usize;
+    budget.charge(cap.saturating_mul(core::mem::size_of::<ShapeTableEntry>()))?;
+    let mut out = Vec::with_capacity(cap);
+    for (idx, chunk) in raw_table.as_chunks::<8>().0.iter().enumerate() {
+        let key_buffer_offset = u32_le(chunk, 0);
+        let num_props = u32_le(chunk, 4);
+        if num_props > 0 && (key_buffer_offset as usize) >= key_buf_len {
+            if strict {
+                return Err(Error::ShapeKeyOffsetOutOfBounds {
+                    shape_id: idx as u32,
+                    key_buffer_offset,
+                    num_props,
+                    buffer_len: key_buf_len,
+                });
+            }
+            diagnostics.push(DecodeDiagnostic::TableEntryOutOfBounds {
+                table: "objShapeTable",
+                index: idx as u32,
+            });
+        }
+        out.push(ShapeTableEntry {
+            key_buffer_offset,
+            num_props,
+        });
+    }
+    Ok(out)
 }
 
 #[allow(

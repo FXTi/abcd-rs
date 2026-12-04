@@ -1,4 +1,4 @@
-//! `erek decompile` — bytecode → JavaScript via decode → lift → emit.
+//! `erek decompile` — `.abc` or `.hbc` (`v84`–`v99`) bytecode → JavaScript via decode → lift → emit.
 //!
 //! Pipeline rules (design/decompile.md §1): the decompiler consumes the
 //! lifted PRE-opt IR — no erek-opt pass runs here, and the `inline` pass in

@@ -17,8 +17,8 @@
 | `oracles/abc-cpp/abc-cpp-oracle/tests/generated/` | Pre-generated C++ differential oracle decoder (`oracle_decode.rs`) |
 | `erek-abc-isa/src/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), and `.abc` version table (`version_table.rs`) |
 | `erek-abc-file/src/generated/`, `erek-abc-file/src/pandasm/generated/` | Pre-generated pure-Rust upstream enum/flag constants (`vendor_enums.rs`) and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
-| `vendor/hermes/v{84,85,89,90,94,96}/` | Verbatim MIT-licensed upstream Hermes header/def snapshots (`BytecodeList.def`, `Builtins.def`, `BytecodeFileFormat.h`, `BytecodeVersion.h`, `StringKind.h`, `DebugInfo.h`, `RegexBytecode.h`, `LICENSE`); **never hand-edit** |
-| `erek-hbc-isa/src/generated/`, `erek-hbc-isa/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v96` `HbcOp` / `HbcBuiltin` decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
+| `vendor/hermes/v{84,85,89,90,94,96,98,99}/`, `vendor/hermes/UPSTREAM.toml` | Verbatim MIT-licensed upstream Hermes header/def snapshots (`BytecodeList.def`, `Builtins.def`, `BytecodeFileFormat.h`, `BytecodeVersion.h`, `StringKind.h`, `DebugInfo.h`, `RegexBytecode.h`, `SHLocals.h`, `LICENSE`) and SHA-256 manifest; **never hand-edit** |
+| `erek-hbc-isa/src/generated/`, `erek-hbc-isa/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v99` `HbcOp` (`202` ops) / `HbcBuiltin` (`66` builtins) decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
 | `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/hermes_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/ISA codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`) |
 
 ---

@@ -121,14 +121,33 @@ pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
                 length,
             });
             let cls = ctx.emit_val(Op::AllocClosure { func: def });
-            let args_arr = ctx.emit_val(Op::GetUnmappedArgs);
-            let this_v = ctx.fd.params[0];
-            let res = ctx.emit_val(Op::Call {
-                callee: cls,
-                this: Some(this_v),
-                args: vec![args_arr],
-                kind: CallKind::Apply,
-            });
+            if !ctx.backend.is_const_undefined(env_v) {
+                ctx.closure_envs.insert(cls, env_v);
+            }
+            let res = if ctx.file.version.is_v1()
+                && !ctx
+                    .prescan
+                    .has_coro_ops
+                    .get(func_id.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                let cg = ctx
+                    .prescan
+                    .helpers
+                    .create_generator
+                    .expect("create_generator helper reserved in prescan");
+                ctx.emit_helper_call(cg.entry, 1, vec![cls])
+            } else {
+                let args_arr = ctx.emit_val(Op::GetUnmappedArgs);
+                let this_v = ctx.fd.params[0];
+                ctx.emit_val(Op::Call {
+                    callee: cls,
+                    this: Some(this_v),
+                    args: vec![args_arr],
+                    kind: CallKind::Apply,
+                })
+            };
             ctx.write_reg(dst, res);
         }
         HbcOp::StartGenerator | HbcOp::CompleteGenerator => {}

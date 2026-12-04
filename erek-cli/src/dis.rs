@@ -1,4 +1,4 @@
-//! `erek dis` — disassemble `.abc` to pandasm `.pa` text or `.hbc` to Hermes `.hasm` text.
+//! `erek dis` — disassemble `.abc` to pandasm `.pa` text or `.hbc` (`v84`–`v99`) to Hermes `.hasm` text.
 //!
 //! For `.abc`, the emitter (`erek_abc_file::pandasm::emit_file`) is byte-identical
 //! to upstream `ark_disasm`, enforced per-push by the corpus byte-diff gate

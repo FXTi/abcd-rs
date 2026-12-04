@@ -34,7 +34,13 @@ impl<'m> Emitter<'m> {
         if self.should_emit_use_strict(func, &rf) {
             out.push_str("  \"use strict\";\n");
         }
-        for d in lex_decls(&body, &rf.params) {
+        let ldecls = lex_decls(&body, &rf.params);
+        for d in &ldecls {
+            out.push_str(&format!("  let {d};\n"));
+        }
+        let extra_lex =
+            self.own_child_only_lex_decls(func, &rf.params, &body, &ldecls, &self.prepared);
+        for d in extra_lex {
             out.push_str(&format!("  let {d};\n"));
         }
         for h in self.hoisted.clone() {
@@ -115,7 +121,13 @@ impl<'m> Emitter<'m> {
 
         let prev_kind = std::mem::replace(&mut self.current_kind, p.rf.kind);
         let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(&p.body));
-        for d in lex_decls(&p.body, &p.rf.params) {
+        let ldecls = lex_decls(&p.body, &p.rf.params);
+        for d in &ldecls {
+            out.push_str(&format!("{body_pad}let {d};\n"));
+        }
+        let extra_lex =
+            self.own_child_only_lex_decls(func, &p.rf.params, &p.body, &ldecls, inline_pool);
+        for d in extra_lex {
             out.push_str(&format!("{body_pad}let {d};\n"));
         }
         for h in &self.hoisted {
@@ -344,6 +356,7 @@ impl<'m> Emitter<'m> {
         name: &str,
         f: FuncId,
         attrs: Option<&'b erek_ir::op::MemberAttrs>,
+        inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
@@ -352,11 +365,20 @@ impl<'m> Emitter<'m> {
             .map(|a| a.kind)
             .unwrap_or_else(|| crate::recover::effective_kind(self.module, f));
         let kind = if matches!(kind, FunctionKind::Function) {
-            match crate::recover::effective_kind(self.module, f) {
-                k @ (FunctionKind::Generator
-                | FunctionKind::AsyncGenerator
-                | FunctionKind::Async) => k,
-                _ => kind,
+            if let Some(p) = inline_pool.get(&f)
+                && matches!(
+                    p.rf.kind,
+                    FunctionKind::Generator | FunctionKind::AsyncGenerator | FunctionKind::Async
+                )
+            {
+                p.rf.kind
+            } else {
+                match crate::recover::effective_kind(self.module, f) {
+                    k @ (FunctionKind::Generator
+                    | FunctionKind::AsyncGenerator
+                    | FunctionKind::Async) => k,
+                    _ => kind,
+                }
             }
         } else {
             kind
@@ -647,5 +669,293 @@ impl<'m> Emitter<'m> {
             (None, _) => String::new(),
         };
         (params, ret)
+    }
+
+    /// Predeclare unnamed lexical slots (`v{seed_len}_{slot}`) allocated by
+    /// `func`'s own entry `Op::NewLexEnv` that are never stored/declared inside
+    /// `func` itself yet are read or written by transitively-inline child
+    /// closures, so concurrent or reentrant invocations of `func` never alias
+    /// onto the module-top orphan fallback slot.
+    fn own_child_only_lex_decls(
+        &self,
+        func: FuncId,
+        params: &[String],
+        body: &[SNode],
+        emitted_ldecls: &[String],
+        pool: &BTreeMap<FuncId, PreparedFunc>,
+    ) -> Vec<String> {
+        let Some(fd) = self.module.func(func) else {
+            return Vec::new();
+        };
+        let Some(&entry_bid) = fd.blocks.first() else {
+            return Vec::new();
+        };
+        let Some(entry_block) = self.module.block(entry_bid) else {
+            return Vec::new();
+        };
+        let mut entry_num_vars: Option<u16> = None;
+        let mut saw_current_push = false;
+        for &iid in &entry_block.insts {
+            let Some(inst) = self.module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::NewLexEnv {
+                    parent: erek_ir::op::EnvBase::Current,
+                    num_vars,
+                    ..
+                } if !saw_current_push => {
+                    if *num_vars > 0 {
+                        entry_num_vars = Some(*num_vars);
+                    }
+                    break;
+                }
+                Op::NewLexEnv {
+                    parent: erek_ir::op::EnvBase::Value(ev),
+                    num_vars,
+                    ..
+                } => {
+                    let is_entry_env = self.module.value(*ev).is_some_and(|vd| match vd.def {
+                        ValueDef::Inst(eiid) => self.module.inst(eiid).is_some_and(|eins| {
+                            matches!(
+                                eins.op,
+                                Op::GetEnv {
+                                    env: erek_ir::op::EnvBase::Current,
+                                    level: 0
+                                }
+                            )
+                        }),
+                        _ => false,
+                    });
+                    if is_entry_env && *num_vars > 0 {
+                        entry_num_vars = Some(*num_vars);
+                        break;
+                    }
+                }
+                Op::NewLexEnvWithName {
+                    parent: erek_ir::op::EnvBase::Current,
+                    ..
+                } => {
+                    saw_current_push = true;
+                }
+                _ => {}
+            }
+        }
+        let Some(num_vars) = entry_num_vars else {
+            return Vec::new();
+        };
+
+        let owned_cache;
+        let method_refs = match self.index {
+            Some(idx) => &idx.const_method_refs,
+            None => {
+                owned_cache = crate::consts::ConstMethodRefCache::build(self.module);
+                &owned_cache
+            }
+        };
+        let mut work: Vec<FuncId> = Vec::new();
+        super::stmt::scan_nodes_inline_funcs(method_refs, body, &mut work);
+        if work.is_empty() {
+            return Vec::new();
+        }
+
+        let seed_len = self.index.map_or(0, |idx| idx.seed_of(func).len());
+        let body_declared = collect_declared_names_in_nodes(body);
+        let mut candidates: Vec<String> = Vec::new();
+        for slot in 0..num_vars {
+            let cand = format!("v{seed_len}_{slot}");
+            if params.contains(&cand)
+                || emitted_ldecls.contains(&cand)
+                || self.hoisted.contains(&cand)
+                || body_declared.contains(&cand)
+            {
+                continue;
+            }
+            candidates.push(cand);
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut child_refs: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<FuncId> = HashSet::new();
+        visited.insert(func);
+        while let Some(cfid) = work.pop() {
+            if !visited.insert(cfid) {
+                continue;
+            }
+            if let Some(cprep) = pool.get(&cfid) {
+                collect_referenced_lex_names_in_nodes(&cprep.body, &mut child_refs);
+                super::stmt::scan_nodes_inline_funcs(method_refs, &cprep.body, &mut work);
+            }
+        }
+
+        candidates
+            .into_iter()
+            .filter(|c| child_refs.contains(c))
+            .collect()
+    }
+}
+
+fn collect_declared_names_in_nodes(nodes: &[SNode]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Decl { name, .. }
+                            | Leaf::Raw(Stmt::Declare { name, .. } | Stmt::PhiDecl { name, .. }) => {
+                                out.insert(name.clone());
+                            }
+                            Leaf::Destructure { keys, rest, .. } => {
+                                out.insert(rest.clone());
+                                for (_, t) in keys {
+                                    out.insert(t.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Block(body)
+                | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::ForOf { binding, body, .. } | SNode::ForIn { binding, body, .. } => {
+                    out.insert(binding.clone());
+                    stack.push(body);
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        if let Some(b) = &c.binding {
+                            out.insert(b.clone());
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    out
+}
+
+fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<String>) {
+    fn collect_expr(root: &Expr, out: &mut HashSet<String>) {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Expr::Ident(n) = cur
+                && super::is_fallback_lexenv_name(n)
+            {
+                out.insert(n.clone());
+            }
+            stack.extend(crate::folds::expr_children(cur));
+        }
+    }
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(Stmt::LexStore { name, value, .. }) => {
+                                let clean = sanitize(name);
+                                if super::is_fallback_lexenv_name(&clean) {
+                                    out.insert(clean);
+                                }
+                                collect_expr(value, out);
+                            }
+                            Leaf::Assign { target, value } => {
+                                if super::is_fallback_lexenv_name(target) {
+                                    out.insert(target.clone());
+                                }
+                                collect_expr(value, out);
+                            }
+                            _ => {
+                                for e in crate::folds::leaf_exprs(l) {
+                                    collect_expr(e, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_expr(cond, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        collect_expr(c, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    collect_expr(cond, out);
+                    stack.push(body);
+                }
+                SNode::ForOf { iter, body, .. } => {
+                    collect_expr(iter, out);
+                    stack.push(body);
+                }
+                SNode::ForIn { obj, body, .. } => {
+                    collect_expr(obj, out);
+                    stack.push(body);
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_expr(disc, out);
+                    for c in cases {
+                        for t in &c.tests {
+                            collect_expr(t, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
     }
 }

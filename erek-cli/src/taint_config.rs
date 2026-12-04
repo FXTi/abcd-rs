@@ -78,7 +78,7 @@ fn default_alias_rung() -> u8 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaintToml {
-    /// Optional built-in rule preset (`"ohos"` or `"rn"`).
+    /// Optional built-in rule preset (`"ohos"`, `"rn"`, or `"rnoh"`).
     preset: Option<String>,
     /// Taint sources.
     #[serde(default)]
@@ -264,7 +264,7 @@ pub fn parse(text: &str) -> Result<TaintConfig, CliError> {
     raw.into_config()
 }
 
-/// Apply a named preset (`"ohos"` or `"rn"`) onto `config`, rejecting unknown preset names.
+/// Apply a named preset (`"ohos"`, `"rn"`, or `"rnoh"`) onto `config`, rejecting unknown preset names.
 pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<(), CliError> {
     match preset {
         "ohos" => {
@@ -275,8 +275,12 @@ pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<()
             erek_model_rn::apply_rn_preset(config);
             Ok(())
         }
+        "rnoh" => {
+            erek_model_rnoh::apply_rnoh_preset(config);
+            Ok(())
+        }
         other => Err(CliError::User(format!(
-            "unknown taint preset {other:?} (expected \"ohos\" or \"rn\")"
+            "unknown taint preset {other:?} (expected \"ohos\", \"rn\", or \"rnoh\")"
         ))),
     }
 }
@@ -398,6 +402,20 @@ mod tests {
         let rn_override = parse("preset = \"rn\"\nrn_lifecycle = false\n").unwrap();
         assert!(!rn_override.lifecycle_harness);
         assert!(rn_override.platform_model.is_some());
+
+        let rnoh_preset_cfg = parse("preset = \"rnoh\"").unwrap();
+        assert!(rnoh_preset_cfg.lifecycle_harness);
+        assert!(rnoh_preset_cfg.platform_model.is_some());
+        assert!(!rnoh_preset_cfg.sources.is_empty());
+        assert!(!rnoh_preset_cfg.sinks.is_empty());
+
+        let bad = parse("preset = \"bogus\"").unwrap_err();
+        assert_eq!(bad.exit_code(), 1);
+        assert!(
+            bad.to_string()
+                .contains("expected \"ohos\", \"rn\", or \"rnoh\""),
+            "{bad}"
+        );
     }
 
     #[test]

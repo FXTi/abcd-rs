@@ -1,6 +1,6 @@
 //! Phase-1 and Phase-2 [`ReactiveTaintIndex`] builders for React Native
-//! (`DeviceEventEmitter` `DOMAIN_0`, `MMKV` `DOMAIN_1`, and Metro/CJS callable
-//! export linking; `ADR-26` §3, `#110`).
+//! (`DeviceEventEmitter` / `NativeEventEmitter` `DOMAIN_2`, `MMKV` `DOMAIN_3`,
+//! and Metro/CJS callable export linking; `ADR-26` §3, `#110`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,10 +17,13 @@ use erek_taint::platform::{ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
 use erek_taint::reactive::{DeclareWatchInfo, ReactiveTaintIndex, channel_sym_or_any};
 
 use crate::lifecycle::resolve_rn_callee_name;
-use crate::metro::{const_string_from_val, peel_closure_func, sym_str};
+use crate::metro::{
+    classify_interop_callee_in_class, const_string_from_val, peel_closure_func, sym_str,
+};
 
 /// Phase 1: construct the initial React Native [`ReactiveTaintIndex`] covering
-/// `DeviceEventEmitter` (`DOMAIN_0`) and `MMKV` (`DOMAIN_1`) channel reads/writes.
+/// `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV`
+/// (`DOMAIN_3`) channel reads/writes.
 #[must_use]
 pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model);
@@ -38,11 +41,11 @@ pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> Reacti
                 register_channel_read(&mut idx, iid, fid, domain, key);
             }
             ChannelApiCall::NewHandle {
-                domain: ChannelDomain::Domain1,
+                domain: ChannelDomain::Domain3,
                 ..
             } => {
                 mmkv_new_sites.insert(iid);
-                idx.domain_1_handle_new_calls.insert(iid);
+                idx.insert_scoped_handle_new(ChannelDomain::Domain3, iid);
                 idx.bookkeeping_noop_calls.insert(iid);
             }
             ChannelApiCall::NewHandle { .. } | ChannelApiCall::SharedHandle { .. } => {
@@ -88,10 +91,11 @@ pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> Reacti
         }
     }
 
-    idx.dynamic_domain_0_reader_funcs.sort_unstable();
-    idx.dynamic_domain_0_reader_funcs.dedup();
-    idx.dynamic_domain_1_reader_funcs.sort_unstable();
-    idx.dynamic_domain_1_reader_funcs.dedup();
+    for dom in ChannelDomain::ALL {
+        let reader_funcs = idx.dynamic_reader_funcs_mut(dom);
+        reader_funcs.sort_unstable();
+        reader_funcs.dedup();
+    }
     idx.channel_global_readers.sort_unstable();
     idx.channel_global_readers.dedup();
     idx
@@ -116,10 +120,7 @@ fn register_channel_write(
         .or_default()
         .push((iid, value));
     if key.is_none() {
-        match domain {
-            ChannelDomain::Domain0 => idx.has_dynamic_domain_0_writer = true,
-            ChannelDomain::Domain1 => idx.has_dynamic_domain_1_writer = true,
-        }
+        idx.set_dynamic_writer(domain);
     }
 }
 
@@ -135,10 +136,7 @@ fn register_channel_read(
     idx.confirmed_channel_reads.insert(iid, domain);
     idx.channel_global_readers.push((csym, fid));
     if key.is_none() {
-        match domain {
-            ChannelDomain::Domain0 => idx.dynamic_domain_0_reader_funcs.push(fid),
-            ChannelDomain::Domain1 => idx.dynamic_domain_1_reader_funcs.push(fid),
-        }
+        idx.push_dynamic_reader(domain, fid);
     }
 }
 
@@ -211,7 +209,10 @@ fn wire_device_event_emitter_edges(
                     continue;
                 };
                 match cname.as_str() {
-                    "DeviceEventEmitter.addListener" | "RCTDeviceEventEmitter.addListener" => {
+                    "DeviceEventEmitter.addListener"
+                    | "RCTDeviceEventEmitter.addListener"
+                    | "NativeEventEmitter.addListener"
+                    | "EventEmitter.addListener" => {
                         if let (Some(&kv), Some(&cbv)) = (args.first(), args.get(1)) {
                             let cbs = resolve_callback_funcs(module, &oracle, cbv, iid);
                             if !cbs.is_empty() {
@@ -219,7 +220,10 @@ fn wire_device_event_emitter_edges(
                             }
                         }
                     }
-                    "DeviceEventEmitter.emit" | "RCTDeviceEventEmitter.emit" => {
+                    "DeviceEventEmitter.emit"
+                    | "RCTDeviceEventEmitter.emit"
+                    | "NativeEventEmitter.emit"
+                    | "EventEmitter.emit" => {
                         if let (Some(&kv), Some(&payload)) = (args.first(), args.get(1)) {
                             let recv = this.unwrap_or(*callee);
                             emits.push((iid, resolve_key(kv), recv, payload));
@@ -246,7 +250,7 @@ fn wire_device_event_emitter_edges(
             continue;
         }
         let watch_funcs: Vec<FuncId> = matched.into_iter().collect();
-        let csym = channel_sym_or_any(ChannelDomain::DOMAIN_0, emit_key);
+        let csym = channel_sym_or_any(ChannelDomain::DOMAIN_2, emit_key);
         for &cb_fid in &watch_funcs {
             index.channel_global_readers.push((csym, cb_fid));
         }
@@ -439,12 +443,19 @@ fn wire_cjs_require_callable_edges(
                                 if let Some(ts) =
                                     req_vals.get(object).or_else(|| req_vals.get(&po)).cloned()
                                 {
+                                    if prop == "default" {
+                                        changed |=
+                                            extend_unique(req_vals.entry(res).or_default(), &ts);
+                                    }
                                     let mut prop_fns = Vec::new();
                                     for &efid in &ts {
-                                        if let Some(ex) = exports_by_entry.get(&efid)
-                                            && let Some(fs) = ex.named.get(&prop)
-                                        {
-                                            prop_fns.extend(fs.iter().copied());
+                                        if let Some(ex) = exports_by_entry.get(&efid) {
+                                            if let Some(fs) = ex.named.get(&prop) {
+                                                prop_fns.extend(fs.iter().copied());
+                                            }
+                                            if prop == "default" {
+                                                prop_fns.extend(ex.direct.iter().copied());
+                                            }
                                         }
                                     }
                                     if !prop_fns.is_empty() {
@@ -453,6 +464,37 @@ fn wire_cjs_require_callable_edges(
                                             &prop_fns,
                                         );
                                     }
+                                }
+                            }
+                        }
+                        Op::Call {
+                            callee,
+                            args,
+                            kind: CallKind::Direct | CallKind::Dynamic,
+                            ..
+                        } if args.len() == 1
+                            && classify_interop_callee_in_class(
+                                module,
+                                Some(fd.class_id),
+                                *callee,
+                            )
+                            .is_some() =>
+                        {
+                            if let Some(res) = inst.result {
+                                let arg0 = args[0];
+                                let pa0 = peel_movs(module, arg0);
+                                if let Some(ts) =
+                                    req_vals.get(&arg0).or_else(|| req_vals.get(&pa0)).cloned()
+                                {
+                                    changed |= extend_unique(req_vals.entry(res).or_default(), &ts);
+                                }
+                                if let Some(cs) = call_vals
+                                    .get(&arg0)
+                                    .or_else(|| call_vals.get(&pa0))
+                                    .cloned()
+                                {
+                                    changed |=
+                                        extend_unique(call_vals.entry(res).or_default(), &cs);
                                 }
                             }
                         }

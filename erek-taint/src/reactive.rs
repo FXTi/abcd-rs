@@ -26,20 +26,41 @@ pub type HandlePropStore = (InstId, ValueId, Vec<InstId>);
 /// Synthetic symbol tag for context provider/consumer channel aliases (`0xA000_0000..=0xBFFF_FFFF`).
 pub const CONTEXT_SYM_TAG: u32 = 0xA000_0000;
 
-/// Synthetic 28-bit symbol tag for [`ChannelDomain::DOMAIN_0`] channels (`0xE000_0000..=0xEFFF_FFFF`).
+/// Top-5-bit mask (`0xF800_0000`, 27-bit payload per domain) partitioning the four
+/// [`ChannelDomain`] synthetic symbol bands inside `0xE000_0000..=0xFFFF_FFFB`.
+pub const DOMAIN_SYM_MASK: u32 = 0xF800_0000;
+
+/// Synthetic 27-bit symbol tag for [`ChannelDomain::DOMAIN_0`] channels (`0xE000_0000..=0xE7FF_FFFF`).
 pub const DOMAIN_0_SYM_TAG: u32 = 0xE000_0000;
 
-/// Synthetic 28-bit symbol tag for [`ChannelDomain::DOMAIN_1`] channels (`0xF000_0000..=0xFFFF_FFFF`).
-pub const DOMAIN_1_SYM_TAG: u32 = 0xF000_0000;
+/// Synthetic 27-bit symbol tag for [`ChannelDomain::DOMAIN_1`] channels (`0xE800_0000..=0xEFFF_FFFF`).
+pub const DOMAIN_1_SYM_TAG: u32 = 0xE800_0000;
+
+/// Synthetic 27-bit symbol tag for [`ChannelDomain::DOMAIN_2`] channels (`0xF000_0000..=0xF7FF_FFFF`).
+pub const DOMAIN_2_SYM_TAG: u32 = 0xF000_0000;
+
+/// Synthetic 27-bit symbol tag for [`ChannelDomain::DOMAIN_3`] channels (`0xF800_0000..=0xFFFF_FFFB`,
+/// leaving `0xFFFF_FFFC..=0xFFFF_FFFF` reserved for sparse field sentinels).
+pub const DOMAIN_3_SYM_TAG: u32 = 0xF800_0000;
 
 /// Wildcard synthetic global symbol for dynamic (non-constant-string) context channel aliases (`0xBFFF_FFFF`).
 pub const CONTEXT_ANY_SYM: Sym = Sym::new(CONTEXT_SYM_TAG | 0x1FFF_FFFF);
 
-/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_0`] accesses (`0xEFFF_FFFF`).
-pub const DOMAIN_0_ANY_SYM: Sym = Sym::new(DOMAIN_0_SYM_TAG | 0x0FFF_FFFF);
+/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_0`] accesses (`0xE7FF_FFFF`).
+pub const DOMAIN_0_ANY_SYM: Sym = Sym::new(0xE7FF_FFFF);
 
-/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_1`] accesses (`0xFFFF_FFFF`).
-pub const DOMAIN_1_ANY_SYM: Sym = Sym::new(DOMAIN_1_SYM_TAG | 0x0FFF_FFFF);
+/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_1`] accesses (`0xEFFF_FFFF`).
+pub const DOMAIN_1_ANY_SYM: Sym = Sym::new(0xEFFF_FFFF);
+
+/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_2`] accesses (`0xF7FF_FFFF`).
+pub const DOMAIN_2_ANY_SYM: Sym = Sym::new(0xF7FF_FFFF);
+
+/// Wildcard synthetic global symbol for dynamic-key [`ChannelDomain::DOMAIN_3`] accesses (`0xFFFF_FFFB`,
+/// strictly below `0xFFFF_FFFC` sparse sentinels).
+pub const DOMAIN_3_ANY_SYM: Sym = Sym::new(0xFFFF_FFFB);
+
+/// Maximum raw `Sym` value occupied by any storage [`ChannelDomain`] symbol (`0xFFFF_FFFB`).
+const MAX_STORAGE_CHANNEL_SYM_RAW: u32 = DOMAIN_3_ANY_SYM.raw();
 
 /// Synthetic `ValueId` tag (`0x7FFF_0000..=0x7FFF_FFFE`) bridging void lazy-iterator
 /// `create` `getData` returns to a paired `pop` call when `create` lacks `inst.result`.
@@ -62,18 +83,20 @@ pub const fn is_context_sym(sym: Sym) -> bool {
     (sym.raw() & 0xE000_0000) == CONTEXT_SYM_TAG
 }
 
-/// Map an interned storage key symbol into the collision-free synthetic namespace
-/// for `domain` (`0xE000_0000..=0xEFFF_FFFE` for [`ChannelDomain::DOMAIN_0`],
-/// `0xF000_0000..=0xFFFF_FFFE` for [`ChannelDomain::DOMAIN_1`]).
+/// Map an interned storage key symbol into the collision-free 27-bit synthetic namespace
+/// for `domain` (`0xE000_0000..=0xE7FF_FFFE`, `0xE800_0000..=0xEFFF_FFFE`,
+/// `0xF000_0000..=0xF7FF_FFFE`, or `0xF800_0000..=0xFFFF_FFFA`).
 #[must_use]
 #[inline]
 pub const fn channel_sym(domain: ChannelDomain, key: Sym) -> Sym {
     let raw = key.raw();
-    let payload = if raw > 0x0FFF_FFFE { 0x0FFF_FFFE } else { raw };
-    let tag = match domain {
-        ChannelDomain::Domain0 => DOMAIN_0_SYM_TAG,
-        ChannelDomain::Domain1 => DOMAIN_1_SYM_TAG,
+    let (tag, max_payload) = match domain {
+        ChannelDomain::Domain0 => (DOMAIN_0_SYM_TAG, 0x07FF_FFFE),
+        ChannelDomain::Domain1 => (DOMAIN_1_SYM_TAG, 0x07FF_FFFE),
+        ChannelDomain::Domain2 => (DOMAIN_2_SYM_TAG, 0x07FF_FFFE),
+        ChannelDomain::Domain3 => (DOMAIN_3_SYM_TAG, 0x07FF_FFFA),
     };
+    let payload = if raw > max_payload { max_payload } else { raw };
     Sym::new(tag | payload)
 }
 
@@ -84,6 +107,8 @@ pub const fn channel_any_sym(domain: ChannelDomain) -> Sym {
     match domain {
         ChannelDomain::Domain0 => DOMAIN_0_ANY_SYM,
         ChannelDomain::Domain1 => DOMAIN_1_ANY_SYM,
+        ChannelDomain::Domain2 => DOMAIN_2_ANY_SYM,
+        ChannelDomain::Domain3 => DOMAIN_3_ANY_SYM,
     }
 }
 
@@ -95,25 +120,68 @@ pub fn channel_sym_or_any(domain: ChannelDomain, key: Option<Sym>) -> Sym {
     key.map_or_else(|| channel_any_sym(domain), |k| channel_sym(domain, k))
 }
 
-/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_0`] (`0xE000_0000..=0xEFFF_FFFF`).
+/// Decode the [`ChannelDomain`] owning `sym` if `sym` lies in `0xE000_0000..=0xFFFF_FFFB`.
+#[must_use]
+#[inline]
+pub const fn channel_domain_of_sym(sym: Sym) -> Option<ChannelDomain> {
+    let raw = sym.raw();
+    if raw < DOMAIN_0_SYM_TAG || raw > MAX_STORAGE_CHANNEL_SYM_RAW {
+        return None;
+    }
+    match raw & DOMAIN_SYM_MASK {
+        DOMAIN_0_SYM_TAG => Some(ChannelDomain::Domain0),
+        DOMAIN_1_SYM_TAG => Some(ChannelDomain::Domain1),
+        DOMAIN_2_SYM_TAG => Some(ChannelDomain::Domain2),
+        DOMAIN_3_SYM_TAG => Some(ChannelDomain::Domain3),
+        _ => None,
+    }
+}
+
+/// Whether `sym` belongs to the given storage `domain` (named or wildcard).
+#[must_use]
+#[inline]
+pub const fn is_domain_sym(domain: ChannelDomain, sym: Sym) -> bool {
+    match channel_domain_of_sym(sym) {
+        Some(d) => d as u8 == domain as u8,
+        None => false,
+    }
+}
+
+/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_0`] (`0xE000_0000..=0xE7FF_FFFF`).
 #[must_use]
 #[inline]
 pub const fn is_domain_0_sym(sym: Sym) -> bool {
-    (sym.raw() & 0xF000_0000) == DOMAIN_0_SYM_TAG
+    (sym.raw() & DOMAIN_SYM_MASK) == DOMAIN_0_SYM_TAG
 }
 
-/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_1`] (`0xF000_0000..=0xFFFF_FFFF`).
+/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_1`] (`0xE800_0000..=0xEFFF_FFFF`).
 #[must_use]
 #[inline]
 pub const fn is_domain_1_sym(sym: Sym) -> bool {
-    (sym.raw() & 0xF000_0000) == DOMAIN_1_SYM_TAG
+    (sym.raw() & DOMAIN_SYM_MASK) == DOMAIN_1_SYM_TAG
 }
 
-/// Whether `sym` belongs to either storage [`ChannelDomain`] (`0xE000_0000..=0xFFFF_FFFF`).
+/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_2`] (`0xF000_0000..=0xF7FF_FFFF`).
+#[must_use]
+#[inline]
+pub const fn is_domain_2_sym(sym: Sym) -> bool {
+    (sym.raw() & DOMAIN_SYM_MASK) == DOMAIN_2_SYM_TAG
+}
+
+/// Whether `sym` belongs to [`ChannelDomain::DOMAIN_3`] (`0xF800_0000..=0xFFFF_FFFB`).
+#[must_use]
+#[inline]
+pub const fn is_domain_3_sym(sym: Sym) -> bool {
+    let raw = sym.raw();
+    (raw & DOMAIN_SYM_MASK) == DOMAIN_3_SYM_TAG && raw <= MAX_STORAGE_CHANNEL_SYM_RAW
+}
+
+/// Whether `sym` belongs to any storage [`ChannelDomain`] (`0xE000_0000..=0xFFFF_FFFB`).
 #[must_use]
 #[inline]
 pub const fn is_storage_channel_sym(sym: Sym) -> bool {
-    (sym.raw() & 0xE000_0000) == DOMAIN_0_SYM_TAG
+    let raw = sym.raw();
+    raw >= DOMAIN_0_SYM_TAG && raw <= MAX_STORAGE_CHANNEL_SYM_RAW
 }
 
 /// Whether synthetic channel global `gsym` matches a read of `want`.
@@ -124,14 +192,13 @@ pub fn matches_channel_sym(want: Sym, gsym: Sym) -> bool {
         is_context_sym(gsym)
     } else if is_context_sym(want) {
         gsym == want || gsym == CONTEXT_ANY_SYM
-    } else if want == DOMAIN_0_ANY_SYM {
-        is_domain_0_sym(gsym)
-    } else if is_domain_0_sym(want) {
-        gsym == want || gsym == DOMAIN_0_ANY_SYM
-    } else if want == DOMAIN_1_ANY_SYM {
-        is_domain_1_sym(gsym)
-    } else if is_domain_1_sym(want) {
-        gsym == want || gsym == DOMAIN_1_ANY_SYM
+    } else if let Some(dom) = channel_domain_of_sym(want) {
+        let any = channel_any_sym(dom);
+        if want == any {
+            is_domain_sym(dom, gsym)
+        } else {
+            gsym == want || gsym == any
+        }
     } else {
         false
     }
@@ -456,12 +523,20 @@ pub struct ReactiveTaintIndex {
     pub has_dynamic_domain_0_writer: bool,
     /// Whether any [`ChannelDomain::DOMAIN_1`] write used a dynamic key ([`DOMAIN_1_ANY_SYM`]).
     pub has_dynamic_domain_1_writer: bool,
+    /// Whether any [`ChannelDomain::DOMAIN_2`] write used a dynamic key ([`DOMAIN_2_ANY_SYM`]).
+    pub has_dynamic_domain_2_writer: bool,
+    /// Whether any [`ChannelDomain::DOMAIN_3`] write used a dynamic key ([`DOMAIN_3_ANY_SYM`]).
+    pub has_dynamic_domain_3_writer: bool,
     /// Functions reading a dynamic context channel ([`CONTEXT_ANY_SYM`]).
     pub dynamic_context_reader_funcs: Vec<FuncId>,
     /// Functions reading a dynamic [`ChannelDomain::DOMAIN_0`] key ([`DOMAIN_0_ANY_SYM`]).
     pub dynamic_domain_0_reader_funcs: Vec<FuncId>,
     /// Functions reading a dynamic [`ChannelDomain::DOMAIN_1`] key ([`DOMAIN_1_ANY_SYM`]).
     pub dynamic_domain_1_reader_funcs: Vec<FuncId>,
+    /// Functions reading a dynamic [`ChannelDomain::DOMAIN_2`] key ([`DOMAIN_2_ANY_SYM`]).
+    pub dynamic_domain_2_reader_funcs: Vec<FuncId>,
+    /// Functions reading a dynamic [`ChannelDomain::DOMAIN_3`] key ([`DOMAIN_3_ANY_SYM`]).
+    pub dynamic_domain_3_reader_funcs: Vec<FuncId>,
     /// `(consume_call_iid, provider_call_iid, provider_val)` triples for `HeapSiteIndex::store_edges`.
     pub context_provider_links: Vec<(InstId, InstId, ValueId)>,
     /// All `(channel_sym, inst_id, stored_value)` writes for seeding `raw_globals` and post-store heap reads.
@@ -523,6 +598,10 @@ pub struct ReactiveTaintIndex {
     pub handle_prop_stores: Vec<HandlePropStore>,
     /// Unshadowed `new ScopedChannelHandle(...)` constructor calls for [`ChannelDomain::DOMAIN_1`].
     pub domain_1_handle_new_calls: HashSet<InstId>,
+    /// Unshadowed `new ScopedChannelHandle(...)` constructor calls for [`ChannelDomain::DOMAIN_3`].
+    pub domain_3_handle_new_calls: HashSet<InstId>,
+    /// Additional unshadowed scoped channel-handle `new` constructor calls across [`ChannelDomain`]s.
+    pub scoped_handle_new_calls: HashSet<InstId>,
     /// Unshadowed storage-handle constructor calls taking an initial property-bag object
     /// (`iid -> (domain, initObj)`).
     pub handle_new_inits: HashMap<InstId, (ChannelDomain, ValueId)>,
@@ -915,37 +994,45 @@ impl ReactiveTaintIndex {
             .iter()
             .filter_map(|&(sym, fid)| (sym == DOMAIN_1_ANY_SYM).then_some(fid))
             .collect();
+        self.dynamic_domain_2_reader_funcs = self
+            .channel_global_readers
+            .iter()
+            .filter_map(|&(sym, fid)| (sym == DOMAIN_2_ANY_SYM).then_some(fid))
+            .collect();
+        self.dynamic_domain_3_reader_funcs = self
+            .channel_global_readers
+            .iter()
+            .filter_map(|&(sym, fid)| (sym == DOMAIN_3_ANY_SYM).then_some(fid))
+            .collect();
 
         let mut dyn_ctx = self.has_dynamic_context_writer;
-        let mut dyn_d0 = false;
-        let mut dyn_d1 = false;
+        let mut dyn_dom = [false; ChannelDomain::COUNT];
         for &(dom, _) in self.handle_new_inits.values() {
-            match dom {
-                ChannelDomain::Domain0 => dyn_d0 = true,
-                ChannelDomain::Domain1 => dyn_d1 = true,
-            }
+            dyn_dom[dom.idx()] = true;
         }
         for &(csym, _, _) in &self.channel_value_operands {
             if csym == CONTEXT_ANY_SYM {
                 dyn_ctx = true;
-            } else if csym == DOMAIN_0_ANY_SYM {
-                dyn_d0 = true;
-            } else if csym == DOMAIN_1_ANY_SYM {
-                dyn_d1 = true;
+            } else if let Some(dom) = channel_domain_of_sym(csym)
+                && csym == channel_any_sym(dom)
+            {
+                dyn_dom[dom.idx()] = true;
             }
         }
         for &(_, csym) in &self.post_read_dyn_loads {
             if csym == CONTEXT_ANY_SYM {
                 dyn_ctx = true;
-            } else if csym == DOMAIN_0_ANY_SYM {
-                dyn_d0 = true;
-            } else if csym == DOMAIN_1_ANY_SYM {
-                dyn_d1 = true;
+            } else if let Some(dom) = channel_domain_of_sym(csym)
+                && csym == channel_any_sym(dom)
+            {
+                dyn_dom[dom.idx()] = true;
             }
         }
         self.has_dynamic_context_writer = dyn_ctx;
-        self.has_dynamic_domain_0_writer = dyn_d0;
-        self.has_dynamic_domain_1_writer = dyn_d1;
+        self.has_dynamic_domain_0_writer = dyn_dom[ChannelDomain::Domain0.idx()];
+        self.has_dynamic_domain_1_writer = dyn_dom[ChannelDomain::Domain1.idx()];
+        self.has_dynamic_domain_2_writer = dyn_dom[ChannelDomain::Domain2.idx()];
+        self.has_dynamic_domain_3_writer = dyn_dom[ChannelDomain::Domain3.idx()];
     }
 
     /// Prune modeled storage/channel/bookkeeping entries whose call site resolved
@@ -959,6 +1046,8 @@ impl ReactiveTaintIndex {
         for &iid in self
             .domain_1_handle_new_calls
             .iter()
+            .chain(self.domain_3_handle_new_calls.iter())
+            .chain(self.scoped_handle_new_calls.iter())
             .chain(self.handle_new_inits.keys())
             .chain(self.handle_get_calls.keys())
             .chain(self.handle_set_calls.keys())
@@ -985,6 +1074,8 @@ impl ReactiveTaintIndex {
             let drop_set: HashSet<InstId> = to_drop.iter().copied().collect();
             for iid in to_drop {
                 self.domain_1_handle_new_calls.remove(&iid);
+                self.domain_3_handle_new_calls.remove(&iid);
+                self.scoped_handle_new_calls.remove(&iid);
                 self.handle_new_inits.remove(&iid);
                 if self.handle_get_calls.remove(&iid).is_some() {
                     self.wrapper_get_calls.remove(&iid);
@@ -1019,12 +1110,16 @@ impl ReactiveTaintIndex {
         self.dynamic_context_reader_funcs = Vec::new();
         self.dynamic_domain_0_reader_funcs = Vec::new();
         self.dynamic_domain_1_reader_funcs = Vec::new();
+        self.dynamic_domain_2_reader_funcs = Vec::new();
+        self.dynamic_domain_3_reader_funcs = Vec::new();
         self.context_provider_links = Vec::new();
         self.channel_value_operands = Vec::new();
         self.channel_global_readers = Vec::new();
         self.synched_two_way_inits = Vec::new();
         self.handle_prop_stores = Vec::new();
         self.domain_1_handle_new_calls = HashSet::new();
+        self.domain_3_handle_new_calls = HashSet::new();
+        self.scoped_handle_new_calls = HashSet::new();
         self.lazy_pop_uses = HashMap::new();
         self.synthetic_lazy_bridge_end = HashMap::new();
     }
@@ -1041,14 +1136,81 @@ impl ReactiveTaintIndex {
         &self.dynamic_context_reader_funcs
     }
 
+    /// Whether `domain` has at least one dynamic-key channel write.
+    #[must_use]
     #[inline]
-    pub(crate) fn dynamic_domain_0_reader_funcs(&self) -> &[FuncId] {
-        &self.dynamic_domain_0_reader_funcs
+    pub const fn has_dynamic_writer(&self, domain: ChannelDomain) -> bool {
+        match domain {
+            ChannelDomain::Domain0 => self.has_dynamic_domain_0_writer,
+            ChannelDomain::Domain1 => self.has_dynamic_domain_1_writer,
+            ChannelDomain::Domain2 => self.has_dynamic_domain_2_writer,
+            ChannelDomain::Domain3 => self.has_dynamic_domain_3_writer,
+        }
     }
 
+    /// Record that `domain` has a dynamic-key channel write.
     #[inline]
-    pub(crate) fn dynamic_domain_1_reader_funcs(&self) -> &[FuncId] {
-        &self.dynamic_domain_1_reader_funcs
+    pub fn set_dynamic_writer(&mut self, domain: ChannelDomain) {
+        match domain {
+            ChannelDomain::Domain0 => self.has_dynamic_domain_0_writer = true,
+            ChannelDomain::Domain1 => self.has_dynamic_domain_1_writer = true,
+            ChannelDomain::Domain2 => self.has_dynamic_domain_2_writer = true,
+            ChannelDomain::Domain3 => self.has_dynamic_domain_3_writer = true,
+        }
+    }
+
+    /// Borrow the slice of functions reading a dynamic key on `domain`.
+    #[must_use]
+    #[inline]
+    pub fn dynamic_reader_funcs(&self, domain: ChannelDomain) -> &[FuncId] {
+        match domain {
+            ChannelDomain::Domain0 => &self.dynamic_domain_0_reader_funcs,
+            ChannelDomain::Domain1 => &self.dynamic_domain_1_reader_funcs,
+            ChannelDomain::Domain2 => &self.dynamic_domain_2_reader_funcs,
+            ChannelDomain::Domain3 => &self.dynamic_domain_3_reader_funcs,
+        }
+    }
+
+    /// Mutably borrow the vector of functions reading a dynamic key on `domain`.
+    #[inline]
+    pub fn dynamic_reader_funcs_mut(&mut self, domain: ChannelDomain) -> &mut Vec<FuncId> {
+        match domain {
+            ChannelDomain::Domain0 => &mut self.dynamic_domain_0_reader_funcs,
+            ChannelDomain::Domain1 => &mut self.dynamic_domain_1_reader_funcs,
+            ChannelDomain::Domain2 => &mut self.dynamic_domain_2_reader_funcs,
+            ChannelDomain::Domain3 => &mut self.dynamic_domain_3_reader_funcs,
+        }
+    }
+
+    /// Append `fid` as a dynamic-key reader on `domain`.
+    #[inline]
+    pub fn push_dynamic_reader(&mut self, domain: ChannelDomain, fid: FuncId) {
+        self.dynamic_reader_funcs_mut(domain).push(fid);
+    }
+
+    /// Record an unshadowed `new ScopedChannelHandle(...)` constructor call on `domain`.
+    #[inline]
+    pub fn insert_scoped_handle_new(&mut self, domain: ChannelDomain, iid: InstId) {
+        match domain {
+            ChannelDomain::Domain1 => {
+                self.domain_1_handle_new_calls.insert(iid);
+            }
+            ChannelDomain::Domain3 => {
+                self.domain_3_handle_new_calls.insert(iid);
+            }
+            ChannelDomain::Domain0 | ChannelDomain::Domain2 => {
+                self.scoped_handle_new_calls.insert(iid);
+            }
+        }
+    }
+
+    /// Whether `call` is an unshadowed scoped channel-handle `new` constructor call.
+    #[must_use]
+    #[inline]
+    pub fn is_scoped_handle_new_call(&self, call: InstId) -> bool {
+        self.domain_1_handle_new_calls.contains(&call)
+            || self.domain_3_handle_new_calls.contains(&call)
+            || self.scoped_handle_new_calls.contains(&call)
     }
 
     /// Borrow all reactive accessor peer symbols bridged to `prop`.
@@ -1202,11 +1364,6 @@ impl ReactiveTaintIndex {
     }
 
     #[inline]
-    pub(crate) fn is_domain_1_handle_new_call(&self, call: InstId) -> bool {
-        self.domain_1_handle_new_calls.contains(&call)
-    }
-
-    #[inline]
     pub(crate) fn handle_new_init_at(&self, call: InstId) -> Option<(ChannelDomain, ValueId)> {
         self.handle_new_inits.get(&call).copied()
     }
@@ -1257,7 +1414,7 @@ impl ReactiveTaintIndex {
     pub(crate) fn is_non_host_escaping_call(&self, call: InstId) -> bool {
         self.is_non_escaping_view_call(call)
             || self.is_modeled_reactive_call(call)
-            || self.is_domain_1_handle_new_call(call)
+            || self.is_scoped_handle_new_call(call)
             || self.pruned_thin_channel_inner_calls.contains(&call)
     }
 
@@ -1315,40 +1472,22 @@ impl ReactiveTaintIndex {
 
     pub(crate) fn readers_of_channel(&self, csym: Sym) -> Vec<FuncId> {
         let mut out: BTreeSet<FuncId> = BTreeSet::new();
-        if csym == DOMAIN_0_ANY_SYM {
-            for &(sym, fid) in &self.channel_global_readers {
-                if is_domain_0_sym(sym) {
-                    out.insert(fid);
+        if let Some(dom) = channel_domain_of_sym(csym) {
+            let any = channel_any_sym(dom);
+            if csym == any {
+                for &(sym, fid) in &self.channel_global_readers {
+                    if is_domain_sym(dom, sym) {
+                        out.insert(fid);
+                    }
+                }
+            } else {
+                for &(sym, fid) in &self.channel_global_readers {
+                    if sym == csym {
+                        out.insert(fid);
+                    }
                 }
             }
-            for &fid in &self.dynamic_domain_0_reader_funcs {
-                out.insert(fid);
-            }
-        } else if is_domain_0_sym(csym) {
-            for &(sym, fid) in &self.channel_global_readers {
-                if sym == csym {
-                    out.insert(fid);
-                }
-            }
-            for &fid in &self.dynamic_domain_0_reader_funcs {
-                out.insert(fid);
-            }
-        } else if csym == DOMAIN_1_ANY_SYM {
-            for &(sym, fid) in &self.channel_global_readers {
-                if is_domain_1_sym(sym) {
-                    out.insert(fid);
-                }
-            }
-            for &fid in &self.dynamic_domain_1_reader_funcs {
-                out.insert(fid);
-            }
-        } else if is_domain_1_sym(csym) {
-            for &(sym, fid) in &self.channel_global_readers {
-                if sym == csym {
-                    out.insert(fid);
-                }
-            }
-            for &fid in &self.dynamic_domain_1_reader_funcs {
+            for &fid in self.dynamic_reader_funcs(dom) {
                 out.insert(fid);
             }
         } else if csym == CONTEXT_ANY_SYM {
@@ -1534,5 +1673,89 @@ impl ReactiveTaintIndex {
             debug_assert_eq!(ans, self.is_modeled_reactive_ctr_call_slow(call));
         }
         ans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_channel_domain_bit_layout_is_disjoint_and_preserves_sparse_sentinels() {
+        assert_eq!(DOMAIN_0_SYM_TAG, 0xE000_0000);
+        assert_eq!(DOMAIN_1_SYM_TAG, 0xE800_0000);
+        assert_eq!(DOMAIN_2_SYM_TAG, 0xF000_0000);
+        assert_eq!(DOMAIN_3_SYM_TAG, 0xF800_0000);
+        assert_eq!(DOMAIN_0_ANY_SYM.raw(), 0xE7FF_FFFF);
+        assert_eq!(DOMAIN_1_ANY_SYM.raw(), 0xEFFF_FFFF);
+        assert_eq!(DOMAIN_2_ANY_SYM.raw(), 0xF7FF_FFFF);
+        assert_eq!(DOMAIN_3_ANY_SYM.raw(), 0xFFFF_FFFB);
+
+        let k0 = Sym::new(0);
+        let k7 = Sym::new(7);
+        let k_huge = Sym::new(0x7FFF_FFFF);
+
+        for dom in ChannelDomain::ALL {
+            let s0 = channel_sym(dom, k0);
+            let s7 = channel_sym(dom, k7);
+            let s_clamped = channel_sym(dom, k_huge);
+            let s_any = channel_any_sym(dom);
+
+            assert!(s0.raw() < 0xFFFF_FFFC);
+            assert!(s7.raw() < 0xFFFF_FFFC);
+            assert!(s_clamped.raw() < 0xFFFF_FFFC);
+            assert!(s_any.raw() < 0xFFFF_FFFC);
+            assert_ne!(
+                s_clamped, s_any,
+                "clamped named key must never collide with ANY"
+            );
+
+            for sym in [s0, s7, s_clamped, s_any] {
+                assert!(is_storage_channel_sym(sym));
+                assert!(!is_context_sym(sym));
+                assert_eq!(channel_domain_of_sym(sym), Some(dom));
+                assert!(is_domain_sym(dom, sym));
+                assert_eq!(is_domain_0_sym(sym), dom == ChannelDomain::Domain0);
+                assert_eq!(is_domain_1_sym(sym), dom == ChannelDomain::Domain1);
+                assert_eq!(is_domain_2_sym(sym), dom == ChannelDomain::Domain2);
+                assert_eq!(is_domain_3_sym(sym), dom == ChannelDomain::Domain3);
+                for other in ChannelDomain::ALL {
+                    if other != dom {
+                        assert!(!is_domain_sym(other, sym));
+                        assert!(!matches_channel_sym(channel_sym(other, k7), sym));
+                        assert!(!matches_channel_sym(channel_any_sym(other), sym));
+                    }
+                }
+            }
+
+            assert!(matches_channel_sym(s7, s7));
+            assert!(matches_channel_sym(s7, s_any));
+            assert!(matches_channel_sym(s_any, s7));
+            assert!(matches_channel_sym(s_any, s_any));
+            assert!(!matches_channel_sym(s0, s7));
+        }
+
+        // Sparse field sentinels `0xFFFF_FFFC..=0xFFFF_FFFF` and `DYN_GLOBAL_ANY_SYM` (`0xDFFF_FFFF`)
+        // must never be misclassified as storage channel symbols.
+        for sentinel in [
+            0xDFFF_FFFFu32,
+            0xFFFF_FFFC,
+            0xFFFF_FFFD,
+            0xFFFF_FFFE,
+            0xFFFF_FFFF,
+        ] {
+            let sym = Sym::new(sentinel);
+            assert!(!is_storage_channel_sym(sym));
+            assert_eq!(channel_domain_of_sym(sym), None);
+            assert!(!is_domain_0_sym(sym));
+            assert!(!is_domain_1_sym(sym));
+            assert!(!is_domain_2_sym(sym));
+            assert!(!is_domain_3_sym(sym));
+            for dom in ChannelDomain::ALL {
+                assert!(!is_domain_sym(dom, sym));
+                assert!(!matches_channel_sym(channel_any_sym(dom), sym));
+                assert!(!matches_channel_sym(sym, channel_any_sym(dom)));
+            }
+        }
     }
 }

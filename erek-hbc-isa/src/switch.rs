@@ -1,23 +1,23 @@
-//! `CodeSlice` view and 4-byte file-aligned `SwitchImm` jump-table codec (`ADR-26` §2.1).
+//! `CodeSlice` view and 4-byte file-aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` codec (`ADR-26` §2.1–§2.2).
 
 use crate::error::IsaError;
-use crate::op::Label;
+use crate::op::{Label, StringId};
 
-/// Maximum permitted jump-table entries for a single `SwitchImm` instruction (`65,536` cases).
+/// Maximum permitted jump/string-table entries for a single switch instruction (`65,536` cases).
 pub const MAX_SWITCH_CASES: u32 = 65_536;
 
-/// Maximum permitted cumulative `SwitchImm` jump-table entries across a single function (`262,144` cases).
+/// Maximum permitted cumulative switch table entries across a single function (`262,144` cases).
 pub const MAX_FUNC_SWITCH_CASES: usize = 262_144;
 
-/// Container-decoupled view of a single Hermes function's bytecode and trailing jump-table region.
+/// Container-decoupled view of a single Hermes function's bytecode and trailing jump/string-switch table region.
 #[derive(Clone, Copy, Debug)]
 pub struct CodeSlice<'a> {
     /// Function instruction bytes (`[0..bytecode_size_in_bytes)`).
     pub code: &'a [u8],
-    /// Trailing bytes following `code` in the container where `SwitchImm` jump tables reside.
+    /// Trailing bytes following `code` in the container where switch jump/string tables reside.
     pub tail: &'a [u8],
     /// `(function_bytecode_file_offset & 3) as u8` (`0..=3`), enabling exact 4-byte file alignment
-    /// of `SwitchImm` jump tables without coupling `erek-hbc-isa` to `.hbc` headers.
+    /// of switch tables without coupling `erek-hbc-isa` to `.hbc` headers.
     pub base_align_mod4: u8,
 }
 
@@ -51,19 +51,19 @@ impl<'a> CodeSlice<'a> {
         self.code.len().saturating_add(self.tail.len())
     }
 
-    /// Read a little-endian `i32` at `virtual_offset` across the virtual concatenation `code || tail`.
+    /// Read a little-endian `u32` at `virtual_offset` across the virtual concatenation `code || tail`.
     #[must_use]
-    pub fn read_i32_le_virtual(&self, virtual_offset: usize) -> Option<i32> {
+    pub fn read_u32_le_virtual(&self, virtual_offset: usize) -> Option<u32> {
         let end = virtual_offset.checked_add(4)?;
         if end <= self.code.len() {
             let bytes: [u8; 4] = self.code.get(virtual_offset..end)?.try_into().ok()?;
-            return Some(i32::from_le_bytes(bytes));
+            return Some(u32::from_le_bytes(bytes));
         }
         if virtual_offset >= self.code.len() {
             let tail_off = virtual_offset - self.code.len();
             let tail_end = tail_off.checked_add(4)?;
             let bytes: [u8; 4] = self.tail.get(tail_off..tail_end)?.try_into().ok()?;
-            return Some(i32::from_le_bytes(bytes));
+            return Some(u32::from_le_bytes(bytes));
         }
         // Straddling the `code` / `tail` boundary (`1..=3` bytes in `code`, remainder in `tail`).
         let in_code = self.code.len() - virtual_offset;
@@ -74,7 +74,14 @@ impl<'a> CodeSlice<'a> {
         let mut buf = [0u8; 4];
         buf[..in_code].copy_from_slice(&self.code[virtual_offset..]);
         buf[in_code..].copy_from_slice(&self.tail[..in_tail]);
-        Some(i32::from_le_bytes(buf))
+        Some(u32::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `i32` at `virtual_offset` across the virtual concatenation `code || tail`.
+    #[must_use]
+    #[inline]
+    pub fn read_i32_le_virtual(&self, virtual_offset: usize) -> Option<i32> {
+        self.read_u32_le_virtual(virtual_offset).map(|v| v as i32)
     }
 }
 
@@ -200,7 +207,7 @@ pub(crate) fn decode_switch_raw_targets(
     Ok(out)
 }
 
-/// Validate `HbcOp::SwitchImm` cases prior to encoding.
+/// Validate `HbcOp::SwitchImm` or `HbcOp::UIntSwitchImm` cases prior to encoding.
 pub(crate) fn validate_switch_cases(
     min: u32,
     max: u32,
@@ -230,6 +237,121 @@ pub(crate) fn validate_switch_cases(
                 cases_len: cases.len(),
             });
         }
+        if (lbl.0 as usize) >= inst_count {
+            return Err(IsaError::LabelOutOfBounds {
+                label: lbl,
+                inst_count,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Decode a `StringSwitchImm` string switch table (`(u32 string_id, i32 target_rel)` pairs) from `slice`.
+///
+/// Bounds-checks `num_cases <= MAX_SWITCH_CASES` and `aligned + num_cases * 8 <= slice.virtual_len()`
+/// **before** allocating so malformed `num_cases = u32::MAX` inputs fail in `O(1)` with zero allocation.
+pub(crate) fn decode_string_switch_raw_targets(
+    slice: CodeSlice<'_>,
+    inst_byte_offset: u32,
+    table_offset: u32,
+    num_cases: u32,
+) -> Result<Vec<(StringId, i64)>, IsaError> {
+    if num_cases > MAX_SWITCH_CASES {
+        return Err(IsaError::InvalidSwitchBounds {
+            offset: inst_byte_offset,
+            min: 0,
+            max: num_cases,
+        });
+    }
+    let byte_len_u64 =
+        u64::from(num_cases)
+            .checked_mul(8)
+            .ok_or(IsaError::InvalidSwitchBounds {
+                offset: inst_byte_offset,
+                min: 0,
+                max: num_cases,
+            })?;
+
+    let available_len = slice.virtual_len();
+    let Some(aligned_offset) =
+        aligned_switch_table_offset(inst_byte_offset, table_offset, slice.base_align_mod4)
+    else {
+        return Err(IsaError::TruncatedSwitchTable {
+            offset: inst_byte_offset,
+            aligned_offset: usize::MAX,
+            required_end: usize::MAX,
+            available_len,
+        });
+    };
+
+    let Ok(byte_len) = usize::try_from(byte_len_u64) else {
+        return Err(IsaError::TruncatedSwitchTable {
+            offset: inst_byte_offset,
+            aligned_offset,
+            required_end: usize::MAX,
+            available_len,
+        });
+    };
+    let Some(required_end) = aligned_offset.checked_add(byte_len) else {
+        return Err(IsaError::TruncatedSwitchTable {
+            offset: inst_byte_offset,
+            aligned_offset,
+            required_end: usize::MAX,
+            available_len,
+        });
+    };
+    if required_end > available_len {
+        return Err(IsaError::TruncatedSwitchTable {
+            offset: inst_byte_offset,
+            aligned_offset,
+            required_end,
+            available_len,
+        });
+    }
+
+    // Safe to allocate: `num_cases * 8 <= available_len`.
+    let count = num_cases as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry_off = aligned_offset + i * 8;
+        let str_id =
+            slice
+                .read_u32_le_virtual(entry_off)
+                .ok_or(IsaError::TruncatedSwitchTable {
+                    offset: inst_byte_offset,
+                    aligned_offset,
+                    required_end,
+                    available_len,
+                })?;
+        let rel =
+            slice
+                .read_i32_le_virtual(entry_off + 4)
+                .ok_or(IsaError::TruncatedSwitchTable {
+                    offset: inst_byte_offset,
+                    aligned_offset,
+                    required_end,
+                    available_len,
+                })?;
+        let target_byte = i64::from(inst_byte_offset) + i64::from(rel);
+        out.push((StringId(str_id), target_byte));
+    }
+    Ok(out)
+}
+
+/// Validate `HbcOp::StringSwitchImm` cases prior to encoding.
+pub(crate) fn validate_string_switch_cases(
+    cases: &[(StringId, Label)],
+    inst_count: usize,
+) -> Result<(), IsaError> {
+    if cases.len() > MAX_SWITCH_CASES as usize {
+        return Err(IsaError::InvalidSwitchCases {
+            min: 0,
+            max: u32::try_from(cases.len()).unwrap_or(u32::MAX),
+            cases_len: cases.len(),
+        });
+    }
+    for &(_, lbl) in cases {
         if (lbl.0 as usize) >= inst_count {
             return Err(IsaError::LabelOutOfBounds {
                 label: lbl,

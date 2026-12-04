@@ -59,7 +59,7 @@ impl<'m> Pta<'m> {
     }
 
     /// Flip `dyn_storage_read_active[ch]` on (when a dynamic-key `CandChannelHandleCall`
-    /// is confirmed on an actual channel domain 1 object) and replay any buffered
+    /// is confirmed on an actual storage-handle object) and replay any buffered
     /// non-mega writes into `ObjLoc::ChannelCatchAll(ch, false/true)`.
     pub(super) fn ensure_dyn_storage_read_active_deferred(&mut self, ch: ChannelDomain) {
         let ci = ch.idx();
@@ -609,9 +609,9 @@ impl<'m> Pta<'m> {
         true
     }
 
-    /// Register a dynamic channel domain 1 candidate handler when `iid` may receive
-    /// a channel domain 1 instance via parameters or heap fields (activating writers
-    /// lazily only when a confirmed channel domain 1 instance actually arrives).
+    /// Register a dynamic storage-handle candidate handler when `iid` may receive
+    /// a storage-handle instance via parameters or heap fields (activating writers
+    /// lazily only when a confirmed storage-handle instance actually arrives).
     pub(super) fn scan_cand_local_storage_call(
         &mut self,
         func: FuncId,

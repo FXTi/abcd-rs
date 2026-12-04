@@ -264,6 +264,17 @@ pub enum Stmt {
     },
     /// `throw value`.
     Throw(Expr),
+    /// Runtime object-coercibility check (`Op::ThrowIfNotObject { value }`).
+    ///
+    /// Consumed and elided when Stage-B `for..of`, `for await..of`, or `yield*`
+    /// folds reconstruct the source construct; emitted as a faithful runtime
+    /// `TypeError("Object expected")` guard when unfolded.
+    ThrowIfNotObject {
+        /// The checked expression.
+        value: Expr,
+        /// Source location, when present.
+        loc: Option<Loc>,
+    },
     /// `return value?`.
     Return(Option<Expr>),
     /// Unconditional branch (structurer input; never emitted directly).
@@ -488,6 +499,156 @@ pub(super) fn provably_hole(module: &Module, v: ValueId) -> bool {
     )
 }
 
+/// Whether `v` is provably the TDZ hole constant within `func`: either a direct
+/// `Const::Hole` (`provably_hole`), a `Phi` whose incoming values are all
+/// `provably_hole`, or an own `Op::GetLexVar { level: 0, .. }` slot in `func`
+/// that has at least one `Const::Hole` store and zero non-hole stores across
+/// `func` and its transitive child functions.
+pub(super) fn provably_hole_in_func(module: &Module, func: FuncId, v: ValueId) -> bool {
+    if provably_hole(module, v) {
+        return true;
+    }
+    let v = chase_mov(module, v);
+    let Some(val) = module.value(v) else {
+        return false;
+    };
+    let ValueDef::Inst(iid) = val.def else {
+        return false;
+    };
+    let Some(inst) = module.inst(iid) else {
+        return false;
+    };
+    match &inst.op {
+        Op::Phi { entries } => {
+            !entries.is_empty() && entries.iter().all(|(_, iv)| provably_hole(module, *iv))
+        }
+        Op::GetLexVar {
+            env,
+            level: 0,
+            slot,
+            ..
+        } => {
+            let Some(f) = module.func(func) else {
+                return false;
+            };
+            let env_ok = match env {
+                erek_ir::op::EnvBase::Current => {
+                    let pushes = f
+                        .blocks
+                        .iter()
+                        .filter_map(|&b| module.block(b))
+                        .flat_map(|bl| bl.insts.iter())
+                        .filter(|&&i| {
+                            module.inst(i).is_some_and(|ins| {
+                                matches!(
+                                    ins.op,
+                                    Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. }
+                                )
+                            })
+                        })
+                        .count();
+                    pushes <= 1
+                }
+                erek_ir::op::EnvBase::Value(ev) => {
+                    module.value(*ev).is_some_and(|vd| match vd.def {
+                        ValueDef::Inst(eiid) => module.inst(eiid).is_some_and(|eins| {
+                            matches!(eins.op, Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. })
+                                && f.blocks
+                                    .iter()
+                                    .filter_map(|&b| module.block(b))
+                                    .any(|bl| bl.insts.contains(&eiid))
+                        }),
+                        _ => false,
+                    })
+                }
+            };
+            if !env_ok {
+                return false;
+            }
+            let mut saw_hole = false;
+            for &bid in &f.blocks {
+                let Some(bl) = module.block(bid) else {
+                    continue;
+                };
+                for &piid in &bl.insts {
+                    let Some(pinst) = module.inst(piid) else {
+                        continue;
+                    };
+                    if let Op::PutLexVar {
+                        env: p_env,
+                        level: p_lvl,
+                        slot: p_slot,
+                        value: p_val,
+                        ..
+                    } = &pinst.op
+                    {
+                        if p_env == env && *p_lvl == 0 && p_slot == slot {
+                            if provably_hole(module, *p_val) {
+                                saw_hole = true;
+                            } else {
+                                return false;
+                            }
+                        } else if p_slot == slot
+                            && (matches!(p_env, erek_ir::op::EnvBase::Current) || *p_lvl > 0)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if !saw_hole {
+                return false;
+            }
+            let method_refs = crate::consts::ConstMethodRefCache::build(module);
+            let mut visited: HashSet<FuncId> = HashSet::new();
+            visited.insert(func);
+            let mut work: Vec<FuncId> = Vec::new();
+            for &bid in &f.blocks {
+                let Some(bl) = module.block(bid) else {
+                    continue;
+                };
+                for &ciid in &bl.insts {
+                    let Some(cinst) = module.inst(ciid) else {
+                        continue;
+                    };
+                    crate::names::for_each_defined_child(&method_refs, &cinst.op, |child| {
+                        if visited.insert(child) {
+                            work.push(child);
+                        }
+                    });
+                }
+            }
+            while let Some(cfid) = work.pop() {
+                let Some(cf) = module.func(cfid) else {
+                    continue;
+                };
+                for &bid in &cf.blocks {
+                    let Some(bl) = module.block(bid) else {
+                        continue;
+                    };
+                    for &ciid in &bl.insts {
+                        let Some(cinst) = module.inst(ciid) else {
+                            continue;
+                        };
+                        if let Op::PutLexVar { slot: c_slot, .. } = &cinst.op
+                            && c_slot == slot
+                        {
+                            return false;
+                        }
+                        crate::names::for_each_defined_child(&method_refs, &cinst.op, |child| {
+                            if visited.insert(child) {
+                                work.push(child);
+                            }
+                        });
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The base outcome of a result-producing op (before the dead-pure
 /// adjustment): hard-7 → Fallback; the desugaring-plumbing set →
 /// Plumbing; everything else → Expressed.
@@ -541,6 +702,7 @@ pub(super) fn is_statement_op(op: &Op) -> bool {
             | Op::TryStoreGlobal { .. }
             | Op::StoreModuleVar { .. }
             | Op::Throw { .. }
+            | Op::ThrowIfNotObject { .. }
             | Op::ThrowDeleteSuperProperty
             | Op::Branch { .. }
             | Op::CondBranch { .. }
@@ -1359,9 +1521,14 @@ impl<'m> Recover<'m> {
                     continue;
                 };
                 let ok = if let Some(&use_iid) = plain.first() {
+                    let guard_use = matches!(
+                        self.module.inst(use_iid).map(|u| &u.op),
+                        Some(Op::ThrowIfNotObject { .. })
+                    ) && !inst.op.effects_in(self.module).is_pure();
                     match self.inst_pos.get(&use_iid) {
                         Some(&(use_block, use_pos)) => {
-                            use_block == def_block
+                            !guard_use
+                                && use_block == def_block
                                 && use_pos > def_pos
                                 && self.barrier_count(def_block, def_pos, use_pos) == 0
                         }
@@ -1478,9 +1645,13 @@ impl<'m> Recover<'m> {
                     let is_elided = elision_reason(&inst.op).is_some()
                         && !matches!(
                             &inst.op,
+                            Op::ThrowConstAssignment { .. } | Op::ThrowIfNotObject { .. }
+                        )
+                        && !matches!(
+                            &inst.op,
                             Op::ThrowUndefinedIfHoleWithName { value, .. }
                                 | Op::ThrowUndefinedIfHole { value, .. }
-                                if provably_hole(self.module, *value)
+                                if provably_hole_in_func(self.module, self.func, *value)
                         );
                     if is_elided {
                         continue;

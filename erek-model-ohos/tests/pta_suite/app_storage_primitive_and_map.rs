@@ -268,3 +268,157 @@ fn root_sliced_pta_unrelated_map_get_and_set_do_not_activate_map_writers() {
         "only `targetReader` must be activated; `unrelatedMapSetter` must not be pulled in"
     );
 }
+
+#[test]
+fn ohos_reactive_index_populates_domains_0_and_1_leaving_2_and_3_empty() {
+    let (mut m, cid) = make_esm_module_with_sdk_imports(&[]);
+    let s_app = m.sym.intern("AppStorage");
+    let s_ls = m.sym.intern("LocalStorage");
+    let s_soc = m.sym.intern("setOrCreate");
+    let s_get = m.sym.intern("get");
+    let s_map_global = m.sym.intern("globalCacheMap");
+    let s_dyn_k = m.sym.intern("dynKey");
+    let s_k0 = m.sym.intern("appKey");
+
+    let c_undef = m.consts.intern(Const::Undefined);
+    let c_k0 = m.consts.intern(Const::String(s_k0));
+    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    let (main_fid, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
+    let undef = emit(&mut m, mb, Op::LoadConst(c_undef));
+
+    // AppStorage (`DOMAIN_0`) non-primitive constant-key write.
+    let app = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_app,
+            default: Some(undef),
+        },
+    );
+    let soc_fn = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: app,
+            name: s_soc,
+        },
+    );
+    let k0 = emit(&mut m, mb, Op::LoadConst(c_k0));
+    let obj0 = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: soc_fn,
+            this: Some(app),
+            args: vec![k0, obj0],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    // `new LocalStorage(undefined)` (`DOMAIN_1` source with 0 non-nullish writes)
+    // plus an unrelated dynamic `globalCacheMap.get(dynKey)` candidate handle call.
+    let ls_ctor = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_ls,
+            default: Some(undef),
+        },
+    );
+    let _ls_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: ls_ctor,
+            this: None,
+            args: vec![undef],
+            kind: CallKind::New,
+        },
+    );
+    let some_map = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_map_global,
+            default: Some(undef),
+        },
+    );
+    let dyn_k = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_dyn_k,
+            default: Some(undef),
+        },
+    );
+    let map_get = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: some_map,
+            name: s_get,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: map_get,
+            this: Some(some_map),
+            args: vec![dyn_k],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, mb, Op::Return { value: None });
+
+    let links = ohos_links(&m);
+    let idx = build_ohos_reactive_index(&m, &links);
+    assert_eq!(ChannelDomain::COUNT, 4);
+
+    // `DOMAIN_0` (`AppStorage`) records the constant-key writer.
+    assert_eq!(
+        idx.all_channel_writer_funcs(ChannelDomain::DOMAIN_0),
+        &[main_fid]
+    );
+    assert!(
+        idx.dyn_channel_writer_funcs(ChannelDomain::DOMAIN_0)
+            .is_empty()
+    );
+    assert_eq!(
+        idx.channel_writer_funcs_for_key(ChannelDomain::DOMAIN_0, s_k0),
+        &[main_fid]
+    );
+    assert!(!idx.has_any_dyn_channel_read(ChannelDomain::DOMAIN_0));
+    assert_eq!(idx.channel_write_site_count(ChannelDomain::DOMAIN_0), 1);
+    assert_eq!(idx.dyn_channel_write_site_count(ChannelDomain::DOMAIN_0), 0);
+
+    // `DOMAIN_1` (`LocalStorage`) stays at 0 writes and `false` static dyn-read
+    // despite `new LocalStorage(undefined)` and candidate `globalCacheMap.get(dynKey)`.
+    assert!(
+        idx.all_channel_writer_funcs(ChannelDomain::DOMAIN_1)
+            .is_empty()
+    );
+    assert!(
+        idx.dyn_channel_writer_funcs(ChannelDomain::DOMAIN_1)
+            .is_empty()
+    );
+    assert!(idx.channel_writer_funcs_by_key[ChannelDomain::DOMAIN_1.idx()].is_empty());
+    assert!(!idx.has_any_dyn_channel_read(ChannelDomain::DOMAIN_1));
+    assert_eq!(idx.channel_write_site_count(ChannelDomain::DOMAIN_1), 0);
+    assert_eq!(idx.dyn_channel_write_site_count(ChannelDomain::DOMAIN_1), 0);
+
+    // `DOMAIN_2` and `DOMAIN_3` remain completely empty in `erek-model-ohos`.
+    for dom in [ChannelDomain::DOMAIN_2, ChannelDomain::DOMAIN_3] {
+        assert!(idx.all_channel_writer_funcs(dom).is_empty());
+        assert!(idx.dyn_channel_writer_funcs(dom).is_empty());
+        assert!(idx.channel_writer_funcs_by_key[dom.idx()].is_empty());
+        assert!(!idx.has_any_dyn_channel_read(dom));
+        assert_eq!(idx.channel_write_site_count(dom), 0);
+        assert_eq!(idx.dyn_channel_write_site_count(dom), 0);
+    }
+}

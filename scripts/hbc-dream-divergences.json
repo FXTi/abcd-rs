@@ -8,27 +8,12 @@
       "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
     },
     {
-      "hbc": "v84/test262/language/statements/try/S12.14_A9_T4/baseline/input.hbc",
-      "class": "behavior-mismatch",
-      "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
-    },
-    {
       "hbc": "v89/test262/language/arguments-object/S10.6_A3_T2/baseline/input.hbc",
       "class": "behavior-mismatch",
       "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
     },
     {
-      "hbc": "v89/test262/language/statements/try/S12.14_A9_T4/baseline/input.hbc",
-      "class": "behavior-mismatch",
-      "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
-    },
-    {
       "hbc": "v96/test262/built-ins/GeneratorPrototype/return/try-finally-nested-try-catch-within-catch/baseline/input.hbc",
-      "class": "expected-fallback",
-      "reason": "hermesc lowers generator yield* delegation and GeneratorPrototype.{throw,return} abrupt-completion protocols into SaveGenerator/ResumeGenerator(dst, is_return) state machines and multi-range exception handlers; erek-hbc-lift preserves live .return()/finally branches via Op::GetResumeMode === 0 (emitted with explicit R4 hard-fallback annotation in erek-decompile) rather than replaying bytecode-lowered inner-iterator return/throw protocol transitions."
-    },
-    {
-      "hbc": "v96/test262/built-ins/GeneratorPrototype/throw/try-catch-within-try/baseline/input.hbc",
       "class": "expected-fallback",
       "reason": "hermesc lowers generator yield* delegation and GeneratorPrototype.{throw,return} abrupt-completion protocols into SaveGenerator/ResumeGenerator(dst, is_return) state machines and multi-range exception handlers; erek-hbc-lift preserves live .return()/finally branches via Op::GetResumeMode === 0 (emitted with explicit R4 hard-fallback annotation in erek-decompile) rather than replaying bytecode-lowered inner-iterator return/throw protocol transitions."
     },
@@ -163,12 +148,87 @@
       "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
     },
     {
-      "hbc": "v96/test262/language/statements/try/S12.14_A9_T4/baseline/input.hbc",
-      "class": "behavior-mismatch",
+      "hbc": "v96/test262/language/statements/try/S12.14_A9_T5/baseline/input.hbc",
+      "class": "vm-timeout",
       "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
     },
     {
-      "hbc": "v96/test262/language/statements/try/S12.14_A9_T5/baseline/input.hbc",
+      "hbc": "v98/test262/language/arguments-object/S10.6_A3_T2/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/built-ins/String/prototype/localeCompare/15.5.4.9_CE/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/built-ins/String/prototype/match/S15.5.4.10_A2_T9/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/built-ins/String/prototype/toLocaleLowerCase/S15.5.4.17_A1_T9/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/arguments-object/S10.6_A3_T2/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/arguments-object/S10.6_A5_T2/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/arguments-object/S10.6_A7/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/literals/string/S7.8.4_A2.2_T1/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/literals/string/S7.8.4_A2.3_T1/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/literals/string/S7.8.4_A4.2_T5/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/statements/for/S12.6.3_A12.1_T2/baseline/input.hbc",
+      "class": "vm-timeout",
+      "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
+    },
+    {
+      "hbc": "v99/test262/language/statements/if/S12.5_A3/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc merges cross-arm conditional branches across a try-protected IIFE throw site; out-of-SSA phi placement across the try/catch boundary leaves the post-try phi value unassigned on the caught path."
+    },
+    {
+      "hbc": "v99/test262/language/statements/throw/S12.13_A2_T7/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/statements/throw/S12.13_A3_T4/baseline/input.hbc",
+      "class": "behavior-mismatch",
+      "reason": "hermesc rotated do..while / for..in loop shares a normal exit block between the pre-loop guard/switch arm and the loop latch while keeping an abrupt exit inside the loop arm (cross-arm tail-duplication budget bail)."
+    },
+    {
+      "hbc": "v99/test262/language/statements/try/S12.14_A10_T5/baseline/input.hbc",
+      "class": "vm-timeout",
+      "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
+    },
+    {
+      "hbc": "v99/test262/language/statements/try/S12.14_A9_T5/baseline/input.hbc",
       "class": "vm-timeout",
       "reason": "hermesc loop+try/catch lowering shares or splits the loop-back continuation across protected try blocks and catch handlers, causing structured TryRegion/loop emission to alter latch reachability."
     }

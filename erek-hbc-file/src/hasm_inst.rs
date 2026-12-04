@@ -3,14 +3,22 @@
 use core::fmt::Write as _;
 use std::io::Write as IoWrite;
 
-use erek_hbc_isa::{BigIntId, DecodedInst, FunctionId, HbcBuiltin, HbcOp, StringId, UnlinkedInst};
+use erek_hbc_isa::{
+    BigIntId, DecodedInst, FunctionId, HbcBuiltin, HbcOp, HbcVersion, StringId, UnlinkedInst,
+};
 
 use crate::model::{HbcFile, ProhibitInvoke};
 use crate::strings::HbcString;
 
-pub(crate) fn func_tag_prefix(prohibit: ProhibitInvoke) -> &'static str {
+pub(crate) fn func_tag_prefix_for(version: HbcVersion, prohibit: ProhibitInvoke) -> &'static str {
     match prohibit {
-        ProhibitInvoke::ProhibitCall => "CFunction",
+        ProhibitInvoke::ProhibitCall => {
+            if version.is_v1() {
+                "Constructor"
+            } else {
+                "CFunction"
+            }
+        }
         ProhibitInvoke::ProhibitConstruct => "NCFunction",
         ProhibitInvoke::ProhibitNone | ProhibitInvoke::Reserved3 => "Function",
     }
@@ -18,7 +26,7 @@ pub(crate) fn func_tag_prefix(prohibit: ProhibitInvoke) -> &'static str {
 
 pub(crate) fn write_func_ref(out: &mut String, file: &HbcFile, func_id: FunctionId) {
     if let Some(f) = file.function(func_id) {
-        let prefix = func_tag_prefix(f.flags.prohibit_invoke);
+        let prefix = func_tag_prefix_for(file.version, f.flags.prohibit_invoke);
         let name = file.string_lossy(f.name_id).unwrap_or_else(|| "?".into());
         let _ = write!(out, "{prefix}<{name}>{}", func_id.0);
     } else {
@@ -59,11 +67,29 @@ pub(crate) fn emit_decoded_inst<W: IoWrite>(
     if ops_buf.capacity() > 4096 {
         ops_buf.shrink_to(4096);
     }
-    if let HbcOp::SwitchImm { cases, .. } = &inst.op {
-        for &(val, lbl) in cases {
-            let lnum = labels.get(lbl.0 as usize).copied().unwrap_or(0);
-            writeln!(out, "      ; case {val}: L{lnum}")?;
+    match &inst.op {
+        HbcOp::SwitchImm { cases, .. } | HbcOp::UIntSwitchImm { cases, .. } => {
+            for &(val, lbl) in cases {
+                let lnum = labels.get(lbl.0 as usize).copied().unwrap_or(0);
+                writeln!(out, "      ; case {val}: L{lnum}")?;
+            }
         }
+        HbcOp::StringSwitchImm { cases, .. } => {
+            let mut str_tmp = Vec::with_capacity(64);
+            for &(sid, lbl) in cases {
+                let lnum = labels.get(lbl.0 as usize).copied().unwrap_or(0);
+                out.write_all(b"      ; case \"")?;
+                if let Some(s) = file.string(sid) {
+                    str_tmp.clear();
+                    let _ = write_escaped_hbc_string(&mut str_tmp, s, Some(32));
+                    out.write_all(&str_tmp)?;
+                } else {
+                    write!(out, "<s{}>", sid.0)?;
+                }
+                writeln!(out, "\": L{lnum}")?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -105,6 +131,7 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         | HbcOp::AsyncBreakCheck
         | HbcOp::StartGenerator
         | HbcOp::CompleteGenerator => {}
+
         HbcOp::NewObjectWithBuffer {
             dst,
             size_hint,
@@ -116,6 +143,41 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
                 out,
                 "{dst}, {size_hint}, {static_elements}, {key_buf_idx}, {val_buf_idx}"
             );
+        }
+        HbcOp::NewObjectWithBufferV98 {
+            dst,
+            shape_id,
+            val_buf_idx,
+        } => {
+            let _ = write!(out, "{dst}, {shape_id}, {val_buf_idx}");
+        }
+        HbcOp::NewObjectWithBufferAndParent {
+            dst,
+            parent,
+            shape_id,
+            val_buf_idx,
+        } => {
+            let _ = write!(out, "{dst}, {parent}, {shape_id}, {val_buf_idx}");
+        }
+        HbcOp::NewTypedObjectWithBuffer {
+            dst,
+            parent,
+            shape_id,
+            val_buf_idx,
+            non_enumerable,
+        } => {
+            let _ = write!(
+                out,
+                "{dst}, {parent}, {shape_id}, {val_buf_idx}, {non_enumerable}"
+            );
+        }
+        HbcOp::CacheNewObject {
+            dst,
+            constructor,
+            keys_shape_id,
+            cache_idx,
+        } => {
+            let _ = write!(out, "{dst}, {constructor}, {keys_shape_id}, {cache_idx}");
         }
         HbcOp::NewArrayWithBuffer {
             dst,
@@ -144,19 +206,35 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         }
         HbcOp::Ret { value: r }
         | HbcOp::Throw { value: r }
-        | HbcOp::ReifyArguments { lazy_reg: r } => {
+        | HbcOp::ThrowIfThisInitialized { checked_this: r }
+        | HbcOp::ReifyArguments { lazy_reg: r }
+        | HbcOp::ReifyArgumentsStrict { lazy_reg: r }
+        | HbcOp::ReifyArgumentsLoose { lazy_reg: r } => {
             let _ = write!(out, "{r}");
         }
-        HbcOp::NewArray { dst, size } => {
+        HbcOp::NewArray { dst, size } | HbcOp::NewFastArray { dst, size } => {
             let _ = write!(out, "{dst}, {size}");
         }
         HbcOp::ProfilePoint { point_idx } => {
             let _ = write!(out, "{point_idx}");
         }
-        HbcOp::GetEnvironment { dst, depth } => {
-            let _ = write!(out, "{dst}, {depth}");
+        HbcOp::GetEnvironment { dst, depth: level }
+        | HbcOp::GetParentEnvironment { dst, level }
+        | HbcOp::CreateFunctionEnvironment { dst, size: level } => {
+            let _ = write!(out, "{dst}, {level}");
         }
-        HbcOp::CreateInnerEnvironment { dst, parent, size } => {
+        HbcOp::GetEnvironmentV98 { dst, env, level } => {
+            let _ = write!(out, "{dst}, {env}, {level}");
+        }
+        HbcOp::CreateTopLevelEnvironment { dst, size } => {
+            let _ = write!(out, "{dst}, {size}");
+        }
+        HbcOp::CreateInnerEnvironment { dst, parent, size }
+        | HbcOp::CreateEnvironmentV98 {
+            dst,
+            parent_env: parent,
+            size,
+        } => {
             let _ = write!(out, "{dst}, {parent}, {size}");
         }
         HbcOp::StoreToEnvironment { env, slot, value }
@@ -169,6 +247,10 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         HbcOp::DeclareGlobalVar { name_id }
         | HbcOp::ThrowIfHasRestrictedGlobalProperty { name_id } => {
             write_str_op(out, name_id);
+        }
+        HbcOp::CreatePrivateName { dst, desc_id } => {
+            let _ = write!(out, "{dst}, ");
+            write_str_op(out, desc_id);
         }
         HbcOp::GetById {
             dst,
@@ -185,13 +267,53 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             let _ = write!(out, "{dst}, {obj}, {cache_idx}, ");
             write_str_op(out, name_id);
         }
+        HbcOp::GetByIdWithReceiver {
+            dst,
+            obj,
+            cache_idx,
+            receiver,
+            name_id,
+        } => {
+            let _ = write!(out, "{dst}, {obj}, {cache_idx}, {receiver}, ");
+            write_str_op(out, name_id);
+        }
         HbcOp::PutById {
             obj,
             value,
             cache_idx,
             name_id,
         }
+        | HbcOp::PutByIdLoose {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        }
+        | HbcOp::PutByIdStrict {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        }
         | HbcOp::TryPutById {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        }
+        | HbcOp::TryPutByIdLoose {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        }
+        | HbcOp::TryPutByIdStrict {
+            obj,
+            value,
+            cache_idx,
+            name_id,
+        }
+        | HbcOp::DefineOwnById {
             obj,
             value,
             cache_idx,
@@ -217,8 +339,27 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             let _ = write!(out, "{dst}, {obj}, ");
             write_str_op(out, name_id);
         }
-        HbcOp::PutOwnByIndex { obj, value, index } => {
+        HbcOp::PutOwnByIndex { obj, value, index }
+        | HbcOp::DefineOwnByIndex { obj, value, index }
+        | HbcOp::PutOwnBySlotIdx {
+            obj,
+            value,
+            slot_idx: index,
+        } => {
             let _ = write!(out, "{obj}, {value}, {index}");
+        }
+        HbcOp::GetOwnBySlotIdx { dst, obj, slot_idx } => {
+            let _ = write!(out, "{dst}, {obj}, {slot_idx}");
+        }
+        HbcOp::GetByIndex { dst, obj, index } => {
+            let _ = write!(out, "{dst}, {obj}, {index}");
+        }
+        HbcOp::DefineOwnInDenseArray {
+            array,
+            value,
+            index,
+        } => {
+            let _ = write!(out, "{array}, {value}, {index}");
         }
         HbcOp::PutOwnByVal {
             obj,
@@ -227,6 +368,69 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             is_enumerable,
         } => {
             let _ = write!(out, "{obj}, {value}, {key}, {}", u8::from(is_enumerable));
+        }
+        HbcOp::DefineOwnByVal {
+            obj,
+            value,
+            key,
+            enumerable,
+        } => {
+            let _ = write!(out, "{obj}, {value}, {key}, {enumerable}");
+        }
+        HbcOp::GetByValWithReceiver {
+            dst,
+            obj,
+            key,
+            receiver,
+        }
+        | HbcOp::CallWithNewTargetLong {
+            dst,
+            callee: obj,
+            new_target: key,
+            argc_reg: receiver,
+        } => {
+            let _ = write!(out, "{dst}, {obj}, {key}, {receiver}");
+        }
+        HbcOp::PutByValWithReceiver {
+            obj,
+            key,
+            value,
+            receiver,
+            is_strict,
+        } => {
+            let _ = write!(out, "{obj}, {key}, {value}, {receiver}, {is_strict}");
+        }
+        HbcOp::DelByValV98 {
+            dst,
+            obj,
+            key,
+            is_strict,
+        } => {
+            let _ = write!(out, "{dst}, {obj}, {key}, {is_strict}");
+        }
+        HbcOp::PrivateIsIn {
+            dst,
+            sym,
+            obj,
+            cache_idx,
+        } => {
+            let _ = write!(out, "{dst}, {sym}, {obj}, {cache_idx}");
+        }
+        HbcOp::GetOwnPrivateBySym {
+            dst,
+            obj,
+            cache_idx,
+            sym,
+        } => {
+            let _ = write!(out, "{dst}, {obj}, {cache_idx}, {sym}");
+        }
+        HbcOp::PutOwnPrivateBySym {
+            obj,
+            value,
+            cache_idx,
+            sym,
+        } => {
+            let _ = write!(out, "{obj}, {value}, {cache_idx}, {sym}");
         }
         HbcOp::PutOwnGetterSetterByVal {
             obj,
@@ -240,6 +444,15 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
                 "{obj}, {key}, {getter}, {setter}, {}",
                 u8::from(is_enumerable)
             );
+        }
+        HbcOp::DefineOwnGetterSetterByVal {
+            obj,
+            key,
+            getter,
+            setter,
+            enumerable,
+        } => {
+            let _ = write!(out, "{obj}, {key}, {getter}, {setter}, {enumerable}");
         }
         HbcOp::GetPNameList {
             prop_list,
@@ -258,8 +471,35 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         } => {
             let _ = write!(out, "{dst}, {prop_list}, {obj}, {iter_idx}, {list_size}");
         }
-        HbcOp::Call { dst, callee, argc } | HbcOp::Construct { dst, callee, argc } => {
+        HbcOp::Call { dst, callee, argc }
+        | HbcOp::Construct { dst, callee, argc }
+        | HbcOp::CallRequire {
+            dst,
+            callee,
+            mod_idx: argc,
+        } => {
             let _ = write!(out, "{dst}, {callee}, {argc}");
+        }
+        HbcOp::CallWithNewTarget {
+            dst,
+            callee,
+            new_target,
+            argc,
+        }
+        | HbcOp::CreateThisForSuper {
+            dst,
+            super_ctor: callee,
+            new_target,
+            cache_idx: argc,
+        } => {
+            let _ = write!(out, "{dst}, {callee}, {new_target}, {argc}");
+        }
+        HbcOp::CreateThisForNew {
+            dst,
+            closure,
+            cache_idx,
+        } => {
+            let _ = write!(out, "{dst}, {closure}, {cache_idx}");
         }
         HbcOp::Call1 { dst, callee, arg0 } => {
             let _ = write!(out, "{dst}, {callee}, {arg0}");
@@ -326,6 +566,25 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             let _ = write!(out, "{dst}, {env}, ");
             write_func_ref(out, file, func_id);
         }
+        HbcOp::CreateBaseClass {
+            dst_closure,
+            dst_home_obj,
+            env,
+            func_id,
+        } => {
+            let _ = write!(out, "{dst_closure}, {dst_home_obj}, {env}, ");
+            write_func_ref(out, file, func_id);
+        }
+        HbcOp::CreateDerivedClass {
+            dst_closure,
+            dst_home_obj,
+            env,
+            super_class,
+            func_id,
+        } => {
+            let _ = write!(out, "{dst_closure}, {dst_home_obj}, {env}, {super_class}, ");
+            write_func_ref(out, file, func_id);
+        }
         HbcOp::LoadParam { dst, param_idx } => {
             let _ = write!(out, "{dst}, {param_idx}");
         }
@@ -355,6 +614,13 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             write_str_op(out, flags_id);
             let _ = write!(out, ", {}", regexp_id.0);
         }
+        HbcOp::TypeOfIs {
+            dst,
+            src,
+            types_mask,
+        } => {
+            let _ = write!(out, "{dst}, {src}, {types_mask:#06x}");
+        }
         HbcOp::IteratorClose {
             iter_or_idx,
             ignore_inner_exception,
@@ -375,6 +641,28 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
                 lbl_str(default_target)
             );
         }
+        HbcOp::UIntSwitchImm {
+            val,
+            default_target,
+            min,
+            max,
+            ..
+        } => {
+            let _ = write!(out, "{val}, {}, {min}, {max}", lbl_str(default_target));
+        }
+        HbcOp::StringSwitchImm {
+            val,
+            table_id,
+            default_target,
+            ref cases,
+        } => {
+            let _ = write!(
+                out,
+                "{val}, {table_id}, {}, {}",
+                lbl_str(default_target),
+                cases.len()
+            );
+        }
         HbcOp::Jmp { target } | HbcOp::SaveGenerator { target } => {
             out.push_str(&lbl_str(target));
         }
@@ -382,6 +670,27 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         | HbcOp::JmpFalse { target, cond }
         | HbcOp::JmpUndefined { target, cond } => {
             let _ = write!(out, "{}, {cond}", lbl_str(target));
+        }
+        HbcOp::JmpTypeOfIs {
+            target,
+            cond,
+            types_mask,
+        } => {
+            let _ = write!(out, "{}, {cond}, {types_mask:#06x}", lbl_str(target));
+        }
+        HbcOp::JmpBuiltinIs {
+            target,
+            builtin_idx,
+            cond,
+        }
+        | HbcOp::JmpBuiltinIsNot {
+            target,
+            builtin_idx,
+            cond,
+        } => {
+            let _ = write!(out, "{}, ", lbl_str(target));
+            write_builtin(out, builtin_idx);
+            let _ = write!(out, ", {cond}");
         }
         HbcOp::JLess { target, lhs, rhs }
         | HbcOp::JNotLess { target, lhs, rhs }
@@ -406,6 +715,12 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             let _ = write!(out, "{}, {lhs}, {rhs}", lbl_str(target));
         }
         HbcOp::NewObjectWithParent { dst: a, parent: b }
+        | HbcOp::FastArrayLength { dst: a, array: b }
+        | HbcOp::FastArrayPush { array: a, value: b }
+        | HbcOp::FastArrayAppend {
+            dst_array: a,
+            src_array: b,
+        }
         | HbcOp::Mov { dst: a, src: b }
         | HbcOp::Negate { dst: a, src: b }
         | HbcOp::Not { dst: a, src: b }
@@ -413,11 +728,17 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         | HbcOp::TypeOf { dst: a, src: b }
         | HbcOp::Inc { dst: a, src: b }
         | HbcOp::Dec { dst: a, src: b }
+        | HbcOp::GetClosureEnvironment { dst: a, closure: b }
+        | HbcOp::LoadParentNoTraps { dst: a, obj: b }
+        | HbcOp::TypedLoadParent { dst: a, obj: b }
         | HbcOp::ThrowIfEmpty { dst: a, src: b }
+        | HbcOp::ThrowIfUndefined { dst: a, src: b }
         | HbcOp::CoerceThisNS { dst: a, src: b }
         | HbcOp::ToNumber { dst: a, src: b }
         | HbcOp::ToNumeric { dst: a, src: b }
         | HbcOp::ToInt32 { dst: a, src: b }
+        | HbcOp::ToUint32 { dst: a, src: b }
+        | HbcOp::ToPropertyKey { dst: a, src: b }
         | HbcOp::AddEmptyString { dst: a, src: b }
         | HbcOp::GetArgumentsLength {
             dst: a,
@@ -433,7 +754,17 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
         } => {
             let _ = write!(out, "{a}, {b}");
         }
-        HbcOp::Eq {
+        HbcOp::FastArrayLoad {
+            dst: a,
+            array: b,
+            index: c,
+        }
+        | HbcOp::FastArrayStore {
+            array: a,
+            index: b,
+            value: c,
+        }
+        | HbcOp::Eq {
             dst: a,
             lhs: b,
             rhs: c,
@@ -479,6 +810,11 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             rhs: c,
         }
         | HbcOp::AddN {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | HbcOp::AddS {
             dst: a,
             lhs: b,
             rhs: c,
@@ -568,10 +904,25 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             key: b,
             value: c,
         }
+        | HbcOp::PutByValLoose {
+            obj: a,
+            key: b,
+            value: c,
+        }
+        | HbcOp::PutByValStrict {
+            obj: a,
+            key: b,
+            value: c,
+        }
         | HbcOp::DelByVal {
             dst: a,
             obj: b,
             key: c,
+        }
+        | HbcOp::AddOwnPrivateBySym {
+            obj: a,
+            value: b,
+            sym: c,
         }
         | HbcOp::CreateThis {
             dst: a,
@@ -584,6 +935,16 @@ pub(crate) fn format_op_operands(out: &mut String, file: &HbcFile, op: &HbcOp, l
             constructed: c,
         }
         | HbcOp::GetArgumentsPropByVal {
+            dst: a,
+            index: b,
+            lazy_reg: c,
+        }
+        | HbcOp::GetArgumentsPropByValLoose {
+            dst: a,
+            index: b,
+            lazy_reg: c,
+        }
+        | HbcOp::GetArgumentsPropByValStrict {
             dst: a,
             index: b,
             lazy_reg: c,

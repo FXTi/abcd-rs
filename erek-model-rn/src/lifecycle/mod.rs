@@ -60,7 +60,7 @@ pub enum RnEntryKind {
     DeepLinkListener,
     /// Native or JS bridge event listener (`DeviceEventEmitter` / `NativeEventEmitter`).
     BridgeEventListener {
-        /// `true` when registered on `DeviceEventEmitter` (`ChannelDomain::DOMAIN_0`).
+        /// `true` when registered on `DeviceEventEmitter` (`ChannelDomain::DOMAIN_2`).
         is_device_emitter: bool,
     },
     /// App foreground/background listener (`AppState.addEventListener`).

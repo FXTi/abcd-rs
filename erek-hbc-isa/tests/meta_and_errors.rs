@@ -105,9 +105,14 @@ fn load_overlay_toml() -> BTreeMap<String, OverlayEntry> {
 }
 
 #[test]
-fn overlay_toml_and_hbc_op_reg_visitors_match_across_all_192_mnemonics() {
+fn overlay_toml_and_hbc_op_reg_visitors_match_across_all_264_mnemonics() {
+    use std::collections::BTreeSet;
+
     let overlay = load_overlay_toml();
     assert_eq!(overlay.len(), RawMnemonic::COUNT);
+    assert_eq!(RawMnemonic::COUNT, 264);
+
+    let mut decoded_mnems = BTreeSet::new();
 
     for &mnem in RawMnemonic::ALL {
         let ov = overlay.get(mnem.name()).expect("overlay entry exists");
@@ -128,80 +133,95 @@ fn overlay_toml_and_hbc_op_reg_visitors_match_across_all_192_mnemonics() {
             mnem.name()
         );
 
-        // Synthesize a single-instruction V96 slice with distinct register numbers `10 + idx`
-        // for every operand position, decode into `HbcOp`, and verify `for_each_reg_read` and
-        // `for_each_reg_write` match `overlay.toml` 100%!
-        let opcode = mnem.raw_opcode_in(HbcVersion::V96).expect("present in V96");
-        let sig = mnem
-            .operand_types(HbcVersion::V96)
-            .expect("operands in V96");
-        let mut code = vec![opcode];
-        let mut tail = Vec::new();
-        for (idx, &ot) in sig.iter().enumerate() {
-            let distinct_reg = (10 + idx) as u8;
-            match ot {
-                OperandType::Reg8 => code.push(distinct_reg),
-                OperandType::Reg32 => {
-                    code.extend_from_slice(&u32::from(distinct_reg).to_le_bytes())
+        // Synthesize a single-instruction slice in every representative version (`V96, V98, V99`)
+        // supporting `mnem` with distinct register numbers `10 + idx` for every operand position,
+        // decode into `HbcOp`, and verify `for_each_reg_read` and `for_each_reg_write` match!
+        for ver in [HbcVersion::V96, HbcVersion::V98, HbcVersion::V99] {
+            let Some(opcode) = mnem.raw_opcode_in(ver) else {
+                continue;
+            };
+            decoded_mnems.insert(mnem);
+            let sig = mnem.operand_types(ver).expect("operands in version");
+            let mut code = vec![opcode];
+            let mut tail = Vec::new();
+            for (idx, &ot) in sig.iter().enumerate() {
+                let distinct_reg = (10 + idx) as u8;
+                match ot {
+                    OperandType::Reg8 => code.push(distinct_reg),
+                    OperandType::Reg32 => {
+                        code.extend_from_slice(&u32::from(distinct_reg).to_le_bytes())
+                    }
+                    OperandType::UInt8 | OperandType::Addr8 => code.push(0),
+                    OperandType::UInt16 => code.extend_from_slice(&0u16.to_le_bytes()),
+                    OperandType::UInt32 | OperandType::Addr32 | OperandType::Imm32 => {
+                        code.extend_from_slice(&0u32.to_le_bytes());
+                    }
+                    OperandType::Double => code.extend_from_slice(&0u64.to_le_bytes()),
                 }
-                OperandType::UInt8 | OperandType::Addr8 => code.push(0),
-                OperandType::UInt16 => code.extend_from_slice(&0u16.to_le_bytes()),
-                OperandType::UInt32 | OperandType::Addr32 | OperandType::Imm32 => {
-                    code.extend_from_slice(&0u32.to_le_bytes());
-                }
-                OperandType::Double => code.extend_from_slice(&0u64.to_le_bytes()),
             }
+            if matches!(mnem, RawMnemonic::SwitchImm | RawMnemonic::UIntSwitchImm) {
+                // Point `table_offset` (`code[2..6]`) into `tail` (`20`), where `0i32` targets offset `0`!
+                code[2..6].copy_from_slice(&20u32.to_le_bytes());
+                tail.extend_from_slice(&[0u8; 8]);
+            } else if mnem == RawMnemonic::StringSwitchImm {
+                // Point `table_offset` (`code[6..10]`) into `tail` (`20`), `num_cases = 1` (`code[14..18]`).
+                code[6..10].copy_from_slice(&20u32.to_le_bytes());
+                code[14..18].copy_from_slice(&1u32.to_le_bytes());
+                tail.extend_from_slice(&[0u8; 16]);
+            }
+
+            let dec = decode(ver, CodeSlice::new(&code, &tail, 0)).unwrap_or_else(|e| {
+                panic!("decode synthetic {} in {ver:?} failed: {e}", mnem.name())
+            });
+            assert_eq!(dec.len(), 1);
+            let op = &dec[0].op;
+            assert_eq!(
+                op.may_throw(),
+                ov.may_throw,
+                "HbcOp::may_throw on {mnem:?} ({ver:?})"
+            );
+            assert_eq!(
+                op.flags().contains(HbcOpFlags::MAY_THROW),
+                ov.may_throw,
+                "HbcOpFlags::MAY_THROW on {mnem:?} ({ver:?})"
+            );
+            assert_eq!(
+                op.is_terminator(),
+                mnem.op_flags().contains(HbcOpFlags::IS_TERMINATOR),
+                "is_terminator on {mnem:?} ({ver:?})"
+            );
+
+            let mut got_reads = Vec::new();
+            op.for_each_reg_read(|r| got_reads.push(r));
+            let want_reads: Vec<Reg> = mnem
+                .reads_in(ver)
+                .iter()
+                .map(|&pos| Reg(u32::from(9 + pos)))
+                .collect();
+            assert_eq!(
+                got_reads,
+                want_reads,
+                "for_each_reg_read mismatch on {} in {ver:?}",
+                mnem.name()
+            );
+
+            let mut got_writes = Vec::new();
+            op.for_each_reg_write(|r| got_writes.push(r));
+            let want_writes: Vec<Reg> = ov
+                .writes
+                .iter()
+                .map(|&pos| Reg(u32::from(9 + pos)))
+                .collect();
+            assert_eq!(
+                got_writes,
+                want_writes,
+                "for_each_reg_write mismatch on {} in {ver:?}",
+                mnem.name()
+            );
         }
-        if mnem == RawMnemonic::SwitchImm {
-            // Point `table_offset` (`code[2..6]`) into `tail` (`20`), where `0i32` targets offset `0`!
-            code[2..6].copy_from_slice(&20u32.to_le_bytes());
-            tail.extend_from_slice(&[0u8; 8]);
-        }
-
-        let dec = decode(HbcVersion::V96, CodeSlice::new(&code, &tail, 0))
-            .unwrap_or_else(|e| panic!("decode synthetic {} failed: {e}", mnem.name()));
-        assert_eq!(dec.len(), 1);
-        let op = &dec[0].op;
-        assert_eq!(op.may_throw(), ov.may_throw, "HbcOp::may_throw on {mnem:?}");
-        assert_eq!(
-            op.flags().contains(HbcOpFlags::MAY_THROW),
-            ov.may_throw,
-            "HbcOpFlags::MAY_THROW on {mnem:?}"
-        );
-        assert_eq!(
-            op.is_terminator(),
-            mnem.op_flags().contains(HbcOpFlags::IS_TERMINATOR),
-            "is_terminator on {mnem:?}"
-        );
-
-        let mut got_reads = Vec::new();
-        op.for_each_reg_read(|r| got_reads.push(r));
-        let want_reads: Vec<Reg> = ov
-            .reads
-            .iter()
-            .map(|&pos| Reg(u32::from(9 + pos)))
-            .collect();
-        assert_eq!(
-            got_reads,
-            want_reads,
-            "for_each_reg_read mismatch on {}",
-            mnem.name()
-        );
-
-        let mut got_writes = Vec::new();
-        op.for_each_reg_write(|r| got_writes.push(r));
-        let want_writes: Vec<Reg> = ov
-            .writes
-            .iter()
-            .map(|&pos| Reg(u32::from(9 + pos)))
-            .collect();
-        assert_eq!(
-            got_writes,
-            want_writes,
-            "for_each_reg_write mismatch on {}",
-            mnem.name()
-        );
     }
+
+    assert_eq!(decoded_mnems.len(), RawMnemonic::COUNT);
 }
 
 #[test]

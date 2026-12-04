@@ -20,8 +20,8 @@ tabulation solver over `erek_ir::Module`:
 | :--- | :--- |
 | [`fact`](src/fact.rs) | `Fact = Zero \| Taint(TaintFact)` access-path lattice (`TaintBase` + `k`-capped `FieldChain`, default `k = 5`). |
 | [`platform`](src/platform.rs) | Cold-path platform extension traits and descriptors (`TaintPlatformModel`, `PlatformNameRules`, `EmptyPlatformNameRules`, `JsBridgeRegistrationSpec`, `ReactiveTaintBuildCtx`, `ReactiveTaintViewCtx`). |
-| [`reactive`](src/reactive.rs) | Zero-vtable pre-indexed reactive component, cell wrapper, lazy iterator, render/watch callback, and cross-component channel tables (`ReactiveTaintIndex`, `ChannelDomain`, `ChannelHandleInfo`, `LazyIterCreateInfo`, `LazyIterPopInfo`, `DeclareWatchInfo`, `RenderClosureInfo`, `ForEachUpdateInfo`, `ParamSyncCallInfo`, synthetic channel `Sym` encoders `0xA000_0000` / `0xE000_0000` / `0xF000_0000`, `prune_pure_wrapper_channel_reads`, and generic thin-wrapper constant-key specialization). |
-| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES / CJS / Metro `ModuleRecord`s (`ModuleLinkTable`, `GetModuleNamespace`, `export * as ns`, `Op::RequireModule`), and optional `PlatformNameRules` specifier/import/factory aliases (`TypeId`-keyed ZST-safe memo invalidation). |
+| [`reactive`](src/reactive.rs) | Zero-vtable pre-indexed reactive component, cell wrapper, lazy iterator, render/watch callback, and cross-component channel tables (`ReactiveTaintIndex`, `ChannelDomain`, `ChannelHandleInfo`, `LazyIterCreateInfo`, `LazyIterPopInfo`, `DeclareWatchInfo`, `RenderClosureInfo`, `ForEachUpdateInfo`, `ParamSyncCallInfo`, synthetic channel `Sym` encoders `0xA000_0000` and `0xE000_0000..=0xFFFF_FFFB` across `Domain0..Domain3`, `prune_pure_wrapper_channel_reads`, and generic thin-wrapper constant-key specialization). |
+| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES / CJS / Metro `ModuleRecord`s (`ModuleLinkTable`, `GetModuleNamespace`, `export * as ns`, `Op::RequireModule`), and optional `PlatformNameRules` specifier/import/factory/owned-global aliases (`TypeId`-keyed ZST-safe memo invalidation). |
 | [`summary`](src/summary.rs) | `(Sym, Option<usize>)` summary registry with `Endpoint::parse` validation, endpoint flows, clears, `is_alias`, `exclusive` call-edge kills, declarative `returns_primitive` and `json_stringify_like` flags, negative caching, and miss telemetry. |
 | [`gap`](src/gap.rs) | Eager callback-gap propagator (`GapCallGraph`) materializing synthetic IFDS call edges into user closures and `DefineMethod` / `MethodRef` callbacks passed to higher-order builtins and modeled reactive callbacks. |
 | [`prototype`](src/prototype.rs) | DAG-memoized receiver prototype-family resolver (`Array`, `Object`, `RegExp`, `Function`, `String`, `Number`, `Boolean`, `Iterator`, `Promise`) backed by `erek_analysis::builtins::builtin_ctor_family` and optional `PlatformNameRules` async-Promise rules. |
@@ -44,7 +44,7 @@ lexical slots) with one of five bases:
   edges when `SiteInfo::as_concrete_singleton` proves a single-execution site.
 - `Global(Sym)` — global property/lexical-record binding (`StoreGlobal*`, `TryGetGlobal`,
   `Mov`-peeled `LoadGlobalObject` `globalThis.<name>` accesses, and collision-free synthetic
-  context/storage channel symbols in `0xA000_0000..=0xFFFF_FFFF`), always weak-updated.
+  context/storage channel symbols in `0xA000_0000..=0xBFFF_FFFF` and `0xE000_0000..=0xFFFF_FFFB`), always weak-updated.
 - `ModuleVar(ClassId, u32)` — per-record ES module slot bridged across `import`,
   `export`, `export *`, `export * as ns`, `GetModuleNamespace`, and `Op::RequireModule`
   (plus CJS/Metro `exports` / `module.exports`, `ModuleImport` sources, `SummaryRegistry`

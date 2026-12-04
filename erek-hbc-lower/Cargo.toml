@@ -1,0 +1,21 @@
+[package]
+name = "erek-hbc-lower"
+description = "SSA-to-Hermes-V1 (.hbc v99) bytecode lowerer and rewriter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+erek-ir = { workspace = true }
+erek-hbc-file = { workspace = true }
+erek-hbc-isa = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erek-hbc-lift = { workspace = true }
+erek-opt = { workspace = true }

@@ -1,25 +1,36 @@
-//! Pure-Rust deterministic (`N20`) `.hbc` container builder (`HbcBuilder`).
+//! Pure-Rust deterministic (`N20`) `.hbc` container builder (`HbcBuilder`, `v84`–`v99`).
 //!
-//! Produces valid `.hbc` containers (`v84`–`v96`) accepted directly by Meta's upstream
-//! `hermes` VM and `hbcdump` disassembler, including 4-byte segment alignments, UTF-16
-//! 2-byte storage alignment, Jenkins identifier hashes, `SmallStringTableEntry` +
-//! `OverflowStringTableEntry`, `SmallFuncHeader` + automatic 31-byte overflow `FunctionHeader`,
-//! `SwitchImm` jump tables, `HBCExceptionHandlerInfo`, `DebugInfo`, and FIPS 180-4 SHA-1 footers.
+//! Produces valid `.hbc` containers accepted directly by Meta's upstream `hermes` VM and
+//! `hbcdump` disassembler across both Legacy (`v84`–`v96`) and Hermes V1 (`v98`–`v99`,
+//! with `v99` as the canonical production emit target per `ADR-26` §2.2), including 4-byte
+//! segment alignments, UTF-16 2-byte storage alignment, Jenkins identifier hashes,
+//! `SmallStringTableEntry` + `OverflowStringTableEntry`, version-aware `SLD` buffers +
+//! deduplicated `ShapeTableEntry` records, `12B`/`16B` `SmallFuncHeader` + automatic
+//! `31B`/`37B`/`36B` overflow `FunctionHeader`, `SwitchImm` / `UIntSwitchImm` /
+//! `StringSwitchImm` tables, `HBCExceptionHandlerInfo`, `DebugInfo`, and FIPS 180-4 SHA-1 footers.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use erek_hbc_isa::{
-    BigIntId, FunctionId, HbcOp, HbcVersion, Label, RegExpId, StringId, encode as encode_isa,
+    BigIntId, FunctionId, HbcOp, HbcVersion, Label, RegExpId, ShapeId, StringId,
+    encode as encode_isa,
 };
 
 use crate::debug::{FunctionDebugOffsets, HbcDebugInfo};
-use crate::debug_encode::encode_debug_section;
+use crate::debug_encode::preencode_debug_section;
 use crate::error::Error;
-use crate::func_decode::LARGE_FUNC_HEADER_SIZE;
-use crate::header::{BytecodeFileHeader, BytecodeOptions, HEADER_SIZE};
+use crate::func_encode::{
+    EncodedFnSpan, emit_legacy_function_header_and_info, emit_v1_function_header_and_info,
+    pad_align4, prepare_v1_function_ops,
+};
+use crate::header::{BytecodeFileHeader, BytecodeOptions, HEADER_SIZE, V98Variant};
 use crate::model::{
-    CjsModuleEntry, ExceptionHandlerInfo, FunctionHeaderFlags, FunctionSourceEntry, ProhibitInvoke,
+    CjsModuleEntry, ExceptionHandlerInfo, FuncKind, FunctionSourceEntry, ProhibitInvoke,
+    ShapeTableEntry,
 };
 use crate::sha1::sha1;
-use crate::sld::{SldValue, append_sld_items};
+use crate::sld::{SldValue, append_sld_items_for, encode_sld_elements_for};
 use crate::strings::{
     HbcBigInt, OverflowStringTableEntry, SmallStringTableEntry, StringKind, StringKindEntry,
     jenkins_hash_ascii, jenkins_hash_utf16,
@@ -46,14 +57,26 @@ pub struct FunctionSpec {
     pub param_count_incl_this: u32,
     /// Virtual register frame size.
     pub frame_size: u32,
-    /// Lexical environment slot count.
+    /// Lexical environment slot count (`v84`–`v96`; ignored/zero in `v98`–`v99`).
     pub environment_size: u32,
-    /// Highest property read inline-cache index (`0` = disabled).
+    /// Property read inline-cache size/max index (combined via `.max(...)` with V1 auto-computed count).
     pub highest_read_cache_index: u8,
-    /// Highest property write inline-cache index (`0` = disabled).
+    /// Property write inline-cache size/max index (combined via `.max(...)` with V1 auto-computed count).
     pub highest_write_cache_index: u8,
+    /// Maximum loop nesting depth (`v98`–`v99`).
+    pub loop_depth: u8,
+    /// Typed `Number` register bank count (`v98`–`v99`).
+    pub number_reg_count: u8,
+    /// Non-pointer register bank count (`v98`–`v99`).
+    pub non_ptr_reg_count: u8,
+    /// Private-name inline-cache slot count (`v98`–`v99`, combined via `.max(...)` with auto-computed count).
+    pub private_name_cache_size: u8,
+    /// `CacheNewObject` inline-cache slot count (`v98` only, combined via `.max(...)` with auto-computed count).
+    pub num_cache_new_object: u8,
     /// Invocation restriction (`ProhibitNone` by default).
     pub prohibit_invoke: ProhibitInvoke,
+    /// Function kind (`Normal` / `Generator` / `Async`, `v98`–`v99`).
+    pub kind: FuncKind,
     /// ECMAScript `"use strict"` mode flag.
     pub strict_mode: bool,
     /// Semantic [`HbcOp`] instruction sequence assembled via `erek_hbc_isa::encode`.
@@ -82,7 +105,13 @@ impl FunctionSpec {
             environment_size: 0,
             highest_read_cache_index: 0,
             highest_write_cache_index: 0,
+            loop_depth: 0,
+            number_reg_count: 0,
+            non_ptr_reg_count: 0,
+            private_name_cache_size: 0,
+            num_cache_new_object: 0,
             prohibit_invoke: ProhibitInvoke::ProhibitNone,
+            kind: FuncKind::Normal,
             strict_mode: false,
             ops,
             exception_handlers: Vec::new(),
@@ -105,10 +134,11 @@ struct PendingString {
     hash: Option<u32>,
 }
 
-/// Deterministic pure-Rust `.hbc` container builder (`v84`–`v96`).
+/// Deterministic pure-Rust `.hbc` container builder (`v84`–`v99`).
 #[derive(Clone, Debug)]
 pub struct HbcBuilder {
     version: HbcVersion,
+    v98_variant: Option<V98Variant>,
     options: BytecodeOptions,
     source_hash: [u8; 20],
     global_code_index: u32,
@@ -117,6 +147,8 @@ pub struct HbcBuilder {
     array_buffer: Vec<u8>,
     obj_key_buffer: Vec<u8>,
     obj_value_buffer: Vec<u8>,
+    obj_shapes: Vec<ShapeTableEntry>,
+    shape_dedup: BTreeMap<Vec<u8>, ShapeId>,
     bigints: Vec<Vec<u8>>,
     regexps: Vec<Vec<u8>>,
     cjs_modules: Vec<CjsModuleEntry>,
@@ -126,19 +158,13 @@ pub struct HbcBuilder {
     epilogue: Vec<u8>,
 }
 
-#[inline]
-fn pad_align4(buf: &mut Vec<u8>) {
-    while (buf.len() & 3) != 0 {
-        buf.push(0);
-    }
-}
-
 impl HbcBuilder {
     /// Create a new empty `.hbc` container builder targeting `version`.
     #[must_use]
     pub fn new(version: HbcVersion) -> Self {
         Self {
             version,
+            v98_variant: (version == HbcVersion::V98).then_some(V98Variant::Release),
             options: BytecodeOptions::default(),
             source_hash: [0u8; 20],
             global_code_index: 0,
@@ -147,6 +173,8 @@ impl HbcBuilder {
             array_buffer: Vec::new(),
             obj_key_buffer: Vec::new(),
             obj_value_buffer: Vec::new(),
+            obj_shapes: Vec::new(),
+            shape_dedup: BTreeMap::new(),
             bigints: Vec::new(),
             regexps: Vec::new(),
             cjs_modules: Vec::new(),
@@ -155,6 +183,14 @@ impl HbcBuilder {
             debug_info: None,
             epilogue: Vec::new(),
         }
+    }
+
+    /// Select [`V98Variant::Release`] vs [`V98Variant::Early`] when targeting `HbcVersion::V98`.
+    pub fn set_v98_variant(&mut self, variant: V98Variant) -> &mut Self {
+        if self.version == HbcVersion::V98 {
+            self.v98_variant = Some(variant);
+        }
+        self
     }
 
     /// Override `BytecodeOptions` flags in the header.
@@ -273,25 +309,112 @@ impl HbcBuilder {
         id
     }
 
-    /// Append `items` to `arrayBuffer` in SLD RLE format, returning `array_buf_idx`.
+    /// Append `items` to `arrayBuffer` (`v84`–`v96`) or `literalValueBuffer` (`v98`–`v99`),
+    /// returning `array_buf_idx`.
     pub fn append_array_sld(&mut self, items: &[SldValue]) -> Result<u32, Error> {
-        append_sld_items(&mut self.array_buffer, items)
+        append_sld_items_for(&mut self.array_buffer, items, self.version, false)
     }
 
-    /// Append `(keys, values)` to `(objKeyBuffer, objValueBuffer)`, returning `(key_buf_idx, val_buf_idx)`.
-    pub fn append_object_sld(
+    /// Encode `elements` into `arrayBuffer` / `literalValueBuffer` for `self.version`,
+    /// returning `(byte_offset, element_count)`.
+    pub fn add_array_literal(&mut self, elements: &[SldValue]) -> Result<(u32, u32), Error> {
+        let count = u32::try_from(elements.len()).map_err(|_| Error::BuilderOverflow {
+            context: "array literal element count",
+        })?;
+        let off = append_sld_items_for(&mut self.array_buffer, elements, self.version, false)?;
+        Ok((off, count))
+    }
+
+    /// Register or deterministically deduplicate (`N20`) an object shape in `objShapeTable` (`v98`–`v99`),
+    /// returning its [`ShapeId`].
+    pub fn add_object_shape(&mut self, keys: &[SldValue]) -> Result<ShapeId, Error> {
+        if !self.version.is_v1() {
+            return Err(Error::VersionFeatureUnsupported {
+                version: self.version,
+                feature: "object shape table",
+            });
+        }
+        let encoded_keys = encode_sld_elements_for(keys, self.version, true)?;
+        if let Some(&existing_id) = self.shape_dedup.get(&encoded_keys) {
+            return Ok(existing_id);
+        }
+        let key_buffer_offset =
+            u32::try_from(self.obj_key_buffer.len()).map_err(|_| Error::BuilderOverflow {
+                context: "objKeyBuffer offset",
+            })?;
+        let num_props = u32::try_from(keys.len()).map_err(|_| Error::BuilderOverflow {
+            context: "ShapeTableEntry numProps",
+        })?;
+        let shape_id_u32 =
+            u32::try_from(self.obj_shapes.len()).map_err(|_| Error::BuilderOverflow {
+                context: "objShapeTableCount",
+            })?;
+        let new_key_len = self
+            .obj_key_buffer
+            .len()
+            .checked_add(encoded_keys.len())
+            .ok_or(Error::BuilderOverflow {
+                context: "objKeyBuffer size",
+            })?;
+        let _ = u32::try_from(new_key_len).map_err(|_| Error::BuilderOverflow {
+            context: "objKeyBuffer size",
+        })?;
+
+        self.obj_key_buffer.extend_from_slice(&encoded_keys);
+        let shape_id = ShapeId(shape_id_u32);
+        self.obj_shapes.push(ShapeTableEntry {
+            key_buffer_offset,
+            num_props,
+        });
+        self.shape_dedup.insert(encoded_keys, shape_id);
+        Ok(shape_id)
+    }
+
+    /// Encode a Hermes V1 (`v98`–`v99`) object literal into deduplicated `objShapeTable` +
+    /// `literalValueBuffer`, returning `(shape_id, val_buf_idx)`.
+    pub fn add_v1_object_literal(
         &mut self,
         keys: &[SldValue],
         values: &[SldValue],
-    ) -> Result<(u32, u32), Error> {
+    ) -> Result<(ShapeId, u32), Error> {
+        if !self.version.is_v1() {
+            return Err(Error::VersionFeatureUnsupported {
+                version: self.version,
+                feature: "V1 shape-based object literal",
+            });
+        }
         if keys.len() != values.len() {
             return Err(Error::SldKeyValueLengthMismatch {
                 keys: keys.len(),
                 values: values.len(),
             });
         }
-        let k_off = append_sld_items(&mut self.obj_key_buffer, keys)?;
-        let v_off = append_sld_items(&mut self.obj_value_buffer, values)?;
+        let shape_id = self.add_object_shape(keys)?;
+        let val_off = append_sld_items_for(&mut self.array_buffer, values, self.version, false)?;
+        Ok((shape_id, val_off))
+    }
+
+    /// Append `(keys, values)` to Legacy `(objKeyBuffer, objValueBuffer)` (`v84`–`v96`),
+    /// returning `(key_buf_idx, val_buf_idx)`.
+    pub fn append_object_sld(
+        &mut self,
+        keys: &[SldValue],
+        values: &[SldValue],
+    ) -> Result<(u32, u32), Error> {
+        if self.version.is_v1() {
+            return Err(Error::VersionFeatureUnsupported {
+                version: self.version,
+                feature: "legacy dual-buffer object SLD (use add_v1_object_literal)",
+            });
+        }
+        if keys.len() != values.len() {
+            return Err(Error::SldKeyValueLengthMismatch {
+                keys: keys.len(),
+                values: values.len(),
+            });
+        }
+        let k_off = append_sld_items_for(&mut self.obj_key_buffer, keys, self.version, true)?;
+        let v_off = append_sld_items_for(&mut self.obj_value_buffer, values, self.version, false)?;
         Ok((k_off, v_off))
     }
 
@@ -330,9 +453,39 @@ impl HbcBuilder {
         self
     }
 
-    /// Assemble all tables, function bodies, jump tables, metadata, debug info, and SHA-1 footer
+    /// Assemble all tables, function bodies, jump/switch tables, metadata, debug info, and SHA-1 footer
     /// into a complete `.hbc` byte vector.
     pub fn build(&self) -> Result<Vec<u8>, Error> {
+        let is_v1 = self.version.is_v1();
+        let (prepared_ops, num_string_switch_imms): (Vec<Cow<'_, [HbcOp]>>, u32) = if is_v1 {
+            let (ops_vec, ssi_cnt) = prepare_v1_function_ops(&self.functions)?;
+            if self.version == HbcVersion::V98
+                && self.v98_variant == Some(V98Variant::Early)
+                && ssi_cnt > 0
+            {
+                return Err(Error::VersionFeatureUnsupported {
+                    version: self.version,
+                    feature: "StringSwitchImm in V98Variant::Early",
+                });
+            }
+            (ops_vec, ssi_cnt)
+        } else {
+            (
+                self.functions
+                    .iter()
+                    .map(|f| Cow::Borrowed(f.ops.as_slice()))
+                    .collect(),
+                0,
+            )
+        };
+
+        let empty_dbg = HbcDebugInfo::default();
+        let pre_dbg = preencode_debug_section(
+            self.version,
+            self.v98_variant,
+            self.debug_info.as_ref().unwrap_or(&empty_dbg),
+        )?;
+
         let mut string_kinds: Vec<StringKindEntry> = Vec::new();
         let mut ident_hashes: Vec<u32> = Vec::new();
         for ps in &self.strings {
@@ -449,7 +602,11 @@ impl HbcBuilder {
 
         let mut buf = vec![0u8; HEADER_SIZE];
         let func_headers_pos = buf.len();
-        buf.resize(func_headers_pos + self.functions.len() * 16, 0);
+        let func_header_stride = if is_v1 { 12usize } else { 16usize };
+        buf.resize(
+            func_headers_pos + self.functions.len() * func_header_stride,
+            0,
+        );
 
         pad_align4(&mut buf);
         for sk in &string_kinds {
@@ -470,12 +627,25 @@ impl HbcBuilder {
         }
         pad_align4(&mut buf);
         buf.extend_from_slice(&string_storage);
-        pad_align4(&mut buf);
-        buf.extend_from_slice(&self.array_buffer);
-        pad_align4(&mut buf);
-        buf.extend_from_slice(&self.obj_key_buffer);
-        pad_align4(&mut buf);
-        buf.extend_from_slice(&self.obj_value_buffer);
+
+        if is_v1 {
+            pad_align4(&mut buf);
+            buf.extend_from_slice(&self.array_buffer);
+            pad_align4(&mut buf);
+            buf.extend_from_slice(&self.obj_key_buffer);
+            pad_align4(&mut buf);
+            for sh in &self.obj_shapes {
+                buf.extend_from_slice(&sh.key_buffer_offset.to_le_bytes());
+                buf.extend_from_slice(&sh.num_props.to_le_bytes());
+            }
+        } else {
+            pad_align4(&mut buf);
+            buf.extend_from_slice(&self.array_buffer);
+            pad_align4(&mut buf);
+            buf.extend_from_slice(&self.obj_key_buffer);
+            pad_align4(&mut buf);
+            buf.extend_from_slice(&self.obj_value_buffer);
+        }
 
         if self.version.has_bigint_table() {
             pad_align4(&mut buf);
@@ -525,7 +695,8 @@ impl HbcBuilder {
                 context: "function bytecode offset",
             })?;
             let base_align_mod4 = (func_offset & 3) as u8;
-            let enc = encode_isa(self.version, &spec.ops, base_align_mod4).map_err(|source| {
+            let ops_slice = prepared_ops[fn_idx].as_ref();
+            let enc = encode_isa(self.version, ops_slice, base_align_mod4).map_err(|source| {
                 Error::BuilderIsaEncode {
                     func_id: fn_idx as u32,
                     source,
@@ -567,121 +738,53 @@ impl HbcBuilder {
         pad_align4(&mut buf);
         for (fn_idx, spec) in self.functions.iter().enumerate() {
             let (func_offset, bc_size, ref handlers) = assembled_spans[fn_idx];
-            let has_eh = !handlers.is_empty();
-            let has_dbg = spec.debug_offsets.is_some();
-            let base_flags = FunctionHeaderFlags {
-                prohibit_invoke: spec.prohibit_invoke,
-                strict_mode: spec.strict_mode,
-                has_exception_handler: has_eh,
-                has_debug_info: has_dbg,
-                overflowed: false,
+            let hdr_slot = func_headers_pos + fn_idx * func_header_stride;
+            let span = EncodedFnSpan {
+                fn_idx: fn_idx as u32,
+                spec,
+                effective_ops: prepared_ops[fn_idx].as_ref(),
+                func_offset,
+                bc_size,
+                handlers,
             };
-
-            pad_align4(&mut buf);
-            let candidate_info_off =
-                u32::try_from(buf.len()).map_err(|_| Error::BuilderOverflow {
-                    context: "infoOffset",
-                })?;
-
-            let overflows = func_offset >= (1 << 25)
-                || spec.param_count_incl_this >= (1 << 7)
-                || bc_size >= (1 << 15)
-                || spec.name_id.0 >= (1 << 17)
-                || candidate_info_off >= (1 << 25)
-                || spec.frame_size >= (1 << 7)
-                || spec.environment_size >= (1 << 8);
-
-            let small_bytes = if overflows {
-                let large_off = u32::try_from(buf.len()).map_err(|_| Error::BuilderOverflow {
-                    context: "large FunctionHeader offset",
-                })?;
-                buf.extend_from_slice(&func_offset.to_le_bytes());
-                buf.extend_from_slice(&spec.param_count_incl_this.to_le_bytes());
-                buf.extend_from_slice(&bc_size.to_le_bytes());
-                buf.extend_from_slice(&spec.name_id.0.to_le_bytes());
-                buf.extend_from_slice(&large_off.to_le_bytes());
-                buf.extend_from_slice(&spec.frame_size.to_le_bytes());
-                buf.extend_from_slice(&spec.environment_size.to_le_bytes());
-                buf.push(spec.highest_read_cache_index);
-                buf.push(spec.highest_write_cache_index);
-                buf.push(base_flags.to_u8());
-                debug_assert_eq!(buf.len() - (large_off as usize), LARGE_FUNC_HEADER_SIZE);
-
-                let mut s_flags = base_flags;
-                s_flags.overflowed = true;
-                pack_small_func_header(
-                    large_off & 0xFFFF,
-                    0,
-                    0,
-                    0,
-                    large_off >> 16,
-                    0,
-                    0,
-                    0,
-                    0,
-                    s_flags,
-                )
+            if is_v1 {
+                let small12 = emit_v1_function_header_and_info(
+                    self.version,
+                    &span,
+                    &pre_dbg.func_src_offsets,
+                    &mut buf,
+                )?;
+                buf[hdr_slot..hdr_slot + 12].copy_from_slice(&small12);
             } else {
-                pack_small_func_header(
-                    func_offset,
-                    spec.param_count_incl_this,
-                    bc_size,
-                    spec.name_id.0,
-                    candidate_info_off,
-                    spec.frame_size,
-                    spec.environment_size as u8,
-                    spec.highest_read_cache_index,
-                    spec.highest_write_cache_index,
-                    base_flags,
-                )
-            };
-
-            if has_eh {
-                pad_align4(&mut buf);
-                let eh_cnt = u32::try_from(handlers.len()).map_err(|_| Error::BuilderOverflow {
-                    context: "exception handler count",
-                })?;
-                buf.extend_from_slice(&eh_cnt.to_le_bytes());
-                for eh in handlers {
-                    buf.extend_from_slice(&eh.start.to_le_bytes());
-                    buf.extend_from_slice(&eh.end.to_le_bytes());
-                    buf.extend_from_slice(&eh.target.to_le_bytes());
-                }
+                let small16 = emit_legacy_function_header_and_info(
+                    self.version,
+                    &span,
+                    &pre_dbg.func_src_offsets,
+                    &mut buf,
+                )?;
+                buf[hdr_slot..hdr_slot + 16].copy_from_slice(&small16);
             }
-            if let Some(dbg_off) = spec.debug_offsets {
-                pad_align4(&mut buf);
-                buf.extend_from_slice(
-                    &FunctionDebugOffsets::opt_to_u32(dbg_off.source_locations).to_le_bytes(),
-                );
-                buf.extend_from_slice(
-                    &FunctionDebugOffsets::opt_to_u32(dbg_off.lexical_or_scope_data).to_le_bytes(),
-                );
-                if self.version.has_scope_desc_debug() {
-                    buf.extend_from_slice(
-                        &FunctionDebugOffsets::opt_to_u32(dbg_off.textified_callees).to_le_bytes(),
-                    );
-                }
-            }
-
-            let hdr_slot = func_headers_pos + fn_idx * 16;
-            buf[hdr_slot..hdr_slot + 16].copy_from_slice(&small_bytes);
         }
 
         pad_align4(&mut buf);
         let debug_info_offset = u32::try_from(buf.len()).map_err(|_| Error::BuilderOverflow {
             context: "debugInfoOffset",
         })?;
-        let empty_dbg = HbcDebugInfo::default();
-        encode_debug_section(
-            self.version,
-            self.debug_info.as_ref().unwrap_or(&empty_dbg),
-            &mut buf,
-        )?;
+        buf.extend_from_slice(&pre_dbg.bytes);
 
         let file_length =
             u32::try_from(buf.len().saturating_add(20)).map_err(|_| Error::BuilderOverflow {
                 context: "fileLength",
             })?;
+        let lit_val_size = if is_v1 {
+            self.array_buffer.len() as u32
+        } else {
+            0
+        };
+        let mut effective_options = self.options;
+        if is_v1 {
+            effective_options.has_async = false;
+        }
         let header = BytecodeFileHeader {
             version: self.version,
             source_hash: self.source_hash,
@@ -699,12 +802,24 @@ impl HbcBuilder {
             regexp_storage_size: regexp_storage.len() as u32,
             array_buffer_size: self.array_buffer.len() as u32,
             obj_key_buffer_size: self.obj_key_buffer.len() as u32,
-            obj_value_buffer_size: self.obj_value_buffer.len() as u32,
+            obj_value_buffer_size: if is_v1 {
+                0
+            } else {
+                self.obj_value_buffer.len() as u32
+            },
+            literal_value_buffer_size: lit_val_size,
+            obj_shape_table_count: self.obj_shapes.len() as u32,
+            num_string_switch_imms,
             segment_id: self.segment_id,
             cjs_module_count: self.cjs_modules.len() as u32,
             function_source_count: self.function_sources.len() as u32,
             debug_info_offset,
-            options: self.options,
+            options: effective_options,
+            v98_variant: if self.version == HbcVersion::V98 {
+                Some(self.v98_variant.unwrap_or(V98Variant::Release))
+            } else {
+                None
+            },
         };
         buf[..HEADER_SIZE].copy_from_slice(&header.to_bytes());
 
@@ -716,34 +831,4 @@ impl HbcBuilder {
 
         Ok(buf)
     }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the 10-field SmallFuncHeader wire layout 1-to-1"
-)]
-fn pack_small_func_header(
-    offset: u32,
-    param_count: u32,
-    bc_size: u32,
-    name_id: u32,
-    info_offset: u32,
-    frame_size: u32,
-    env_size: u8,
-    rc: u8,
-    wc: u8,
-    flags: FunctionHeaderFlags,
-) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let w0 = (offset & ((1 << 25) - 1)) | (param_count << 25);
-    let w1 = (bc_size & ((1 << 15) - 1)) | (name_id << 15);
-    let w2 = (info_offset & ((1 << 25) - 1)) | (frame_size << 25);
-    out[0..4].copy_from_slice(&w0.to_le_bytes());
-    out[4..8].copy_from_slice(&w1.to_le_bytes());
-    out[8..12].copy_from_slice(&w2.to_le_bytes());
-    out[12] = env_size;
-    out[13] = rc;
-    out[14] = wc;
-    out[15] = flags.to_u8();
-    out
 }

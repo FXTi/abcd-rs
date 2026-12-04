@@ -13,8 +13,8 @@ use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, Value
 use crate::names::{call_base_value, resolve_namespace_classes_cached};
 use crate::oracle::Oracle;
 use crate::reactive::{
-    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, is_context_sym, is_domain_0_sym,
-    is_domain_1_sym, is_storage_channel_sym,
+    CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, is_context_sym, is_domain_sym,
+    is_storage_channel_sym,
 };
 
 use super::escape::LocalSiteEscape;
@@ -338,8 +338,8 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                     }
-                } else if is_domain_0_sym(sym) {
-                    for &fid in self.reactive.dynamic_domain_0_reader_funcs() {
+                } else if let Some(dom) = channel_domain_of_sym(sym) {
+                    for &fid in self.reactive.dynamic_reader_funcs(dom) {
                         if Some(fid) != self.harness.fid
                             && fid.index() < n_funcs
                             && reach.set(fid.index())
@@ -347,29 +347,9 @@ impl<'m> TaintProblem<'m> {
                             fn_queue.push_back(fid);
                         }
                     }
-                    if sym == DOMAIN_0_ANY_SYM {
+                    if sym == channel_any_sym(dom) {
                         for &(rsym, rfid) in self.reactive.channel_global_readers() {
-                            if is_domain_0_sym(rsym)
-                                && Some(rfid) != self.harness.fid
-                                && rfid.index() < n_funcs
-                                && reach.set(rfid.index())
-                            {
-                                fn_queue.push_back(rfid);
-                            }
-                        }
-                    }
-                } else if is_domain_1_sym(sym) {
-                    for &fid in self.reactive.dynamic_domain_1_reader_funcs() {
-                        if Some(fid) != self.harness.fid
-                            && fid.index() < n_funcs
-                            && reach.set(fid.index())
-                        {
-                            fn_queue.push_back(fid);
-                        }
-                    }
-                    if sym == DOMAIN_1_ANY_SYM {
-                        for &(rsym, rfid) in self.reactive.channel_global_readers() {
-                            if is_domain_1_sym(rsym)
+                            if is_domain_sym(dom, rsym)
                                 && Some(rfid) != self.harness.fid
                                 && rfid.index() < n_funcs
                                 && reach.set(rfid.index())
@@ -788,7 +768,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     | Op::CreateObjectWithExcludedKeys { .. }
                             ))
-                        && !self.reactive.is_domain_1_handle_new_call(iid)
+                        && !self.reactive.is_scoped_handle_new_call(iid)
                         && !self.reactive.handle_new_inits.contains_key(&iid)
                         && !self.oracle.borrow().is_analyzed_alloc_site(iid, res_v)
                         && self.classify_local_site_escape(iid) != LocalSiteEscape::DirectOnly

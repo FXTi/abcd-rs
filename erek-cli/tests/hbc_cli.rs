@@ -864,13 +864,13 @@ fn taint_preset_rn_and_toml_detect_cross_module_react_native_flows() {
     assert_eq!(bad_preset.status.code(), Some(1));
     let bad_stderr = String::from_utf8_lossy(&bad_preset.stderr);
     assert!(
-        bad_stderr.contains("expected \"ohos\" or \"rn\""),
+        bad_stderr.contains("expected \"ohos\", \"rn\", or \"rnoh\""),
         "{bad_stderr}"
     );
 }
 
 #[test]
-fn forensic_recovery_arc_zero_retention_and_rewrite_stage3_error() {
+fn forensic_recovery_arc_zero_retention_and_rewrite_v99_hbc() {
     let raw_arc: Arc<[u8]> = Arc::from(simple_hbc());
     let weak = Arc::downgrade(&raw_arc);
     assert_eq!(weak.strong_count(), 1);
@@ -942,14 +942,19 @@ fn forensic_recovery_arc_zero_retention_and_rewrite_stage3_error() {
     assert!(String::from_utf8_lossy(&f_dec.stdout).contains("healthy-global-survived"));
 
     let clean_path = dir.join("clean.hbc");
+    let rewritten_path = dir.join("rewritten_v99.hbc");
     std::fs::write(&clean_path, simple_hbc()).unwrap();
-    let rw_err = run_erek(&["rewrite", clean_path.to_str().unwrap()]);
-    assert_eq!(rw_err.status.code(), Some(1));
-    let rw_stderr = String::from_utf8_lossy(&rw_err.stderr);
-    assert!(
-        rw_stderr.contains("Stage 3") && rw_stderr.contains("#111"),
-        "{rw_stderr}"
-    );
+    run_erek_ok(&[
+        "rewrite",
+        "--opt",
+        "--check",
+        clean_path.to_str().unwrap(),
+        "-o",
+        rewritten_path.to_str().unwrap(),
+    ]);
+    let rewritten_bytes = std::fs::read(&rewritten_path).expect("read rewritten .hbc");
+    let redecoded = erek_hbc_file::HbcFile::decode(&rewritten_bytes).expect("decode v99 .hbc");
+    assert_eq!(redecoded.header.version, HbcVersion::V99);
 }
 
 #[test]

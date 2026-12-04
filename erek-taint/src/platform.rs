@@ -75,6 +75,12 @@ pub trait PlatformNameRules: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Map a synthetic or host global name onto an owned or borrowed canonical SDK
+    /// receiver type name (defaults to [`Self::global_alias`]).
+    fn global_alias_cow(&self, global_name: &str) -> Option<Cow<'static, str>> {
+        self.global_alias(global_name).map(Cow::Borrowed)
+    }
+
     /// Map a `this.<prop_leaf>` receiver load onto a canonical host context type name.
     fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
         let _ = prop_leaf;

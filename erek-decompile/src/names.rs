@@ -498,6 +498,7 @@ impl NameScopes {
         let seed_arcs: Vec<Arc<EnvFrame>> = seed.iter().cloned().map(Arc::new).collect();
         let mut exit_of: BTreeMap<BlockId, Vec<Arc<EnvFrame>>> = BTreeMap::new();
         let mut val_envs: HashMap<ValueId, EnvVal> = HashMap::new();
+        let mut used_value_depths: HashSet<usize> = HashSet::new();
         for &b in &order {
             // Meet: longest common prefix of the processed preds' exits.
             // Blocks with no processed predecessor (the entry, loop
@@ -525,6 +526,7 @@ impl NameScopes {
                         &mut stack,
                         &mut cached_arc,
                         &mut val_envs,
+                        &mut used_value_depths,
                         seed_len,
                         record_defines,
                         &inst.op,
@@ -682,6 +684,7 @@ fn step_inst(
     stack: &mut Vec<Arc<EnvFrame>>,
     cached_arc: &mut Option<Arc<[EnvFrame]>>,
     val_envs: &mut HashMap<ValueId, EnvVal>,
+    used_value_depths: &mut HashSet<usize>,
     seed_len: usize,
     record_defines: Option<&ConstMethodRefCache>,
     op: &Op,
@@ -795,45 +798,58 @@ fn step_inst(
         }
         Op::NewLexEnv {
             parent, num_vars, ..
-        } => {
-            let frame = Arc::new(EnvFrame {
-                slots: vec![None; *num_vars as usize],
-                priv_names: Vec::new(),
-            });
-            match parent {
-                EnvBase::Current => {
-                    *cached_arc = None;
-                    stack.push(frame);
-                    if let Some(res) = inst_result {
-                        val_envs.insert(
-                            res,
-                            EnvVal {
-                                chain: stack.clone(),
-                                seed_len: seed_len.min(stack.len()),
-                                hops: 0,
-                            },
-                        );
-                    }
-                }
-                EnvBase::Value(v) => {
-                    let (mut pchain, pseed) = val_envs
-                        .get(v)
-                        .map(EnvVal::realized_chain)
-                        .unwrap_or_else(|| (seed_arcs.to_vec(), seed_len));
-                    pchain.push(frame);
-                    if let Some(res) = inst_result {
-                        val_envs.insert(
-                            res,
-                            EnvVal {
-                                chain: pchain,
-                                seed_len: pseed,
-                                hops: 0,
-                            },
-                        );
-                    }
+        } => match parent {
+            EnvBase::Current => {
+                let frame = Arc::new(EnvFrame {
+                    slots: vec![None; *num_vars as usize],
+                    priv_names: Vec::new(),
+                });
+                *cached_arc = None;
+                stack.push(frame);
+                if let Some(res) = inst_result {
+                    val_envs.insert(
+                        res,
+                        EnvVal {
+                            chain: stack.clone(),
+                            seed_len: seed_len.min(stack.len()),
+                            hops: 0,
+                        },
+                    );
                 }
             }
-        }
+            EnvBase::Value(v) => {
+                let (mut pchain, pseed) = val_envs
+                    .get(v)
+                    .map(EnvVal::realized_chain)
+                    .unwrap_or_else(|| (seed_arcs.to_vec(), seed_len));
+                let target_depth = pchain.len();
+                let collides = *num_vars > 0
+                    && (target_depth < seed_len || !used_value_depths.insert(target_depth));
+                let slots = if collides {
+                    let tag = 1_000_000usize.saturating_add(iid.index());
+                    (0..*num_vars)
+                        .map(|s| Some(format!("v{tag}_{s}")))
+                        .collect()
+                } else {
+                    vec![None; *num_vars as usize]
+                };
+                let frame = Arc::new(EnvFrame {
+                    slots,
+                    priv_names: Vec::new(),
+                });
+                pchain.push(frame);
+                if let Some(res) = inst_result {
+                    val_envs.insert(
+                        res,
+                        EnvVal {
+                            chain: pchain,
+                            seed_len: pseed,
+                            hops: 0,
+                        },
+                    );
+                }
+            }
+        },
         Op::NewLexEnvWithName {
             parent,
             num_vars,

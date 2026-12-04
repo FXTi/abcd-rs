@@ -30,11 +30,13 @@ erek-abc-lift.workspace = true
 erek-hbc-lift.workspace = true
 erek-opt.workspace = true
 erek-abc-lower.workspace = true
+erek-hbc-lower.workspace = true
 erek-analysis.workspace = true
 erek-taint.workspace = true
 erek-decompile.workspace = true
 erek-model-ohos = { workspace = true, features = ["decompile"] }
 erek-model-rn.workspace = true
+erek-model-rnoh.workspace = true
 rayon.workspace = true
 toml.workspace = true
 

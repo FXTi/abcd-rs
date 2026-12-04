@@ -262,6 +262,14 @@ fn dump_stmt(out: &mut String, s: &Stmt) {
         Stmt::Throw(e) => {
             let _ = writeln!(out, "    throw {}", dump_expr(e));
         }
+        Stmt::ThrowIfNotObject { value, loc } => {
+            let _ = writeln!(
+                out,
+                "    throw-if-not-object {}{}",
+                dump_expr(value),
+                fmt_loc(*loc)
+            );
+        }
         Stmt::Return(v) => {
             let _ = writeln!(
                 out,

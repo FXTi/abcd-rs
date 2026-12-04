@@ -285,6 +285,66 @@ pub fn report_linked(
     if modules.len() == 1 {
         return report(&modules[0], config);
     }
+    let has_abc = modules
+        .iter()
+        .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
+    let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
+    let uses_rnoh_preset = config
+        .platform_model
+        .as_ref()
+        .is_none_or(|pm| Arc::ptr_eq(pm, &erek_model_rnoh::rnoh_platform_model()));
+    let is_hybrid_rnoh = has_abc && has_hbc && uses_rnoh_preset;
+    if is_hybrid_rnoh {
+        let mut manifests = Vec::new();
+        let mut names = Vec::with_capacity(modules.len());
+        let mut provs = Vec::with_capacity(modules.len());
+        let mut abc_modules = Vec::new();
+        let mut hbc_modules = Vec::new();
+        for m in modules {
+            if let Some(mj) = m.module_json.as_deref()
+                && let Ok(txt) = std::str::from_utf8(mj)
+                && !manifests.iter().any(|existing| existing == txt)
+            {
+                manifests.push(txt.to_owned());
+            }
+            let ir = crate::hbc_bridge::lift_module_parts(
+                m.kind,
+                Arc::clone(&m.abc),
+                &m.name,
+                &m.provenance,
+                true,
+                true,
+                ExecContext::default(),
+            )?;
+            names.push(m.name.clone());
+            provs.push(m.provenance.clone());
+            if m.kind == erek_pkg::BytecodeKind::Abc {
+                abc_modules.push((m.name.clone(), ir));
+            } else {
+                hbc_modules.push((m.name.clone(), ir));
+            }
+        }
+        let (merged_ir, _rnoh_rep) = erek_model_rnoh::link_rnoh_modules(abc_modules, hbc_modules);
+        let mut run_cfg = config.clone();
+        if run_cfg.platform_model.is_none() {
+            erek_model_rnoh::attach_rnoh_model(&mut run_cfg);
+        }
+        if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
+            run_cfg.manifest_json = Some(manifests.join("\n"));
+        }
+        let linked_name = names.join("+");
+        let linked_prov = provs.join(" + ");
+        let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
+        let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
+        return Ok(build_report(
+            &linked_name,
+            &linked_prov,
+            &run_cfg,
+            prepared.module(),
+            &rep,
+        ));
+    }
+
     let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
@@ -293,6 +353,7 @@ pub fn report_linked(
     let stream = modules.iter().map_while(|m| {
         if let Some(mj) = m.module_json.as_deref()
             && let Ok(txt) = std::str::from_utf8(mj)
+            && !manifests.iter().any(|existing| existing == txt)
         {
             manifests.push(txt.to_owned());
         }
@@ -317,7 +378,12 @@ pub fn report_linked(
             }
         }
     });
-    let spec_policy = if all_hbc {
+    let use_rn_policy = all_hbc
+        || config
+            .platform_model
+            .as_ref()
+            .is_some_and(|pm| Arc::ptr_eq(pm, &erek_model_rn::rn_platform_model()));
+    let spec_policy = if use_rn_policy {
         erek_model_rn::RN_SPECIFIER_POLICY
     } else {
         erek_model_ohos::OHOS_SPECIFIER_POLICY
@@ -359,6 +425,79 @@ pub(crate) fn report_linked_owned(
     if modules.len() == 1 {
         return report_owned(modules.swap_remove(0), config, ctx);
     }
+    let has_abc = modules
+        .iter()
+        .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
+    let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
+    let uses_rnoh_preset = config
+        .platform_model
+        .as_ref()
+        .is_none_or(|pm| Arc::ptr_eq(pm, &erek_model_rnoh::rnoh_platform_model()));
+    let is_hybrid_rnoh = has_abc && has_hbc && uses_rnoh_preset;
+    if is_hybrid_rnoh {
+        let mut manifests = Vec::new();
+        let mut names = Vec::with_capacity(modules.len());
+        let mut provs = Vec::with_capacity(modules.len());
+        let mut abc_modules = Vec::new();
+        let mut hbc_modules = Vec::new();
+        for m in modules {
+            let InputModule {
+                name,
+                kind,
+                abc,
+                module_json,
+                provenance,
+            } = m;
+            if let Some(mj) = module_json.as_deref()
+                && let Ok(txt) = std::str::from_utf8(mj)
+                && !manifests.iter().any(|existing| existing == txt)
+            {
+                manifests.push(txt.to_owned());
+            }
+            drop(module_json);
+            let ir = crate::hbc_bridge::lift_module_parts(
+                kind,
+                abc,
+                &name,
+                &provenance,
+                true,
+                true,
+                ctx,
+            )?;
+            names.push(name.clone());
+            provs.push(provenance);
+            if kind == erek_pkg::BytecodeKind::Abc {
+                abc_modules.push((name, ir));
+            } else {
+                hbc_modules.push((name, ir));
+            }
+        }
+        let (merged_ir, _rnoh_rep) = erek_model_rnoh::link_rnoh_modules(abc_modules, hbc_modules);
+        let linked_name = names.join("+");
+        let linked_prov = provs.join(" + ");
+        let mut run_cfg = config.clone();
+        if run_cfg.platform_model.is_none() {
+            erek_model_rnoh::attach_rnoh_model(&mut run_cfg);
+        }
+        if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
+            run_cfg.manifest_json = Some(manifests.join("\n"));
+        }
+        let t_taint = ctx.timings.then(Instant::now);
+        let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
+        let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
+        let out = build_report(
+            &linked_name,
+            &linked_prov,
+            &run_cfg,
+            prepared.module(),
+            &rep,
+        );
+        if let Some(start) = t_taint {
+            crate::log_timing(true, &linked_name, "taint", start.elapsed());
+        }
+        return Ok(out);
+    }
+
     let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
@@ -374,6 +513,7 @@ pub(crate) fn report_linked_owned(
         } = m;
         if let Some(mj) = module_json.as_deref()
             && let Ok(txt) = std::str::from_utf8(mj)
+            && !manifests.iter().any(|existing| existing == txt)
         {
             manifests.push(txt.to_owned());
         }
@@ -399,7 +539,12 @@ pub(crate) fn report_linked_owned(
             }
         }
     });
-    let spec_policy = if all_hbc {
+    let use_rn_policy = all_hbc
+        || config
+            .platform_model
+            .as_ref()
+            .is_some_and(|pm| Arc::ptr_eq(pm, &erek_model_rn::rn_platform_model()));
+    let spec_policy = if use_rn_policy {
         erek_model_rn::RN_SPECIFIER_POLICY
     } else {
         erek_model_ohos::OHOS_SPECIFIER_POLICY

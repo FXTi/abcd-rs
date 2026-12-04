@@ -13,7 +13,7 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, Value
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::oracle::Oracle;
-use crate::reactive::{is_context_sym, is_domain_0_sym, is_domain_1_sym};
+use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym};
 
 use super::channel::{
     ACTIVE_USER_CALL_ROOT_TAG, CandInst, ChannelObserverIndex, DYNAMIC_USER_CALL_PUB_TAG,
@@ -707,8 +707,8 @@ impl<'m> TaintProblem<'m> {
         let mut raw_global_by_sym: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_dyn_global: Vec<CandInst> = Vec::new();
         let mut raw_reactive_context: Vec<CandInst> = Vec::new();
-        let mut raw_reactive_domain_0: Vec<CandInst> = Vec::new();
-        let mut raw_reactive_domain_1: Vec<CandInst> = Vec::new();
+        let mut raw_reactive_domain: [Vec<CandInst>; ChannelDomain::COUNT] =
+            std::array::from_fn(|_| Vec::new());
         let mut raw_modvar_by_slot: DetHashMap<(ClassId, u32), Vec<CandInst>> =
             DetHashMap::default();
         let mut raw_lexvar_by_slot: DetHashMap<u16, Vec<CandInst>> = DetHashMap::default();
@@ -897,10 +897,8 @@ impl<'m> TaintProblem<'m> {
                     let c = mk_cand(iid);
                     if is_context_sym(want) {
                         raw_reactive_context.push(c);
-                    } else if is_domain_0_sym(want) {
-                        raw_reactive_domain_0.push(c);
-                    } else if is_domain_1_sym(want) {
-                        raw_reactive_domain_1.push(c);
+                    } else if let Some(dom) = channel_domain_of_sym(want) {
+                        raw_reactive_domain[dom.idx()].push(c);
                     }
                 }
                 for (&slot_key, insts) in &fidx.modvar_by_slot {
@@ -1636,8 +1634,7 @@ impl<'m> TaintProblem<'m> {
             global_by_sym: finalize_grouped_postings(raw_global_by_sym),
             dyn_global_insts: PidGroupedPostings::from_vec(raw_dyn_global),
             reactive_context_insts: PidGroupedPostings::from_vec(raw_reactive_context),
-            reactive_domain_0_insts: PidGroupedPostings::from_vec(raw_reactive_domain_0),
-            reactive_domain_1_insts: PidGroupedPostings::from_vec(raw_reactive_domain_1),
+            reactive_domain_insts: raw_reactive_domain.map(PidGroupedPostings::from_vec),
             modvar_by_slot: finalize_grouped_postings(raw_modvar_by_slot),
             lexvar_by_slot: finalize_grouped_postings(raw_lexvar_by_slot),
             heap_by_site: finalize_site_postings(raw_heap_by_site, is_any_index_prop),

@@ -365,6 +365,10 @@ pub(in crate::folds) fn canon_stmt(s: &mut Stmt, map: &std::collections::HashMap
             *to = erek_ir::BlockId::new(0);
         }
         Stmt::Expr(e) | Stmt::Throw(e) => canon_expr(e, map),
+        Stmt::ThrowIfNotObject { value, loc } => {
+            canon_expr(value, map);
+            *loc = None;
+        }
         Stmt::Return(Some(e)) => canon_expr(e, map),
         Stmt::StoreProp { object, value, .. } => {
             canon_expr(object, map);

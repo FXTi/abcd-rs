@@ -1,6 +1,6 @@
 # SSA Intermediate Representation & Lift / Opt / Lower Pipeline
 
-This document specifies the `erek-ir` semantic SSA representation and the three crates that produce, transform, and lower it (`erek-abc-lift`, `erek-opt`, `erek-abc-lower`).
+This document specifies the `erek-ir` semantic SSA representation and the crates that produce, transform, and lower it (`erek-lift-core`, `erek-abc-lift`, `erek-hbc-lift`, `erek-opt`, `erek-abc-lower`, `erek-hbc-lower`).
 
 ---
 
@@ -75,3 +75,13 @@ This document specifies the `erek-ir` semantic SSA representation and the three 
 3. **Instruction Selection, Layout, Debug Replay & Compaction (`src/isel.rs`, `src/layout.rs`, `src/method_body.rs`)**:
    - Emits narrow and `wide.*` instructions using `AccContent` caching, unfused `cmp + jnez`/`jeqz` branches (`ADR-07`), and fallthrough `jmp` elision to the immediately-following RPO block (`ADR-19`).
    - Assigns 8-bit IC slots before 16-bit slots (`N71`), stores `MethodBody::ic_size` so `erek-abc-file::encode` synchronizes `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo` line/column tables from lowered instruction PCs (`ADR-18`), and compacts module-wide `u32` `Sym`/`FuncId`/`ConstId` references into typed per-method `u16` `EntityRef` slots (`ADR-10`, `ADR-18`).
+
+---
+
+## 6. Hermes V1 `v99` Lowering (`erek-hbc-lower`: `Module → v99 .hbc`)
+
+`erek-hbc-lower` (`lower_to_hbc_v99`) lowers any valid `erek_ir::Module` (lifted from `.hbc` `v84`–`v99`, cross-engine `.abc`, or synthesized IR) into a deterministic (`N20`) Hermes V1 `v99` `.hbc` binary (`ADR-26` §2.2, `#111`):
+
+1. **Coroutine-to-V1-State-Machine Pass (`src/coroutine_lower.rs`)**: Preserves already-lowered V1 coroutines (`Cow::Borrowed` fast path emitting `CreateGenerator`, `GetBuiltinClosure("HermesBuiltin.spawnAsync") + Call4`, and `ThrowIfThisInitialized` with `FuncKind::{Generator, Async}` / `ProhibitConstruct`), while transforming Legacy HBC (`v84`–`v96`) and `.abc` `FunctionKind::{Generator, Async}` suspension functions into V1 outer lexical wrappers + inner `(this, action, value)` state-machine steppers.
+2. **Dominance-Tree CSSA Register Allocation & `SHLocals` Frame Layout (`src/regalloc.rs`, `src/copy_resolve.rs`)**: Colors SSA values in iterative `DomTree` preorder with Boissinot CSSA `N21` zero-copy exception edges, Kahn parallel-copy cycle breaking (`r0`), low `Reg8` staging (`r1..=r5` + `MovLong` auto-widening), and exact V1 `SHLocals` caller frame reservation (`max_call_argc + CALLER_EXTRA_REGISTERS_AT_END_V98`).
+3. **Exhaustive `97`-Op V1 Instruction Selection & Pooling (`src/isel/`, `src/pool.rs`, `src/module_lower.rs`)**: Selects V1 opcodes across all `97` `erek_ir::Op` variants (`0` wildcards), emits `ShapeTable` + `SLD` buffers, `UIntSwitchImm` / `StringSwitchImm`, `0xFF` uncached IC indices, CJS/Metro module tables, and `v99` `HbcDebugInfo`.

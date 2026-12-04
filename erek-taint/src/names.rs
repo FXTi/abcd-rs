@@ -297,19 +297,30 @@ pub fn quick_callee_leaf_sym_with_rules(
                     return Some(module.func(*body)?.name);
                 }
                 Op::TryGetGlobal { name, .. } => {
-                    if module
-                        .sym
-                        .resolve(*name)
-                        .is_some_and(|g| name_rules.is_some_and(|r| r.global_alias(g).is_some()))
-                    {
+                    if module.sym.resolve(*name).is_some_and(|g| {
+                        name_rules.is_some_and(|r| r.global_alias_cow(g).is_some())
+                    }) {
                         return None;
                     }
                     return Some(*name);
                 }
                 Op::LoadProp { object, name } => {
                     let leaf = module.sym.resolve(*name)?;
-                    if name_rules.is_some_and(|r| r.may_alias_class_prop_leaf(leaf)) {
-                        return None;
+                    if let Some(r) = name_rules {
+                        if r.may_alias_class_prop_leaf(leaf) {
+                            return None;
+                        }
+                        let peeled_obj = peel_movs_fast(module, *object);
+                        if matches!(
+                            module.value(peeled_obj).and_then(|v| match v.def {
+                                ValueDef::Inst(gi) => module.inst(gi).map(|i| &i.op),
+                                _ => None,
+                            }),
+                            Some(Op::LoadGlobalObject)
+                        ) && r.global_alias_cow(leaf).is_some()
+                        {
+                            return None;
+                        }
                     }
                     if may_be_module_namespace_object(module, links, prop_stores, caller, *object) {
                         return None;
@@ -476,8 +487,8 @@ fn resolve_iterative(
                         if let Some(s) = module.sym.resolve(*name)
                             && let Some(out) = bufs.last_mut()
                         {
-                            if let Some(alias) = name_rules.and_then(|r| r.global_alias(s)) {
-                                push_unique(out, alias.to_owned());
+                            if let Some(alias) = name_rules.and_then(|r| r.global_alias_cow(s)) {
+                                push_unique(out, alias.into_owned());
                             } else {
                                 push_unique(out, s.to_owned());
                             }
@@ -701,8 +712,8 @@ fn resolve_iterative(
                     );
                     if is_glob_obj {
                         if let Some(out) = bufs.last_mut() {
-                            if let Some(alias) = name_rules.and_then(|r| r.global_alias(leaf)) {
-                                push_unique(out, alias.to_owned());
+                            if let Some(alias) = name_rules.and_then(|r| r.global_alias_cow(leaf)) {
+                                push_unique(out, alias.into_owned());
                             } else {
                                 push_unique(out, leaf.to_owned());
                             }
@@ -1946,5 +1957,108 @@ mod tests {
             v_callee,
         );
         assert_eq!(cands_a_again, cands_a);
+    }
+
+    #[test]
+    fn global_alias_cow_resolves_owned_synthetic_prefixes_on_try_get_global_and_global_object() {
+        #[derive(Debug)]
+        struct OwnedBridgeRules;
+
+        impl PlatformNameRules for OwnedBridgeRules {
+            fn global_alias_cow(&self, global_name: &str) -> Option<Cow<'static, str>> {
+                global_name
+                    .strip_prefix("__synth_tm_")
+                    .map(|rest| Cow::Owned(format!("ExtBridge.{rest}")))
+            }
+        }
+
+        static OWNED_RULES: OwnedBridgeRules = OwnedBridgeRules;
+
+        let mut m = Module::new();
+        let d0 = m.sym.intern("Lowned_alias;");
+        let n0 = m.sym.intern("owned_alias");
+        let s_entry = m.sym.intern("entry");
+        let s_synth = m.sym.intern("__synth_tm_Foo");
+        let s_open = m.sym.intern("openLink");
+        m.classes.push(ClassData::new(d0, n0));
+        let b0 = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let f0 = FuncId::new(0);
+        let mut fd = FunctionData::new(ClassId::new(0), s_entry, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.blocks.push(b0);
+        m.functions.push(fd);
+        m.classes[0].methods.push(f0);
+
+        let v_try = emit_val(
+            &mut m,
+            b0,
+            Op::TryGetGlobal {
+                name: s_synth,
+                default: None,
+            },
+        );
+        let v_try_method = emit_val(
+            &mut m,
+            b0,
+            Op::LoadProp {
+                object: v_try,
+                name: s_open,
+            },
+        );
+        let v_gobj = emit_val(&mut m, b0, Op::LoadGlobalObject);
+        let v_gobj_prop = emit_val(
+            &mut m,
+            b0,
+            Op::LoadProp {
+                object: v_gobj,
+                name: s_synth,
+            },
+        );
+        let v_gobj_method = emit_val(
+            &mut m,
+            b0,
+            Op::LoadProp {
+                object: v_gobj_prop,
+                name: s_open,
+            },
+        );
+        emit_void(&mut m, b0, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build(&m);
+
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, Some(&OWNED_RULES), f0, v_try),
+            None
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, Some(&OWNED_RULES), f0, v_gobj_prop),
+            None
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, Some(&OWNED_RULES), f0, v_try_method),
+            Some(s_open)
+        );
+
+        let cands_try = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&OWNED_RULES),
+            f0,
+            v_try_method,
+        );
+        assert_eq!(cands_try, vec!["ExtBridge.Foo.openLink".to_owned()]);
+
+        let cands_gobj = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&OWNED_RULES),
+            f0,
+            v_gobj_method,
+        );
+        assert_eq!(cands_gobj, vec!["ExtBridge.Foo.openLink".to_owned()]);
     }
 }

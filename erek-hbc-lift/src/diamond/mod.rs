@@ -12,6 +12,8 @@
 mod iter;
 mod value;
 
+pub(crate) use value::{TypeOfClause, decompose_typeof_mask};
+
 use erek_ir::cfg::normal_succs;
 use erek_ir::{Block, BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, ValueId};
 use erek_lift_core::{IrArenas, emit_inst};
@@ -61,6 +63,13 @@ pub(crate) enum PendingDiamond {
         marker_dst: InstId,
         obj: ValueId,
         prop: ValueId,
+        loc: Option<Loc>,
+    },
+    /// V1 `TypeOfIs` / `JmpTypeOfIs` multi-clause boolean bitmask test (`Typeof.h`).
+    TypeOfIs {
+        marker_dst: InstId,
+        src: ValueId,
+        mask: u16,
         loc: Option<Loc>,
     },
 }
@@ -117,6 +126,12 @@ pub(crate) fn expand_pending_diamonds<B: HbcLiftBackend>(
                 prop,
                 loc,
             } => value::expand_get_method(fd, marker_dst, obj, prop, loc, backend),
+            PendingDiamond::TypeOfIs {
+                marker_dst,
+                src,
+                mask,
+                loc,
+            } => value::expand_typeof_is(fd, marker_dst, src, mask, loc, backend),
         }
     }
 }

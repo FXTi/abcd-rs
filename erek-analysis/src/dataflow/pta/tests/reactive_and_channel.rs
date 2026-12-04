@@ -1285,3 +1285,402 @@ fn rebuild_derived_tables_with_module_derives_non_primitive_writers_for_root_sli
     assert!(!q.has_unknown);
     assert_eq!(q.sites.as_slice(), &[written_site]);
 }
+
+#[test]
+fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_domains() {
+    assert_eq!(ChannelDomain::COUNT, 4);
+    assert_eq!(
+        ChannelDomain::ALL,
+        [
+            ChannelDomain::DOMAIN_0,
+            ChannelDomain::DOMAIN_1,
+            ChannelDomain::DOMAIN_2,
+            ChannelDomain::DOMAIN_3,
+        ]
+    );
+    for (expected_idx, dom) in ChannelDomain::ALL.into_iter().enumerate() {
+        assert_eq!(dom.idx(), expected_idx);
+    }
+
+    let (mut m, cid) = make_esm_module();
+    let s_shared = m.sym.intern("sharedKey");
+    let s_set = m.sym.intern("set");
+    let s_get = m.sym.intern("get");
+    let s_chan: [Sym; ChannelDomain::COUNT] = [
+        m.sym.intern("ChanDomain0"),
+        m.sym.intern("ChanDomain1"),
+        m.sym.intern("ChanDomain2"),
+        m.sym.intern("ChanDomain3"),
+    ];
+    let c_empty = m.consts.intern(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    // Four separate writer functions, one per `ChannelDomain`, each writing `"sharedKey"`.
+    let mut writer_fns = Vec::new();
+    let mut shared_sites = Vec::new();
+    let mut write_iids = Vec::new();
+    for (di, &ch_sym) in s_chan.iter().enumerate() {
+        let fname = format!("writerDomain{di}");
+        let (wf, wb, _) = add_cls_fn(&mut m, cid, &fname, FunctionKind::Function, 0);
+        let obj_site = InstId::new(m.insts.len() as u32);
+        let obj_val = emit(&mut m, wb, Op::AllocObject { shape: c_empty });
+        let ch_g = emit(
+            &mut m,
+            wb,
+            Op::TryGetGlobal {
+                name: ch_sym,
+                default: None,
+            },
+        );
+        let ch_set = emit(
+            &mut m,
+            wb,
+            Op::LoadProp {
+                object: ch_g,
+                name: s_set,
+            },
+        );
+        let k_val = load_string(&mut m, wb, "sharedKey");
+        let w_iid = InstId::new(m.insts.len() as u32);
+        let _ = emit(
+            &mut m,
+            wb,
+            Op::Call {
+                callee: ch_set,
+                this: Some(ch_g),
+                args: vec![k_val, obj_val],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, wb, Op::Return { value: None });
+        writer_fns.push(wf);
+        shared_sites.push(obj_site);
+        write_iids.push((w_iid, obj_val));
+    }
+
+    // Extra writes on `DOMAIN_2` so `DOMAIN_2` exceeds `max_exact_catchall_writes: 2`
+    // (activating `StorageCanaryGroup` catch-all canary for `DOMAIN_2`!) and escapes via `Throw`.
+    let (d2_mega_writer, d2b, _) =
+        add_cls_fn(&mut m, cid, "writerDomain2Mega", FunctionKind::Function, 0);
+    let d2_g = emit(
+        &mut m,
+        d2b,
+        Op::TryGetGlobal {
+            name: s_chan[2],
+            default: None,
+        },
+    );
+    let d2_set = emit(
+        &mut m,
+        d2b,
+        Op::LoadProp {
+            object: d2_g,
+            name: s_set,
+        },
+    );
+    let mut d2_extra_writes = Vec::new();
+    for idx in 0..3 {
+        let k_str = format!("d2_extra_{idx}");
+        let k_sym = m.sym.intern(&k_str);
+        let k_val = load_string(&mut m, d2b, &k_str);
+        let extra_site = InstId::new(m.insts.len() as u32);
+        let extra_obj = emit(&mut m, d2b, Op::AllocObject { shape: c_empty });
+        let w_iid = InstId::new(m.insts.len() as u32);
+        let _ = emit(
+            &mut m,
+            d2b,
+            Op::Call {
+                callee: d2_set,
+                this: Some(d2_g),
+                args: vec![k_val, extra_obj],
+                kind: CallKind::Dynamic,
+            },
+        );
+        d2_extra_writes.push((w_iid, k_sym, extra_obj, extra_site));
+    }
+    emit_void(&mut m, d2b, Op::Return { value: None });
+
+    let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 1);
+    let dyn_key = mp[3];
+    for &wf in &writer_fns {
+        let f_val = closure_of(&mut m, mb, wf);
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: f_val,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+    }
+    let d2m_val = closure_of(&mut m, mb, d2_mega_writer);
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: d2m_val,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    // Read `"sharedKey"` from each of the 4 domains (`DOMAIN_3` via `NewHandle` + `CandChannelHandleCall`).
+    let mut read_calls = Vec::new();
+    for &ch_sym in &s_chan[..3] {
+        let ch_g = emit(
+            &mut m,
+            mb,
+            Op::TryGetGlobal {
+                name: ch_sym,
+                default: None,
+            },
+        );
+        let ch_get = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: ch_g,
+                name: s_get,
+            },
+        );
+        let k_val = load_string(&mut m, mb, "sharedKey");
+        let r_iid = InstId::new(m.insts.len() as u32);
+        let r_val = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: ch_get,
+                this: Some(ch_g),
+                args: vec![k_val],
+                kind: CallKind::Dynamic,
+            },
+        );
+        read_calls.push((r_iid, r_val));
+    }
+
+    let d3_ctor = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_chan[3],
+            default: None,
+        },
+    );
+    let d3_handle_iid = InstId::new(m.insts.len() as u32);
+    let d3_handle = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: d3_ctor,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let d3_get_load = InstId::new(m.insts.len() as u32);
+    let d3_get = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: d3_handle,
+            name: s_get,
+        },
+    );
+    let d3_key = load_string(&mut m, mb, "sharedKey");
+    let d3_read_iid = InstId::new(m.insts.len() as u32);
+    let d3_read_val = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: d3_get,
+            this: Some(d3_handle),
+            args: vec![d3_key],
+            kind: CallKind::Dynamic,
+        },
+    );
+    read_calls.push((d3_read_iid, d3_read_val));
+
+    // Dynamic read on `DOMAIN_2` followed by `Throw` to taint `DOMAIN_2`'s canary group ONLY!
+    let d2_glob = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_chan[2],
+            default: None,
+        },
+    );
+    let d2_get = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: d2_glob,
+            name: s_get,
+        },
+    );
+    let d2_dyn_read_iid = InstId::new(m.insts.len() as u32);
+    let d2_dyn_read_val = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: d2_get,
+            this: Some(d2_glob),
+            args: vec![dyn_key],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(
+        &mut m,
+        mb,
+        Op::Throw {
+            value: d2_dyn_read_val,
+        },
+    );
+
+    let links = ModuleLinkTable::build(&m);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+    for (di, &(w_iid, obj_val)) in write_iids.iter().enumerate() {
+        reactive.channel_api_calls.insert(
+            w_iid,
+            ChannelApiCall::Write {
+                domain: ChannelDomain::ALL[di],
+                key: Some(s_shared),
+                value: obj_val,
+            },
+        );
+    }
+    for &(w_iid, k_sym, extra_obj, _) in &d2_extra_writes {
+        reactive.channel_api_calls.insert(
+            w_iid,
+            ChannelApiCall::Write {
+                domain: ChannelDomain::DOMAIN_2,
+                key: Some(k_sym),
+                value: extra_obj,
+            },
+        );
+    }
+    for (&(r_iid, _), &dom) in read_calls[..3].iter().zip(&ChannelDomain::ALL[..3]) {
+        reactive.channel_api_calls.insert(
+            r_iid,
+            ChannelApiCall::Read {
+                domain: dom,
+                key: Some(s_shared),
+            },
+        );
+    }
+    reactive.channel_api_calls.insert(
+        d3_handle_iid,
+        ChannelApiCall::NewHandle {
+            domain: ChannelDomain::DOMAIN_3,
+            init_obj: None,
+        },
+    );
+    reactive.cand_channel_handle_calls.insert(
+        d3_read_iid,
+        CandChannelHandleCall {
+            func: main_fn,
+            domain: ChannelDomain::DOMAIN_3,
+            load_inst: d3_get_load,
+            recv: d3_handle,
+            method_sym: s_get,
+            op: CandChannelOp::Read {
+                key: Some(s_shared),
+            },
+        },
+    );
+    reactive.channel_api_calls.insert(
+        d2_dyn_read_iid,
+        ChannelApiCall::Read {
+            domain: ChannelDomain::DOMAIN_2,
+            key: None,
+        },
+    );
+    reactive.rebuild_derived_tables_with_module(&m, &links);
+
+    // Verify per-domain `ReactiveModelIndex` tables are disjoint across all 4 domains.
+    assert_eq!(
+        reactive.all_channel_writer_funcs(ChannelDomain::DOMAIN_0),
+        &[writer_fns[0]]
+    );
+    assert_eq!(
+        reactive.all_channel_writer_funcs(ChannelDomain::DOMAIN_1),
+        &[writer_fns[1]]
+    );
+    assert_eq!(
+        reactive.all_channel_writer_funcs(ChannelDomain::DOMAIN_2),
+        &[writer_fns[2], d2_mega_writer]
+    );
+    assert_eq!(
+        reactive.all_channel_writer_funcs(ChannelDomain::DOMAIN_3),
+        &[writer_fns[3]]
+    );
+    for (di, &dom) in ChannelDomain::ALL.iter().enumerate() {
+        assert_eq!(
+            reactive.channel_writer_funcs_for_key(dom, s_shared),
+            &[writer_fns[di]]
+        );
+        assert!(reactive.dyn_channel_writer_funcs(dom).is_empty());
+        assert_eq!(
+            reactive.has_any_dyn_channel_read(dom),
+            dom == ChannelDomain::DOMAIN_2
+        );
+    }
+    assert_eq!(
+        reactive.channel_write_site_count(ChannelDomain::DOMAIN_2),
+        4
+    );
+    assert_eq!(
+        reactive.channel_write_site_count(ChannelDomain::DOMAIN_3),
+        1
+    );
+
+    let base = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let cfg = PtaConfig {
+        reactive_model: Some(Arc::new(reactive)),
+        canary_policy: ChannelCanaryPolicy {
+            max_exact_catchall_writes: 2,
+            max_exact_wildcard_writes: 2,
+        },
+        ..PtaConfig::default()
+    };
+    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    // Every domain reads ONLY its own `"sharedKey"` allocation site (zero cross-domain collision).
+    for (di, (&(r_iid, r_val), &expected_site)) in read_calls.iter().zip(&shared_sites).enumerate()
+    {
+        let q = oracle.query(r_val, r_iid);
+        assert!(!q.has_unknown, "domain {di} read must remain complete");
+        assert_eq!(
+            q.sites.as_slice(),
+            &[expected_site],
+            "domain {di} read must resolve solely to its own domain writer"
+        );
+    }
+
+    // `DOMAIN_2`'s canary group escaped via `Throw`, tainting `DOMAIN_2` sites ONLY,
+    // while `DOMAIN_0`, `DOMAIN_1`, and `DOMAIN_3` sites remain completely unescaped!
+    assert_eq!(
+        oracle.rung2_site_may_escape_to_host(shared_sites[0]),
+        Some(false)
+    );
+    assert_eq!(
+        oracle.rung2_site_may_escape_to_host(shared_sites[1]),
+        Some(false)
+    );
+    assert_eq!(
+        oracle.rung2_site_may_escape_to_host(shared_sites[2]),
+        Some(true)
+    );
+    assert_eq!(
+        oracle.rung2_site_may_escape_to_host(shared_sites[3]),
+        Some(false)
+    );
+    for &(_, _, _, extra_site) in &d2_extra_writes {
+        assert_eq!(oracle.rung2_site_may_escape_to_host(extra_site), Some(true));
+    }
+}

@@ -75,11 +75,14 @@ run_hbc_oracle() {
         echo "error: exports/hbc-corpus/index.jsonl not found; run ./scripts/fetch-corpus.sh hbc-all first" >&2
         exit 1
     fi
-    echo "==> [HBC Oracle] Hermes v84/v89/v96 offline corpus + hermesc/hermes test262 Dream Gate"
+    echo "==> [HBC Oracle] Hermes v84/v89/v96/v98/v99 offline corpus + hermesc/hermes test262 Dream Gate & v99 rewrite parity"
     EREK_REQUIRE_FIXTURES=1 cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored --nocapture
     if [ -f "exports/hermes-cli/v96/hermesc" ]; then
         cargo test -p erek-hbc-file --test hermes_cli_oracle --release -- --ignored
         cargo test -p erek-hbc-lift --test hermes_cli_lift_oracle --release -- --ignored
+    fi
+    if [ -f "exports/hermes-cli/v99/hermes" ]; then
+        cargo test -p erek-hbc-lower --test hermes_v99_vm_oracle --release -- --ignored
     fi
 }
 
@@ -126,7 +129,8 @@ run_corpus() {
     if [ -f "exports/hbc-corpus/index.jsonl" ]; then
         echo "==> [L2] Hermes .hbc offline corpus sweep"
         cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored \
-            --skip hbc_dream_gate
+            --skip hbc_dream_gate \
+            --skip hbc_v99_rewrite_vm_gate
     fi
 }
 

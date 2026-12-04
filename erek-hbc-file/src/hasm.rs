@@ -7,9 +7,9 @@ use erek_hbc_isa::{FunctionId, HbcOp, RegExpId, StringId};
 use crate::debug::HbcDebugInfo;
 use crate::error::Error;
 use crate::hasm_inst::{
-    emit_decoded_inst, emit_forensic_unlinked, func_tag_prefix, write_escaped_hbc_string,
+    emit_decoded_inst, emit_forensic_unlinked, func_tag_prefix_for, write_escaped_hbc_string,
 };
-use crate::model::{CjsModuleEntry, HbcFile, HbcFunction};
+use crate::model::{CjsModuleEntry, FuncKind, HbcFile, HbcFunction};
 use crate::regex::RegexOp;
 use crate::sld::write_sld_buffer_hasm;
 
@@ -74,6 +74,16 @@ fn emit_file_header<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()
     }
     writeln!(out, "  String Kind Entry count: {}", h.string_kind_count)?;
     writeln!(out, "  RegExp count: {}", h.regexp_count)?;
+    if h.version.is_v1() {
+        writeln!(out, "  StringSwitchImm count: {}", h.num_string_switch_imms)?;
+        writeln!(out, "  Key buffer size (bytes): {}", h.obj_key_buffer_size)?;
+        writeln!(
+            out,
+            "  Value buffer size (bytes): {}",
+            h.literal_value_buffer_size
+        )?;
+        writeln!(out, "  Shape table count: {}", h.obj_shape_table_count)?;
+    }
     writeln!(out, "  Segment ID: {}", h.segment_id)?;
     let (dyn_cjs, stat_cjs) = if h.options.cjs_modules_statically_resolved {
         (0, h.cjs_module_count)
@@ -94,7 +104,9 @@ fn emit_file_header<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()
         "    cjsModulesStaticallyResolved: {}",
         u8::from(h.options.cjs_modules_statically_resolved)
     )?;
-    writeln!(out, "    hasAsync: {}", u8::from(h.options.has_async))?;
+    if !h.version.is_v1() {
+        writeln!(out, "    hasAsync: {}", u8::from(h.options.has_async))?;
+    }
     if !file.epilogue.is_empty() {
         writeln!(out, "  Epilogue size: {}", file.epilogue.len())?;
     }
@@ -122,20 +134,57 @@ fn emit_string_table<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<(
 
 fn emit_sld_buffers<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()> {
     let sc = file.strings.len() as u32;
-    for (label, kind, buf) in [
-        ("Array Buffer:", "array", &file.array_buffer),
-        ("Object Key Buffer:", "object key", &file.obj_key_buffer),
+    if file.version.is_v1() {
+        if !file.array_buffer.is_empty() {
+            writeln!(out, "\nLiteral Value Buffer:")?;
+            write_sld_buffer_hasm(
+                out,
+                &file.array_buffer,
+                "literal value",
+                sc,
+                file.version,
+                false,
+            )?;
+        }
+        if !file.obj_key_buffer.is_empty() {
+            writeln!(out, "\nObject Key Buffer:")?;
+            write_sld_buffer_hasm(
+                out,
+                &file.obj_key_buffer,
+                "object key",
+                sc,
+                file.version,
+                true,
+            )?;
+        }
+        if !file.obj_shape_table.is_empty() {
+            writeln!(out, "\nObject Shape Table:")?;
+            for (idx, sh) in file.obj_shape_table.iter().enumerate() {
+                writeln!(out, "{idx}[{}, {}]", sh.key_buffer_offset, sh.num_props)?;
+            }
+        }
+        return Ok(());
+    }
+    for (label, kind, buf, is_key) in [
+        ("Array Buffer:", "array", &file.array_buffer, false),
+        (
+            "Object Key Buffer:",
+            "object key",
+            &file.obj_key_buffer,
+            true,
+        ),
         (
             "Object Value Buffer:",
             "object value",
             &file.obj_value_buffer,
+            false,
         ),
     ] {
         if buf.is_empty() {
             continue;
         }
         writeln!(out, "\n{label}")?;
-        write_sld_buffer_hasm(out, buf, kind, sc)?;
+        write_sld_buffer_hasm(out, buf, kind, sc, file.version, is_key)?;
     }
     Ok(())
 }
@@ -203,44 +252,69 @@ fn emit_function_into<W: Write>(
     func: &HbcFunction,
     ops_buf: &mut String,
 ) -> std::io::Result<()> {
-    let prefix = func_tag_prefix(func.flags.prohibit_invoke);
+    let prefix = func_tag_prefix_for(file.version, func.flags.prohibit_invoke);
     let name = file
         .string_lossy(func.name_id)
         .unwrap_or_else(|| "?".into());
-    let symbols = file
-        .debug_info
-        .as_ref()
-        .map_or(func.environment_size as usize, |d| {
-            let c = d.symbol_count_for(func.debug_offsets);
-            if c > 0 {
-                c
+
+    if file.version.is_v1() {
+        let kind_suffix = match func.flags.kind {
+            FuncKind::Normal => "",
+            FuncKind::Generator => ", Generator",
+            FuncKind::Async => ", Async",
+        };
+        writeln!(
+            out,
+            "{prefix}<{name}>{}({} params, {} registers, {} numbers, {} non-pointers{kind_suffix}):",
+            func.id.0,
+            func.param_count_incl_this,
+            func.frame_size,
+            func.number_reg_count,
+            func.non_ptr_reg_count,
+        )?;
+        if let Some(doff) = func.debug_offsets {
+            writeln!(
+                out,
+                "Offset in debug table: source {}",
+                fmt_opt_hex(doff.source_locations),
+            )?;
+        }
+    } else {
+        let symbols = file
+            .debug_info
+            .as_ref()
+            .map_or(func.environment_size as usize, |d| {
+                let c = d.symbol_count_for(func.debug_offsets);
+                if c > 0 {
+                    c
+                } else {
+                    func.environment_size as usize
+                }
+            });
+
+        writeln!(
+            out,
+            "{prefix}<{name}>{}(params: {}, registers: {}, symbols: {}):",
+            func.id.0, func.param_count_incl_this, func.frame_size, symbols
+        )?;
+
+        if let Some(doff) = func.debug_offsets {
+            if file.version.has_scope_desc_debug() {
+                writeln!(
+                    out,
+                    "Offset in debug table: source {}, scope {}, textified callees {}",
+                    fmt_opt_hex(doff.source_locations),
+                    fmt_opt_hex(doff.lexical_or_scope_data),
+                    fmt_opt_hex(doff.textified_callees),
+                )?;
             } else {
-                func.environment_size as usize
+                writeln!(
+                    out,
+                    "Offset in debug table: source {}, lexical {}",
+                    fmt_opt_hex(doff.source_locations),
+                    fmt_opt_hex(doff.lexical_or_scope_data),
+                )?;
             }
-        });
-
-    writeln!(
-        out,
-        "{prefix}<{name}>{}(params: {}, registers: {}, symbols: {}):",
-        func.id.0, func.param_count_incl_this, func.frame_size, symbols
-    )?;
-
-    if let Some(doff) = func.debug_offsets {
-        if file.version.has_scope_desc_debug() {
-            writeln!(
-                out,
-                "Offset in debug table: source {}, scope {}, textified callees {}",
-                fmt_opt_hex(doff.source_locations),
-                fmt_opt_hex(doff.lexical_or_scope_data),
-                fmt_opt_hex(doff.textified_callees),
-            )?;
-        } else {
-            writeln!(
-                out,
-                "Offset in debug table: source {}, lexical {}",
-                fmt_opt_hex(doff.source_locations),
-                fmt_opt_hex(doff.lexical_or_scope_data),
-            )?;
         }
     }
 
@@ -280,6 +354,7 @@ fn emit_function_into<W: Write>(
         }
         if let (Some(dbg), Some(so)) = (&file.debug_info, src_off)
             && let Some(loc) = dbg.location_for_bytecode(so, inst.byte_offset)
+            && !(loc.line == 0 && loc.column == 0)
         {
             let fname = dbg
                 .filename(loc.filename_id)
@@ -465,13 +540,41 @@ fn emit_debug_info<W: Write>(
     if !dbg.function_locations.is_empty() {
         writeln!(out, "\nDebug source table:")?;
         for blk in &dbg.function_locations {
-            writeln!(
-                out,
-                "  {:#06x}  function idx {}, starts at line {} col {}",
-                blk.offset, blk.function_id, blk.start_line, blk.start_column
-            )?;
+            if file.version.is_v1() && blk.start_env_idx != 0 {
+                writeln!(
+                    out,
+                    "  {:#06x}  function idx {}, starts at line {} col {} env_idx {}",
+                    blk.offset,
+                    blk.function_id,
+                    blk.start_line,
+                    blk.start_column,
+                    blk.start_env_idx
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  {:#06x}  function idx {}, starts at line {} col {}",
+                    blk.offset, blk.function_id, blk.start_line, blk.start_column
+                )?;
+            }
             for loc in &blk.locations {
-                if file.version.has_scope_desc_debug() {
+                if file.version.is_v1() {
+                    if loc.line == 0 && loc.column == 0 {
+                        writeln!(out, "    bc {}: none", loc.address)?;
+                    } else if loc.env_idx != 0 {
+                        writeln!(
+                            out,
+                            "    bc {}: line {} col {} env_idx {}",
+                            loc.address, loc.line, loc.column, loc.env_idx
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "    bc {}: line {} col {}",
+                            loc.address, loc.line, loc.column
+                        )?;
+                    }
+                } else if file.version.has_scope_desc_debug() {
                     let env_s = loc
                         .env_reg
                         .map_or_else(|| "none".to_owned(), |r| format!("r{r}"));

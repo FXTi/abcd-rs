@@ -1,23 +1,25 @@
-//! Per-function bytecode-to-SSA translation driver (`ADR-26` §2).
+//! Per-function bytecode-to-SSA translation driver (`ADR-26` §2, `#110`, `#111`).
 //!
 //! Coordinates CFG partitioning (`cfg`), `FrameAbi::HERMES_DEFAULT` parameter
 //! allocation, `try`-protected `commit_bb` post-throw write isolation (`R2-D1`),
-//! iterative Braun SSA construction, post-SSA micro-diamond expansion (`diamond`),
-//! exceptional-edge pruning, dead-block sweeping, and `DebugData` attachment.
+//! iterative Braun SSA construction, deferred V1 `ShapeId` slot resolution across
+//! loop-header `Phi`s, post-SSA micro-diamond expansion (`diamond`), exceptional-edge
+//! pruning, dead-block sweeping, and `DebugData` attachment.
 
 mod arith_cmp;
 mod calls_builtins;
+mod class_private;
 mod iter_coro;
 mod prop_env;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use erek_hbc_file::{HbcFile, HbcFunction};
-use erek_hbc_isa::{HbcOp, Label, Reg};
+use erek_hbc_file::{HbcFile, HbcFunction, SldValue};
+use erek_hbc_isa::{HbcOp, Label, Reg, ShapeId};
 use erek_ir::{
-    Block, BlockId, Catch, ConstId, Dialect, Edge, EdgeKind, EnvBase, FrameAbi, FuncRole,
-    FunctionData, FunctionKind, InstId, Loc, Modifiers, Op, TryRegion, Ty, Value, ValueDef,
-    ValueId,
+    Block, BlockId, CallKind, Catch, Const, ConstId, Dialect, Edge, EdgeKind, EnvBase, FrameAbi,
+    FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc, Modifiers, Op, OwnStoreKind,
+    TryRegion, Ty, Value, ValueDef, ValueId,
 };
 use erek_lift_core::{
     IrArenas, RegOrAcc, SsaBuilder, compute_lexical_augmented_idom, emit_inst,
@@ -30,6 +32,15 @@ use crate::debug::FuncDebugCtx;
 use crate::diamond::{PendingDiamond, expand_pending_diamonds};
 use crate::error::LiftError;
 use crate::prescan::ModulePreScan;
+
+/// Deferred V1 `PutOwnBySlotIdx` / `GetOwnBySlotIdx` emitted while `obj_val`
+/// referenced an unsealed loop-header `Op::Phi`, resolved once all blocks seal.
+pub(crate) struct DeferredSlotOp {
+    pub inst_id: InstId,
+    pub obj_val: ValueId,
+    pub slot_idx: u32,
+    pub val_opt: Option<ValueId>,
+}
 
 /// Per-function translation state shared across domain opcode translators.
 pub(crate) struct FnLiftCtx<'a, B: HbcLiftBackend> {
@@ -53,6 +64,10 @@ pub(crate) struct FnLiftCtx<'a, B: HbcLiftBackend> {
     pub async_wrapper_closures: HashSet<ValueId>,
     pub fresh_plain_objects: HashMap<ValueId, InstId>,
     pub null_proto_key_sets: HashMap<ValueId, Vec<prop_env::TrackedExclKey>>,
+    pub obj_shapes: HashMap<ValueId, ShapeId>,
+    pub shape_key_cache: HashMap<ShapeId, Vec<SldValue>>,
+    pub deferred_slot_ops: Vec<DeferredSlotOp>,
+    pub closure_envs: HashMap<ValueId, ValueId>,
     pub pending_diamonds: Vec<PendingDiamond>,
     pub cur_raw_bi: usize,
     pub cur_pc: usize,
@@ -98,6 +113,28 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
         self.emit_val(Op::LoadConst(cid))
     }
 
+    /// Invoke a synthesized pure-IR helper function (`CallKind::Direct`).
+    pub fn emit_helper_call(
+        &mut self,
+        helper_fid: FuncId,
+        length: u16,
+        args: Vec<ValueId>,
+    ) -> ValueId {
+        let def = self.emit_val(Op::DefineFunc {
+            body: helper_fid,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length,
+        });
+        let cls = self.emit_val(Op::AllocClosure { func: def });
+        self.emit_val(Op::Call {
+            callee: cls,
+            this: None,
+            args,
+            kind: CallKind::Direct,
+        })
+    }
+
     /// Emit a placeholder `Op::Mov` instruction in `cur_bb` to anchor a [`PendingDiamond`].
     pub fn emit_diamond_marker(&mut self) -> (InstId, ValueId) {
         let undef_v = self
@@ -132,6 +169,126 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
         self.fresh_plain_objects.remove(&val);
         self.null_proto_key_sets.remove(&val);
     }
+
+    /// Decode and cache the `num_props` keys of V1 `shape_id`.
+    pub fn shape_keys(&mut self, shape_id: ShapeId) -> Result<&[SldValue], LiftError> {
+        if !self.shape_key_cache.contains_key(&shape_id) {
+            let keys = self.file.decode_v1_shape_keys(shape_id).map_err(|e| {
+                LiftError::InvalidSldLiteral {
+                    func_id: self.func.id,
+                    pc: self.cur_pc,
+                    detail: e.to_string(),
+                }
+            })?;
+            self.shape_key_cache.insert(shape_id, keys);
+        }
+        Ok(&self.shape_key_cache[&shape_id])
+    }
+
+    /// Resolve the uniform V1 [`ShapeId`] of `root` across `Mov` and SSA `Phi`
+    /// definitions using an explicit iterative workstack (zero recursion).
+    /// Returns `(shape_opt, saw_unsealed_phi)`.
+    pub fn resolve_obj_shape(&mut self, root: ValueId) -> (Option<ShapeId>, bool) {
+        if let Some(&sid) = self.obj_shapes.get(&root) {
+            return (Some(sid), false);
+        }
+        let mut agreed: Option<ShapeId> = None;
+        let mut visited: HashSet<ValueId> = HashSet::new();
+        let mut stack: Vec<ValueId> = vec![root];
+        visited.insert(root);
+
+        while let Some(cur) = stack.pop() {
+            if let Some(&sid) = self.obj_shapes.get(&cur) {
+                match agreed {
+                    None => agreed = Some(sid),
+                    Some(prev) if prev == sid => {}
+                    Some(_) => return (None, false),
+                }
+                continue;
+            }
+            let Some(val_rec) = self.backend.arenas().values().get(cur.index()) else {
+                return (None, false);
+            };
+            let ValueDef::Inst(iid) = val_rec.def else {
+                return (None, false);
+            };
+            let Some(inst) = self.backend.arenas().insts().get(iid.index()) else {
+                return (None, false);
+            };
+            match &inst.op {
+                Op::Mov { src } => {
+                    let s = *src;
+                    if visited.insert(s) {
+                        stack.push(s);
+                    }
+                }
+                Op::Phi { entries } => {
+                    if entries.is_empty() {
+                        return (None, true);
+                    }
+                    for &(_, incoming) in entries {
+                        if visited.insert(incoming) {
+                            stack.push(incoming);
+                        }
+                    }
+                }
+                _ => return (None, false),
+            }
+        }
+
+        if let Some(sid) = agreed {
+            self.obj_shapes.insert(root, sid);
+        }
+        (agreed, false)
+    }
+
+    /// Resolve the captured environment SSA [`ValueId`] of `closure` across `Mov` and `Phi`s.
+    pub fn resolve_closure_env(&mut self, root: ValueId) -> Option<ValueId> {
+        if let Some(&ev) = self.closure_envs.get(&root) {
+            return Some(ev);
+        }
+        let mut agreed: Option<ValueId> = None;
+        let mut visited: HashSet<ValueId> = HashSet::new();
+        let mut stack: Vec<ValueId> = vec![root];
+        visited.insert(root);
+
+        while let Some(cur) = stack.pop() {
+            if let Some(&ev) = self.closure_envs.get(&cur) {
+                match agreed {
+                    None => agreed = Some(ev),
+                    Some(prev) if prev == ev => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            let val_rec = self.backend.arenas().values().get(cur.index())?;
+            let ValueDef::Inst(iid) = val_rec.def else {
+                return None;
+            };
+            let inst = self.backend.arenas().insts().get(iid.index())?;
+            match &inst.op {
+                Op::Mov { src } => {
+                    let s = *src;
+                    if visited.insert(s) {
+                        stack.push(s);
+                    }
+                }
+                Op::Phi { entries } if !entries.is_empty() => {
+                    for &(_, incoming) in entries {
+                        if visited.insert(incoming) {
+                            stack.push(incoming);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        if let Some(ev) = agreed {
+            self.closure_envs.insert(root, ev);
+        }
+        agreed
+    }
 }
 
 /// Lift one [`HbcFunction`] (`func_idx`) into a verified [`FunctionData`].
@@ -148,11 +305,34 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     let class_id = prescan.func_classes[func_idx];
     let has_coro_semantics = matches!(kind, FunctionKind::Generator | FunctionKind::Async);
     let is_async_fn = kind == FunctionKind::Async;
-
-    let facts = build_hbc_cfg(file, func, has_coro_semantics, is_async_fn)?;
     let source_code = prescan.func_sources[func_idx]
         .and_then(|sid| backend.base().source_text_arcs.get(&sid).cloned());
     let dbg_ctx = FuncDebugCtx::new(file, func, prescan.cjs_filenames[func_idx], source_code);
+
+    // Hermes V1 (`v98`–`v99`) emits 0-byte function headers (`instructions.is_empty()`
+    // with `forensic_unlinked.is_none()`) for implicit default base-class constructors
+    // (`class C {}`) and dead `-O` stubs. Lift them cleanly without entering `build_raw_cfg`.
+    if func.instructions.is_empty() && func.forensic_unlinked.is_none() {
+        if func.param_count_incl_this > u32::from(u16::MAX) {
+            return Err(LiftError::ParamCountOverflow {
+                func_id: func.id,
+                count: func.param_count_incl_this,
+            });
+        }
+        return Ok(lift_empty_stub_function(
+            file,
+            func_idx,
+            func,
+            fn_name,
+            kind,
+            class_id,
+            dbg_ctx,
+            backend,
+            retain_tail_capacity,
+        ));
+    }
+
+    let facts = build_hbc_cfg(file, func, has_coro_semantics, is_async_fn)?;
 
     let mut fd = FunctionData::with_dialect(class_id, fn_name, kind, Dialect::DynamicEcma);
     fd.frame_abi = FrameAbi::HERMES_DEFAULT;
@@ -163,8 +343,6 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
         fd.role = FuncRole::ModuleInit;
     }
 
-    // `FrameAbi::HERMES_DEFAULT` (`FrameSlots::THIS_ONLY`, `H = 1`): `params[0]` is `this`,
-    // `params[1..]` are explicit formal parameters. Ensure `>= 1` param even on malformed `0`.
     let param_cnt = (func.param_count_incl_this as u16).max(1);
     fd.params.reserve(usize::from(param_cnt));
     for p_idx in 0..param_cnt {
@@ -221,8 +399,6 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     let hole_cid = backend.base().common.hole;
     let mut ssa = SsaBuilder::with_blocks(undef_cid, hole_cid, block_base, total_initial_blocks);
 
-    // Register lexical-augmented dominators for any zero-predecessor catch handlers
-    // in deterministic `try_regions` / `catches` order (`N20`).
     if !fd.try_regions.is_empty() {
         let idom_aug = compute_lexical_augmented_idom(&fd, backend.arenas().blocks(), block_base);
         let mut seen_handlers: BTreeSet<BlockId> = BTreeSet::new();
@@ -331,6 +507,10 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
         async_wrapper_closures: HashSet::new(),
         fresh_plain_objects: HashMap::new(),
         null_proto_key_sets: HashMap::new(),
+        obj_shapes: HashMap::new(),
+        shape_key_cache: HashMap::new(),
+        deferred_slot_ops: Vec::new(),
+        closure_envs: HashMap::new(),
         pending_diamonds: Vec::new(),
         cur_raw_bi: 0,
         cur_pc: 0,
@@ -346,6 +526,10 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     let all_initial_blocks = ctx.fd.blocks.clone();
     ctx.ssa
         .seal_remaining_blocks(&all_initial_blocks, ctx.backend.arenas_mut());
+
+    if !ctx.deferred_slot_ops.is_empty() {
+        patch_deferred_slot_ops(&mut ctx)?;
+    }
 
     if !ctx.pending_diamonds.is_empty() {
         expand_pending_diamonds(&mut ctx.fd, &ctx.pending_diamonds, ctx.backend);
@@ -370,6 +554,209 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     }
 
     Ok(ctx.fd)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "direct scalar metadata for 0-byte V1 implicit base constructor / stub functions"
+)]
+fn lift_empty_stub_function<B: HbcLiftBackend>(
+    file: &HbcFile,
+    func_idx: usize,
+    func: &HbcFunction,
+    fn_name: erek_ir::Sym,
+    kind: FunctionKind,
+    class_id: erek_ir::ClassId,
+    dbg_ctx: FuncDebugCtx<'_>,
+    backend: &mut B,
+    retain_tail_capacity: bool,
+) -> FunctionData {
+    let mut fd = FunctionData::with_dialect(class_id, fn_name, kind, Dialect::DynamicEcma);
+    fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+    if func.flags.strict_mode {
+        fd.modifiers |= Modifiers::STRICT;
+    }
+    if func_idx == file.header.global_code_index as usize {
+        fd.role = FuncRole::ModuleInit;
+    }
+    let param_cnt = (func.param_count_incl_this as u16).max(1);
+    fd.params.reserve(usize::from(param_cnt));
+    for p_idx in 0..param_cnt {
+        let vid = ValueId::new(backend.arenas().values().len() as u32);
+        backend.arenas_mut().values_mut().push(Value {
+            def: ValueDef::Param(p_idx),
+            ty: Ty::Any,
+        });
+        fd.params.push(vid);
+    }
+
+    let loc = dbg_ctx.loc_for_offset(0);
+    let undef_cid = backend.base().common.undefined;
+    let wk = backend.base().wk;
+
+    if kind == FunctionKind::Constructor {
+        let entry_bb = alloc_block(&mut fd, backend);
+        let throw_bb = alloc_block(&mut fd, backend);
+        let ret_bb = alloc_block(&mut fd, backend);
+
+        let nt = emit_inst(backend.arenas_mut(), entry_bb, Op::LoadNewTarget, loc)
+            .1
+            .expect("LoadNewTarget value");
+        let u_v = emit_inst(
+            backend.arenas_mut(),
+            entry_bb,
+            Op::LoadConst(undef_cid),
+            loc,
+        )
+        .1
+        .expect("LoadConst value");
+        let is_call = emit_inst(
+            backend.arenas_mut(),
+            entry_bb,
+            Op::Compare {
+                op: erek_ir::CmpOp::StrictEq,
+                lhs: nt,
+                rhs: u_v,
+            },
+            loc,
+        )
+        .1
+        .expect("Compare value");
+        emit_inst(
+            backend.arenas_mut(),
+            entry_bb,
+            Op::CondBranch {
+                cond: is_call,
+                true_dest: throw_bb,
+                false_dest: ret_bb,
+            },
+            loc,
+        );
+        backend.arenas_mut().blocks_mut()[throw_bb.index()]
+            .preds
+            .push(Edge {
+                from: entry_bb,
+                kind: EdgeKind::Normal,
+            });
+        backend.arenas_mut().blocks_mut()[ret_bb.index()]
+            .preds
+            .push(Edge {
+                from: entry_bb,
+                kind: EdgeKind::Normal,
+            });
+
+        let msg_sym = backend.intern_str("Cannot call a class constructor without new");
+        let msg_cid = backend.intern_const(Const::String(msg_sym));
+        let te_ctor = emit_inst(
+            backend.arenas_mut(),
+            throw_bb,
+            Op::TryGetGlobal {
+                name: wk.type_error,
+                default: None,
+            },
+            loc,
+        )
+        .1
+        .expect("TryGetGlobal value");
+        let msg_v = emit_inst(backend.arenas_mut(), throw_bb, Op::LoadConst(msg_cid), loc)
+            .1
+            .expect("LoadConst value");
+        let err_v = emit_inst(
+            backend.arenas_mut(),
+            throw_bb,
+            Op::Call {
+                callee: te_ctor,
+                this: None,
+                args: vec![msg_v],
+                kind: CallKind::New,
+            },
+            loc,
+        )
+        .1
+        .expect("Call value");
+        emit_inst(
+            backend.arenas_mut(),
+            throw_bb,
+            Op::Throw { value: err_v },
+            loc,
+        );
+        emit_inst(backend.arenas_mut(), throw_bb, Op::Unreachable, loc);
+
+        emit_inst(
+            backend.arenas_mut(),
+            ret_bb,
+            Op::Return { value: Some(u_v) },
+            loc,
+        );
+    } else {
+        let entry_bb = alloc_block(&mut fd, backend);
+        let u_v = emit_inst(
+            backend.arenas_mut(),
+            entry_bb,
+            Op::LoadConst(undef_cid),
+            loc,
+        )
+        .1
+        .expect("LoadConst value");
+        emit_inst(
+            backend.arenas_mut(),
+            entry_bb,
+            Op::Return { value: Some(u_v) },
+            loc,
+        );
+    }
+
+    dbg_ctx.attach_to_function(&mut fd, None, backend);
+    if !retain_tail_capacity {
+        shrink_function_data(&mut fd, backend.arenas_mut());
+    }
+    fd
+}
+
+fn patch_deferred_slot_ops<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>) -> Result<(), LiftError> {
+    let deferred = std::mem::take(&mut ctx.deferred_slot_ops);
+    for item in deferred {
+        let (Some(sid), _) = ctx.resolve_obj_shape(item.obj_val) else {
+            continue;
+        };
+        let key_opt = ctx.shape_keys(sid)?.get(item.slot_idx as usize).copied();
+        let Some(SldValue::String(str_id)) = key_opt else {
+            // Only named string slots can be upgraded in-place without inserting
+            // a constant-key `LoadConst` instruction into an already-terminated block;
+            // non-string keys inside loop headers safely retain `__erek_slot_{idx}`.
+            if let Some(kv) = key_opt
+                && !matches!(kv, SldValue::PrivateName)
+                && let Ok(cid) = ctx.backend.intern_sld_value(kv)
+                && let Some(&Const::String(sym)) = ctx.backend.get_const(cid)
+            {
+                rewrite_slot_inst_name(ctx, item.inst_id, item.obj_val, sym, item.val_opt);
+            }
+            continue;
+        };
+        let name = ctx.backend.base().sym_of_str_id(str_id)?;
+        rewrite_slot_inst_name(ctx, item.inst_id, item.obj_val, name, item.val_opt);
+    }
+    Ok(())
+}
+
+fn rewrite_slot_inst_name<B: HbcLiftBackend>(
+    ctx: &mut FnLiftCtx<'_, B>,
+    inst_id: InstId,
+    object: ValueId,
+    name: erek_ir::Sym,
+    val_opt: Option<ValueId>,
+) {
+    let inst = &mut ctx.backend.arenas_mut().insts_mut()[inst_id.index()];
+    if let Some(value) = val_opt {
+        inst.op = Op::StoreOwnPropName {
+            object,
+            name,
+            value,
+            kind: OwnStoreKind::OwnProp,
+        };
+    } else {
+        inst.op = Op::LoadProp { object, name };
+    }
 }
 
 fn alloc_block<B: HbcLiftBackend>(fd: &mut FunctionData, backend: &mut B) -> BlockId {
@@ -502,13 +889,6 @@ fn build_try_regions<B: HbcLiftBackend>(
     }
 }
 
-/// Find an earlier [`TryRegion`] with identical `catches` into which `protected`
-/// can be merged while preserving:
-/// 1. no self-protection (`handler` not in `protected` or `prev.protected`),
-/// 2. inner-first dispatch priority (`R2-M7`: no intermediate region `(prev_idx + 1)..`
-///    intersects `protected`), and
-/// 3. laminar non-interleaving (`merged` is disjoint, subset, or superset of every
-///    other region's `protected`).
 fn find_mergeable_try_region(
     existing: &[TryRegion],
     protected: &[BlockId],
@@ -629,8 +1009,8 @@ fn translate_raw_block<B: HbcLiftBackend>(
     Ok(())
 }
 
-/// Exhaustive 139-variant [`HbcOp`] dispatch without a `_` wildcard so adding
-/// any future ISA variant fails compilation immediately.
+/// Exhaustive 202-variant [`HbcOp`] dispatch (`139` Legacy + `63` V1) without a `_`
+/// wildcard so adding any future ISA variant fails compilation immediately.
 fn translate_inst<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
     op: &HbcOp,
@@ -643,6 +1023,7 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::Not { .. }
         | HbcOp::BitNot { .. }
         | HbcOp::TypeOf { .. }
+        | HbcOp::TypeOfIs { .. }
         | HbcOp::Eq { .. }
         | HbcOp::StrictEq { .. }
         | HbcOp::Neq { .. }
@@ -653,6 +1034,7 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::GreaterEq { .. }
         | HbcOp::Add { .. }
         | HbcOp::AddN { .. }
+        | HbcOp::AddS { .. }
         | HbcOp::Mul { .. }
         | HbcOp::MulN { .. }
         | HbcOp::Div { .. }
@@ -675,6 +1057,7 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::Catch { .. }
         | HbcOp::Throw { .. }
         | HbcOp::ThrowIfEmpty { .. }
+        | HbcOp::ThrowIfUndefined { .. }
         | HbcOp::Debugger
         | HbcOp::AsyncBreakCheck
         | HbcOp::ProfilePoint { .. }
@@ -694,16 +1077,25 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::ToNumber { .. }
         | HbcOp::ToNumeric { .. }
         | HbcOp::ToInt32 { .. }
+        | HbcOp::ToUint32 { .. }
+        | HbcOp::ToPropertyKey { .. }
         | HbcOp::AddEmptyString { .. }
         | HbcOp::GetArgumentsPropByVal { .. }
+        | HbcOp::GetArgumentsPropByValLoose { .. }
+        | HbcOp::GetArgumentsPropByValStrict { .. }
         | HbcOp::GetArgumentsLength { .. }
         | HbcOp::ReifyArguments { .. }
+        | HbcOp::ReifyArgumentsLoose { .. }
+        | HbcOp::ReifyArgumentsStrict { .. }
         | HbcOp::CreateRegExp { .. }
         | HbcOp::SwitchImm { .. }
+        | HbcOp::UIntSwitchImm { .. }
+        | HbcOp::StringSwitchImm { .. }
         | HbcOp::Jmp { .. }
         | HbcOp::JmpTrue { .. }
         | HbcOp::JmpFalse { .. }
         | HbcOp::JmpUndefined { .. }
+        | HbcOp::JmpTypeOfIs { .. }
         | HbcOp::JLess { .. }
         | HbcOp::JNotLess { .. }
         | HbcOp::JLessN { .. }
@@ -725,39 +1117,75 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::JStrictEqual { .. }
         | HbcOp::JStrictNotEqual { .. } => arith_cmp::translate_arith_cmp(ctx, op),
 
-        // ── Objects, arrays, properties, lexical envs & closures (`prop_env`) ──
+        // ── Objects, shapes, FastArrays, properties, lexical envs & closures (`prop_env`) ──
         HbcOp::NewObjectWithBuffer { .. }
+        | HbcOp::NewObjectWithBufferV98 { .. }
+        | HbcOp::NewObjectWithBufferAndParent { .. }
+        | HbcOp::NewTypedObjectWithBuffer { .. }
+        | HbcOp::CacheNewObject { .. }
         | HbcOp::NewObject { .. }
         | HbcOp::NewObjectWithParent { .. }
         | HbcOp::NewArrayWithBuffer { .. }
         | HbcOp::NewArray { .. }
+        | HbcOp::NewFastArray { .. }
+        | HbcOp::FastArrayLength { .. }
+        | HbcOp::FastArrayLoad { .. }
+        | HbcOp::FastArrayStore { .. }
+        | HbcOp::FastArrayPush { .. }
+        | HbcOp::FastArrayAppend { .. }
         | HbcOp::GetEnvironment { .. }
+        | HbcOp::GetParentEnvironment { .. }
+        | HbcOp::GetEnvironmentV98 { .. }
+        | HbcOp::GetClosureEnvironment { .. }
         | HbcOp::StoreToEnvironment { .. }
         | HbcOp::StoreNPToEnvironment { .. }
         | HbcOp::LoadFromEnvironment { .. }
         | HbcOp::GetGlobalObject { .. }
         | HbcOp::CreateEnvironment { .. }
         | HbcOp::CreateInnerEnvironment { .. }
+        | HbcOp::CreateFunctionEnvironment { .. }
+        | HbcOp::CreateTopLevelEnvironment { .. }
+        | HbcOp::CreateEnvironmentV98 { .. }
         | HbcOp::DeclareGlobalVar { .. }
         | HbcOp::ThrowIfHasRestrictedGlobalProperty { .. }
+        | HbcOp::LoadParentNoTraps { .. }
+        | HbcOp::TypedLoadParent { .. }
         | HbcOp::GetById { .. }
+        | HbcOp::GetByIdWithReceiver { .. }
         | HbcOp::TryGetById { .. }
         | HbcOp::PutById { .. }
+        | HbcOp::PutByIdLoose { .. }
+        | HbcOp::PutByIdStrict { .. }
         | HbcOp::TryPutById { .. }
+        | HbcOp::TryPutByIdLoose { .. }
+        | HbcOp::TryPutByIdStrict { .. }
+        | HbcOp::PutOwnBySlotIdx { .. }
+        | HbcOp::GetOwnBySlotIdx { .. }
         | HbcOp::PutNewOwnById { .. }
         | HbcOp::PutNewOwnNEById { .. }
+        | HbcOp::DefineOwnById { .. }
         | HbcOp::PutOwnByIndex { .. }
+        | HbcOp::DefineOwnByIndex { .. }
+        | HbcOp::DefineOwnInDenseArray { .. }
         | HbcOp::PutOwnByVal { .. }
+        | HbcOp::DefineOwnByVal { .. }
         | HbcOp::DelById { .. }
+        | HbcOp::GetByIndex { .. }
         | HbcOp::GetByVal { .. }
+        | HbcOp::GetByValWithReceiver { .. }
         | HbcOp::PutByVal { .. }
+        | HbcOp::PutByValLoose { .. }
+        | HbcOp::PutByValStrict { .. }
+        | HbcOp::PutByValWithReceiver { .. }
         | HbcOp::DelByVal { .. }
+        | HbcOp::DelByValV98 { .. }
         | HbcOp::PutOwnGetterSetterByVal { .. }
+        | HbcOp::DefineOwnGetterSetterByVal { .. }
         | HbcOp::CreateClosure { .. }
         | HbcOp::CreateGeneratorClosure { .. }
         | HbcOp::CreateAsyncClosure { .. } => prop_env::translate_prop_env(ctx, op),
 
-        // ── Calls, construction, `DirectEval` & `HermesBuiltin`s (`calls_builtins`) ──
+        // ── Calls, Metro `CallRequire`, `DirectEval` & `HermesBuiltin`s (`calls_builtins`) ──
         HbcOp::Call { .. }
         | HbcOp::Construct { .. }
         | HbcOp::Call1 { .. }
@@ -765,11 +1193,28 @@ fn translate_inst<B: HbcLiftBackend>(
         | HbcOp::Call2 { .. }
         | HbcOp::Call3 { .. }
         | HbcOp::Call4 { .. }
+        | HbcOp::CallRequire { .. }
         | HbcOp::CallBuiltin { .. }
         | HbcOp::GetBuiltinClosure { .. }
+        | HbcOp::JmpBuiltinIs { .. }
+        | HbcOp::JmpBuiltinIsNot { .. }
         | HbcOp::DirectEval { .. }
         | HbcOp::CreateThis { .. }
         | HbcOp::SelectObject { .. } => calls_builtins::translate_calls_builtins(ctx, op),
+
+        // ── V1 ES6 classes, `super()` construction & `#private` fields (`class_private`) ──
+        HbcOp::CreateBaseClass { .. }
+        | HbcOp::CreateDerivedClass { .. }
+        | HbcOp::CreateThisForNew { .. }
+        | HbcOp::CreateThisForSuper { .. }
+        | HbcOp::CallWithNewTarget { .. }
+        | HbcOp::CallWithNewTargetLong { .. }
+        | HbcOp::ThrowIfThisInitialized { .. }
+        | HbcOp::CreatePrivateName { .. }
+        | HbcOp::PrivateIsIn { .. }
+        | HbcOp::AddOwnPrivateBySym { .. }
+        | HbcOp::GetOwnPrivateBySym { .. }
+        | HbcOp::PutOwnPrivateBySym { .. } => class_private::translate_class_private(ctx, op),
 
         // ── Iteration (`for..of`, `for..in`) & coroutines (`iter_coro`) ──
         HbcOp::GetPNameList { .. }

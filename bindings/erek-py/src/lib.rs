@@ -134,7 +134,7 @@ fn extract_pkg_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py,
     Ok(list)
 }
 
-/// Decode a Meta Hermes (`.hbc` `v84`–`v96`) function bytecode stream into a list
+/// Decode a Meta Hermes (`.hbc` `v84`–`v99`) function bytecode stream into a list
 /// of `{"offset": int, "byte_len": int, "mnemonic": str, "op": str}` dictionaries.
 #[pyfunction]
 #[pyo3(signature = (code, jump_tables = None, base_align_mod4 = 0, version = 96))]
@@ -147,7 +147,7 @@ fn decode_hbc_bytecode<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let ver = hbc_isa::HbcVersion::from_u32(version).ok_or_else(|| {
         PyValueError::new_err(format!(
-            "unsupported Hermes bytecode version {version} (expected 84, 85, 89, 90, 94, or 96)"
+            "unsupported Hermes bytecode version {version} (expected 84, 85, 89, 90, 94, 96, 98, or 99)"
         ))
     })?;
     let slice = hbc_isa::CodeSlice::new(code, jump_tables.unwrap_or(&[]), base_align_mod4);

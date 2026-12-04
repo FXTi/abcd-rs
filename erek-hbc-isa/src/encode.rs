@@ -1,4 +1,4 @@
-//! Deterministic Fenwick-tree branch relaxation and aligned `SwitchImm` emission (`N20`).
+//! Deterministic Fenwick-tree branch relaxation and aligned switch-table emission (`N20`).
 
 use crate::error::IsaError;
 use crate::generated::{HbcVersion, RawMnemonic};
@@ -6,12 +6,13 @@ use crate::op::{HbcOp, Label};
 use crate::pack::{PrepackedKind, check_reg8, pack_non_branch, require_opcode};
 use crate::switch::jump_table_padding_len;
 
-/// Assembled Hermes function bytecode, aligned `SwitchImm` jump tables, and starting byte offsets.
+/// Assembled Hermes function bytecode, aligned switch tables, and starting byte offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedCode {
     /// Assembled function instruction bytes (`[0..bytecode_size_in_bytes)`).
     pub code: Vec<u8>,
-    /// Trailing 4-byte-aligned `SwitchImm` jump tables (`tail` in [`CodeSlice`](crate::CodeSlice)).
+    /// Trailing 4-byte-aligned `SwitchImm`/`UIntSwitchImm` jump tables followed by
+    /// `StringSwitchImm` tables (`tail` in [`CodeSlice`](crate::CodeSlice)).
     pub jump_tables: Vec<u8>,
     /// Exact starting byte offset of each input [`HbcOp`] inside `code` (`inst_offsets.len() == ops.len()`).
     pub inst_offsets: Vec<u32>,
@@ -20,16 +21,22 @@ pub struct EncodedCode {
 #[derive(Clone, Copy)]
 struct JumpSite {
     inst_idx: usize,
-    short_mnem: RawMnemonic,
+    short_op: u8,
+    long_op: u8,
     long_mnem: RawMnemonic,
     target: Label,
-    regs: [u8; 2],
-    reg_count: u8,
+    tail_bytes: [u8; 2],
+    tail_len: u8,
     wide: bool,
 }
 
-/// Classify a single-target jump instruction into a relaxable [`JumpSite`], or `Ok(None)`.
-fn classify_jump(inst_idx: usize, op: &HbcOp, n: usize) -> Result<Option<JumpSite>, IsaError> {
+/// Classify a relaxable `Addr8` / `Addr32` jump instruction into a [`JumpSite`], or `Ok(None)`.
+fn classify_jump(
+    version: HbcVersion,
+    inst_idx: usize,
+    op: &HbcOp,
+    n: usize,
+) -> Result<Option<JumpSite>, IsaError> {
     let name = op.op_name();
     macro_rules! j1 {
         ($s:ident, $l:ident, $t:expr) => {
@@ -67,6 +74,28 @@ fn classify_jump(inst_idx: usize, op: &HbcOp, n: usize) -> Result<Option<JumpSit
         HbcOp::JmpTrue { target, cond } => j2!(JmpTrue, JmpTrueLong, target, cond),
         HbcOp::JmpFalse { target, cond } => j2!(JmpFalse, JmpFalseLong, target, cond),
         HbcOp::JmpUndefined { target, cond } => j2!(JmpUndefined, JmpUndefinedLong, target, cond),
+        HbcOp::JmpBuiltinIs {
+            target,
+            builtin_idx,
+            cond,
+        } => Some((
+            RawMnemonic::JmpBuiltinIs,
+            RawMnemonic::JmpBuiltinIsLong,
+            *target,
+            [*builtin_idx, check_reg8(name, "cond", *cond)?],
+            2u8,
+        )),
+        HbcOp::JmpBuiltinIsNot {
+            target,
+            builtin_idx,
+            cond,
+        } => Some((
+            RawMnemonic::JmpBuiltinIsNot,
+            RawMnemonic::JmpBuiltinIsNotLong,
+            *target,
+            [*builtin_idx, check_reg8(name, "cond", *cond)?],
+            2u8,
+        )),
         HbcOp::SaveGenerator { target } => j1!(SaveGenerator, SaveGeneratorLong, target),
         HbcOp::JLess { target, lhs, rhs } => j3!(JLess, JLessLong, target, lhs, rhs),
         HbcOp::JNotLess { target, lhs, rhs } => j3!(JNotLess, JNotLessLong, target, lhs, rhs),
@@ -115,9 +144,11 @@ fn classify_jump(inst_idx: usize, op: &HbcOp, n: usize) -> Result<Option<JumpSit
         _ => None,
     };
 
-    let Some((short_mnem, long_mnem, target, regs, reg_count)) = spec else {
+    let Some((short_mnem, long_mnem, target, tail_bytes, tail_len)) = spec else {
         return Ok(None);
     };
+    let short_op = require_opcode(version, short_mnem, name)?;
+    let long_op = require_opcode(version, long_mnem, name)?;
     if (target.0 as usize) >= n {
         return Err(IsaError::LabelOutOfBounds {
             label: target,
@@ -126,11 +157,12 @@ fn classify_jump(inst_idx: usize, op: &HbcOp, n: usize) -> Result<Option<JumpSit
     }
     Ok(Some(JumpSite {
         inst_idx,
-        short_mnem,
+        short_op,
+        long_op,
         long_mnem,
         target,
-        regs,
-        reg_count,
+        tail_bytes,
+        tail_len,
         wide: false,
     }))
 }
@@ -155,8 +187,25 @@ fn fenwick_add(bit: &mut [u64], i: usize, delta: u64) {
     }
 }
 
+#[inline]
+fn checked_rel32(
+    inst_offsets: &[u32],
+    from_off: u32,
+    target: Label,
+    op_name: &'static str,
+    field: &'static str,
+) -> Result<i32, IsaError> {
+    let disp_i64 = i64::from(inst_offsets[target.0 as usize]) - i64::from(from_off);
+    i32::try_from(disp_i64).map_err(|_| IsaError::OperandOutOfRange {
+        op_name,
+        field,
+        value: disp_i64.unsigned_abs(),
+        max: i32::MAX as u64,
+    })
+}
+
 /// Assemble `ops` for `version` using narrowest-width selection, `O(N + P * J log N)` Fenwick
-/// `Addr8 -> Addr32` branch relaxation, and 4-byte file-aligned `SwitchImm` jump-table layout.
+/// `Addr8 -> Addr32` branch relaxation, and 4-byte file-aligned switch-table layout.
 pub fn encode(
     version: HbcVersion,
     ops: &[HbcOp],
@@ -177,21 +226,33 @@ pub fn encode(
     let mut kinds = Vec::with_capacity(n);
     let mut sizes = Vec::with_capacity(n);
     let mut jumps = Vec::new();
-    let mut total_switch_entries = 0usize;
+    let mut has_any_switch = false;
+    let mut total_uint_switch_cases = 0usize;
+    let mut total_string_switch_cases = 0usize;
 
     for (idx, op) in ops.iter().enumerate() {
-        if let Some(site) = classify_jump(idx, op, n)? {
-            let short_sz = 2 + site.reg_count;
+        if let Some(site) = classify_jump(version, idx, op, n)? {
+            let short_sz = 2 + site.tail_len;
             let site_idx = jumps.len();
             jumps.push(site);
             sizes.push(short_sz);
             kinds.push(PrepackedKind::Jump { site_idx });
         } else {
             let (kind, sz) = pack_non_branch(version, op, n)?;
-            if let HbcOp::SwitchImm { cases, .. } = op {
-                total_switch_entries = total_switch_entries
-                    .checked_add(cases.len())
-                    .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
+            match op {
+                HbcOp::SwitchImm { cases, .. } | HbcOp::UIntSwitchImm { cases, .. } => {
+                    has_any_switch = true;
+                    total_uint_switch_cases = total_uint_switch_cases
+                        .checked_add(cases.len())
+                        .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
+                }
+                HbcOp::StringSwitchImm { cases, .. } => {
+                    has_any_switch = true;
+                    total_string_switch_cases = total_string_switch_cases
+                        .checked_add(cases.len())
+                        .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
+                }
+                _ => {}
             }
             sizes.push(sz);
             kinds.push(kind);
@@ -254,16 +315,37 @@ pub fn encode(
     let code_len = usize::try_from(cur_off)
         .map_err(|_| IsaError::TooManyInstructions { count: usize::MAX })?;
 
+    let uint_table_bytes = total_uint_switch_cases
+        .checked_mul(4)
+        .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
+    let string_table_bytes = total_string_switch_cases
+        .checked_mul(8)
+        .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
+
     let mut code = Vec::with_capacity(code_len);
-    let mut jump_tables = if total_switch_entries > 0 {
+    let mut jump_tables = if has_any_switch {
         let pad = jump_table_padding_len(code_len, base_align_mod4);
-        let mut jt = Vec::with_capacity(pad.saturating_add(total_switch_entries.saturating_mul(4)));
+        let total_jt_bytes = pad
+            .saturating_add(uint_table_bytes)
+            .saturating_add(string_table_bytes);
+        let mut jt = Vec::with_capacity(total_jt_bytes);
         jt.resize(pad, 0u8);
         jt
     } else {
         Vec::new()
     };
-    let mut unaligned_switch_cursor = cur_off;
+    let mut string_tables_buf = if string_table_bytes > 0 {
+        Vec::with_capacity(string_table_bytes)
+    } else {
+        Vec::new()
+    };
+
+    // Per `BytecodeFileFormat.h:444-448`: all `SwitchImm`/`UIntSwitchImm` jump tables come first,
+    // and all `StringSwitchImm` tables come immediately after!
+    let mut uint_switch_cursor = cur_off;
+    let mut string_switch_cursor = cur_off
+        .checked_add(uint_table_bytes as u64)
+        .ok_or(IsaError::TooManyInstructions { count: usize::MAX })?;
 
     for (idx, kind) in kinds.iter().enumerate() {
         match *kind {
@@ -272,63 +354,91 @@ pub fn encode(
             }
             PrepackedKind::Jump { site_idx } => {
                 let site = &jumps[site_idx];
-                let disp =
-                    i64::from(inst_offsets[site.target.0 as usize]) - i64::from(inst_offsets[idx]);
+                let from_off = inst_offsets[idx];
+                let disp = i64::from(inst_offsets[site.target.0 as usize]) - i64::from(from_off);
                 if site.wide {
-                    let op_byte = require_opcode(version, site.long_mnem, site.long_mnem.name())?;
-                    let disp32 = i32::try_from(disp).map_err(|_| IsaError::OperandOutOfRange {
-                        op_name: site.long_mnem.name(),
-                        field: "target",
-                        value: disp.unsigned_abs(),
-                        max: i32::MAX as u64,
-                    })?;
-                    code.push(op_byte);
+                    let disp32 = checked_rel32(
+                        &inst_offsets,
+                        from_off,
+                        site.target,
+                        site.long_mnem.name(),
+                        "target",
+                    )?;
+                    code.push(site.long_op);
                     code.extend_from_slice(&disp32.to_le_bytes());
                 } else {
-                    code.push(require_opcode(
-                        version,
-                        site.short_mnem,
-                        site.short_mnem.name(),
-                    )?);
+                    code.push(site.short_op);
                     code.push((disp as i8) as u8);
                 }
-                code.extend_from_slice(&site.regs[..usize::from(site.reg_count)]);
+                code.extend_from_slice(&site.tail_bytes[..usize::from(site.tail_len)]);
             }
-            PrepackedKind::Switch { val } => {
-                let HbcOp::SwitchImm {
-                    default_target,
-                    min,
-                    max,
-                    cases,
-                    ..
-                } = &ops[idx]
-                else {
-                    unreachable!("PrepackedKind::Switch always corresponds to HbcOp::SwitchImm");
+            PrepackedKind::FixedAddr32Jump {
+                opcode,
+                target,
+                cond_reg,
+                types_mask,
+            } => {
+                let disp32 = checked_rel32(
+                    &inst_offsets,
+                    inst_offsets[idx],
+                    target,
+                    "JmpTypeOfIs",
+                    "target",
+                )?;
+                code.push(opcode);
+                code.extend_from_slice(&disp32.to_le_bytes());
+                code.push(cond_reg);
+                code.extend_from_slice(&types_mask.to_le_bytes());
+            }
+            PrepackedKind::DenseSwitch { opcode, val } => {
+                let (op_name, default_target, min, max, cases) = match &ops[idx] {
+                    HbcOp::SwitchImm {
+                        default_target,
+                        min,
+                        max,
+                        cases,
+                        ..
+                    } => ("SwitchImm", *default_target, *min, *max, cases.as_slice()),
+                    HbcOp::UIntSwitchImm {
+                        default_target,
+                        min,
+                        max,
+                        cases,
+                        ..
+                    } => (
+                        "UIntSwitchImm",
+                        *default_target,
+                        *min,
+                        *max,
+                        cases.as_slice(),
+                    ),
+                    _ => {
+                        return Err(IsaError::OperandOutOfRange {
+                            op_name: ops[idx].op_name(),
+                            field: "opcode",
+                            value: u64::from(opcode),
+                            max: 0,
+                        });
+                    }
                 };
                 let inst_off = inst_offsets[idx];
-                let table_off_u64 = unaligned_switch_cursor - u64::from(inst_off);
+                let table_off_u64 = uint_switch_cursor - u64::from(inst_off);
                 let table_off_u32 =
                     u32::try_from(table_off_u64).map_err(|_| IsaError::OperandOutOfRange {
-                        op_name: "SwitchImm",
+                        op_name,
                         field: "table_offset",
                         value: table_off_u64,
                         max: u64::from(u32::MAX),
                     })?;
-                let def_disp_i64 =
-                    i64::from(inst_offsets[default_target.0 as usize]) - i64::from(inst_off);
-                let def_disp_i32 =
-                    i32::try_from(def_disp_i64).map_err(|_| IsaError::OperandOutOfRange {
-                        op_name: "SwitchImm",
-                        field: "default_target",
-                        value: def_disp_i64.unsigned_abs(),
-                        max: i32::MAX as u64,
-                    })?;
+                let def_disp_i32 = checked_rel32(
+                    &inst_offsets,
+                    inst_off,
+                    default_target,
+                    op_name,
+                    "default_target",
+                )?;
 
-                code.push(require_opcode(
-                    version,
-                    RawMnemonic::SwitchImm,
-                    "SwitchImm",
-                )?);
+                code.push(opcode);
                 code.push(val);
                 code.extend_from_slice(&table_off_u32.to_le_bytes());
                 code.extend_from_slice(&def_disp_i32.to_le_bytes());
@@ -336,20 +446,70 @@ pub fn encode(
                 code.extend_from_slice(&max.to_le_bytes());
 
                 for &(_, case_lbl) in cases {
-                    let case_disp_i64 =
-                        i64::from(inst_offsets[case_lbl.0 as usize]) - i64::from(inst_off);
                     let case_disp_i32 =
-                        i32::try_from(case_disp_i64).map_err(|_| IsaError::OperandOutOfRange {
-                            op_name: "SwitchImm",
-                            field: "case_target",
-                            value: case_disp_i64.unsigned_abs(),
-                            max: i32::MAX as u64,
-                        })?;
+                        checked_rel32(&inst_offsets, inst_off, case_lbl, op_name, "case_target")?;
                     jump_tables.extend_from_slice(&case_disp_i32.to_le_bytes());
                 }
-                unaligned_switch_cursor += (cases.len() as u64) * 4;
+                uint_switch_cursor += (cases.len() as u64) * 4;
+            }
+            PrepackedKind::StringSwitch { opcode, val } => {
+                let HbcOp::StringSwitchImm {
+                    table_id,
+                    default_target,
+                    ref cases,
+                    ..
+                } = ops[idx]
+                else {
+                    return Err(IsaError::OperandOutOfRange {
+                        op_name: ops[idx].op_name(),
+                        field: "opcode",
+                        value: u64::from(opcode),
+                        max: 0,
+                    });
+                };
+                let inst_off = inst_offsets[idx];
+                let table_off_u64 = string_switch_cursor - u64::from(inst_off);
+                let table_off_u32 =
+                    u32::try_from(table_off_u64).map_err(|_| IsaError::OperandOutOfRange {
+                        op_name: "StringSwitchImm",
+                        field: "table_offset",
+                        value: table_off_u64,
+                        max: u64::from(u32::MAX),
+                    })?;
+                let def_disp_i32 = checked_rel32(
+                    &inst_offsets,
+                    inst_off,
+                    default_target,
+                    "StringSwitchImm",
+                    "default_target",
+                )?;
+                let num_cases_u32 = cases.len() as u32;
+
+                code.push(opcode);
+                code.push(val);
+                code.extend_from_slice(&table_id.to_le_bytes());
+                code.extend_from_slice(&table_off_u32.to_le_bytes());
+                code.extend_from_slice(&def_disp_i32.to_le_bytes());
+                code.extend_from_slice(&num_cases_u32.to_le_bytes());
+
+                for &(case_str_id, case_lbl) in cases {
+                    let case_disp_i32 = checked_rel32(
+                        &inst_offsets,
+                        inst_off,
+                        case_lbl,
+                        "StringSwitchImm",
+                        "case_target",
+                    )?;
+                    string_tables_buf.extend_from_slice(&case_str_id.0.to_le_bytes());
+                    string_tables_buf.extend_from_slice(&case_disp_i32.to_le_bytes());
+                }
+                string_switch_cursor += (cases.len() as u64) * 8;
             }
         }
+    }
+
+    if !string_tables_buf.is_empty() {
+        jump_tables.extend_from_slice(&string_tables_buf);
     }
 
     Ok(EncodedCode {

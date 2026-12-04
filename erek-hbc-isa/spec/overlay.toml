@@ -1,5 +1,5 @@
-# Semantic ISA metadata overlay for Meta Hermes Legacy bytecode (`v84`–`v96`).
-# Verified against `vendor/hermes/v96/BytecodeList.def` by `scripts/vendor-gen.py verify`.
+# Semantic ISA metadata overlay for Meta Hermes Legacy & V1 bytecode (`v84`–`v99`).
+# Verified against `vendor/hermes/*/BytecodeList.def` by `scripts/vendor-gen.py verify`.
 #
 # `reads` and `writes` record 1-based register operand positions (`Reg8` / `Reg32`).
 # `reads_frame_args = true` marks call instructions that also read outgoing frame-tail arguments.
@@ -14,7 +14,7 @@ doc_sha256 = "de3cc7bff780be9c"
 may_throw = false
 reads = []
 writes = [1]
-doc_sha256 = "86b3ed0a1aaec0cf"
+doc_sha256 = "651938629e3a4774"
 
 [opcodes.NewObjectWithBufferLong]
 may_throw = false
@@ -38,7 +38,7 @@ doc_sha256 = "98031911efbd169b"
 may_throw = false
 reads = []
 writes = [1]
-doc_sha256 = "1278e079d8a5c159"
+doc_sha256 = "bd373f3a9c219459"
 
 [opcodes.NewArrayWithBufferLong]
 may_throw = false
@@ -252,9 +252,9 @@ doc_sha256 = "76bd6cbfbca6f52c"
 
 [opcodes.GetEnvironment]
 may_throw = false
-reads = []
+reads = [2]
 writes = [1]
-doc_sha256 = "a6ac875ee824d8e1"
+doc_sha256 = "76d191473dee4175"
 
 [opcodes.StoreToEnvironment]
 may_throw = false
@@ -306,9 +306,9 @@ doc_sha256 = "4153e2bfe753f116"
 
 [opcodes.CreateEnvironment]
 may_throw = false
-reads = []
+reads = [2]
 writes = [1]
-doc_sha256 = "50912ab88f865459"
+doc_sha256 = "5eeeee178e0ba84b"
 
 [opcodes.CreateInnerEnvironment]
 may_throw = false
@@ -458,7 +458,7 @@ doc_sha256 = "7471595d24f903bf"
 may_throw = true
 reads = [2, 3]
 writes = [1]
-doc_sha256 = "f472403a9affce79"
+doc_sha256 = "f0955034555c79f3"
 
 [opcodes.PutOwnGetterSetterByVal]
 may_throw = true
@@ -483,7 +483,7 @@ may_throw = true
 reads = [2]
 writes = [1]
 reads_frame_args = true
-doc_sha256 = "71f6b544e2fd288e"
+doc_sha256 = "9ea543d7f3ef9d39"
 
 [opcodes.Construct]
 may_throw = true
@@ -580,7 +580,7 @@ doc_sha256 = "925bafa4f67ae422"
 may_throw = true
 reads = [2]
 writes = [1]
-doc_sha256 = "6f3d1bff81f4785a"
+doc_sha256 = "1b68e7cecbf3b655"
 
 [opcodes.Throw]
 may_throw = true
@@ -616,7 +616,7 @@ doc_sha256 = "ee5353521d669587"
 may_throw = false
 reads = [2]
 writes = [1]
-doc_sha256 = "496699171f26da87"
+doc_sha256 = "9209dfdc39850b50"
 
 [opcodes.CreateClosureLongIndex]
 may_throw = false
@@ -838,7 +838,7 @@ doc_sha256 = "e53bcfe1df492274"
 may_throw = false
 reads = [2]
 writes = [1]
-doc_sha256 = "3b36cfcc37fced25"
+doc_sha256 = "3ec8de4bd5515420"
 
 [opcodes.CreateGeneratorLongIndex]
 may_throw = false
@@ -1163,3 +1163,436 @@ may_throw = false
 reads = [2, 3]
 writes = []
 doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.NewObjectWithBufferAndParent]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "18f2aa94bae2beb3"
+
+[opcodes.NewFastArray]
+may_throw = true
+reads = []
+writes = [1]
+doc_sha256 = "ddac6396cbb80fa6"
+
+[opcodes.FastArrayLength]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "01288ca9e134fc4d"
+
+[opcodes.FastArrayLoad]
+may_throw = true
+reads = [2, 3]
+writes = [1]
+doc_sha256 = "f0af0343f7082796"
+
+[opcodes.FastArrayStore]
+may_throw = true
+reads = [1, 2, 3]
+writes = []
+doc_sha256 = "f21906b1203c314e"
+
+[opcodes.FastArrayPush]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "78d7bca9aece6312"
+
+[opcodes.FastArrayAppend]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "141fdb9a2b85ae16"
+
+[opcodes.CacheNewObject]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "ec6ab1b145a4c754"
+
+[opcodes.AddS]
+may_throw = true
+reads = [2, 3]
+writes = [1]
+doc_sha256 = "63db3c1ac17a015e"
+
+[opcodes.PrivateIsIn]
+may_throw = true
+reads = [2, 3]
+writes = [1]
+doc_sha256 = "3a58a0696ee3165e"
+
+[opcodes.TypeOfIs]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "f8394577928255d8"
+
+[opcodes.GetParentEnvironment]
+may_throw = false
+reads = []
+writes = [1]
+doc_sha256 = "aec5540993d44cf6"
+
+[opcodes.GetClosureEnvironment]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "5190a420a63a0642"
+
+[opcodes.LoadParentNoTraps]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "6787829bab447f10"
+
+[opcodes.CreateFunctionEnvironment]
+may_throw = false
+reads = []
+writes = [1]
+doc_sha256 = "05e44bb8fdea94e1"
+
+[opcodes.CreateTopLevelEnvironment]
+may_throw = false
+reads = []
+writes = [1]
+doc_sha256 = "e55006e66fdb7f8c"
+
+[opcodes.GetByIdWithReceiverLong]
+may_throw = true
+reads = [2, 4]
+writes = [1]
+doc_sha256 = "1b44e866346e901b"
+
+[opcodes.PutByIdLoose]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e8f115aa067cdbd0"
+
+[opcodes.PutByIdStrict]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.PutByIdLooseLong]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.PutByIdStrictLong]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.TryPutByIdLoose]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "65726fab9efc7e03"
+
+[opcodes.TryPutByIdStrict]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.TryPutByIdLooseLong]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.TryPutByIdStrictLong]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.PutOwnBySlotIdx]
+may_throw = false
+reads = [1, 2]
+writes = []
+doc_sha256 = "3caa3985e2e59b16"
+
+[opcodes.PutOwnBySlotIdxLong]
+may_throw = false
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.GetOwnBySlotIdx]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "35407b25c4678487"
+
+[opcodes.GetOwnBySlotIdxLong]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.DefineOwnById]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "35e088ac76004c2c"
+
+[opcodes.DefineOwnByIdLong]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.DefineOwnByIndex]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "a7ea0af5f3aea305"
+
+[opcodes.DefineOwnByIndexL]
+may_throw = true
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.DefineOwnInDenseArray]
+may_throw = false
+reads = [1, 2]
+writes = []
+doc_sha256 = "cf39cf8732204811"
+
+[opcodes.DefineOwnInDenseArrayL]
+may_throw = false
+reads = [1, 2]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.DefineOwnByVal]
+may_throw = true
+reads = [1, 2, 3]
+writes = []
+doc_sha256 = "b0d14dbca634bfa6"
+
+[opcodes.GetByIndex]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "38d689f73ae1a5c5"
+
+[opcodes.GetByValWithReceiver]
+may_throw = true
+reads = [2, 3, 4]
+writes = [1]
+doc_sha256 = "f35a37a6bc824a55"
+
+[opcodes.PutByValLoose]
+may_throw = true
+reads = [1, 2, 3]
+writes = []
+doc_sha256 = "7471595d24f903bf"
+
+[opcodes.PutByValStrict]
+may_throw = true
+reads = [1, 2, 3]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.PutByValWithReceiver]
+may_throw = true
+reads = [1, 2, 3, 4]
+writes = []
+doc_sha256 = "ff12f42106f44520"
+
+[opcodes.AddOwnPrivateBySym]
+may_throw = true
+reads = [1, 2, 3]
+writes = []
+doc_sha256 = "77fd3f331ef59f70"
+
+[opcodes.GetOwnPrivateBySym]
+may_throw = true
+reads = [2, 4]
+writes = [1]
+doc_sha256 = "da5e5d9b17a09e51"
+
+[opcodes.PutOwnPrivateBySym]
+may_throw = true
+reads = [1, 2, 4]
+writes = []
+doc_sha256 = "af0b252a59bff4be"
+
+[opcodes.DefineOwnGetterSetterByVal]
+may_throw = true
+reads = [1, 2, 3, 4]
+writes = []
+doc_sha256 = "d5ce5c98d02c3ae4"
+
+[opcodes.CallWithNewTarget]
+may_throw = true
+reads = [2, 3]
+writes = [1]
+reads_frame_args = true
+doc_sha256 = "62f358d71db9dd3e"
+
+[opcodes.CallWithNewTargetLong]
+may_throw = true
+reads = [2, 3, 4]
+writes = [1]
+doc_sha256 = "a7b9c10e018d93de"
+
+[opcodes.CallRequire]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "84b5df5be7460427"
+
+[opcodes.ThrowIfUndefined]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "a85ad9ed1fadea8b"
+
+[opcodes.ThrowIfThisInitialized]
+may_throw = true
+reads = [1]
+writes = []
+doc_sha256 = "3cc3903a06456031"
+
+[opcodes.CreateBaseClass]
+may_throw = true
+reads = [3]
+writes = [1, 2]
+doc_sha256 = "92165816547e4294"
+
+[opcodes.CreateBaseClassLongIndex]
+may_throw = true
+reads = [3]
+writes = [1, 2]
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.CreateDerivedClass]
+may_throw = true
+reads = [3, 4]
+writes = [1, 2]
+doc_sha256 = "b05c7989a4432a30"
+
+[opcodes.CreateDerivedClassLongIndex]
+may_throw = true
+reads = [3, 4]
+writes = [1, 2]
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.CreateThisForNew]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "48522bcc5163b114"
+
+[opcodes.CreateThisForSuper]
+may_throw = true
+reads = [2, 3]
+writes = [1]
+doc_sha256 = "a5546dee1d00aaa0"
+
+[opcodes.CreatePrivateName]
+may_throw = false
+reads = []
+writes = [1]
+doc_sha256 = "264972d784e43331"
+
+[opcodes.GetArgumentsPropByValLoose]
+may_throw = true
+reads = [2, 3]
+writes = [1, 3]
+doc_sha256 = "90d2114ef9efbe2b"
+
+[opcodes.GetArgumentsPropByValStrict]
+may_throw = true
+reads = [2, 3]
+writes = [1, 3]
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.ReifyArgumentsStrict]
+may_throw = false
+reads = [1]
+writes = [1]
+doc_sha256 = "a31b1fa70abf8f81"
+
+[opcodes.ReifyArgumentsLoose]
+may_throw = false
+reads = [1]
+writes = [1]
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.ToPropertyKey]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "0d3bb167a02b5199"
+
+[opcodes.UIntSwitchImm]
+may_throw = false
+reads = [1]
+writes = []
+doc_sha256 = "30b190c18396df77"
+
+[opcodes.StringSwitchImm]
+may_throw = false
+reads = [1]
+writes = []
+doc_sha256 = "46a1c2b6a9de8ac4"
+
+[opcodes.TypedLoadParent]
+may_throw = false
+reads = [2]
+writes = [1]
+doc_sha256 = "213da21c2849b0f0"
+
+[opcodes.JmpTypeOfIs]
+may_throw = false
+reads = [2]
+writes = []
+doc_sha256 = "f6b38c182f21b875"
+
+[opcodes.JmpBuiltinIs]
+may_throw = false
+reads = [3]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.JmpBuiltinIsLong]
+may_throw = false
+reads = [3]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.JmpBuiltinIsNot]
+may_throw = false
+reads = [3]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.JmpBuiltinIsNotLong]
+may_throw = false
+reads = [3]
+writes = []
+doc_sha256 = "e3b0c44298fc1c14"
+
+[opcodes.NewTypedObjectWithBuffer]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "8e4916c01b13c3b2"
+
+[opcodes.ToUint32]
+may_throw = true
+reads = [2]
+writes = [1]
+doc_sha256 = "7e9b632556d32d15"

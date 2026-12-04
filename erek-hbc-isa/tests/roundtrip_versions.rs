@@ -1,10 +1,10 @@
-//! Exhaustive multi-version (`v84`–`v96`) round-trip, width-tier, and `hermesc` hex vector tests.
+//! Exhaustive multi-version (`v84`–`v99`) round-trip, width-tier, and `hermesc` hex vector tests.
 
 use std::collections::BTreeSet;
 
 use erek_hbc_isa::{
     BigIntId, CodeSlice, FunctionId, HbcBuiltin, HbcOp, HbcVersion, IsaError, Label, RawMnemonic,
-    Reg, RegExpId, StringId, decode, decode_unlinked, encode,
+    Reg, RegExpId, ShapeId, StringId, decode, decode_unlinked, encode,
 };
 
 fn decode_hex(hex: &str) -> Vec<u8> {
@@ -54,21 +54,8 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             HbcOp::$v { dst: r0 }
         };
     }
+
     let mut ops = vec![
-        HbcOp::NewObjectWithBuffer {
-            dst: r0,
-            size_hint: 2,
-            static_elements: 2,
-            key_buf_idx: 12,
-            val_buf_idx: 24,
-        },
-        HbcOp::NewObjectWithBuffer {
-            dst: r1,
-            size_hint: 4,
-            static_elements: 4,
-            key_buf_idx: 70_000,
-            val_buf_idx: 80_000,
-        },
         HbcOp::NewObject { dst: r2 },
         HbcOp::NewObjectWithParent {
             dst: r3,
@@ -128,7 +115,6 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         bin!(BitOr),
         bin!(InstanceOf),
         bin!(IsIn),
-        HbcOp::GetEnvironment { dst: r3, depth: 2 },
         HbcOp::StoreToEnvironment {
             env: r3,
             slot: 7,
@@ -161,7 +147,6 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         },
         HbcOp::GetGlobalObject { dst: r5 },
         HbcOp::GetNewTarget { dst: r6 },
-        HbcOp::CreateEnvironment { dst: r3 },
         HbcOp::DeclareGlobalVar {
             name_id: StringId(99_999),
         },
@@ -195,102 +180,10 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             cache_idx: 5,
             name_id: StringId(100_001),
         },
-        HbcOp::PutById {
-            obj: r5,
-            value: r0,
-            cache_idx: 1,
-            name_id: StringId(501),
-        },
-        HbcOp::PutById {
-            obj: r5,
-            value: r0,
-            cache_idx: 2,
-            name_id: StringId(100_002),
-        },
-        HbcOp::TryPutById {
-            obj: r5,
-            value: r0,
-            cache_idx: 3,
-            name_id: StringId(502),
-        },
-        HbcOp::TryPutById {
-            obj: r5,
-            value: r0,
-            cache_idx: 4,
-            name_id: StringId(100_003),
-        },
-        HbcOp::PutNewOwnById {
-            obj: r2,
-            value: r0,
-            name_id: StringId(10),
-        },
-        HbcOp::PutNewOwnById {
-            obj: r2,
-            value: r0,
-            name_id: StringId(1_024),
-        },
-        HbcOp::PutNewOwnById {
-            obj: r2,
-            value: r0,
-            name_id: StringId(100_004),
-        },
-        HbcOp::PutNewOwnNEById {
-            obj: r2,
-            value: r0,
-            name_id: StringId(1_025),
-        },
-        HbcOp::PutNewOwnNEById {
-            obj: r2,
-            value: r0,
-            name_id: StringId(100_005),
-        },
-        HbcOp::PutOwnByIndex {
-            obj: r4,
-            value: r0,
-            index: 7,
-        },
-        HbcOp::PutOwnByIndex {
-            obj: r4,
-            value: r0,
-            index: 1_000,
-        },
-        HbcOp::PutOwnByVal {
-            obj: r2,
-            value: r0,
-            key: r1,
-            is_enumerable: true,
-        },
-        HbcOp::DelById {
-            dst: r0,
-            obj: r2,
-            name_id: StringId(300),
-        },
-        HbcOp::DelById {
-            dst: r0,
-            obj: r2,
-            name_id: StringId(90_000),
-        },
         HbcOp::GetByVal {
             dst: r0,
             obj: r2,
             key: r1,
-        },
-        HbcOp::PutByVal {
-            obj: r2,
-            key: r1,
-            value: r0,
-        },
-        HbcOp::DelByVal {
-            dst: r0,
-            obj: r2,
-            key: r1,
-        },
-        HbcOp::PutOwnGetterSetterByVal {
-            obj: r2,
-            key: r1,
-            getter: r3,
-            setter: r4,
-            is_enumerable: false,
         },
         HbcOp::GetPNameList {
             prop_list: r6,
@@ -310,35 +203,15 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             callee: r1,
             argc: 3,
         },
-        HbcOp::Call {
-            dst: r0,
-            callee: r1,
-            argc: 300,
-        },
         HbcOp::Construct {
             dst: r0,
             callee: r1,
             argc: 2,
-        },
-        HbcOp::Construct {
-            dst: r0,
-            callee: r1,
-            argc: 400,
         },
         HbcOp::Call1 {
             dst: r0,
             callee: r1,
             arg0: r2,
-        },
-        HbcOp::CallDirect {
-            dst: r0,
-            argc: 2,
-            func_id: FunctionId(15),
-        },
-        HbcOp::CallDirect {
-            dst: r0,
-            argc: 2,
-            func_id: FunctionId(70_000),
         },
         HbcOp::Call2 {
             dst: r0,
@@ -379,7 +252,7 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         HbcOp::DirectEval {
             dst: r0,
             eval_text: r1,
-            is_strict: (ver == HbcVersion::V96).then_some(true),
+            is_strict: (ver.as_u32() >= 96).then_some(true),
         },
         HbcOp::ThrowIfEmpty { dst: r0, src: r1 },
         HbcOp::Debugger,
@@ -394,31 +267,6 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             dst: r0,
             env: r3,
             func_id: FunctionId(80_000),
-        },
-        HbcOp::CreateGeneratorClosure {
-            dst: r0,
-            env: r3,
-            func_id: FunctionId(6),
-        },
-        HbcOp::CreateGeneratorClosure {
-            dst: r0,
-            env: r3,
-            func_id: FunctionId(80_001),
-        },
-        HbcOp::CreateAsyncClosure {
-            dst: r0,
-            env: r3,
-            func_id: FunctionId(7),
-        },
-        HbcOp::CreateAsyncClosure {
-            dst: r0,
-            env: r3,
-            func_id: FunctionId(80_002),
-        },
-        HbcOp::CreateThis {
-            dst: r0,
-            prototype: r1,
-            closure: r2,
         },
         HbcOp::SelectObject {
             dst: r0,
@@ -464,28 +312,16 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         un!(ToNumber),
         un!(ToInt32),
         un!(AddEmptyString),
-        HbcOp::GetArgumentsPropByVal {
-            dst: r0,
-            index: r1,
-            lazy_reg: r2,
-        },
         HbcOp::GetArgumentsLength {
             dst: r0,
             lazy_reg: r2,
         },
-        HbcOp::ReifyArguments { lazy_reg: r2 },
         HbcOp::CreateRegExp {
             dst: r0,
             pattern_id: StringId(1),
             flags_id: StringId(2),
             regexp_id: RegExpId(0),
         },
-        HbcOp::StartGenerator,
-        HbcOp::ResumeGenerator {
-            dst: r0,
-            is_return: r1,
-        },
-        HbcOp::CompleteGenerator,
         HbcOp::CreateGenerator {
             dst: r0,
             env: r3,
@@ -537,7 +373,520 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         });
     }
 
-    // Emit every one of the 25 jump kinds TWICE: once at `Addr8` short range (self-branch `0`),
+    if !ver.is_v1() {
+        // Legacy (`v84`–`v96`) signature variants & opcodes:
+        ops.extend([
+            HbcOp::NewObjectWithBuffer {
+                dst: r0,
+                size_hint: 2,
+                static_elements: 2,
+                key_buf_idx: 12,
+                val_buf_idx: 24,
+            },
+            HbcOp::NewObjectWithBuffer {
+                dst: r1,
+                size_hint: 4,
+                static_elements: 4,
+                key_buf_idx: 70_000,
+                val_buf_idx: 80_000,
+            },
+            HbcOp::GetEnvironment { dst: r3, depth: 2 },
+            HbcOp::CreateEnvironment { dst: r3 },
+            HbcOp::PutById {
+                obj: r5,
+                value: r0,
+                cache_idx: 1,
+                name_id: StringId(501),
+            },
+            HbcOp::PutById {
+                obj: r5,
+                value: r0,
+                cache_idx: 2,
+                name_id: StringId(100_002),
+            },
+            HbcOp::TryPutById {
+                obj: r5,
+                value: r0,
+                cache_idx: 3,
+                name_id: StringId(502),
+            },
+            HbcOp::TryPutById {
+                obj: r5,
+                value: r0,
+                cache_idx: 4,
+                name_id: StringId(100_003),
+            },
+            HbcOp::PutNewOwnById {
+                obj: r2,
+                value: r0,
+                name_id: StringId(10),
+            },
+            HbcOp::PutNewOwnById {
+                obj: r2,
+                value: r0,
+                name_id: StringId(1_024),
+            },
+            HbcOp::PutNewOwnById {
+                obj: r2,
+                value: r0,
+                name_id: StringId(100_004),
+            },
+            HbcOp::PutNewOwnNEById {
+                obj: r2,
+                value: r0,
+                name_id: StringId(1_025),
+            },
+            HbcOp::PutNewOwnNEById {
+                obj: r2,
+                value: r0,
+                name_id: StringId(100_005),
+            },
+            HbcOp::PutOwnByIndex {
+                obj: r4,
+                value: r0,
+                index: 7,
+            },
+            HbcOp::PutOwnByIndex {
+                obj: r4,
+                value: r0,
+                index: 1_000,
+            },
+            HbcOp::PutOwnByVal {
+                obj: r2,
+                value: r0,
+                key: r1,
+                is_enumerable: true,
+            },
+            HbcOp::DelById {
+                dst: r0,
+                obj: r2,
+                name_id: StringId(300),
+            },
+            HbcOp::DelById {
+                dst: r0,
+                obj: r2,
+                name_id: StringId(90_000),
+            },
+            HbcOp::PutByVal {
+                obj: r2,
+                key: r1,
+                value: r0,
+            },
+            HbcOp::DelByVal {
+                dst: r0,
+                obj: r2,
+                key: r1,
+            },
+            HbcOp::PutOwnGetterSetterByVal {
+                obj: r2,
+                key: r1,
+                getter: r3,
+                setter: r4,
+                is_enumerable: false,
+            },
+            HbcOp::Call {
+                dst: r0,
+                callee: r1,
+                argc: 300,
+            },
+            HbcOp::Construct {
+                dst: r0,
+                callee: r1,
+                argc: 400,
+            },
+            HbcOp::CallDirect {
+                dst: r0,
+                argc: 2,
+                func_id: FunctionId(15),
+            },
+            HbcOp::CallDirect {
+                dst: r0,
+                argc: 2,
+                func_id: FunctionId(70_000),
+            },
+            HbcOp::CreateGeneratorClosure {
+                dst: r0,
+                env: r3,
+                func_id: FunctionId(6),
+            },
+            HbcOp::CreateGeneratorClosure {
+                dst: r0,
+                env: r3,
+                func_id: FunctionId(80_001),
+            },
+            HbcOp::CreateAsyncClosure {
+                dst: r0,
+                env: r3,
+                func_id: FunctionId(7),
+            },
+            HbcOp::CreateAsyncClosure {
+                dst: r0,
+                env: r3,
+                func_id: FunctionId(80_002),
+            },
+            HbcOp::CreateThis {
+                dst: r0,
+                prototype: r1,
+                closure: r2,
+            },
+            HbcOp::GetArgumentsPropByVal {
+                dst: r0,
+                index: r1,
+                lazy_reg: r2,
+            },
+            HbcOp::ReifyArguments { lazy_reg: r2 },
+            HbcOp::StartGenerator,
+            HbcOp::ResumeGenerator {
+                dst: r0,
+                is_return: r1,
+            },
+            HbcOp::CompleteGenerator,
+        ]);
+    } else {
+        // Hermes V1 (`v98`–`v99`) signature variants & newly added opcodes:
+        ops.extend([
+            HbcOp::NewObjectWithBufferV98 {
+                dst: r0,
+                shape_id: ShapeId(12),
+                val_buf_idx: 24,
+            },
+            HbcOp::NewObjectWithBufferV98 {
+                dst: r1,
+                shape_id: ShapeId(70_000),
+                val_buf_idx: 80_000,
+            },
+            HbcOp::NewObjectWithBufferAndParent {
+                dst: r0,
+                parent: r2,
+                shape_id: ShapeId(99_000),
+                val_buf_idx: 120_000,
+            },
+            HbcOp::NewFastArray { dst: r4, size: 64 },
+            HbcOp::FastArrayLength { dst: r0, array: r4 },
+            HbcOp::FastArrayLoad {
+                dst: r0,
+                array: r4,
+                index: r1,
+            },
+            HbcOp::FastArrayStore {
+                array: r4,
+                index: r1,
+                value: r2,
+            },
+            HbcOp::FastArrayPush {
+                array: r4,
+                value: r2,
+            },
+            HbcOp::FastArrayAppend {
+                dst_array: r4,
+                src_array: r6,
+            },
+            bin!(AddS),
+            HbcOp::PrivateIsIn {
+                dst: r0,
+                sym: r1,
+                obj: r2,
+                cache_idx: 7,
+            },
+            HbcOp::TypeOfIs {
+                dst: r0,
+                src: r1,
+                types_mask: 0x003F,
+            },
+            HbcOp::GetParentEnvironment { dst: r3, level: 1 },
+            HbcOp::GetEnvironmentV98 {
+                dst: r3,
+                env: r3,
+                level: 2,
+            },
+            HbcOp::GetClosureEnvironment {
+                dst: r3,
+                closure: r1,
+            },
+            HbcOp::LoadParentNoTraps { dst: r0, obj: r2 },
+            HbcOp::TypedLoadParent { dst: r0, obj: r2 },
+            HbcOp::CreateFunctionEnvironment { dst: r3, size: 16 },
+            HbcOp::CreateTopLevelEnvironment {
+                dst: r3,
+                size: 1_024,
+            },
+            HbcOp::CreateEnvironmentV98 {
+                dst: r3,
+                parent_env: r3,
+                size: 512,
+            },
+            HbcOp::GetByIdWithReceiver {
+                dst: r0,
+                obj: r2,
+                cache_idx: 3,
+                receiver: r5,
+                name_id: StringId(100_500),
+            },
+            HbcOp::PutByIdLoose {
+                obj: r2,
+                value: r0,
+                cache_idx: 1,
+                name_id: StringId(500),
+            },
+            HbcOp::PutByIdLoose {
+                obj: r2,
+                value: r0,
+                cache_idx: 2,
+                name_id: StringId(90_001),
+            },
+            HbcOp::PutByIdStrict {
+                obj: r2,
+                value: r0,
+                cache_idx: 3,
+                name_id: StringId(501),
+            },
+            HbcOp::PutByIdStrict {
+                obj: r2,
+                value: r0,
+                cache_idx: 4,
+                name_id: StringId(90_002),
+            },
+            HbcOp::TryPutByIdLoose {
+                obj: r5,
+                value: r0,
+                cache_idx: 5,
+                name_id: StringId(502),
+            },
+            HbcOp::TryPutByIdLoose {
+                obj: r5,
+                value: r0,
+                cache_idx: 6,
+                name_id: StringId(90_003),
+            },
+            HbcOp::TryPutByIdStrict {
+                obj: r5,
+                value: r0,
+                cache_idx: 7,
+                name_id: StringId(503),
+            },
+            HbcOp::TryPutByIdStrict {
+                obj: r5,
+                value: r0,
+                cache_idx: 8,
+                name_id: StringId(90_004),
+            },
+            HbcOp::PutOwnBySlotIdx {
+                obj: r2,
+                value: r0,
+                slot_idx: 4,
+            },
+            HbcOp::PutOwnBySlotIdx {
+                obj: r2,
+                value: r0,
+                slot_idx: 1_000,
+            },
+            HbcOp::GetOwnBySlotIdx {
+                dst: r0,
+                obj: r2,
+                slot_idx: 4,
+            },
+            HbcOp::GetOwnBySlotIdx {
+                dst: r0,
+                obj: r2,
+                slot_idx: 1_000,
+            },
+            HbcOp::DefineOwnById {
+                obj: r2,
+                value: r0,
+                cache_idx: 9,
+                name_id: StringId(400),
+            },
+            HbcOp::DefineOwnById {
+                obj: r2,
+                value: r0,
+                cache_idx: 10,
+                name_id: StringId(90_005),
+            },
+            HbcOp::DefineOwnByIndex {
+                obj: r4,
+                value: r0,
+                index: 7,
+            },
+            HbcOp::DefineOwnByIndex {
+                obj: r4,
+                value: r0,
+                index: 70_000,
+            },
+            HbcOp::DefineOwnInDenseArray {
+                array: r4,
+                value: r0,
+                index: 12,
+            },
+            HbcOp::DefineOwnInDenseArray {
+                array: r4,
+                value: r0,
+                index: 1_024,
+            },
+            HbcOp::DefineOwnByVal {
+                obj: r2,
+                value: r0,
+                key: r1,
+                enumerable: 1,
+            },
+            HbcOp::GetByIndex {
+                dst: r0,
+                obj: r2,
+                index: 9,
+            },
+            HbcOp::GetByValWithReceiver {
+                dst: r0,
+                obj: r2,
+                key: r1,
+                receiver: r5,
+            },
+            HbcOp::PutByValLoose {
+                obj: r2,
+                key: r1,
+                value: r0,
+            },
+            HbcOp::PutByValStrict {
+                obj: r2,
+                key: r1,
+                value: r0,
+            },
+            HbcOp::PutByValWithReceiver {
+                obj: r2,
+                key: r1,
+                value: r0,
+                receiver: r5,
+                is_strict: 1,
+            },
+            HbcOp::DelByValV98 {
+                dst: r0,
+                obj: r2,
+                key: r1,
+                is_strict: 1,
+            },
+            HbcOp::CreatePrivateName {
+                dst: r0,
+                desc_id: StringId(77),
+            },
+            HbcOp::AddOwnPrivateBySym {
+                obj: r2,
+                value: r0,
+                sym: r1,
+            },
+            HbcOp::GetOwnPrivateBySym {
+                dst: r0,
+                obj: r2,
+                cache_idx: 2,
+                sym: r1,
+            },
+            HbcOp::PutOwnPrivateBySym {
+                obj: r2,
+                value: r0,
+                cache_idx: 3,
+                sym: r1,
+            },
+            HbcOp::DefineOwnGetterSetterByVal {
+                obj: r2,
+                key: r1,
+                getter: r3,
+                setter: r4,
+                enumerable: 1,
+            },
+            HbcOp::CallWithNewTarget {
+                dst: r0,
+                callee: r1,
+                new_target: r6,
+                argc: 3,
+            },
+            HbcOp::CallWithNewTargetLong {
+                dst: r0,
+                callee: r1,
+                new_target: r6,
+                argc_reg: r7,
+            },
+            HbcOp::CallRequire {
+                dst: r0,
+                callee: r1,
+                mod_idx: 42,
+            },
+            HbcOp::ThrowIfUndefined { dst: r0, src: r1 },
+            HbcOp::ThrowIfThisInitialized { checked_this: r2 },
+            HbcOp::CreateBaseClass {
+                dst_closure: r0,
+                dst_home_obj: r1,
+                env: r3,
+                func_id: FunctionId(11),
+            },
+            HbcOp::CreateBaseClass {
+                dst_closure: r0,
+                dst_home_obj: r1,
+                env: r3,
+                func_id: FunctionId(85_000),
+            },
+            HbcOp::CreateDerivedClass {
+                dst_closure: r0,
+                dst_home_obj: r1,
+                env: r3,
+                super_class: r2,
+                func_id: FunctionId(12),
+            },
+            HbcOp::CreateDerivedClass {
+                dst_closure: r0,
+                dst_home_obj: r1,
+                env: r3,
+                super_class: r2,
+                func_id: FunctionId(85_001),
+            },
+            HbcOp::CreateThisForNew {
+                dst: r0,
+                closure: r1,
+                cache_idx: 4,
+            },
+            HbcOp::CreateThisForSuper {
+                dst: r0,
+                super_ctor: r1,
+                new_target: r6,
+                cache_idx: 5,
+            },
+            HbcOp::GetArgumentsPropByValLoose {
+                dst: r0,
+                index: r1,
+                lazy_reg: r2,
+            },
+            HbcOp::GetArgumentsPropByValStrict {
+                dst: r0,
+                index: r1,
+                lazy_reg: r2,
+            },
+            HbcOp::ReifyArgumentsStrict { lazy_reg: r2 },
+            HbcOp::ReifyArgumentsLoose { lazy_reg: r2 },
+            un!(ToPropertyKey),
+            HbcOp::JmpTypeOfIs {
+                target: Label(0),
+                cond: r0,
+                types_mask: 0x0105,
+            },
+        ]);
+
+        if ver == HbcVersion::V98 {
+            ops.push(HbcOp::CacheNewObject {
+                dst: r0,
+                constructor: r1,
+                keys_shape_id: ShapeId(19),
+                cache_idx: 2,
+            });
+        }
+        if ver.as_u32() >= 99 {
+            ops.push(HbcOp::NewTypedObjectWithBuffer {
+                dst: r0,
+                parent: r2,
+                shape_id: ShapeId(77_777),
+                val_buf_idx: 88_888,
+                non_enumerable: 1,
+            });
+            ops.push(un!(ToUint32));
+        }
+    }
+
+    // Emit every supported relaxable jump kind TWICE: once at `Addr8` short range (self-branch `0`),
     // and once at `Addr32` `*Long` range (backward branch to `Label(0)`, `> 500` bytes away)!
     let far = Label(0);
     for is_far in [false, true] {
@@ -552,7 +901,6 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
         push_jmp!(|target| HbcOp::JmpTrue { target, cond: r0 });
         push_jmp!(|target| HbcOp::JmpFalse { target, cond: r0 });
         push_jmp!(|target| HbcOp::JmpUndefined { target, cond: r0 });
-        push_jmp!(|target| HbcOp::SaveGenerator { target });
         push_jmp!(|target| HbcOp::JLess {
             target,
             lhs: r0,
@@ -603,32 +951,12 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             lhs: r0,
             rhs: r1
         });
-        push_jmp!(|target| HbcOp::JGreaterN {
-            target,
-            lhs: r0,
-            rhs: r1
-        });
-        push_jmp!(|target| HbcOp::JNotGreaterN {
-            target,
-            lhs: r0,
-            rhs: r1
-        });
         push_jmp!(|target| HbcOp::JGreaterEqual {
             target,
             lhs: r0,
             rhs: r1
         });
         push_jmp!(|target| HbcOp::JNotGreaterEqual {
-            target,
-            lhs: r0,
-            rhs: r1
-        });
-        push_jmp!(|target| HbcOp::JGreaterEqualN {
-            target,
-            lhs: r0,
-            rhs: r1
-        });
-        push_jmp!(|target| HbcOp::JNotGreaterEqualN {
             target,
             lhs: r0,
             rhs: r1
@@ -653,17 +981,69 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
             lhs: r0,
             rhs: r1
         });
+
+        if !ver.is_v1() {
+            push_jmp!(|target| HbcOp::SaveGenerator { target });
+            push_jmp!(|target| HbcOp::JGreaterN {
+                target,
+                lhs: r0,
+                rhs: r1
+            });
+            push_jmp!(|target| HbcOp::JNotGreaterN {
+                target,
+                lhs: r0,
+                rhs: r1
+            });
+            push_jmp!(|target| HbcOp::JGreaterEqualN {
+                target,
+                lhs: r0,
+                rhs: r1
+            });
+            push_jmp!(|target| HbcOp::JNotGreaterEqualN {
+                target,
+                lhs: r0,
+                rhs: r1
+            });
+        } else {
+            push_jmp!(|target| HbcOp::JmpBuiltinIs {
+                target,
+                builtin_idx: 0,
+                cond: r0,
+            });
+            push_jmp!(|target| HbcOp::JmpBuiltinIsNot {
+                target,
+                builtin_idx: 1,
+                cond: r0,
+            });
+        }
     }
 
-    ops.extend([
-        HbcOp::SwitchImm {
+    if !ver.is_v1() {
+        ops.push(HbcOp::SwitchImm {
             val: r0,
             table_offset: 0,
             default_target: far,
             min: 10,
             max: 12,
             cases: vec![(10, Label(0)), (11, Label(1)), (12, Label(2))],
-        },
+        });
+    } else {
+        ops.push(HbcOp::StringSwitchImm {
+            val: r0,
+            table_id: 7,
+            default_target: far,
+            cases: vec![(StringId(100), Label(0)), (StringId(200), Label(1))],
+        });
+        ops.push(HbcOp::UIntSwitchImm {
+            val: r0,
+            default_target: far,
+            min: 10,
+            max: 12,
+            cases: vec![(10, Label(0)), (11, Label(1)), (12, Label(2))],
+        });
+    }
+
+    ops.extend([
         HbcOp::Throw { value: r0 },
         HbcOp::Ret { value: r0 },
         HbcOp::Unreachable,
@@ -672,7 +1052,7 @@ fn all_ops_for_version(ver: HbcVersion) -> Vec<HbcOp> {
 }
 
 #[test]
-fn roundtrips_every_single_raw_mnemonic_across_v84_to_v96() {
+fn roundtrips_every_single_raw_mnemonic_across_v84_to_v99() {
     for &ver in HbcVersion::ALL {
         assert_eq!(HbcVersion::from_u32(ver.as_u32()), Some(ver));
         let ops = all_ops_for_version(ver);
@@ -691,7 +1071,7 @@ fn roundtrips_every_single_raw_mnemonic_across_v84_to_v96() {
                 assert!(inst.op.semantic_eq(&ops[i]), "mismatch at {ver:?} #{i}");
             }
 
-            // Prove 100% `RawMnemonic` coverage in every version (`192/192` in V96)!
+            // Prove 100% `RawMnemonic` coverage in every version (`v84`..`v99`)!
             let seen_mnems: BTreeSet<RawMnemonic> =
                 dec1.iter().map(|inst| inst.raw_mnemonic).collect();
             let expected_mnems: BTreeSet<RawMnemonic> = RawMnemonic::ALL
@@ -812,10 +1192,19 @@ fn enforces_direct_eval_and_version_gated_opcodes_strictly() {
         })
     ));
     assert!(encode(HbcVersion::V96, &v96_eval, 0).is_ok());
+    assert!(encode(HbcVersion::V98, &v96_eval, 0).is_ok());
+    assert!(encode(HbcVersion::V99, &v96_eval, 0).is_ok());
     assert!(matches!(
         encode(HbcVersion::V96, &v94_eval, 0),
         Err(IsaError::UnsupportedInVersion {
             version: HbcVersion::V96,
+            ..
+        })
+    ));
+    assert!(matches!(
+        encode(HbcVersion::V99, &v94_eval, 0),
+        Err(IsaError::UnsupportedInVersion {
+            version: HbcVersion::V99,
             ..
         })
     ));

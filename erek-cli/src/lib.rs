@@ -438,7 +438,12 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
     }
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
-    let reports: Vec<taint::TaintCliReport> = if args.link_modules {
+    let has_abc = modules
+        .iter()
+        .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
+    let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
+    let is_hybrid_rnoh = has_abc && has_hbc;
+    let reports: Vec<taint::TaintCliReport> = if args.link_modules || is_hybrid_rnoh {
         vec![taint::report_linked_owned(modules, &cfg, ctx)?]
     } else {
         modules

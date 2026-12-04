@@ -131,6 +131,7 @@ use literals::fold_tagged_templates;
 use loops::{fold_loops, fold_single_pass_for_ins, sweep_dead_loop_exit_throws};
 
 pub use abrupt_chains::unnest_deep_abrupt_else_chains;
+pub(crate) use machines::desugar_hbc_v1_coroutines;
 pub use machines::{
     async_driver_fold, async_generator_machine_fold, async_machine_fold, generator_machine_fold,
     yield_star_fold,
@@ -572,7 +573,9 @@ pub(in crate::folds) fn stmt_uses_name(s: &Stmt, name: &str) -> bool {
         Stmt::Declare { value, name: n, .. } => n == name || expr_uses_name(value, name),
         Stmt::PhiDecl { name: n, .. } => n == name,
         Stmt::PhiAssign { target, value, .. } => target == name || expr_uses_name(value, name),
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_uses_name(e, name),
+        Stmt::Expr(e) | Stmt::Throw(e) | Stmt::ThrowIfNotObject { value: e, .. } => {
+            expr_uses_name(e, name)
+        }
         Stmt::Return(Some(e)) => expr_uses_name(e, name),
         Stmt::StoreProp { object, value, .. } => {
             expr_uses_name(object, name) || expr_uses_name(value, name)
@@ -1134,7 +1137,7 @@ pub fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
             Stmt::LexStore { value, .. }
             | Stmt::GlobalStore { value, .. }
             | Stmt::ModuleStore { value, .. } => vec![value],
-            Stmt::Throw(e) => vec![e],
+            Stmt::Throw(e) | Stmt::ThrowIfNotObject { value: e, .. } => vec![e],
             Stmt::Return(Some(e)) => vec![e],
             Stmt::CondBranch { cond, .. } => vec![cond],
             Stmt::Switch { disc, cases, .. } => std::iter::once(disc)
