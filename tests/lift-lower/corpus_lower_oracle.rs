@@ -99,9 +99,9 @@
 //! IS the repo root, so the corpus path resolves without the crate-local
 //! `..`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::Command;
 
 use erek_abc_lower::LowerOptions;
 use erek_ir::verify_module;
@@ -124,48 +124,41 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
 
     // Selection: every row with runtime.status == "passed" plus the three
-    // N73 call_this_range_with_name rows (not-applicable; see the embedded
-    // query), optionally restricted to the comma-separated cases in
-    // EREK_LOWERED_CASE.
-    // Paths are sorted so reports are deterministic. (Same python3 JSON
-    // pattern as the v0.1 driver.)
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, os, sys
-cases = set(filter(None, (c.strip() for c in os.environ.get("EREK_LOWERED_CASE", "").split(","))))
-# N73: the three call_this_range_with_name fixtures are runtime
-# not-applicable (their accepted withname->plain fold changes the error
-# text, so the VM behavior oracle can never gate them), but the rewrite
-# itself IS the N73 regression surface — include them as rewrite
-# candidates so the gate covers their lift/lower/encode.
-N73_CASE = "upstream/version_control/API24/bytecode_feature/call_this_range_with_name"
-paths = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    for line in manifest:
-        row = json.loads(line)
-        if row["runtime"]["status"] != "passed" and row["case"] != N73_CASE:
-            continue
-        if cases and row["case"] not in cases:
-            continue
-        paths.append(row["abc"])
-for path in sorted(paths):
-    assert "\n" not in path and "\t" not in path
-    print(path)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let paths = String::from_utf8(output.stdout).expect("UTF-8 fixture paths");
-
+    // N73 call_this_range_with_name rows (not-applicable; see below),
+    // optionally restricted to the comma-separated cases in EREK_LOWERED_CASE.
+    // Paths are sorted so reports are deterministic (parsed natively in Rust).
+    const N73_CASE: &str =
+        "upstream/version_control/API24/bytecode_feature/call_this_range_with_name";
     let case_filter = std::env::var("EREK_LOWERED_CASE").unwrap_or_default();
+    let cases_set: BTreeSet<&str> = case_filter
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let index_file = std::fs::File::open(root.join("index.jsonl")).expect("open index.jsonl");
+    let mut selected_paths: Vec<String> = Vec::new();
+    for line_res in BufReader::new(index_file).lines() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(trimmed).expect("valid index JSON");
+        let status = row["runtime"]["status"].as_str().unwrap_or("");
+        let case = row["case"].as_str().unwrap_or("");
+        if status != "passed" && case != N73_CASE {
+            continue;
+        }
+        if !cases_set.is_empty() && !cases_set.contains(case) {
+            continue;
+        }
+        let abc = row["abc"].as_str().expect("abc path").to_owned();
+        assert!(!abc.contains('\n') && !abc.contains('\t'));
+        selected_paths.push(abc);
+    }
+    selected_paths.sort();
+    let paths = selected_paths.join("\n");
+
     let full_run = case_filter.trim().is_empty();
 
     // Fresh output tree per run: stale files from an earlier run must not
@@ -430,4 +423,143 @@ for path in sorted(paths):
             );
         }
     }
+}
+
+fn max_ic_slot_end(body: &erek_abc_file::MethodBody) -> u32 {
+    use erek_abc_isa::{BytecodeFlags, Operand};
+    let mut max_end = 0u32;
+    for bc in body.bytecodes().iter() {
+        if !bc.has_flag(BytecodeFlags::IC_SLOT) && !bc.has_flag(BytecodeFlags::JIT_IC_SLOT) {
+            continue;
+        }
+        let width = if bc.has_flag(BytecodeFlags::TWO_SLOT) {
+            2
+        } else {
+            1
+        };
+        if let Some(&Operand::Imm(slot)) = bc.operands().first() {
+            max_end = max_end.max((slot as u32) + width);
+        }
+    }
+    max_end
+}
+
+fn slot_number_annotation(
+    file: &erek_abc_file::File,
+    method: &erek_abc_file::Method,
+) -> Option<u32> {
+    method
+        .annotations
+        .compile_time
+        .iter()
+        .chain(method.annotations.runtime.iter())
+        .chain(method.annotations.compile_time_type.iter())
+        .chain(method.annotations.runtime_type.iter())
+        .filter(|ann| {
+            file.strings.resolve(ann.class_descriptor) == Some("L_ESSlotNumberAnnotation;")
+        })
+        .flat_map(|ann| &ann.elements)
+        .filter(|e| file.strings.resolve(e.name) == Some("SlotNumber"))
+        .find_map(|e| match e.value {
+            erek_abc_file::AnnotationValue::U32(v) => Some(v),
+            _ => None,
+        })
+}
+
+fn assert_ic_slots_covered(encoded: &[u8], context: &str) {
+    let file = erek_abc_file::decode(encoded).expect("re-decode rewritten output");
+    for class in file.classes.values() {
+        for method in &class.methods {
+            let Some(body) = &method.body else { continue };
+            let max_end = max_ic_slot_end(body);
+            if max_end == 0 {
+                continue;
+            }
+            let ann = slot_number_annotation(&file, method).unwrap_or_else(|| {
+                panic!("{context}: method with IC slots (max end {max_end}) has no SlotNumber annotation")
+            });
+            assert!(
+                ann >= max_end,
+                "{context}: SlotNumber annotation {ann} < max IC slot end {max_end}"
+            );
+        }
+    }
+}
+
+/// Closes the `runtime.status == "not-applicable"` corpus rewrite holes (`#122`):
+/// 1. `local/async-await` (`18` rows) + `local/async-generator` (`3` rows):
+///    `v2lift` + `v2opt` rewrite with zero skips and `N20` byte-exact determinism.
+/// 2. `call_this_range_with_name` (`3` rows) + `ic-slot-16-overflow` (`18` wide-register
+///    rows): `v2lift` + `v2opt` rewrite without nontermination and with synced
+///    `_ESSlotNumberAnnotation` (`SlotNumber >= max_ic_slot_end`, preventing `N73` VM SIGSEGV).
+#[test]
+#[ignore = "requires exported GHCR corpus"]
+fn not_applicable_async_ic_slot_and_wide_reg_corpus_gates() {
+    let root = std::env::var_os("EREK_CORPUS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("exports/corpus"));
+
+    const N73_CASE: &str =
+        "upstream/version_control/API24/bytecode_feature/call_this_range_with_name";
+    const WIDE_REG_CASE: &str = "upstream/bytecode/ts/ic/ic-slot-16-overflow";
+
+    let index_file = std::fs::File::open(root.join("index.jsonl")).expect("open index.jsonl");
+    let mut async_paths = Vec::new();
+    let mut ic_and_wide_paths = Vec::new();
+    for line_res in BufReader::new(index_file).lines() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(trimmed).expect("valid index JSON");
+        let case = row["case"].as_str().unwrap_or("");
+        let abc = row["abc"].as_str().expect("abc path").to_owned();
+        match case {
+            "local/async-await" | "local/async-generator" => async_paths.push(abc),
+            N73_CASE | WIDE_REG_CASE => ic_and_wide_paths.push(abc),
+            _ => {}
+        }
+    }
+    async_paths.sort();
+    ic_and_wide_paths.sort();
+    assert_eq!(
+        async_paths.len(),
+        21,
+        "expected 18 async-await + 3 async-generator fixtures"
+    );
+    assert_eq!(
+        ic_and_wide_paths.len(),
+        21,
+        "expected 3 call_this_range_with_name + 18 ic-slot-16-overflow fixtures"
+    );
+
+    async_paths.par_iter().for_each(|relative| {
+        let (file, module) = front_end(&root.join(relative))
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: front-end {cat} | {reason}"));
+        let (enc_a, fns) = rewrite_fixture(&module, &file, LowerOptions::default())
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift {cat} | {reason}"));
+        assert!(fns > 0);
+        let (enc_b, _) = rewrite_fixture(&module, &file, LowerOptions::default())
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift repeat {cat} | {reason}"));
+        assert_eq!(enc_a, enc_b, "N20 determinism on {relative}");
+        assert_ic_slots_covered(&enc_a, relative);
+    });
+
+    ic_and_wide_paths.par_iter().for_each(|relative| {
+        let (file, module) = front_end(&root.join(relative))
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: front-end {cat} | {reason}"));
+        let (enc_lift, fns) = rewrite_fixture(&module, &file, LowerOptions::default())
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift {cat} | {reason}"));
+        assert!(fns > 0);
+        assert_ic_slots_covered(&enc_lift, &format!("{relative} v2lift"));
+
+        let mut opt_mod = module;
+        optimize_module(&mut opt_mod);
+        let rep = verify_module(&opt_mod);
+        assert!(rep.is_ok(), "{relative}: post-opt verify: {:?}", rep.errors);
+        let (enc_opt, _) = rewrite_fixture(&opt_mod, &file, LowerOptions::default())
+            .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2opt {cat} | {reason}"));
+        assert_ic_slots_covered(&enc_opt, &format!("{relative} v2opt"));
+    });
 }

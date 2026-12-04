@@ -17,9 +17,10 @@ This document establishes the binding architectural, algorithmic, safety, and te
 4. **Module Cohesion, Case-by-Case File Granularity & Test Organization**:
    - **No Rigid Line-Count Limits**: Repository standards impose **zero hard numeric file line-count caps or targets** on production or test `.rs` files. Whether a file should remain unified or be decomposed is judged **case-by-case** from its concrete domain structure, shared state invariants, and coupling—never from arbitrary line thresholds.
    - **Cohesion-First Decomposition**: Organize source files around cohesive passes, data structures, or subsystems. Never split mechanically (`part1.rs`, `part2.rs`) or carve tightly coupled deep-solver / transfer / opcode-dispatch logic (`erek-ir/src/op.rs`, `erek-ir/src/verify.rs`, `erek-abc-lift/src/translate.rs`, `erek-abc-lower/src/isel.rs`, core fixed-point engines) across artificial file boundaries when keeping the state transitions together preserves auditability and invariant clarity. Conversely, extract genuinely independent sub-passes or auxiliary indexes into dedicated submodules when their contracts are clean.
-   - **Topic-Driven Test Placement**:
+   - **Topic-Driven Test Placement & Crate Test Hygiene**:
      - **Foundational local unit tests stay inline**: Tests exercising local data-structure invariants or internal helpers may stay inline (`#[cfg(test)] mod tests`) next to the implementation whenever co-location aids reasoning.
-     - **Multi-theme suites are organized by topic**: When tests span distinct functional themes or regression families, organize them into topic-named sibling or integration modules (`foo/tests/<topic>.rs` or `tests/integration/<topic>.rs`) on a case-by-case basis rather than dumping unrelated scenarios into an undifferentiated catch-all `tests.rs`.
+     - **Single Integration Binary & Domain-Named Modules**: Each member crate (`erek`, `erek-*`) compiles **at most one** integration test binary (`tests/integration/main.rs`) organized into domain-named submodules (`tests/integration/<domain>.rs`), with `[lib] doctest = false` on crates without public doctests. Chronological/ticket/wave filenames (`issue*`, `round*`, `wave*`, `pass[0-9]*`, `phase*`, `stage[0-9]*`, `r[0-9]*`, `w[0-9]*`, `n[0-9]*`, `v0[0-9]*`, `blind_review*`) are banned across both `tests/` and `src/` (`tests/dependency_ring_gate.rs`).
+     - **Hermetic Member Crates vs. Root Corpus/Oracle Harnesses**: Member crates contain **zero** `#[ignore]` tests and **zero** external disk-corpus or toolchain sweeps; all L2 corpus, live CLI/VM, and Dream Gate harnesses live exclusively in `erek-workspace` (`tests/*`) and `oracles/abc-cpp`.
 
 ---
 
@@ -98,8 +99,8 @@ This document establishes the binding architectural, algorithmic, safety, and te
 ## 7. Testing Tiers & Zero-Container Local Workflow
 
 1. **Local vs. CI Responsibility Split**:
-   - **Local hosts never run OrbStack or Docker.** Developers and agents run `./scripts/test-local.sh {quick|full|corpus|all}` natively.
-   - **GitHub Actions CI (`23` jobs)** owns the 5-target cross-OS/32-bit `build` matrix, `ASan + UBSan` and `TSan` sanitizer gates (Rust + C++), 3-way `llvm-cov` coverage, `cargo-deny`, HTTPS-hydrated `hbc-oracle`, and all containerized `ark_js_vm` / `es2abc` execution gates.
-   - Cross-platform CI lanes compile and test the entire workspace (`cargo test --workspace`), ensuring `erek-cli` and `mimalloc` stay green across Linux, macOS, Windows MSVC/ARM64, and 32-bit targets.
+   - **Local hosts never run OrbStack or Docker.** Developers and agents run `./scripts/test-local.sh {quick|full|oracle|hbc-oracle|corpus|all}` natively inside `./scripts/run-capped.sh`.
+   - **GitHub Actions CI (`24` jobs across 4 tiers, zero PR labels)** launches Tier 1 (`lint`, `deny`, `release-readiness`), Tier 2 (`5` fast PR `build` lanes via `cargo nextest`, plus `4` `build-extended` lanes on `main`/nightly/`workflow_dispatch`), and Tier 3 (`corpus-build` + `5` corpus/VM/Hermes oracle shards) concurrently from `t = 0`, while automatic path detection (`changes`) gates `ASan + UBSan` and `TSan` on PRs and `main`/nightly runs 3-way `llvm-cov` coverage.
+   - Cross-platform CI lanes compile and test the entire workspace (`cargo nextest run --workspace`), ensuring `erek-cli` and `mimalloc` stay green across Linux, macOS, Windows MSVC/ARM64, and 32-bit targets.
 2. **Self-Cleaning Divergence Ledgers**:
    - Every ledger under `scripts/*-divergences.json` enforces **two-way assertions**: an unlisted failure breaks CI, and a listed entry that starts passing **also** breaks CI until removed from the ledger.

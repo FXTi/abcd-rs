@@ -1240,6 +1240,8 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
 }
 
 #[cfg(test)]
+mod anchor_and_csr_tests;
+#[cfg(test)]
 mod factored_tests;
 #[cfg(test)]
 mod global_lane_tests;
@@ -1253,5 +1255,3 @@ mod sparse_tests;
 mod tests;
 #[cfg(test)]
 mod two_phase_tests;
-#[cfg(test)]
-mod wave42_tests;

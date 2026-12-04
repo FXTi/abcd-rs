@@ -12,17 +12,8 @@
 //! cargo test -p erek-workspace --test lift-lower --release -- --ignored --nocapture corpus_lower_oracle
 //! ```
 
-mod corpus_lower_async;
 mod corpus_lower_oracle;
-mod lower_determinism;
+mod lower_conformance;
 mod lower_sendable_class;
-mod n71_ic_slots;
-mod n72_args_array;
-mod n72_property;
-mod n72_subclass;
-mod n72_unicode;
-mod n73_segv;
-mod regalloc_pressure;
 mod rewrite_pipeline;
-mod round3_conformance;
 mod test262_vm;

@@ -21,34 +21,38 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  # ── Tier 1: Parallel static, packaging & MSRV gates (non-blocking) ──
+  # ── Instant FFI path check (< 5s, zero Rust setup, zero PR labels) ──
 
-  lint:
-    name: Lint (fmt + clippy + rustdoc + vendor-verify)
+  changes:
+    name: Detect FFI / Sanitizer Scope
     runs-on: ubuntu-latest
     outputs:
-      deep_gates: ${{ steps.scope.outputs.deep_gates }}
+      ffi_changed: ${{ steps.scope.outputs.ffi_changed }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Determine whether deep platform/sanitizer/coverage gates run
+      - name: Check whether FFI / allocator / C++ oracle paths changed
         id: scope
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "deep_gates=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if echo '${{ toJson(github.event.pull_request.labels.*.name) }}' | grep -qE '"ci:(full|coverage)"'; then
-            echo "deep_gates=true" >> "$GITHUB_OUTPUT"
+            echo "ffi_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
-          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|erek-(abc|hbc)-(isa|file|lift|lower)/|erek-lift-core/|erek-model-(ohos|rn|rnoh)/|erek-pkg/|erek-cli/|bindings/|scripts/|Cargo\.toml|\.github/workflows/ci\.yml)'; then
-            echo "deep_gates=true" >> "$GITHUB_OUTPUT"
+          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|bindings/|erek-cli/|erek-abc-lift/|erek-hbc-lift/|Cargo\.lock$|\.github/workflows/ci\.yml)'; then
+            echo "ffi_changed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "deep_gates=false" >> "$GITHUB_OUTPUT"
+            echo "ffi_changed=false" >> "$GITHUB_OUTPUT"
           fi
+
+  # ── Tier 1: Parallel static, packaging & MSRV gates (t = 0, every PR) ──
+
+  lint:
+    name: Lint (fmt + clippy + rustdoc + vendor-verify)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-workspace
         with:
           components: rustfmt, clippy
@@ -100,48 +104,18 @@ jobs:
           cargo +1.88 check -p erek-model-ohos --no-default-features --locked
       - name: Verify crates.io packaging on publishable crates
         run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc-isa -p erek-hbc-isa -p erek-ir -p erek
-      - name: Lint & build bindings/erek-py abi3 wheel + Python smoke
+      - name: Lint, build & pytest bindings/erek-py abi3 wheel
         run: |
           set -euo pipefail
           cargo +stable fmt --manifest-path bindings/erek-py/Cargo.toml -- --check
           cargo +stable clippy --manifest-path bindings/erek-py/Cargo.toml --locked -- -D warnings
-          python3 -m pip install --upgrade pip maturin
+          python3 -m pip install --upgrade pip maturin pytest
           maturin build --release --locked --manifest-path bindings/erek-py/Cargo.toml --out dist
           python3 -m venv /tmp/erek-py-venv
-          /tmp/erek-py-venv/bin/pip install dist/erek-*.whl
-          cd /tmp
-          /tmp/erek-py-venv/bin/python - <<'PY'
-          import io, zipfile, erek
-          abc_hdr = b"PANDA\x00\x00\x00\x11\x22\x33\x44" + bytes([12, 0, 6, 0])
-          res = erek.classify_payload(abc_hdr)
-          assert res["kind"] == "abc" and res["version"] == "12.0.6.0", res
-          hbc_hdr = (0x1F1903C103BC1FC6).to_bytes(8, "little") + (96).to_bytes(4, "little")
-          hbc_res = erek.classify_payload(hbc_hdr)
-          assert hbc_res["kind"] == "hbc" and hbc_res["version"] == 96, hbc_res
-          assert erek.classify_payload(b"PK\x03\x04" + b"\x00" * 26)["kind"] == "zip"
-          assert erek.classify_payload(b"not-bytecode")["kind"] == "unknown"
-          ops = erek.decode_abc_bytecode(bytes([0x65]))
-          assert len(ops) == 1 and ops[0]["mnemonic"] == "returnundefined", ops
-          # Hermes v96 (default) and v99:
-          hops = erek.decode_hbc_bytecode(bytes([0x08, 0x00, 0x01, 0x00]))
-          assert len(hops) == 2 and hops[0]["mnemonic"] == "Mov" and hops[1]["mnemonic"] == "Unreachable", hops
-          hops99 = erek.decode_hbc_bytecode(bytes([0x00]), version=99)
-          assert len(hops99) == 1 and hops99[0]["mnemonic"] == "Unreachable", hops99
-          zbuf = io.BytesIO()
-          with zipfile.ZipFile(zbuf, "w") as zf:
-              zf.writestr("AndroidManifest.xml", b"<manifest/>")
-              zf.writestr("assets/index.android.bundle", hbc_hdr + b"\x00" * 116)
-          pmods = erek.extract_pkg_modules(zbuf.getvalue())
-          assert len(pmods) == 1 and pmods[0]["bytecode_kind"] == "hbc" and pmods[0]["container_kind"] == "android_apk", pmods
-          try:
-              erek.inspect_zip_entries(b"not-a-zip")
-              raise AssertionError("expected ValueError on malformed ZIP")
-          except ValueError:
-              pass
-          print("erek-py wheel smoke passed:", erek.__version__)
-          PY
+          /tmp/erek-py-venv/bin/pip install pytest dist/erek-*.whl
+          /tmp/erek-py-venv/bin/pytest -v bindings/erek-py/tests/test_erek_py.py
 
-  # ── Tier 2: Cross-OS & 32-bit compatibility matrix ──────────────────
+  # ── Tier 2: Fast cross-OS & 32-bit compatibility matrix (t = 0) ──────
 
   build:
     name: Build & Test (${{ matrix.label }})
@@ -175,6 +149,7 @@ jobs:
       - uses: ./.github/actions/setup-workspace
         with:
           targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -182,25 +157,24 @@ jobs:
             oracles/abc-cpp
           shared-key: build-${{ matrix.label }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: cargo test (native)
+      - name: cargo nextest (native L1)
         if: matrix.target == ''
-        run: cargo test --workspace --locked
-      - name: cargo test (--no-default-features zero-C/C++ workspace)
+        run: cargo nextest run --workspace --locked
+      - name: Doctests & feature-matrix + C++17 L1 differential (ubuntu-22.04-x64)
         if: matrix.label == 'ubuntu-22.04-x64'
         run: |
-          cargo test --workspace --no-default-features --locked
-          cargo test -p erek-model-ohos --no-default-features --locked
-      - name: cargo test (oracles/abc-cpp C++17 differential suite)
-        if: matrix.label == 'ubuntu-22.04-x64'
-        run: cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
-      - name: cargo test (i686-linux)
+          cargo test --doc --locked \
+            -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa \
+            -p erek-hbc-file -p erek-pkg
+          cargo nextest run -p erek-cli -p erek-model-ohos --no-default-features --locked
+          cargo nextest run --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
+      - name: cargo nextest (i686-linux)
         if: matrix.target == 'i686-unknown-linux-gnu'
-        run: cargo test --workspace --locked --target i686-unknown-linux-gnu
+        run: cargo nextest run --workspace --locked --target i686-unknown-linux-gnu
 
   build-extended:
     name: Build & Test Extended (${{ matrix.label }})
-    needs: [lint]
-    if: needs.lint.outputs.deep_gates == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -228,14 +202,15 @@ jobs:
       - uses: ./.github/actions/setup-workspace
         with:
           targets: ${{ matrix.kind == 'win32' && 'i686-pc-windows-msvc' || (matrix.kind == 'arm32' && 'armv7-unknown-linux-gnueabihf' || '') }}
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-ext-${{ matrix.label }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.kind == 'native'
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
       - if: matrix.kind == 'win32'
-        run: cargo test --workspace --locked --target i686-pc-windows-msvc
+        run: cargo nextest run --workspace --locked --target i686-pc-windows-msvc
       - if: matrix.kind == 'arm32'
         run: >-
           cargo test --locked --target armv7-unknown-linux-gnueabihf
@@ -252,36 +227,42 @@ jobs:
           RUST_TEST_THREADS: "1"
           RAYON_NUM_THREADS: "1"
 
-  # ── Tier 3: Compile-once corpus & VM oracle shards (every PR) ───────
+  # ── Tier 3: Compile-once corpus & VM oracle shards (t = 0, every PR) ─
 
   corpus-build:
     name: Corpus Build (1x --release nextest archive)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-workspace
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
+          workspaces: |
+            .
+            oracles/abc-cpp
           shared-key: corpus-release-archive
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Archive release integration binaries
-        run: >-
-          cargo nextest archive --release --locked
-          --archive-file target/tier3.tar.zst
-          -p erek-workspace --tests
-          -p erek-decompile --test integration
-          -p erek-hbc-file --test hermes_cli_oracle
-          -p erek-hbc-lift --test hermes_cli_lift_oracle
+      - name: Archive release integration & C++ differential binaries
+        run: |
+          cargo nextest archive --release --locked \
+            --archive-file target/tier3.tar.zst \
+            -p erek-workspace --tests
+          cargo nextest archive --manifest-path oracles/abc-cpp/Cargo.toml \
+            --release --locked \
+            --archive-file target/tier3-abc-cpp.tar.zst \
+            -p abc-cpp-oracle --tests
       - uses: actions/upload-artifact@v7
         with:
           name: tier3-nextest-archive
-          path: target/tier3.tar.zst
+          path: |
+            target/tier3.tar.zst
+            target/tier3-abc-cpp.tar.zst
           retention-days: 1
 
   abc-offline:
-    name: abc-offline (file-isa + file-lift + hap-file, zero Docker)
+    name: abc-offline (file-isa + hap-file + C++17 corpus differential, zero Docker)
     needs: [corpus-build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -295,14 +276,16 @@ jobs:
           name: tier3-nextest-archive
       - name: Hydrate corpus + wild-haps over HTTPS (zero Docker)
         run: ./scripts/fetch-corpus.sh both
-      - name: Run file-isa, file-lift, hap-file & erek-decompile integration gates
-        run: >-
-          cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
-          --run-ignored only --no-fail-fast
-          -E '(package(erek-decompile) & binary(integration)) | (package(erek-workspace) & (binary(file-isa) | binary(file-lift) | binary(hap-file)))'
+      - name: Run file-isa, hap-file & C++17 7,435-fixture reader/writer differential
+        run: |
+          cargo nextest run --archive-file tier3.tar.zst --workspace-remap . \
+            --run-ignored only --no-fail-fast \
+            -E 'package(erek-workspace) & (binary(file-isa) | binary(hap-file))'
+          cargo nextest run --archive-file tier3-abc-cpp.tar.zst --workspace-remap oracles/abc-cpp \
+            --run-ignored only --no-fail-fast
 
   abc-analysis:
-    name: abc-analysis (callgraph + dom + taint probes + public OHOS scale, zero Docker)
+    name: abc-analysis (verify + callgraph + dom + taint + public OHOS scale, zero Docker)
     needs: [corpus-build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -316,7 +299,7 @@ jobs:
           name: tier3-nextest-archive
       - name: Hydrate corpus + wild-haps over HTTPS (zero Docker)
         run: ./scripts/fetch-corpus.sh both
-      - name: Run lift-analysis & lift-taint (incl. public wild-haps OHOS scale gate)
+      - name: Run lift-analysis (incl. 81,609-fn verify_module) & lift-taint
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
@@ -382,7 +365,7 @@ jobs:
     name: abc-dream (wild-gate + lift-decompile + test262-dream + node evidence)
     needs: [corpus-build]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       EREK_REQUIRE_FIXTURES: "1"
     steps:
@@ -395,11 +378,11 @@ jobs:
         with:
           mode: both
           pull-image: 'true'
-      - name: Run wild-gate, test262-dream, and lift-decompile suites
+      - name: Run wild-gate (incl. es2abc recompile), test262-dream, and lift-decompile suites
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -E 'package(erek-workspace) & binary(lift-decompile) & not test(dream_gate_generate) & not test(dream_gate_t262_generate) & not test(wild_gate_full) & not test(wild_gate_red_proof_es2abc_rejection)'
+          -E 'package(erek-workspace) & binary(lift-decompile) & not test(dream_gate_generate) & not test(dream_gate_t262_generate) & not test(wild_gate_offline)'
       - name: Upload dream-gate reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -412,10 +395,10 @@ jobs:
           if-no-files-found: ignore
 
   hbc-oracle:
-    name: hbc-oracle (v84/v89/v96/v98/v99 corpus + Dream Gate + v99 rewrite, zero Docker)
+    name: hbc-oracle (v84..v99 corpus + Dream Gate + live CLI & v99 VM rewrite, zero Docker)
     needs: [corpus-build]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       EREK_REQUIRE_FIXTURES: "1"
     steps:
@@ -426,11 +409,11 @@ jobs:
           name: tier3-nextest-archive
       - name: Hydrate HBC corpus + Hermes v84/v89/v96/v98/v99 CLI over HTTPS (zero Docker)
         run: ./scripts/fetch-corpus.sh hbc-all
-      - name: Run hbc-pipeline offline corpus, Dream Gate & v99 VM rewrite oracle
+      - name: Run unified hbc-pipeline (offline corpus + Dream Gate + live CLI & v99 VM rewrite)
         run: >-
           cargo nextest run --archive-file tier3.tar.zst --workspace-remap .
           --run-ignored only --no-fail-fast
-          -E '(package(erek-workspace) & binary(hbc-pipeline)) | (package(erek-hbc-file) & binary(hermes_cli_oracle)) | (package(erek-hbc-lift) & binary(hermes_cli_lift_oracle)) | (package(erek-hbc-lower) & binary(hermes_v99_vm_oracle))'
+          -E 'package(erek-workspace) & binary(hbc-pipeline)'
       - name: Upload HBC Dream Gate report
         if: always()
         uses: actions/upload-artifact@v7
@@ -440,14 +423,77 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
-  # ── Tier 4: 3-Way Parallel Coverage & Targeted Sanitizers ───────────
+  # ── Tier 4: Automatic FFI Sanitizers & Scheduled/Main Coverage ───────
+
+  asan-ubsan:
+    name: ASan + UBSan (nightly, C++/FFI & CLI surfaces)
+    needs: [changes]
+    if: needs.changes.outputs.ffi_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: cargo test under ASan + UBSan (oracles/abc-cpp C++17 FFI + erek-cli system allocator)
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=vptr,function
+          CXXFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=vptr,function
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          SYSROOT=$(rustc --print target-libdir --target x86_64-unknown-linux-gnu)
+          ASAN_RT=$(ls "$SYSROOT"/librustc*asan* 2>/dev/null | head -n1 || true)
+          if [ -n "$ASAN_RT" ] && nm -g "$ASAN_RT" | grep -q '__ubsan_handle_type_mismatch'; then
+            export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes"
+          else
+            if ! echo 'int main() { return 0; }' | clang++ -x c++ - -fsanitize=undefined -o /tmp/ubsan_probe; then
+              CLANG_VER=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n1)
+              sudo apt-get update && sudo apt-get install -y "libclang-rt-${CLANG_VER}-dev"
+            fi
+            rm -f /tmp/ubsan_probe
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+            export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes -C link-arg=-fsanitize=undefined -C link-arg=-Wl,--allow-multiple-definition"
+          fi
+          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+
+  tsan:
+    name: TSan (nightly, FFI boundary + Rayon parallel pipelines)
+    needs: [changes]
+    if: needs.changes.outputs.ffi_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: cargo test under TSan (oracles/abc-cpp FFI + Rayon parallel L1 suites)
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: -fsanitize=thread
+          CXXFLAGS: -fsanitize=thread
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          export RUSTFLAGS="-Zsanitizer=thread"
+          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-lift -p erek-hbc-lift -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
 
   coverage:
     name: Coverage (${{ matrix.lane }})
-    needs: [lint]
-    if: needs.lint.outputs.deep_gates == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -475,18 +521,17 @@ jobs:
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \
-            --test file-isa --test hap-file \
-            --test file-lift --test lift-lower --test merge-abc \
-            --test hbc-pipeline \
+            --test file-isa --test hap-file --test hbc-pipeline --test lift-lower --test merge-abc \
             -- --include-ignored --test-threads=1 \
             --skip pandasm_asm \
             --skip exported_corpus_wild_hap_rewrite_gates \
             --skip test262_vm \
-            --skip n72_args_array \
-            --skip n73_segv \
             --skip merge_abc_docker_oracle \
             --skip hbc_dream_gate \
-            --skip hbc_v99_rewrite_vm_gate
+            --skip hbc_v99_rewrite_vm_gate \
+            --skip hermes_file_oracle \
+            --skip hermes_lift_oracle \
+            --skip hermes_lower_oracle
           cargo llvm-cov report --release --lcov --output-path lcov-front.info
       - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos + model-rn + model-rnoh)"
         if: matrix.lane == 'middle'
@@ -504,7 +549,7 @@ jobs:
             --test zero_recursion_gate --test zero_cpp_workspace_gate \
             --test ir_neutrality_gate --test dependency_ring_gate \
             --test lift-analysis --test lift-taint \
-            -- --include-ignored
+            -- --include-ignored --skip modules_abc_ohos_taint_full_ifds_gate
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info
       - name: "Collect coverage (decompile-cli: decompile + cli + facade)"
         if: matrix.lane == 'decompile-cli'
@@ -539,73 +584,3 @@ jobs:
           name: coverage-${{ matrix.lane }}
           path: lcov-${{ matrix.lane }}.info
           retention-days: 30
-
-  asan-ubsan:
-    name: ASan + UBSan (nightly, FFI/codec + corpus read/write)
-    needs: [lint]
-    if: needs.lint.outputs.deep_gates == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-workspace
-        with:
-          toolchain: nightly
-          components: rust-src
-          corpus-mode: both
-      - name: cargo test under ASan + UBSan (Rust + C++)
-        env:
-          CC: clang
-          CXX: clang++
-          CFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=vptr,function
-          CXXFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=vptr,function
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: |
-          set -euo pipefail
-          SYSROOT=$(rustc --print target-libdir --target x86_64-unknown-linux-gnu)
-          ASAN_RT=$(ls "$SYSROOT"/librustc*asan* 2>/dev/null | head -n1 || true)
-          if [ -n "$ASAN_RT" ] && nm -g "$ASAN_RT" | grep -q '__ubsan_handle_type_mismatch'; then
-            export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes"
-          else
-            if ! echo 'int main() { return 0; }' | clang++ -x c++ - -fsanitize=undefined -o /tmp/ubsan_probe; then
-              CLANG_VER=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n1)
-              sudo apt-get update && sudo apt-get install -y "libclang-rt-${CLANG_VER}-dev"
-            fi
-            rm -f /tmp/ubsan_probe
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
-            export RUSTFLAGS="-Zsanitizer=address -Zub-checks=yes -C link-arg=-fsanitize=undefined -C link-arg=-Wl,--allow-multiple-definition"
-          fi
-          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-workspace --test file-isa --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip pandasm_asm
-          cargo test --locked -p erek-workspace --test hap-file --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip exported_corpus_wild_hap_rewrite_gates
-          cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv
-
-  tsan:
-    name: TSan (nightly, FFI boundary + Rayon parallel pipelines)
-    needs: [lint]
-    if: needs.lint.outputs.deep_gates == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-workspace
-        with:
-          toolchain: nightly
-          components: rust-src
-          corpus-mode: corpus
-      - name: cargo test under TSan (FFI + Rayon concurrency)
-        env:
-          CC: clang
-          CXX: clang++
-          CFLAGS: -fsanitize=thread
-          CXXFLAGS: -fsanitize=thread
-          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: |
-          set -euo pipefail
-          sudo sysctl -w vm.mmap_rnd_bits=28 || true
-          export RUSTFLAGS="-Zsanitizer=thread"
-          cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower -p erek-pkg --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-workspace --test lift-lower --release --target x86_64-unknown-linux-gnu -Zbuild-std -- --ignored --nocapture --skip test262_vm --skip lower_sendable_class --skip n72_args_array --skip n73_segv

@@ -402,7 +402,7 @@ type Verdict = Result<(), String>;
 
 fn run_gate(prefix: &str, check: impl Fn(&std::path::Path, &str, &str) -> Verdict + Sync) {
     let root = crate::exported_corpus_root();
-    let rows = crate::manifest_select(&root, crate::SELECT_ABC_PANDASM);
+    let rows = crate::manifest_abc_pandasm_rows(&root);
     let filter = std::env::var("EREK_PANDASM_ASM_FILTER").ok();
     let ledger = load_ledger();
     // This gate's classes only (the two gates share one ledger file).
@@ -420,15 +420,12 @@ fn run_gate(prefix: &str, check: impl Fn(&std::path::Path, &str, &str) -> Verdic
             );
         }
     }
-    let seen: BTreeSet<&str> = rows
-        .iter()
-        .map(|line| line.split_once('\t').expect("manifest paths").0)
-        .collect();
+    let seen: BTreeSet<&str> = rows.iter().map(|(abc, _)| abc.as_str()).collect();
 
     // In-scope rows, in manifest order (the filter preserves order).
     let scoped: Vec<(&str, &str)> = rows
         .iter()
-        .map(|line| line.split_once('\t').expect("manifest paths"))
+        .map(|(abc, pa)| (abc.as_str(), pa.as_str()))
         .filter(|(rel, _)| filter.as_ref().is_none_or(|f| rel.contains(f.as_str())))
         .collect();
 

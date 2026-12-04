@@ -15,6 +15,8 @@ Shared, 100% frontend-neutral CFG partitioning, exceptional-edge pruning, dead-i
 | Iterative Braun SSA | [`src/ssa/mod.rs`](src/ssa/mod.rs), [`src/ssa/collapse.rs`](src/ssa/collapse.rs) | `SsaBuilder` (`with_blocks`, `new`, `write_variable`, `read_variable`, `seal_block`, `seal_ready_successors`, `seal_lexical_dom_children`, `seal_remaining_blocks`, `finalize_function_data`) |
 | Post-translation passes | [`src/post.rs`](src/post.rs) | `compute_lexical_augmented_idom`, `prune_non_throwing_exceptional_edges` (`#100`), `sweep_dead_blocks` (`N18`, `ADR-24` `X5`) |
 
+Domain-organized integration and 256 KiB-stack scale tests live in [`tests/integration/`](tests/integration/main.rs) (`cfg.rs`, `ssa_and_post.rs`).
+
 ## Core Invariants
 
 - **Bounds Honesty (`R3-M3`)**: `build_raw_cfg` validates empty streams, jump/switch targets, fall-through past end-of-stream, `try` ranges, and `catch` entries/lengths (`RawCatch::len: Option<u32>`) upfront via typed `CfgError` variants.

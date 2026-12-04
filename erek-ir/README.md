@@ -27,7 +27,7 @@ Format-independent Static Single Assignment (SSA) intermediate representation fo
 | `FrameAbi`, `FrameSlots`, `this_param_index` | [`frame`](src/frame.rs) | Per-function calling-convention descriptor (`DYNAMIC_DEFAULT`, `HERMES_DEFAULT`, `for_static_arkts`, `from_call_type_bits`) and implicit-slot helpers |
 | `verify_module`, `verify_func`, `VerifyReport` | [`verify`](src/verify.rs) | Deterministic (`N20`) structural, class-method & `ModuleRecord` owner bijection, `Switch` scalar-const & CFG successor parity, `EnvBase` `Patch` rules, `ConstCycle`, and split SSA dominance verifier |
 
-Large and multi-theme unit suites live in topic-organized sibling modules (`src/op/tests.rs`, `src/remap/tests.rs`, and `src/verify/tests/{structural,dominance,module_meta}.rs`), complemented by integration & 256 KiB-stack regression tests in `tests/round2_regressions.rs`.
+Large and multi-theme unit suites live in topic-organized sibling modules (`src/op/tests.rs`, `src/remap/tests.rs`, and `src/verify/tests/{structural,dominance,module_meta}.rs`), complemented by domain-organized integration & 256 KiB-stack scale tests in `tests/integration/`.
 
 ## Key Semantic Invariants
 
@@ -96,6 +96,6 @@ assert!(verify_module(&module).is_ok());
 ```sh
 ./scripts/run-capped.sh cargo fmt -p erek-ir -- --check
 ./scripts/run-capped.sh cargo clippy -p erek-ir --no-deps --all-targets -- -D warnings
-./scripts/run-capped.sh cargo test -p erek-ir --lib --tests
+./scripts/run-capped.sh cargo test -p erek-ir
 ./scripts/run-capped.sh env RUSTDOCFLAGS="-D warnings" cargo doc -p erek-ir --no-deps
 ```

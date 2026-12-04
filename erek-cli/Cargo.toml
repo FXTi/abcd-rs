@@ -8,6 +8,9 @@ license.workspace = true
 readme = "README.md"
 publish = false
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "erek"
 path = "src/main.rs"

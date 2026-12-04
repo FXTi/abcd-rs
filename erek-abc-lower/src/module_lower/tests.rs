@@ -452,7 +452,7 @@ fn typed_array_literals_and_string_field_initializers_lower_losslessly() {
     let root_shapes = [
         ta_u1, ta_u8, ta_i8, ta_u16, ta_i16, ta_u32, ta_i32, ta_u64, ta_i64, ta_f32, ta_f64, ta_str,
     ];
-    // Also verify trailing inline `TypedArrayLiteral` inside `ArrayLiteral` (`round3_regressions` shape).
+    // Also verify trailing inline `TypedArrayLiteral` inside `ArrayLiteral` (`lower_conformance_and_bounds` shape).
     let trailing_ta_shape = m.consts.push_array(vec![c_true, ta_u8]);
 
     let mut f0 = FunctionData::new(ClassId::new(0), fname, IrFunctionKind::Function);

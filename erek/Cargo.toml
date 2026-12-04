@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["bytecode", "decompiler", "static-analysis", "taint", "ecmascript"]
 categories = ["compilers", "parser-implementations", "development-tools"]
 
+[lib]
+doctest = false
+
 [dependencies]
 erek-pkg = { version = "0.1.0-alpha.1", path = "../erek-pkg" }
 erek-abc-isa = { version = "0.1.0-alpha.1", path = "../erek-abc-isa" }

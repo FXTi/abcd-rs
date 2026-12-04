@@ -54,61 +54,41 @@ fn gate_root() -> std::path::PathBuf {
         .join("dream-gate-t262")
 }
 
-/// The test262 manifest rows as tab-separated records (python3 does the
-/// JSON parsing, like [`common::manifest_paths`]):
-/// `abc<TAB>case<TAB>version<TAB>profile`. As a side effect the helper
-/// writes the FILTERED index (the verbatim test262 rows of the source
-/// index) to `<gate>/index.jsonl` for the compare script.
+/// The test262 manifest rows parsed directly in Rust (`abc, case, version, profile, compile_mode`),
+/// writing the filtered verbatim `test262` rows to `<gate>/index.jsonl` for the compare script.
 fn t262_rows(root: &Path, gate: &Path) -> Vec<(String, String, String, String, String)> {
+    use std::io::{BufRead, BufReader};
     std::fs::create_dir_all(gate).expect("create gate root");
-    let output = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import json, sys
-rows = []
-with open(sys.argv[1], encoding="utf-8") as manifest:
-    selected = []
-    for line in manifest:
-        row = json.loads(line)
-        if row.get("origin", {}).get("kind") == "test262" \
-                and row["runtime"]["status"] == "recorded":
-            selected.append(line if line.endswith("\n") else line + "\n")
-            cmd = row.get("compile", {}).get("command", [])
-            cmode = "module" if "--module" in cmd else "script"
-            fields = [row["abc"], row["case"], row["version"], row["profile"], cmode]
-            assert not any("\t" in f or "\n" in f for f in fields)
-            rows.append("\t".join(fields))
-with open(sys.argv[2], "w", encoding="utf-8") as out:
-    out.writelines(selected)
-for row in rows:
-    print(row)
-"#,
-        )
-        .arg(root.join("index.jsonl"))
-        .arg(gate.join("index.jsonl"))
-        .output()
-        .expect("python3 is required by corpus tooling");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 manifest")
-        .lines()
-        .map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!(f.len(), 5, "bad manifest row: {l}");
-            (
-                f[0].to_string(),
-                f[1].to_string(),
-                f[2].to_string(),
-                f[3].to_string(),
-                f[4].to_string(),
-            )
-        })
-        .collect()
+    let index_file = std::fs::File::open(root.join("index.jsonl")).expect("open index.jsonl");
+    let mut selected_jsonl = String::new();
+    let mut out = Vec::new();
+    for line_res in BufReader::new(index_file).lines() {
+        let line = line_res.expect("UTF-8 line in index.jsonl");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(trimmed).expect("valid index JSON");
+        if row["origin"]["kind"].as_str() == Some("test262")
+            && row["runtime"]["status"].as_str() == Some("recorded")
+        {
+            selected_jsonl.push_str(trimmed);
+            selected_jsonl.push('\n');
+            let is_mod = row["compile"]["command"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("--module")));
+            let cmode = if is_mod { "module" } else { "script" };
+            out.push((
+                row["abc"].as_str().expect("abc").to_owned(),
+                row["case"].as_str().expect("case").to_owned(),
+                row["version"].as_str().expect("version").to_owned(),
+                row["profile"].as_str().expect("profile").to_owned(),
+                cmode.to_owned(),
+            ));
+        }
+    }
+    std::fs::write(gate.join("index.jsonl"), selected_jsonl).expect("write filtered t262 index");
+    out
 }
 
 /// The hard-fallback ops relevant to the EXPECTED-FALLBACK triage

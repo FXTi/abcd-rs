@@ -53,31 +53,31 @@ mod store_widen;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_arity_and_scaling;
+#[cfg(test)]
+mod tests_callee_param_relevance;
+#[cfg(test)]
+mod tests_channel_dispatch;
+#[cfg(test)]
+mod tests_channel_postings;
+#[cfg(test)]
+mod tests_deep_chain_convergence;
+#[cfg(test)]
+mod tests_fact_subsumption;
+#[cfg(test)]
+mod tests_fixpoint_convergence;
+#[cfg(test)]
+mod tests_local_sparse_flow;
+#[cfg(test)]
 mod tests_scaling;
+#[cfg(test)]
+mod tests_scc_widening;
 #[cfg(test)]
 mod tests_sparse;
 #[cfg(test)]
-mod tests_wave19_scaling;
+mod tests_sparse_relevance;
 #[cfg(test)]
-mod tests_wave21_sparse;
-#[cfg(test)]
-mod tests_wave23_convergence;
-#[cfg(test)]
-mod tests_wave24_scc_widen;
-#[cfg(test)]
-mod tests_wave27_channel;
-#[cfg(test)]
-mod tests_wave41_local_sparse;
-#[cfg(test)]
-mod tests_wave42_convergence;
-#[cfg(test)]
-mod tests_wave43_channel_postings;
-#[cfg(test)]
-mod tests_wave45_subsumption;
-#[cfg(test)]
-mod tests_wave46_convergence;
-#[cfg(test)]
-mod tests_wave47_convergence;
+mod tests_worklist_convergence;
 mod transfer;
 mod uncaught;
 

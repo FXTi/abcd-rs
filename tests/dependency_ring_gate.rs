@@ -202,3 +202,164 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
         violations.join("\n  ")
     );
 }
+
+fn is_all_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_historical_ticket_filename(stem: &str) -> bool {
+    if stem.contains("blind_review") {
+        return true;
+    }
+    let tokens: Vec<&str> = stem.split('_').filter(|t| !t.is_empty()).collect();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        // Standalone chronological / ticket tokens (`issue`, `round`, `wave`),
+        // or `<prefix>_<digits>` (`phase_05`, `pass_3`, `stage_3`), without
+        // false-positiving on domain words like `module_record_phase_field`
+        // or `two_phase_tests` or `known_issues`.
+        if matches!(tok, "issue" | "round" | "wave") {
+            return true;
+        }
+        if matches!(tok, "pass" | "phase" | "stage" | "r" | "w" | "n")
+            && tokens
+                .get(idx + 1)
+                .copied()
+                .is_some_and(is_all_ascii_digits)
+        {
+            return true;
+        }
+        // Prefix + numeric suffix tokens (`issue94`, `round5`, `wave42`, `pass3`,
+        // `phase05`, `stage3`, `r3`, `w8`, `n55`, `n71`, `n100`, `v02`).
+        for prefix in [
+            "issue", "round", "wave", "pass", "phase", "stage", "r", "w", "n", "v0",
+        ] {
+            if let Some(rest) = tok.strip_prefix(prefix)
+                && is_all_ascii_digits(rest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mechanical Workspace Test Hygiene Gate (`#122`):
+/// 1. Every member crate (`erek`, `erek-*`) has **at most one** integration test
+///    target (`tests/integration/main.rs`) — zero extra top-level `tests/*.rs` binaries.
+/// 2. Member crates contain **zero** `#[ignore` attributes — all disk-corpus and
+///    external-CLI oracle suites live exclusively in `erek-workspace` (`tests/**`)
+///    or `oracles/abc-cpp/**`.
+/// 3. Zero chronological / ticket / wave / round `.rs` filenames across member
+///    crates and root `tests/`.
+#[test]
+fn workspace_crates_obey_test_hygiene_and_domain_naming_policy() {
+    let root = workspace_root();
+    let out = Command::new(cargo_bin())
+        .current_dir(&root)
+        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata --no-deps --locked");
+    assert!(out.status.success(), "cargo metadata failed");
+    let meta: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse cargo metadata JSON");
+    let packages = meta["packages"].as_array().expect("packages array");
+
+    let mut violations: Vec<String> = Vec::new();
+
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package name");
+        let manifest_path = Path::new(pkg["manifest_path"].as_str().expect("manifest_path"));
+        let crate_dir = manifest_path.parent().expect("crate dir");
+
+        if name != "erek-workspace" {
+            // 1. At most 1 `test` target (`integration`) in `cargo metadata`.
+            let test_targets: Vec<&str> = pkg["targets"]
+                .as_array()
+                .expect("targets array")
+                .iter()
+                .filter(|t| {
+                    t["kind"]
+                        .as_array()
+                        .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("test")))
+                })
+                .map(|t| t["name"].as_str().unwrap_or("?"))
+                .collect();
+            if test_targets.len() > 1
+                || (test_targets.len() == 1 && test_targets[0] != "integration")
+            {
+                violations.push(format!(
+                    "[{name}] member crate must have at most 1 integration test binary named `integration` (`tests/integration/main.rs`), found: {test_targets:?}"
+                ));
+            }
+        }
+
+        // Iterative walk of `src/` and `tests/` for this package.
+        let mut workstack: Vec<PathBuf> = Vec::new();
+        if name == "erek-workspace" {
+            workstack.push(crate_dir.join("tests"));
+        } else {
+            for sub in ["src", "tests"] {
+                let p = crate_dir.join(sub);
+                if p.is_dir() {
+                    workstack.push(p);
+                }
+            }
+        }
+
+        while let Some(dir) = workstack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    if let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
+                        && has_historical_ticket_filename(dir_name)
+                    {
+                        violations.push(format!(
+                            "[{name}] historical/ticket directory name forbidden: {}",
+                            path.strip_prefix(&root).unwrap_or(&path).display()
+                        ));
+                    }
+                    workstack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if has_historical_ticket_filename(stem) {
+                    violations.push(format!(
+                        "[{name}] historical/ticket test/module filename forbidden: {}",
+                        path.strip_prefix(&root).unwrap_or(&path).display()
+                    ));
+                }
+
+                // 2. Zero `#[ignore` inside member crates (`erek`, `erek-*`).
+                if name != "erek-workspace" {
+                    let content = std::fs::read_to_string(&path).expect("read .rs file");
+                    for (lineno, line) in content.lines().enumerate() {
+                        let code = line.split("//").next().unwrap_or("");
+                        let has_ignore = code.contains("#[ignore")
+                            || (code.contains("cfg_attr(") && code.contains("ignore"));
+                        if has_ignore {
+                            violations.push(format!(
+                                "[{name}] forbidden `#[ignore]` in member crate at {}:{} (move corpus/CLI suites to root `tests/`)",
+                                path.strip_prefix(&root).unwrap_or(&path).display(),
+                                lineno + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Workspace test-hygiene violations ({}):\n  {}",
+        violations.len(),
+        violations.join("\n  ")
+    );
+}

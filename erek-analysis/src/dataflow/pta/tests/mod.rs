@@ -13,13 +13,13 @@ mod classes_spread_and_escapes;
 mod context_and_fields;
 mod ctor_super;
 mod dense_graph;
+mod hole_heritage_and_json_stringify;
 mod index_and_array_length;
 mod lex_env;
 mod polymorphic_this_filter;
 mod reactive_and_channel;
 mod root_slicing;
 mod scaling_and_session;
-mod wave10_corpus_xrays;
 mod whole_app_sealing;
 
 /// Run the engine with the default config over `m`.

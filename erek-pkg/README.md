@@ -81,9 +81,9 @@ Run the crate unit, synthetic multi-platform container, magic, manifest, and adv
 ./scripts/run-capped.sh bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc -p erek-pkg --no-deps'
 ```
 
-To sweep a local directory of wild `.hap` packages end-to-end (`erek-pkg` unpack + `erek-abc-file` decode):
+To run the 156-package wild `.hap` corpus gate end-to-end (`erek-pkg` unpack + `erek-abc-file` decode + rewrite in root `tests/hap-file`):
 
 ```sh
-./scripts/run-capped.sh bash -c 'EREK_HAP_WILD_DIR=/path/to/haps cargo test -p erek-pkg --release -- --ignored --nocapture'
+./scripts/run-capped.sh cargo test -p erek-workspace --test hap-file --release -- --ignored --nocapture
 ./scripts/test-local.sh corpus
 ```

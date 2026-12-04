@@ -1,13 +1,12 @@
 //! Full-coverage exercise of the legacy (file format 0.0.0.2) translation
-//! table (`erek-abc-isa/src/legacy_table.rs`, generated).
+//! table (`erek-abc-isa/src/generated/legacy_table.rs`, generated).
 //!
-//! The wild-corpus sweep in `legacy.rs` covers only the mappings real
-//! 0.0.0.2 files happen to use (103 of 152). This file synthesizes a minimal
-//! hand-laid legacy stream for every mapping the wild corpus never
-//! exercises (the 49 ranges listed as dark in the merged coverage report)
-//! and pins the exact decoded instruction: variant, operand order, and
-//! operand values are all asserted, so a wrong table row (swapped registers,
-//! wrong endianness, wrong synthesized IC slot) fails the test.
+//! Real 0.0.0.2 files exercise only a subset of the legacy translation table.
+//! This file synthesizes a minimal hand-laid legacy stream for every remaining
+//! mapping across all operand formats and pins the exact decoded instruction:
+//! variant, operand order, and operand values are all asserted, so a wrong
+//! table row (swapped registers, wrong endianness, wrong synthesized IC slot)
+//! fails the test.
 //!
 //! Legacy operand encodings (see `erek-abc-isa/src/legacy.rs`):
 //! - ecma-prefixed opcodes are `[0xff, opcode, operands...]`

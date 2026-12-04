@@ -554,88 +554,231 @@ fn corpus_decompile_gate() {
     } else {
         {
             let node_path = "node";
-            eprintln!("NODE-CHECK using spawn-probed `node`");
-            let dir = std::env::temp_dir().join("erek-dp3-nodecheck");
+            eprintln!("NODE-CHECK using single-process batched `node`");
+            let dir =
+                std::env::temp_dir().join(format!("erek-dp3-nodecheck-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("tempdir");
-            let mut ok = 0usize;
-            let mut bad: Vec<String> = Vec::new();
-            for (rel, text) in &node_outputs {
-                let out = dir.join("out.js");
-                std::fs::write(&out, text).expect("write sample");
-                let check = std::process::Command::new(node_path)
-                    .arg("--check")
-                    .arg(&out)
-                    .output()
-                    .expect("run node --check");
-                if check.status.success() {
-                    ok += 1;
-                } else {
-                    bad.push(format!(
-                        "{rel}: {}",
-                        String::from_utf8_lossy(&check.stderr)
-                            .lines()
-                            .nth(1)
-                            .unwrap_or("?")
-                    ));
-                }
-            }
+
+            let payload = serde_json::json!({
+                "js": node_outputs,
+                "ts": ts_outputs,
+            });
+            let payload_path = dir.join("batch.json");
+            std::fs::write(
+                &payload_path,
+                serde_json::to_vec(&payload).expect("serialize batch.json"),
+            )
+            .expect("write batch.json");
+
+            let batch_script = dir.join("batch-check.mjs");
+            std::fs::write(
+                &batch_script,
+                r#"import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import * as nodeModule from 'node:module';
+import { Script } from 'node:vm';
+
+const batchPath = process.argv[2];
+const scratchDir = process.argv[3];
+const data = JSON.parse(readFileSync(batchPath, 'utf8'));
+const stripTs = typeof nodeModule.stripTypeScriptTypes === 'function'
+  ? nodeModule.stripTypeScriptTypes
+  : null;
+
+function checkSyntax(src, esmFilename) {
+  try {
+    // Match `node --check foo.js` (`Module.wrap`) CommonJS wrapper semantics so
+    // directive prologues (`'use strict'`), top-level `return`, and `new.target`
+    // behave identically across all Node versions.
+    new Script('(function (exports, require, module, __filename, __dirname) { ' + src + '\n});');
+    return null;
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (msg.includes('import') || msg.includes('export')) {
+      const tmp = join(scratchDir, esmFilename);
+      writeFileSync(tmp, src);
+      const r = spawnSync(process.execPath, ['--check', tmp], { encoding: 'utf8' });
+      if (r.status === 0) {
+        return null;
+      }
+      return (r.stderr || '').split('\n')[1] || (r.stderr || '').split('\n')[0] || '?';
+    }
+    return msg.split('\n')[0];
+  }
+}
+
+const jsBad = [];
+let jsOk = 0;
+for (const [rel, src] of data.js) {
+  const err = checkSyntax(src, 'esm-sample.mjs');
+  if (err === null) {
+    jsOk++;
+  } else {
+    jsBad.push(`${rel}: ${err}`);
+  }
+}
+
+const tsBad = [];
+let tsOk = 0;
+const tsSupported = stripTs !== null;
+if (tsSupported) {
+  for (const [rel, src] of data.ts) {
+    try {
+      const stripped = stripTs(src, { mode: 'strip' });
+      const err = checkSyntax(stripped, 'esm-ts-sample.mjs');
+      if (err === null) {
+        tsOk++;
+      } else {
+        tsBad.push(`${rel}: ${err}`);
+      }
+    } catch (e) {
+      tsBad.push(`${rel}: ${String(e?.message || e).split('\n')[0]}`);
+    }
+  }
+}
+
+console.log(JSON.stringify({ jsOk, jsBad, tsOk, tsBad, tsSupported }));
+"#,
+            )
+            .expect("write batch-check.mjs");
+
+            let check = std::process::Command::new(node_path)
+                .arg(&batch_script)
+                .arg(&payload_path)
+                .arg(&dir)
+                .output()
+                .expect("run batched node syntax check");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                check.status.success(),
+                "batched node syntax runner crashed: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let res: serde_json::Value =
+                serde_json::from_slice(&check.stdout).expect("parse batch-check JSON");
+            let js_ok = res["jsOk"].as_u64().unwrap_or(0) as usize;
+            let js_bad: Vec<String> = res["jsBad"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap_or("?").to_owned())
+                .collect();
             eprintln!(
-                "NODE-CHECK ok={ok} bad={} of {}",
-                bad.len(),
+                "NODE-CHECK ok={js_ok} bad={} of {}",
+                js_bad.len(),
                 node_outputs.len()
             );
-            for b in &bad {
+            for b in &js_bad {
                 eprintln!("NODE-CHECK-FAIL {b}");
             }
             assert!(
-                bad.is_empty(),
-                "node --check failed on decompiled JS: {bad:?}"
+                js_bad.is_empty(),
+                "node --check failed on decompiled JS: {js_bad:?}"
             );
-            // The d-P8 TS sample: `node --check` does not parse TS, so
-            // validity is proven through node's own type-stripping API
-            // (`node:module.stripTypeScriptTypes` — the annotations are
-            // erasable by construction) plus a `vm.Script` parse of the
-            // stripped output. Reported, non-fatal.
+
             if !ts_outputs.is_empty() {
-                let mut ok = 0usize;
-                let mut bad: Vec<String> = Vec::new();
-                let probe = dir.join("ts-probe.mjs");
-                std::fs::write(
-                    &probe,
-                    "import { stripTypeScriptTypes } from 'node:module';\n\
-                     import { Script } from 'node:vm';\n\
-                     import { readFileSync } from 'node:fs';\n\
-                     const src = readFileSync(process.argv[2], 'utf8');\n\
-                     const js = stripTypeScriptTypes(src, { mode: 'strip' });\n\
-                     new Script(js);\n",
-                )
-                .expect("write ts probe");
-                for (rel, text) in &ts_outputs {
-                    let out = dir.join("out.ts");
-                    std::fs::write(&out, text).expect("write ts sample");
-                    let check = std::process::Command::new(node_path)
-                        .arg(&probe)
-                        .arg(&out)
-                        .output()
-                        .expect("run ts probe");
-                    if check.status.success() {
-                        ok += 1;
-                    } else {
-                        bad.push(format!(
-                            "{rel}: {}",
-                            String::from_utf8_lossy(&check.stderr)
-                                .lines()
-                                .next()
-                                .unwrap_or("?")
-                        ));
+                if res["tsSupported"].as_bool() == Some(false) {
+                    eprintln!(
+                        "TS-CHECK node lacks stripTypeScriptTypes (< v22.13) — report-only probe skipped"
+                    );
+                } else {
+                    let ts_ok = res["tsOk"].as_u64().unwrap_or(0) as usize;
+                    let ts_bad: Vec<String> = res["tsBad"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap_or("?").to_owned())
+                        .collect();
+                    eprintln!(
+                        "TS-CHECK ok={ts_ok} bad={} of {}",
+                        ts_bad.len(),
+                        ts_outputs.len()
+                    );
+                    for b in &ts_bad {
+                        eprintln!("TS-CHECK-FAIL {b}");
                     }
-                }
-                eprintln!("TS-CHECK ok={ok} bad={} of {}", bad.len(), ts_outputs.len());
-                for b in &bad {
-                    eprintln!("TS-CHECK-FAIL {b}");
                 }
             }
         }
     }
     let _ = BTreeMap::<&str, usize>::new();
+}
+
+/// Corpus structural & linear-emission pins for `S12.14_A7_T2` (`tower_deabsorbs >= 1`,
+/// output `<= 32 KiB` vs pre-fix `~12 MB` blowup, outer-catch guards intact) and
+/// `S12.14_A9_T5` (`loop_cut_rewrites >= 1`).
+#[test]
+#[ignore = "requires exported GHCR corpus"]
+fn test262_try_tower_linear_size_and_loop_cut_pins() {
+    use erek_decompile::recover::recover_func;
+    use erek_decompile::structure::structure_func;
+    use erek_ir::FuncId;
+
+    let root = common::corpus_root();
+
+    // 1. S12.14_A7_T2: try-tower continuation de-absorption + 32 KiB linear size bound.
+    let a7_rel = "24.0.0.0/test262/language/statements/try/S12.14_A7_T2/baseline/input.abc";
+    let a7_mod = common::lift_fixture(&root, a7_rel);
+    let mut deabsorbs = 0usize;
+    let mut a7_mains = 0usize;
+    for (i, fd) in a7_mod.functions.iter().enumerate() {
+        if a7_mod
+            .sym
+            .resolve(fd.name)
+            .unwrap_or("?")
+            .contains("func_main")
+        {
+            a7_mains += 1;
+            let rf = recover_func(&a7_mod, FuncId::new(i as u32));
+            let st = structure_func(&a7_mod, &rf);
+            deabsorbs += st.stats.tower_deabsorbs;
+        }
+    }
+    assert!(
+        a7_mains >= 1 && deabsorbs >= 1,
+        "expected tower_deabsorbs >= 1 on A7_T2"
+    );
+
+    let opts = EmitOptions {
+        call_entry: true,
+        ..EmitOptions::default()
+    };
+    let d1 = decompile_module(&a7_mod, &opts);
+    let d2 = decompile_module(&a7_mod, &opts);
+    assert_eq!(d1.text, d2.text, "N20 determinism on {a7_rel}");
+    assert!(
+        d1.text.len() <= 32 * 1024,
+        "A7_T2 emission must stay <= 32 KiB ({} bytes; pre-fix ~12 MB)",
+        d1.text.len()
+    );
+    for check in ["#2.3", "#3.2", "#4.2", "#5.1", "#6.1", "#7.1"] {
+        assert!(d1.text.contains(check), "missing outer-catch check {check}");
+    }
+    assert!(d1.text.contains("if (e$30 !== \"ex3\") {"));
+    assert!(!d1.text.contains("conditional at B116 dropped"));
+
+    // 2. S12.14_A9_T5: do-while loop-cut rewrite across protected try headers.
+    let a9_rel = "24.0.0.0/test262/language/statements/try/S12.14_A9_T5/baseline/input.abc";
+    let a9_mod = common::lift_fixture(&root, a9_rel);
+    let mut loop_rewrites = 0usize;
+    let mut a9_mains = 0usize;
+    for (i, fd) in a9_mod.functions.iter().enumerate() {
+        if a9_mod
+            .sym
+            .resolve(fd.name)
+            .unwrap_or("?")
+            .contains("func_main")
+        {
+            a9_mains += 1;
+            let rf = recover_func(&a9_mod, FuncId::new(i as u32));
+            let st = structure_func(&a9_mod, &rf);
+            loop_rewrites += st.stats.loop_cut_rewrites;
+        }
+    }
+    assert!(
+        a9_mains >= 1 && loop_rewrites >= 1,
+        "expected loop_cut_rewrites >= 1 on A9_T5"
+    );
 }

@@ -15,3 +15,5 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion Meta Hermes Bytecode 
 | `src/diamond/` | Iterative post-SSA micro-diamond expansion (`IteratorNext`, `IteratorClose`, `CreateThis`, `SelectObject`, `CoerceThisNS`, `getMethod`, V1 `TypeOfIs`) |
 | `src/helpers.rs` | Pure-IR runtime helper synthesis (`spawnAsync` multi-step Promise driver, `exportAll`, 3-arg `copyDataProperties`, V1 `CreateGenerator`, `CreateDerivedClass`, `#private` `WeakMap` brand checks, `setFunctionName`, `makeAsyncIterator`, and V1 TDZ/`super()` guards) |
 | `src/translate/` | Exhaustive 202-variant `HbcOp` and 66-variant `HbcBuiltin` SSA translation (`arith_cmp`, `prop_env`, `calls_builtins`, `class_private`, `iter_coro`) |
+
+Domain-organized L1 integration and 256 KiB-stack scale tests live in [`tests/integration/`](tests/integration/main.rs) (`lift_compute_and_cfg`, `lift_coro_scale_and_errors`, `lift_env_and_builtins`, `lift_semantic_refinements`, `lift_try_escape_and_debug`, `v1_lift`), while live `hermesc` / `hermes` VM differential and offline corpus gates reside in the workspace `hbc-pipeline` suite.

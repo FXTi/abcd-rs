@@ -7,6 +7,9 @@ license.workspace = true
 version.workspace = true
 readme = "README.md"
 
+[lib]
+doctest = false
+
 # Crate-graph invariant (design/analysis.md): taint analysis consumes
 # ONLY `erek-ir` (the IR) and `erek-analysis` (the IFDS solver, heap
 # model, call graph). It never depends on the format/pipeline crates

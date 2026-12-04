@@ -9,6 +9,9 @@ repository.workspace = true
 readme = "README.md"
 publish = false
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
