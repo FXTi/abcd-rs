@@ -6,7 +6,7 @@
 # `exports/hermes-cli/` over HTTPS without invoking Docker (compliant with AGENTS.md §4).
 #
 # Usage:
-#   ./scripts/fetch-corpus.sh corpus      # 5,517 compiled ABC/PA fixtures -> exports/corpus/
+#   ./scripts/fetch-corpus.sh corpus      # 7,435 compiled ABC + 128 PA fixtures -> exports/corpus/
 #   ./scripts/fetch-corpus.sh wild        # 156 Apache-2.0 OHOS rk3568 HAPs -> exports/corpus/wild/
 #   ./scripts/fetch-corpus.sh both        # both public ABC datasets (default)
 #   ./scripts/fetch-corpus.sh hbc         # compiled HBC (v84..v99) + RN APK/IPA fixtures -> exports/hbc-corpus/
@@ -75,7 +75,16 @@ verify_sha256() {
 }
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "${TMP}"' EXIT
+PRESERVED_WILD=""
+cleanup() {
+  if [ -n "${PRESERVED_WILD}" ] && [ -d "${PRESERVED_WILD}" ]; then
+    mkdir -p exports/corpus
+    rm -rf exports/corpus/wild
+    mv "${PRESERVED_WILD}" exports/corpus/wild || true
+  fi
+  rm -rf "${TMP}"
+}
+trap cleanup EXIT
 
 case "${MODE}" in
   corpus|wild|both|hbc|hermes-cli|hbc-all)
@@ -98,8 +107,18 @@ if [ "${MODE}" = "corpus" ] || [ "${MODE}" = "both" ]; then
     echo "==> Downloading ${CORPUS_URL}..."
     curl -fsSL --retry 3 -o "${TMP}/corpus.tar.zst" "${CORPUS_URL}"
     verify_sha256 "${TMP}/corpus.tar.zst" "${CORPUS_SHA}"
+    if [ -d exports/corpus/wild ]; then
+      PRESERVED_WILD="exports/.preserved-wild.$$"
+      rm -rf "${PRESERVED_WILD}"
+      mv exports/corpus/wild "${PRESERVED_WILD}"
+    fi
+    rm -rf exports/corpus
     mkdir -p exports/corpus
     tar --zstd -xf "${TMP}/corpus.tar.zst" -C exports/corpus
+    if [ -n "${PRESERVED_WILD}" ] && [ -d "${PRESERVED_WILD}" ]; then
+      mv "${PRESERVED_WILD}" exports/corpus/wild
+      PRESERVED_WILD=""
+    fi
     printf '%s\n' "${CORPUS_SHA}" > exports/corpus/.sha256
     rm -f "${TMP}/corpus.tar.zst"
   else

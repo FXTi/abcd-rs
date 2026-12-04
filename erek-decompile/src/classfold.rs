@@ -73,12 +73,18 @@ pub fn plan_with_index(
     // elided definitions would be LOST).
     let is_class_ctor = match index {
         Some(idx) => idx.class_ctors.contains(&ctor),
-        None => module.insts.iter().any(|inst| {
-            matches!(
-                &inst.op,
-                Op::DefineClass(cls) | Op::DefineSendableClass(cls) if cls.ctor == ctor
-            )
-        }),
+        None => {
+            let mut found = false;
+            crate::names::for_each_live_inst(module, |inst| {
+                if matches!(
+                    &inst.op,
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) if cls.ctor == ctor
+                ) {
+                    found = true;
+                }
+            });
+            found
+        }
     };
     if !is_class_ctor {
         return None;
@@ -157,30 +163,26 @@ pub fn plan_with_index(
             }
         }
         None => {
-            for &(_, level, slot) in &calls {
-                for block in &module.blocks {
-                    for &iid in &block.insts {
-                        let inst = module.inst(iid)?;
-                        let Op::PutLexVar {
-                            env,
-                            level: l,
-                            slot: s,
-                            value,
-                            kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
-                        } = &inst.op
-                        else {
-                            continue;
-                        };
-                        let eff_l = effective_env_level(module, *env, *l);
-                        if eff_l != level || *s != slot {
-                            continue;
-                        }
-                        if let Some(body) = peel_closure_body(module, *value) {
-                            bodies.insert(body);
-                        }
-                    }
+            crate::names::for_each_live_inst(module, |inst| {
+                let Op::PutLexVar {
+                    env,
+                    level: l,
+                    slot: s,
+                    value,
+                    kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
+                } = &inst.op
+                else {
+                    return;
+                };
+                let eff_l = effective_env_level(module, *env, *l);
+                if calls
+                    .iter()
+                    .any(|&(_, level, slot)| eff_l == level && *s == slot)
+                    && let Some(body) = peel_closure_body(module, *value)
+                {
+                    bodies.insert(body);
                 }
-            }
+            });
         }
     }
     if bodies.len() != 1 {

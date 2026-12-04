@@ -98,8 +98,28 @@ pub struct DecompileIndex {
     /// `func.index()` → sanitized bare global names referenced by transitively
     /// defined child functions of `func`.
     descendant_bare_globals: Vec<BTreeSet<String>>,
-    /// True when any instruction in `module.insts` is `Op::LoadGlobalObject`.
+    /// True when any live instruction in `module` is `Op::LoadGlobalObject`.
     has_load_global_object: bool,
+}
+
+/// Visit every instruction belonging to a live function block (`fd.blocks`
+/// across `module.functions` in deterministic `(FuncId, block, inst)` order),
+/// skipping instructions stranded in `module.insts` / `module.blocks` after
+/// dead-block sweeping (`#113`).
+#[inline]
+pub(crate) fn for_each_live_inst<F: FnMut(&erek_ir::function::Inst)>(module: &Module, mut f: F) {
+    for fd in &module.functions {
+        for &bid in &fd.blocks {
+            let Some(block) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                if let Some(inst) = module.inst(iid) {
+                    f(inst);
+                }
+            }
+        }
+    }
 }
 
 impl DecompileIndex {
@@ -110,6 +130,9 @@ impl DecompileIndex {
         let mut parents = vec![None; n_funcs];
         let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
         let mut own_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
+        let mut class_ctors = HashSet::new();
+        let mut has_load_global_object = false;
+        let mut lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>> = HashMap::new();
         for (fi, f) in module.functions.iter().enumerate() {
             let p = FuncId::new(fi as u32);
             for &b in &f.blocks {
@@ -126,6 +149,28 @@ impl DecompileIndex {
                         | Op::StoreGlobalRecord { name, .. }
                         | Op::TryStoreGlobal { name, .. } => {
                             own_bare_globals[fi].insert(sanitize(&sym_str(module, *name)));
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            class_ctors.insert(cls.ctor);
+                        }
+                        Op::LoadGlobalObject => {
+                            has_load_global_object = true;
+                        }
+                        Op::PutLexVar {
+                            env,
+                            level,
+                            slot,
+                            value,
+                            kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
+                        } => {
+                            if let Some(body) = crate::classfold::peel_closure_body(module, *value)
+                            {
+                                let eff_level = effective_env_level(module, *env, *level);
+                                lex_closure_stores
+                                    .entry((eff_level, *slot))
+                                    .or_default()
+                                    .insert(body);
+                            }
                         }
                         _ => {}
                     }
@@ -176,41 +221,6 @@ impl DecompileIndex {
         }
 
         let seed_chains = precompute_seed_chains(module, &parents, &const_method_refs);
-
-        let mut class_ctors = HashSet::new();
-        let mut has_load_global_object = false;
-        for inst in &module.insts {
-            if let Op::DefineClass(cls) | Op::DefineSendableClass(cls) = &inst.op {
-                class_ctors.insert(cls.ctor);
-            }
-            if matches!(inst.op, Op::LoadGlobalObject) {
-                has_load_global_object = true;
-            }
-        }
-
-        let mut lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>> = HashMap::new();
-        for block in &module.blocks {
-            for &iid in &block.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let Op::PutLexVar {
-                    env,
-                    level,
-                    slot,
-                    value,
-                    kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
-                } = &inst.op
-                    && let Some(body) = crate::classfold::peel_closure_body(module, *value)
-                {
-                    let eff_level = effective_env_level(module, *env, *level);
-                    lex_closure_stores
-                        .entry((eff_level, *slot))
-                        .or_default()
-                        .insert(body);
-                }
-            }
-        }
 
         let has_esm = !module.imports.is_empty()
             || !module.exports.is_empty()
@@ -1139,29 +1149,6 @@ pub fn module_slot_fallback(index: u32) -> String {
 pub fn module_slot_names(module: &Module) -> BTreeMap<u32, String> {
     // slot → candidate name; `None` = poisoned by contradictory evidence.
     let mut candidates: BTreeMap<u32, Option<String>> = BTreeMap::new();
-    for inst in &module.insts {
-        match &inst.op {
-            Op::ThrowUndefinedIfHoleWithName { name, value } => {
-                if let Some(slot) = load_module_slot(module, *value) {
-                    consider(&mut candidates, slot, sym_str(module, *name));
-                }
-            }
-            Op::ThrowUndefinedIfHole { name, value } => {
-                if let Some(slot) = load_module_slot(module, *value)
-                    && let Some(n) = const_string(module, *name)
-                {
-                    consider(&mut candidates, slot, n);
-                }
-            }
-            Op::StoreModuleVar { index, value } => {
-                if let Some(name) = defined_value_name(module, *value) {
-                    consider(&mut candidates, *index, name);
-                }
-            }
-            _ => {}
-        }
-    }
-
     // Names already bound at module scope by other predeclarations
     // (imports, global-store `var`s): a resolved `let` of the same name
     // would be a duplicate declaration, so the slot keeps its fallback.
@@ -1173,14 +1160,31 @@ pub fn module_slot_names(module: &Module) -> BTreeMap<u32, String> {
         };
         taken.insert(sanitize(&sym_str(module, local)));
     }
-    for inst in &module.insts {
-        if let Op::StoreGlobal { name, .. }
+    for_each_live_inst(module, |inst| match &inst.op {
+        Op::ThrowUndefinedIfHoleWithName { name, value } => {
+            if let Some(slot) = load_module_slot(module, *value) {
+                consider(&mut candidates, slot, sym_str(module, *name));
+            }
+        }
+        Op::ThrowUndefinedIfHole { name, value } => {
+            if let Some(slot) = load_module_slot(module, *value)
+                && let Some(n) = const_string(module, *name)
+            {
+                consider(&mut candidates, slot, n);
+            }
+        }
+        Op::StoreModuleVar { index, value } => {
+            if let Some(name) = defined_value_name(module, *value) {
+                consider(&mut candidates, *index, name);
+            }
+        }
+        Op::StoreGlobal { name, .. }
         | Op::StoreGlobalRecord { name, .. }
-        | Op::TryStoreGlobal { name, .. } = &inst.op
-        {
+        | Op::TryStoreGlobal { name, .. } => {
             taken.insert(sanitize(&sym_str(module, *name)));
         }
-    }
+        _ => {}
+    });
 
     // One binding = one slot: a name claimed by two distinct slots is
     // contradictory; drop both.

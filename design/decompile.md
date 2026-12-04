@@ -42,8 +42,8 @@
 
 | Gate (`tests/lift-decompile/`) | Coverage & Contract |
 | :--- | :--- |
-| **`dream_gate`** | **`1,149 / 1,149`** runtime-passed corpus fixtures: `decompile → es2abc → ark_js_vm` stdout/stderr/exit-code equivalence (`0` divergences) |
-| **`dream_gate_t262`** | **`2,676 / 2,685`** `test262` fixtures pass `decompile → es2abc → ark_js_vm` (`0` decompile bugs; `9` documented generator-plumbing fallbacks in `scripts/test262-dream-divergences.json`) |
+| **`dream_gate`** | **`1,475 / 1,536`** runtime-passed corpus fixtures (`1,149 / 1,149` legacy baseline + upstream `moduletest`/`compiler` suites): `decompile → es2abc → ark_js_vm` stdout/stderr/exit-code equivalence (`61` documented entries in `scripts/dream-gate-divergences.json`, `0` undocumented, `0` stale) |
+| **`dream_gate_t262`** | **`3,500 / 3,533`** `test262` fixtures pass `decompile → es2abc → ark_js_vm` (`33` documented entries in `scripts/test262-dream-divergences.json`, `0` undocumented, `0` stale) |
 | **`wild_gate`** | **`64 / 64`** `.abc` modules across the core-25 wild OpenHarmony `.hap` set recompile cleanly under `es2abc`, exercise `--split-modules` + `--arkui`, and match `scripts/wild-dream-divergences.json` (`< 1%` global fallback ceiling) |
 | **`merge-abc`** | Multi-file `--merge-abc` bundles across `12.0.6.0`–`24.0.0.0` decompiled with `--split-modules`, re-bundled by `es2abc --merge-abc`, and verified on `ark_js_vm` |
 | **`hbc_dream_gate` (`tests/hbc-pipeline/`)** | **`6,833 / 6,833`** runnable Hermes `v84` / `v89` / `v96` / `v98` / `v99` `project`, `upstream`, and `test262` `.hbc` fixtures recompile `100%` cleanly under `hermesc` and execute against `hermes` (`6,787` exact passes + `46` documented coroutine/loop-rotation ledger entries in `scripts/hbc-dream-divergences.json`, `0` undocumented, `0` stale) |

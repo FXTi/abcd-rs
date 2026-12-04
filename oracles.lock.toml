@@ -5,12 +5,12 @@
 
 [abc]
 repo = "erek-rs/erek-oracles"
-image = "ghcr.io/erek-rs/oracle-abc@sha256:6d66c06542f961e29f2359ba44f807e5452be4eb1ab552e3f51e9f79b623b689"
+image = "ghcr.io/erek-rs/oracle-abc@sha256:de890a84cd1f86d566e714db9aadce9d666dd7165998534d722b877d8fe5c3fb"
 seed_image = "ghcr.io/fxti/arkcompiler-test@sha256:a39526126a10b9bc5fdde3f1560ad41c66403ca046d36157d7b771e16690f70b"
 toolchain_release = "toolchain-ohos-7.0"
-corpus_release = "corpus-abc-v1"
-corpus_archive = "corpus-abc-v1.tar.zst"
-corpus_sha256 = "06a49c0b5e9a7764d2a2f043678a4627ad320c7c8e5f126e6bde56bc22134d5c"
+corpus_release = "corpus-abc-v2"
+corpus_archive = "corpus-abc-v2.tar.zst"
+corpus_sha256 = "ed47297ae6d295a4d353dd497ae8e9b7c6c1f24ddf442731f224e5d3ae2766a8"
 wild_archive = "wild-haps-v1.tar.zst"
 wild_sha256 = "4d83f3e011a92bda47dc6eeb1c6a9a607b30509c9835ca524c09c20f6915124d"
 

@@ -282,6 +282,129 @@ pub(super) fn split_operands(
     split_operands_ext(rest, oracle, false).ok()
 }
 
+fn scan_literal_quote_close(
+    buf: &[u8],
+    open: usize,
+    in_nested_array: bool,
+    oracle: &Oracle,
+) -> Option<usize> {
+    let start = open + 1;
+    let mut cur_hash = 0u64;
+    let mut first_delim_quote = None;
+    let mut best_oracle_close = None;
+    let mut witness: Option<&[u8]> = None;
+    let mut witness_checked = 0usize;
+    let mut prefix_dead = oracle.multi.is_empty();
+
+    let mut pos = start;
+    while pos < buf.len() {
+        let b = buf[pos];
+        if b == b'"' {
+            let is_delim = if in_nested_array {
+                is_nested_array_string_close(buf, pos)
+            } else {
+                is_literal_string_close(buf, pos, true)
+            };
+            if is_delim {
+                if first_delim_quote.is_none() {
+                    first_delim_quote = Some(pos);
+                }
+                if oracle.contains_hashed(&buf[start..pos], cur_hash) {
+                    best_oracle_close = Some(pos);
+                }
+            }
+            cur_hash = step_oracle_hash(cur_hash, b);
+            let prefix_len = pos + 1 - start;
+            if !prefix_dead {
+                if prefix_len > oracle.max_multi_len {
+                    prefix_dead = true;
+                } else {
+                    let still_matches = match witness {
+                        Some(w)
+                            if w.len() >= prefix_len
+                                && w[witness_checked..prefix_len]
+                                    == buf[start + witness_checked..=pos] =>
+                        {
+                            witness_checked = prefix_len;
+                            true
+                        }
+                        _ => match oracle.first_multi_with_prefix(&buf[start..=pos]) {
+                            Some(w) => {
+                                witness = Some(w);
+                                witness_checked = prefix_len;
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+                    if !still_matches {
+                        prefix_dead = true;
+                    }
+                }
+            }
+            if prefix_dead && (best_oracle_close.is_some() || first_delim_quote.is_some()) {
+                break;
+            }
+        } else {
+            cur_hash = step_oracle_hash(cur_hash, b);
+            let prefix_len = pos + 1 - start;
+            if !prefix_dead && prefix_len > oracle.max_multi_len {
+                prefix_dead = true;
+                if best_oracle_close.is_some() || first_delim_quote.is_some() {
+                    break;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    best_oracle_close.or(first_delim_quote)
+}
+
+/// Split the body of a regular literal array (`items_text` inside `{ N [ ... ]}`)
+/// at top-level commas, respecting bracketed `array_*:[...]` values and closing
+/// raw `string:"..."` / `ets_implements:"..."` items across newlines and
+/// embedded quotes even when absent from `oracle`.
+pub(super) fn split_literal_items(rest: &[u8], oracle: &Oracle) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let b = rest[i];
+        if b == b'"' {
+            let close = scan_literal_quote_close(rest, i, depth > 0, oracle)?;
+            cur.extend_from_slice(&rest[i..=close]);
+            i = close + 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                cur.push(b);
+            }
+            b'}' | b']' | b')' => {
+                depth -= 1;
+                cur.push(b);
+            }
+            b',' if depth == 0 => {
+                let token = trim(&cur);
+                if !token.is_empty() {
+                    out.push(token.to_vec());
+                }
+                cur.clear();
+            }
+            _ => cur.push(b),
+        }
+        i += 1;
+    }
+    let token = trim(&cur);
+    if !token.is_empty() {
+        out.push(token.to_vec());
+    }
+    Some(out)
+}
+
 // Section parsing
 // ---------------------------------------------------------------------------
 
@@ -365,6 +488,93 @@ pub(crate) fn parse_literal_key(line: &[u8]) -> Option<(u32, u32, usize)> {
     Some((index, offset, value_start))
 }
 
+#[inline]
+fn is_known_literal_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"u1"
+            | b"i8"
+            | b"u8"
+            | b"i16"
+            | b"u16"
+            | b"i32"
+            | b"u32"
+            | b"i64"
+            | b"u64"
+            | b"f32"
+            | b"f64"
+            | b"string"
+            | b"ets_implements"
+            | b"method"
+            | b"generator_method"
+            | b"getter"
+            | b"setter"
+            | b"async_method"
+            | b"async_generator_method"
+            | b"accessor"
+            | b"method_affiliate"
+            | b"null_value"
+            | b"lit_offset"
+            | b"lit_index"
+            | b"builtin_type"
+            | b"array_u1"
+            | b"array_u8"
+            | b"array_i8"
+            | b"array_u16"
+            | b"array_i16"
+            | b"array_u32"
+            | b"array_i32"
+            | b"array_u64"
+            | b"array_i64"
+            | b"array_f32"
+            | b"array_f64"
+            | b"array_string"
+    )
+}
+
+/// Does `buf[quote_pos]` (`"`) close a regular `# LITERALS` item string
+/// (followed by `, <known_tag>:` or `, ]}`, or `, <eof>` when `allow_eof`)?
+#[inline]
+fn is_literal_string_close(buf: &[u8], quote_pos: usize, allow_eof: bool) -> bool {
+    if buf.get(quote_pos + 1) != Some(&b',') {
+        return false;
+    }
+    let mut k = quote_pos + 2;
+    while k < buf.len() && matches!(buf[k], b' ' | b'\t' | b'\r') {
+        k += 1;
+    }
+    if k == buf.len() {
+        return allow_eof;
+    }
+    if let Some(after) = buf[k..].strip_prefix(b"]}") {
+        return after.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+    }
+    let ident_end = k + buf[k..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    ident_end > k && buf.get(ident_end) == Some(&b':') && is_known_literal_tag(&buf[k..ident_end])
+}
+
+#[inline]
+fn is_nested_array_string_close(buf: &[u8], quote_pos: usize) -> bool {
+    let mut k = quote_pos + 1;
+    while k < buf.len() && matches!(buf[k], b' ' | b'\t' | b'\r') {
+        k += 1;
+    }
+    match buf.get(k) {
+        Some(b']') => true,
+        Some(b',') => {
+            k += 1;
+            while k < buf.len() && matches!(buf[k], b' ' | b'\t' | b'\r') {
+                k += 1;
+            }
+            matches!(buf.get(k), Some(b'"' | b']'))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LiteralCompleteScanner {
     pos: usize,
@@ -375,8 +585,8 @@ pub(super) struct LiteralCompleteScanner {
 struct LiteralQuoteState {
     open: usize,
     cur_hash: u64,
-    seen_newline: bool,
-    first_same_line_quote: Option<usize>,
+    in_nested_array: bool,
+    first_delim_quote: Option<usize>,
     best_oracle_close: Option<usize>,
 }
 
@@ -394,38 +604,46 @@ impl LiteralCompleteScanner {
                     let b = acc[self.pos];
                     if b == b'"' {
                         let mut k = self.pos + 1;
-                        while k < acc.len() && acc[k].is_ascii_whitespace() {
+                        while k < acc.len() && matches!(acc[k], b' ' | b'\t' | b'\r') {
                             k += 1;
                         }
                         if k == acc.len() {
-                            // Trailing quote at current buffer end: cannot end with `]}`
-                            // yet; wait for the next line to reveal whether a separator
-                            // or string continuation follows.
                             self.open_quote = Some(qs);
                             return false;
                         }
-                        if qs.first_same_line_quote.is_none() {
-                            qs.first_same_line_quote = Some(self.pos);
+                        if acc[k] == b',' {
+                            let mut after_comma = k + 1;
+                            while after_comma < acc.len()
+                                && matches!(acc[after_comma], b' ' | b'\t' | b'\r')
+                            {
+                                after_comma += 1;
+                            }
+                            if after_comma == acc.len() {
+                                self.open_quote = Some(qs);
+                                return false;
+                            }
                         }
-                        if matches!(acc[k], b',' | b']' | b'}')
-                            && oracle.contains_hashed(&acc[qs.open + 1..self.pos], qs.cur_hash)
-                        {
-                            qs.best_oracle_close = Some(self.pos);
+                        let is_delim = if qs.in_nested_array {
+                            is_nested_array_string_close(acc, self.pos)
+                        } else {
+                            is_literal_string_close(acc, self.pos, false)
+                        };
+                        if is_delim {
+                            if qs.first_delim_quote.is_none() {
+                                qs.first_delim_quote = Some(self.pos);
+                            }
+                            if oracle.contains_hashed(&acc[qs.open + 1..self.pos], qs.cur_hash) {
+                                qs.best_oracle_close = Some(self.pos);
+                            }
                         }
                         qs.cur_hash = step_oracle_hash(qs.cur_hash, b);
-                        if !oracle.has_string_prefix(&acc[qs.open + 1..=self.pos]) {
-                            if let Some(c) = qs.best_oracle_close.or(qs.first_same_line_quote) {
-                                closed_at = Some(c);
-                                break;
-                            }
-                            self.pos += 1;
-                            self.open_quote = Some(qs);
-                            return false;
+                        if !oracle.has_string_prefix(&acc[qs.open + 1..=self.pos])
+                            && let Some(c) = qs.best_oracle_close.or(qs.first_delim_quote)
+                        {
+                            closed_at = Some(c);
+                            break;
                         }
                     } else {
-                        if b == b'\n' {
-                            qs.seen_newline = true;
-                        }
                         qs.cur_hash = step_oracle_hash(qs.cur_hash, b);
                     }
                     self.pos += 1;
@@ -438,7 +656,7 @@ impl LiteralCompleteScanner {
                     self.open_quote = Some(qs);
                     return false;
                 }
-                if let Some(c) = qs.best_oracle_close.or(qs.first_same_line_quote) {
+                if let Some(c) = qs.best_oracle_close.or(qs.first_delim_quote) {
                     self.pos = c + 1;
                     continue;
                 }
@@ -453,8 +671,8 @@ impl LiteralCompleteScanner {
                     self.open_quote = Some(LiteralQuoteState {
                         open: self.pos,
                         cur_hash: 0,
-                        seen_newline: false,
-                        first_same_line_quote: None,
+                        in_nested_array: self.depth > 2,
+                        first_delim_quote: None,
                         best_oracle_close: None,
                     });
                     self.pos += 1;

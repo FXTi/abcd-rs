@@ -2542,6 +2542,68 @@ fn adr26_escaped_getenv_emits_honest_fallback() {
     );
 }
 
+#[test]
+fn swept_dead_block_definefunc_neither_drops_closure_nor_hoists_dead_globals() {
+    let mut m = mk_module();
+    let main_fn = add_ret_fn(&mut m, "func_main_0");
+    let dead_fn = add_ret_fn(&mut m, "#*#");
+    m.classes[0].methods.extend([main_fn, dead_fn]);
+
+    // Allocate a block in `m.blocks` + `m.insts` WITHOUT registering it in
+    // `func_main_0.blocks`, mirroring `erek_lift_core::sweep_dead_blocks` on
+    // an empty-range `.catchall` handler (`safe_hole1..6`, `#113`).
+    let swept_blk = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let dead_clo = emit_val(
+        &mut m,
+        swept_blk,
+        Op::DefineFunc {
+            body: dead_fn,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let phantom_global = m.sym.intern("phantomSweptGlobal");
+    push_inst(
+        &mut m,
+        swept_blk,
+        Op::StoreGlobal {
+            name: phantom_global,
+            value: dead_clo,
+        },
+    );
+    push_inst(
+        &mut m,
+        swept_blk,
+        Op::StoreModuleVar {
+            index: 99,
+            value: dead_clo,
+        },
+    );
+    push_inst(&mut m, swept_blk, Op::Return { value: None });
+
+    let consumed = consumed_functions(&m);
+    assert!(
+        !consumed.contains(&dead_fn),
+        "DefineFunc in swept dead block must not mark {dead_fn:?} consumed: {consumed:?}"
+    );
+    assert!(!consumed.contains(&main_fn));
+
+    let out = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        out.stats.function_bodies,
+        m.functions.len(),
+        "every function in `m.functions` must emit:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("phantomSweptGlobal") && !out.text.contains("m99"),
+        "swept dead block must not hoist phantom globals or module slots:\n{}",
+        out.text
+    );
+}
+
 // ── Streaming, batching, orphan equivalence & 256 KiB stack tests (#33) ──
 
 mod batch_and_stack;

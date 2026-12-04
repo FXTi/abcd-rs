@@ -259,9 +259,9 @@ for path, _ in rows:
     }
 
     if full_run {
-        // 2685 test262 rows (origin.kind == "test262"), all version
+        // 3533 test262 rows (origin.kind == "test262"), all version
         // 24.0.0.0 / profile baseline.
-        assert_eq!(fixtures, 2685, "expected 2685 test262 fixtures");
+        assert_eq!(fixtures, 3533, "expected 3533 test262 fixtures");
     }
     assert!(fixtures > 0, "no fixtures selected");
     let skipped: usize = histogram.values().sum();

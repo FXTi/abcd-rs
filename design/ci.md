@@ -44,8 +44,8 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 - **`corpus-build`**: Compiles all release integration binaries **once** into `tier3.tar.zst` via `cargo nextest archive --release --locked`.
 - **`abc-offline`** *(HTTPS tarballs, zero Docker)*: `file-isa`, `file-lift`, `hap-file`, and `erek-decompile` integration gates (`EREK_REQUIRE_FIXTURES=1`).
 - **`abc-analysis`** *(HTTPS tarballs, zero Docker)*: `lift-analysis`, `lift-taint` compiled & OHOS probes, and `wild_haps_public_ohos_taint_scale_gate`.
-- **`abc-vm`** *(Docker `oracle-abc`)*: `--merge-abc` e2e oracle (`12.0.6.0`–`24.0.0.0`), `v2lift`/`v2opt`/`v2inline` `ark_js_vm` behavioral equivalence (`1,149/1,149`), and `test262` VM rewrite oracle (`2,685` rows).
-- **`abc-dream`** *(Docker `oracle-abc` + `.config/nextest.toml` group isolation)*: Core-25 `wild-gate`, `1,149/1,149` corpus dream gate, `2,685` `test262` dream gate, Stage A/B gates, and Node runtime evidence.
+- **`abc-vm`** *(Docker `oracle-abc`)*: `--merge-abc` e2e oracle (`12.0.6.0`–`24.0.0.0`), `v2lift`/`v2opt`/`v2inline` `ark_js_vm` behavioral equivalence (`1,536/1,536`), and `test262` VM rewrite oracle (`3,533` rows).
+- **`abc-dream`** *(Docker `oracle-abc` + `.config/nextest.toml` group isolation)*: Core-25 `wild-gate`, `1,475/1,536` corpus dream gate, `3,500/3,533` `test262` dream gate, Stage A/B gates, and Node runtime evidence.
 - **`hbc-oracle`** *(HTTPS `toolchain-hermes-v2` + `corpus-hbc-v2`, zero Docker)*: `hermes_cli_oracle`, `hermes_cli_lift_oracle`, `hermes_v99_vm_oracle`, `7,706`-fixture `hbc_corpus_offline_gate`, `hbc_v99_rewrite_vm_gate`, and `6,833`-row live `hermesc`/`hermes` `hbc_dream_gate` across `v84`, `v89`, `v96`, `v98`, and `v99`.
 
 ### Tier 4 — 3-Way Parallel Coverage & Sanitizers (`main` / nightly / FFI-path PRs / `ci:full` label)
@@ -59,4 +59,4 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 
 ## 4. Self-Cleaning Divergence Ledgers
 
-The JSON ledgers in `scripts/` (`pandasm-dis-divergences.json`, `pandasm-asm-divergences.json`, `test262-vm-divergences.json`, `test262-dream-divergences.json`, `wild-dream-divergences.json`) fail CI in **both** directions: regressions fail as undocumented divergences, and fixed entries fail as stale rows until deleted.
+The JSON ledgers in `scripts/` (`pandasm-dis-divergences.json`, `pandasm-asm-divergences.json`, `test262-vm-divergences.json`, `dream-gate-divergences.json`, `test262-dream-divergences.json`, `wild-dream-divergences.json`, `hbc-dream-divergences.json`) fail CI in **both** directions: regressions fail as undocumented divergences, and fixed entries fail as stale rows until deleted.

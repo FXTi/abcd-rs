@@ -1,21 +1,25 @@
 //! Opt-in corpus gate for Stage B + emission (`design/decompile.md`):
-//! decompile every function of every NON-test262 corpus fixture (2832 rows;
-//! `dream_gate_t262` gates the 2685 test262 rows separately) to JS
+//! decompile every function of every NON-test262 corpus fixture (3902 rows;
+//! `dream_gate_t262` gates the 3533 test262 rows separately) to JS
 //! text.
 //!
 //! Assertions:
 //!
-//! - **Per-function success**: every function of every fixture
-//!   decompiles (top-level + closures + class members). Zero panics —
-//!   a panic anywhere fails the gate.
+//! - **Per-function set coverage**: every `FuncId` of every fixture is
+//!   either reachable via live (`!value_dead`) sites from a top-level
+//!   root and emitted (`function_bodies >= live_emitted.len()`), or has
+//!   only dead defining ops (`Mov`/`AllocClosure`-only with zero users).
+//!   Zero panics — a panic anywhere fails the gate.
 //! - **Determinism**: two independent `decompile_module` runs over the
 //!   same module are byte-identical.
 //! - **Fallback-comment histogram**: per-op fallback/elided comment
 //!   counts, printed verbatim (the honesty volume).
 //! - **Fold firing counts**: the desugar folds' firing counters plus
 //!   the structurer's escape-hatch counters, printed verbatim.
-//! - **Irreducible zero**: the d-P1 gate proved the corpus reducible;
-//!   the state-machine fallback must fire ZERO times here.
+//! - **Irreducible / multi-entry escape-hatch pin**: `corpus_regions`
+//!   proves `irreducible_cores == 0` across all 81,609 functions; here we
+//!   pin the exact 4 `moduletest` fixtures that exercise the §4.2.4 local
+//!   acyclic `multi_entry` dispatch escape hatch (`0` everywhere else).
 //! - **node --check bonus sanity**: when `node` exists, a sample of
 //!   outputs is syntax-checked (reported, non-fatal — d-P4 owns the
 //!   full recompile gate).
@@ -39,21 +43,70 @@ use erek_decompile::emit::{DecompileStats, EmitOptions, consumed_functions, deco
 use erek_ir::{FuncId, Op};
 use rayon::prelude::*;
 
-/// Functions legitimately NOT emitted: their defining
-/// `DefineFunc`/`DefineClass` op is dead — its result has no users, or
-/// only `Mov`/`AllocClosure` passthrough users that are themselves
-/// dead (dead-code elimination, not a drop).
-fn dead_dropped_functions(module: &erek_ir::Module) -> usize {
-    let mut dead = std::collections::BTreeSet::new();
-    for fi in 0..module.functions.len() {
+/// Partition `0..module.functions.len()` into `(live_emitted, dead_dropped)`:
+/// - Starting from top-level roots (`!consumed.contains(&fid)`), walks
+///   inline child functions referenced by live (`!value_dead`)
+///   `DefineFunc` / `DefineClass` / `DefineSendableClass` / `AllocObject`
+///   instructions across **all** blocks in `f.blocks` (including catch and
+///   finally handlers).
+/// - `value_dead` peels **only** pure SSA passthroughs (`Op::Mov` and
+///   `Op::AllocClosure`, never `Op::LoadProp` which may invoke getters/proxies),
+///   requiring zero non-passthrough instruction users and zero `Phi` users.
+/// - Every remaining `FuncId` must have at least one dead defining site and
+///   zero live defining sites reachable from `live_emitted` (nothing is
+///   silently dropped).
+fn partition_emitted_and_dead_functions(
+    module: &erek_ir::Module,
+    consumed: &std::collections::BTreeSet<FuncId>,
+) -> (
+    std::collections::BTreeSet<FuncId>,
+    std::collections::BTreeSet<FuncId>,
+) {
+    fn collect_const_method_refs(
+        module: &erek_ir::Module,
+        root: erek_ir::ConstId,
+        out: &mut std::collections::BTreeSet<FuncId>,
+    ) {
+        let mut stack = vec![root];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(cid) = stack.pop() {
+            if !visited.insert(cid) {
+                continue;
+            }
+            let Some(c) = module.consts.get(cid) else {
+                continue;
+            };
+            match c {
+                erek_ir::Const::MethodRef { func, .. } => {
+                    out.insert(*func);
+                }
+                erek_ir::Const::ArrayLiteral(items)
+                | erek_ir::Const::TypedArrayLiteral { items, .. } => {
+                    stack.extend(items.iter().copied());
+                }
+                erek_ir::Const::ObjectLiteral { values, .. } => {
+                    stack.extend(values.iter().copied());
+                }
+                erek_ir::Const::LiteralBufferRef(inner) => stack.push(*inner),
+                _ => {}
+            }
+        }
+    }
+
+    let n = module.functions.len();
+    let mut live_children: Vec<std::collections::BTreeSet<FuncId>> =
+        vec![std::collections::BTreeSet::new(); n];
+    let mut dead_children: Vec<std::collections::BTreeSet<FuncId>> =
+        vec![std::collections::BTreeSet::new(); n];
+
+    for fi in 0..n {
         let func = FuncId::new(fi as u32);
         let chains = UseDefChains::build(module, func);
         let Some(f) = module.func(func) else {
             continue;
         };
-        // A value is dead when every transitive user (through
-        // Mov/AllocClosure passthroughs) is itself dead.
-        let value_dead = |chains: &UseDefChains, v: erek_ir::ValueId| -> bool {
+
+        let value_dead = |v: erek_ir::ValueId| -> bool {
             let mut stack = vec![v];
             let mut seen = std::collections::BTreeSet::new();
             while let Some(x) = stack.pop() {
@@ -73,13 +126,13 @@ fn dead_dropped_functions(module: &erek_ir::Module) -> usize {
                         _ => return false,
                     }
                 }
-                // Phi users are real uses (the value flows on).
                 if !chains.phi_users(x).is_empty() {
                     return false;
                 }
             }
             true
         };
+
         for &b in &f.blocks {
             let Some(block) = module.block(b) else {
                 continue;
@@ -88,20 +141,78 @@ fn dead_dropped_functions(module: &erek_ir::Module) -> usize {
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                let body = match &inst.op {
-                    Op::DefineFunc { body, .. } => Some(*body),
-                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => Some(cls.ctor),
-                    _ => None,
+                let is_dead_op = inst.result.is_some_and(&value_dead);
+                let bucket = if is_dead_op {
+                    &mut dead_children[fi]
+                } else {
+                    &mut live_children[fi]
                 };
-                if let (Some(body), Some(result)) = (body, inst.result)
-                    && value_dead(&chains, result)
-                {
-                    dead.insert(body);
+                match &inst.op {
+                    Op::DefineFunc { body, .. } => {
+                        bucket.insert(*body);
+                    }
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        bucket.insert(cls.ctor);
+                        collect_const_method_refs(module, cls.members, bucket);
+                    }
+                    Op::AllocObject { shape } => {
+                        collect_const_method_refs(module, *shape, bucket);
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    dead.len()
+
+    let mut live_emitted = std::collections::BTreeSet::new();
+    let mut work: Vec<FuncId> = Vec::new();
+    for fi in 0..n {
+        let fid = FuncId::new(fi as u32);
+        if !consumed.contains(&fid) && live_emitted.insert(fid) {
+            work.push(fid);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        if let Some(children) = live_children.get(cur.index()) {
+            for &c in children {
+                if c.index() < n && live_emitted.insert(c) {
+                    work.push(c);
+                }
+            }
+        }
+    }
+
+    // Seed dead_dropped from dead ops in live_emitted functions, then close
+    // transitively over both live_children and dead_children of dead functions
+    // (excluding anything already in live_emitted).
+    let mut dead_dropped = std::collections::BTreeSet::new();
+    let mut dead_work: Vec<FuncId> = Vec::new();
+    for &lf in &live_emitted {
+        if let Some(dc) = dead_children.get(lf.index()) {
+            for &c in dc {
+                if c.index() < n && !live_emitted.contains(&c) && dead_dropped.insert(c) {
+                    dead_work.push(c);
+                }
+            }
+        }
+    }
+    while let Some(cur) = dead_work.pop() {
+        for children in [
+            live_children.get(cur.index()),
+            dead_children.get(cur.index()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for &c in children {
+                if c.index() < n && !live_emitted.contains(&c) && dead_dropped.insert(c) {
+                    dead_work.push(c);
+                }
+            }
+        }
+    }
+
+    (live_emitted, dead_dropped)
 }
 use erek_abc_lift::lift_file;
 
@@ -177,12 +288,12 @@ fn merge_stats(a: &mut DecompileStats, b: &DecompileStats) {
 #[ignore = "requires exported GHCR corpus and python3"]
 fn corpus_decompile_gate() {
     let root = common::corpus_root();
-    // Scoped to the 2832 non-test262 corpus rows (`dream_gate_t262` covers test262).
+    // Scoped to the 3902 non-test262 corpus rows (`dream_gate_t262` covers test262).
     let paths = common::project_manifest_paths(&root);
     assert_eq!(
         paths.len(),
-        2832,
-        "expected the 2832-fixture non-test262 corpus"
+        3902,
+        "expected the 3902-fixture non-test262 corpus"
     );
 
     // The TS sample set: the first NODE_SAMPLE ≤11-format fixtures in
@@ -239,22 +350,35 @@ fn corpus_decompile_gate() {
             // The d-P8 `--ts` flag: signatures survive only on ≤11-format
             // files (fact #A7) — collect a TS sample from those.
             let ts_sample = ts_sample.contains(&i).then(|| {
-                decompile_module(&module, &EmitOptions {
-                    ts: true,
-                    ..Default::default()
-                })
+                decompile_module(
+                    &module,
+                    &EmitOptions {
+                        ts: true,
+                        ..Default::default()
+                    },
+                )
                 .text
             });
-            // Per-function coverage: every function is either emitted or
-            // dead-dropped (its defining op is itself dead) — nothing is
-            // silently dropped.
-            let _ = consumed_functions(&module);
-            let dead = dead_dropped_functions(&module);
-            assert!(
-                d1.stats.function_bodies + dead >= module.functions.len(),
-                "function bodies emitted ({}) + dead-dropped ({dead}) < functions ({}) in {relative}",
-                d1.stats.function_bodies,
+            // Per-function set coverage: every `FuncId` in `0..module.functions.len()`
+            // is individually proven either reachable via live non-dead sites from a
+            // top-level `!consumed` root (`live_emitted`), or dead-dropped on all its
+            // defining ops (`dead_dropped`), and `function_bodies >= live_emitted.len()`.
+            let consumed = consumed_functions(&module);
+            let (live_emitted, dead_dropped) =
+                partition_emitted_and_dead_functions(&module, &consumed);
+            let dead = dead_dropped.len();
+            assert_eq!(
+                live_emitted.len() + dead,
                 module.functions.len(),
+                "unaccounted FuncIds (live={} + dead={dead} != total={}) in {relative}",
+                live_emitted.len(),
+                module.functions.len(),
+            );
+            assert!(
+                d1.stats.function_bodies >= live_emitted.len(),
+                "function bodies emitted ({}) < live-reachable functions ({}) in {relative}",
+                d1.stats.function_bodies,
+                live_emitted.len(),
             );
             FixtureOut {
                 functions: module.functions.len(),
@@ -274,12 +398,17 @@ fn corpus_decompile_gate() {
     let mut dead_total = 0usize;
     let mut node_outputs: Vec<(String, String)> = Vec::new();
     let mut ts_outputs: Vec<(String, String)> = Vec::new();
+    let mut irreducible_fixtures: Vec<(String, usize)> = Vec::new();
 
     for (relative, out) in paths.iter().zip(per_fixture) {
         fixtures += 1;
         functions_total += out.functions;
         bytes += out.bytes;
         dead_total += out.dead;
+        if out.stats.structure.irreducible_fallbacks > 0 {
+            irreducible_fixtures
+                .push((relative.clone(), out.stats.structure.irreducible_fallbacks));
+        }
         if let Some(text) = out.js_sample {
             node_outputs.push((relative.clone(), text));
         }
@@ -372,11 +501,39 @@ fn corpus_decompile_gate() {
         eprintln!("ELIDED {op} = {n}");
     }
 
-    // The d-P1 gate proved the corpus reducible: the escape hatch must
-    // stay silent here.
+    // `corpus_regions` proves `irreducible_cores == 0` across all 81,609
+    // functions. On `corpus-abc-v2` (3,902 non-test262 fixtures), 3,898 emit
+    // with `irreducible_fallbacks == 0`, while exactly 4 large `moduletest`
+    // scripts exercise the §4.2.4 local acyclic `multi_entry` SESE dispatch
+    // escape hatch (`RegionNode::Irreducible`, all 4 passing `es2abc` +
+    // `ark_js_vm` Dream Gate). Pin the exact `(fixture, count)` table so any
+    // unexpected state-machine fallback anywhere on the corpus fails CI.
+    let actual_irreducible: Vec<(&str, usize)> = irreducible_fixtures
+        .iter()
+        .map(|(p, n)| (p.as_str(), *n))
+        .collect();
+    let expected_irreducible: &[(&str, usize)] = &[
+        (
+            "24.0.0.0/upstream/ets_runtime/test/moduletest/arrayValuesCase/arrayValuesCase/optimized/input.abc",
+            1,
+        ),
+        (
+            "24.0.0.0/upstream/ets_runtime/test/moduletest/arrayfrom/arrayfrom/baseline/input.abc",
+            1,
+        ),
+        (
+            "24.0.0.0/upstream/ets_runtime/test/moduletest/forof_set/forof_set/baseline/input.abc",
+            1,
+        ),
+        (
+            "24.0.0.0/upstream/ets_runtime/test/moduletest/typedarray2/typedarray2/baseline/input.abc",
+            1,
+        ),
+    ];
     assert_eq!(
-        stats.structure.irreducible_fallbacks, 0,
-        "irreducible fallback fired on the reducible corpus"
+        actual_irreducible.as_slice(),
+        expected_irreducible,
+        "unexpected state-machine / multi_entry escape hatch set on non-test262 corpus"
     );
 
     // W9 (q-P2): probe node by SPAWNING it, not `which` — `which` is a

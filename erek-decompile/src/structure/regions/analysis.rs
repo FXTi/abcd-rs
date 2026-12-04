@@ -371,10 +371,78 @@ pub(super) fn project_try_regions(
     let mut in_p_count = vec![0usize; nodes.map_or(0, <[RegionNode]>::len)];
     let mut touched: Vec<RegionId> = Vec::new();
     let _ = word_len;
+    let all_handlers: HashSet<BlockId> = try_regions
+        .iter()
+        .flat_map(|tr| tr.catches.iter().map(|c| c.handler))
+        .collect();
+    let raw_protected_sets: Vec<BTreeSet<BlockId>> = try_regions
+        .iter()
+        .map(|tr| tr.protected.iter().copied().collect())
+        .collect();
+    let mut raw_owners: HashMap<BlockId, Vec<usize>> = HashMap::new();
+    for (j, set) in raw_protected_sets.iter().enumerate() {
+        for &b in set {
+            raw_owners.entry(b).or_default().push(j);
+        }
+    }
+    let pure_branch_target = |b: BlockId| -> Option<BlockId> {
+        let bb = module.block(b)?;
+        let (&last, prefix) = bb.insts.split_last()?;
+        if !prefix.iter().all(|&id| {
+            matches!(
+                module.inst(id).map(|inst| &inst.op),
+                Some(erek_ir::Op::Phi { .. })
+            )
+        }) {
+            return None;
+        }
+        match module.inst(last).map(|inst| &inst.op) {
+            Some(erek_ir::Op::Branch { dest }) if normal_succs(b).as_slice() == [*dest] => {
+                Some(*dest)
+            }
+            _ => None,
+        }
+    };
 
     for (i, tr) in try_regions.iter().enumerate() {
-        let protected: BTreeSet<BlockId> = tr.protected.iter().copied().collect();
+        let orig_prot = &raw_protected_sets[i];
+        let mut protected: BTreeSet<BlockId> = orig_prot.clone();
         let handlers: Vec<BlockId> = tr.catches.iter().map(|c| c.handler).collect();
+        // Single-pass absorption of single-block pure `Phi* + Branch` internal
+        // back-edge / trampoline blocks whose Normal predecessors and branch
+        // target all lie inside `orig_prot` (`#113`: `es2abc --opt-level 2` ends
+        // `.catchall` right before a trailing non-throwing `jmp loop_header`).
+        // Requiring every existing `TryRegion` owner of `cand` to be a superset
+        // of `orig_prot` preserves pairwise laminarity (`LOW-1`).
+        for &b in orig_prot {
+            for cand in normal_succs(b) {
+                if protected.contains(&cand)
+                    || cand == func_entry
+                    || all_handlers.contains(&cand)
+                    || !block_set.contains(&cand)
+                {
+                    continue;
+                }
+                let Some(dest) = pure_branch_target(cand) else {
+                    continue;
+                };
+                if !orig_prot.contains(&dest) {
+                    continue;
+                }
+                let preds = normal_preds(cand);
+                if preds.is_empty() || !preds.iter().all(|p| orig_prot.contains(p)) {
+                    continue;
+                }
+                if raw_owners.get(&cand).is_some_and(|owners| {
+                    owners
+                        .iter()
+                        .any(|&j| !orig_prot.is_subset(&raw_protected_sets[j]))
+                }) {
+                    continue;
+                }
+                protected.insert(cand);
+            }
+        }
         for &h in &handlers {
             if protected.contains(&h) {
                 errors.push(RegionError::HandlerInsideProtected {

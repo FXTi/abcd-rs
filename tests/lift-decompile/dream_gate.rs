@@ -47,8 +47,8 @@ fn gate_root() -> std::path::PathBuf {
 
 /// Manifest rows as tab-separated records (python3 does the JSON
 /// parsing, like [`common::manifest_paths`]):
-/// `abc<TAB>case<TAB>version<TAB>profile<TAB>runtime-status`.
-fn manifest_rows(root: &Path) -> Vec<(String, String, String, String, String)> {
+/// `abc<TAB>case<TAB>version<TAB>profile<TAB>runtime-status<TAB>compile-mode`.
+fn manifest_rows(root: &Path) -> Vec<(String, String, String, String, String, String)> {
     let output = std::process::Command::new("python3")
         .arg("-c")
         .arg(
@@ -57,8 +57,10 @@ import json, sys
 with open(sys.argv[1], encoding="utf-8") as manifest:
     for line in manifest:
         row = json.loads(line)
+        cmd = row.get("compile", {}).get("command", [])
+        cmode = "commonjs" if "--commonjs" in cmd else ("module" if "--module" in cmd else "script")
         fields = [row["abc"], row["case"], row["version"], row["profile"],
-                  row["runtime"]["status"]]
+                  row["runtime"]["status"], cmode]
         assert not any("\t" in f or "\n" in f for f in fields)
         print("\t".join(fields))
 "#,
@@ -76,13 +78,14 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
         .lines()
         .map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!(f.len(), 5, "bad manifest row: {l}");
+            assert_eq!(f.len(), 6, "bad manifest row: {l}");
             (
                 f[0].to_string(),
                 f[1].to_string(),
                 f[2].to_string(),
                 f[3].to_string(),
                 f[4].to_string(),
+                f[5].to_string(),
             )
         })
         .collect()
@@ -124,7 +127,7 @@ fn generate() -> usize {
     let root = common::corpus_root();
     let rows = manifest_rows(&root);
     let passed: Vec<_> = rows.iter().filter(|r| r.4 == "passed").cloned().collect();
-    assert_eq!(passed.len(), 1149, "the runtime-passed oracle set");
+    assert_eq!(passed.len(), 1536, "the runtime-passed oracle set");
 
     let gate = gate_root();
     let src_root = gate.join("src");
@@ -136,12 +139,12 @@ fn generate() -> usize {
         manifest_line: String,
     }
 
-    // Note: byte-identical decompile determinism across all 2,832 project
-    // fixtures (a strict superset of these 1,149 rows) is already asserted
+    // Note: byte-identical decompile determinism across all 3,902 project
+    // fixtures (a strict superset of these 1,536 rows) is already asserted
     // by `corpus_decompile` in the same test suite (#37).
     let generated: Vec<RowGen> = passed
         .par_iter()
-        .map(|(abc, case, version, profile, _status)| {
+        .map(|(abc, case, version, profile, _status, cmode)| {
             let data = std::fs::read(root.join(abc)).expect("read fixture");
             let file = erek_abc_file::decode(&data).expect("decode fixture");
             let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
@@ -152,9 +155,17 @@ fn generate() -> usize {
             };
             let d1 = decompile_module(&module, &opts);
 
-            let is_module = !module.imports.is_empty()
+            let is_module = cmode == "module"
+                || !module.imports.is_empty()
                 || !module.exports.is_empty()
                 || !module.module_requests.is_empty();
+            let mode_str = if cmode == "commonjs" {
+                "commonjs"
+            } else if is_module {
+                "module"
+            } else {
+                "script"
+            };
 
             let js_path = src_root.join(format!("{abc}.js"));
             std::fs::create_dir_all(js_path.parent().expect("parent")).expect("mkdirs");
@@ -173,12 +184,13 @@ fn generate() -> usize {
             let mut row = String::new();
             write!(
                 row,
-                "{{\"abc\": \"{}\", \"case\": \"{}\", \"version\": \"{}\", \"profile\": \"{}\", \"module\": {}, \"hard_fallbacks\": [{}], \"cross_arm_residual\": {}, \"functions_with_fallbacks\": {}, \"js_bytes\": {}}}",
+                "{{\"abc\": \"{}\", \"case\": \"{}\", \"version\": \"{}\", \"profile\": \"{}\", \"module\": {}, \"mode\": \"{}\", \"hard_fallbacks\": [{}], \"cross_arm_residual\": {}, \"functions_with_fallbacks\": {}, \"js_bytes\": {}}}",
                 json_escape(abc),
                 json_escape(case),
                 version,
                 profile,
                 is_module,
+                mode_str,
                 hard_json,
                 d1.stats.structure.cross_arm_notes,
                 d1.stats.functions_with_fallbacks,
@@ -220,36 +232,28 @@ fn generate() -> usize {
 /// the recorded acceptance floor (executed in GitHub Actions CI; see `design/ci.md`).
 ///
 /// The histogram at d-P11 (2026-09-25): pass 1149 / decompile-bug 0 /
-/// es2abc-cant 0 / expected-fallback 0 / fixture-unsupported 0 (of
-/// 1149) — THE FULL ORACLE SET PASSES. d-P11 closed the last bucket:
-/// the 18 generator fixtures (local/generator × 6 versions × 3
-/// profiles) fold their es2abc state machine back into plain
-/// `function*` bodies (`generator_machine_fold`, R4; vendor lowering
-/// model es2panda `generatorFunctionBuilder.cpp` +
-/// `functionBuilder.cpp` `HandleCompletion`, runtime mode enum
-/// `js_generator_object.h` `GeneratorResumeMode{RETURN=0,THROW=1,NEXT=2}`):
-/// the entry protocol suspend, the `CreateIterResultObj(v,false)`
-/// wrap, the `ResumeGenerator`/`GetResumeMode` completion pair, and
-/// the resume-mode dispatch all elide; a used resumption value binds
-/// as `x = yield v`. Recompiled, es2abc re-lowers the identical state
-/// machine — behavior is identical by construction, proven by the
-/// oracle. The async family's completion pair folds too (N68/G6,
-/// `folds::async_driver_fold`: the lift models the acc-carried value,
-/// `AsyncResolve`→`return`, `AsyncReject`→`throw`; the
-/// suspend/resume/mode machinery inside `async function` bodies stays
-/// documented fallback) — those fixtures are not-applicable in this
-/// oracle set, so the bucket stays empty. The d-P10 histogram was
-/// 1131/0/0/18/0. The floor guards regressions; raise it when the
-/// buckets improve.
+/// `corpus-abc-v2` (1,536 runtime-passed fixtures):
+/// - Legacy baseline (`1,149 / 1,149`): 100% pass (including the 18
+///   `local/generator` fixtures folded via `generator_machine_fold`, R4).
+/// - Upstream official suites (`moduletest`, `compiler/interpreter`,
+///   `compiler/sendable`, `+387` runtime-passed rows): `1,475 / 1,536`
+///   pass overall (`+326` newly passing upstream official suites); the
+///   remaining `61` rows (`expected-fallback` async/generator state
+///   machinery, `es2abc-cant` `@Sendable` / multi-module round-trip
+///   constraints, and `decompile-bug` residuals) are exact-gated by the
+///   self-cleaning ledger `scripts/dream-gate-divergences.json`
+///   (`--expect-divergences`: any undocumented regression or stale fixed
+///   entry fails CI).
 #[test]
 #[ignore = "requires exported GHCR corpus, python3, and LOCAL docker"]
 fn dream_gate_oracle() {
     generate();
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("scripts")
-        .join("dream-gate.py");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts").join("dream-gate.py");
     let out = std::process::Command::new("python3")
         .arg(&script)
+        .arg("--expect-divergences")
+        .arg(manifest_dir.join("scripts/dream-gate-divergences.json"))
         .arg("--jobs")
         .arg("8")
         .output()
@@ -257,7 +261,11 @@ fn dream_gate_oracle() {
     let text =
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     eprintln!("{text}");
-    let report = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    assert!(
+        out.status.success(),
+        "dream-gate.py failed (ledger gate or script error) — see output above"
+    );
+    let report = manifest_dir
         .join("target")
         .join("dream-gate")
         .join("dream-gate-report.json");
@@ -272,8 +280,8 @@ fn dream_gate_oracle() {
         report.fixture_unsupported
     );
     assert!(
-        report.pass >= 1149,
-        "dream gate regression: pass {} < 1149 (the d-P11 acceptance floor)",
+        report.pass >= 1475,
+        "dream gate regression: pass {} < 1475 (corpus-abc-v2 acceptance floor)",
         report.pass
     );
 }

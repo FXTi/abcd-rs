@@ -617,3 +617,299 @@ fn static_dialect_does_not_treat_version_as_dynamic_12x_header_table() {
         "Static 0.1.0.7 must not fall into <=12.0.6.0 dynamic header literal table: {text}"
     );
 }
+
+#[test]
+fn array_and_string_field_defaults_and_dot_record_collision_roundtrip() {
+    let mut file = file_at(Version::new(24, 0, 0, 0));
+    // Intern external slash-form BEFORE defined dot-form to exercise raw-byte record ordering.
+    let ext_desc = file.strings.get_or_intern("Linput/CallSiteReplacement;");
+    file.classes.insert(
+        ext_desc,
+        Class {
+            descriptor: ext_desc,
+            name: ext_desc,
+            access_flags: AccessFlags::empty(),
+            source_lang: SourceLang::PandaAssembly,
+            source_file: None,
+            is_external: true,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: Vec::new(),
+            fields: Vec::new(),
+            annotations: crate::model::Annotations::default(),
+        },
+    );
+
+    // 3D f64[][][] field default: [[[1, -2.5]], [[]]]
+    file.literal_arrays.push(crate::LiteralArray::new(vec![
+        LiteralValue::Double(1.0),
+        LiteralValue::Double(-2.5),
+    ]));
+    file.literal_arrays.push(crate::LiteralArray::new(vec![
+        LiteralValue::BuiltinTypeIndex(0),
+    ]));
+    file.literal_arrays
+        .push(crate::LiteralArray::new(vec![LiteralValue::LiteralArray(
+            LiteralArrayIdx(0),
+        )]));
+    file.literal_arrays
+        .push(crate::LiteralArray::new(vec![LiteralValue::LiteralArray(
+            LiteralArrayIdx(1),
+        )]));
+    file.literal_arrays.push(crate::LiteralArray::new(vec![
+        LiteralValue::LiteralArray(LiteralArrayIdx(2)),
+        LiteralValue::LiteralArray(LiteralArrayIdx(3)),
+    ]));
+    // Nested 2D bool array for method annotation: [[1, 0], []]
+    file.literal_arrays.push(crate::LiteralArray::new(vec![
+        LiteralValue::Bool(true),
+        LiteralValue::Bool(false),
+    ]));
+    file.literal_arrays.push(crate::LiteralArray::new(vec![
+        LiteralValue::BuiltinTypeIndex(1),
+    ]));
+
+    let pstr_dot = file.strings.get_or_intern("Lpanda.String;");
+    let pstr_slash = file.strings.get_or_intern("Lpanda/String;");
+    let arr3d_f64 = file.strings.get_or_intern("[[[D");
+    let hello = file.strings.get_or_intern("Hello");
+    let world = file.strings.get_or_intern("World");
+    let fields = vec![
+        bare_field(
+            &mut file,
+            "s1",
+            Type::Reference(pstr_dot),
+            Some(FieldValue::String(hello)),
+        ),
+        bare_field(
+            &mut file,
+            "s2",
+            Type::Reference(pstr_slash),
+            Some(FieldValue::String(world)),
+        ),
+        bare_field(
+            &mut file,
+            "arr",
+            Type::Reference(arr3d_f64),
+            Some(FieldValue::literal_array_ref(LiteralArrayIdx(4))),
+        ),
+    ];
+    add_class(&mut file, "Linput.CallSiteReplacement;", vec![], fields);
+
+    let mut m = bare_method(
+        &mut file,
+        "f",
+        0,
+        Some(body_of(vec![erek_abc_isa::insn::Returnundefined::new()])),
+    );
+    let anno_desc = file.strings.get_or_intern("Linput.CallSiteReplacement;");
+    let elem_name = file.strings.get_or_intern("flags");
+    m.annotations.compile_time.push(Annotation {
+        class_descriptor: anno_desc,
+        elements: vec![crate::AnnotationElem {
+            name: elem_name,
+            value: AnnotationValue::LiteralArray(vec![
+                LiteralValue::LiteralArray(LiteralArrayIdx(5)),
+                LiteralValue::LiteralArray(LiteralArrayIdx(6)),
+            ]),
+        }],
+    });
+    add_class(&mut file, "L_GLOBAL;", vec![m], vec![]);
+
+    let pre_text = String::from_utf8(emit_file(&file, "input.abc")).expect("utf8");
+    assert!(
+        pre_text.contains(".record input.CallSiteReplacement {\n"),
+        "{pre_text}"
+    );
+    assert!(
+        !pre_text.contains(".record input.CallSiteReplacement <external>"),
+        "{pre_text}"
+    );
+
+    let abc = crate::encode(&file).expect("encode");
+    let summary = crate::inspect_summary(&abc, true).expect("inspect_summary");
+    let decoded = crate::decode(&abc).expect("decode");
+    assert_eq!(summary.literal_arrays, decoded.literal_arrays.len());
+    assert_eq!(summary.strings, decoded.strings.len());
+
+    let text = String::from_utf8(emit_file(&decoded, "input.abc")).expect("utf8");
+    assert!(
+        text.contains("# LITERALS\n\n\n# ===================="),
+        "{text}"
+    );
+    assert!(text.contains("\tpanda.String s1 = \"Hello\"\n"), "{text}");
+    assert!(text.contains("\tpanda.String s2 = \"World\"\n"), "{text}");
+    assert!(
+        text.contains("\tf64[][][] arr = [[[1, -2.5]], [[]]]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Linput.CallSiteReplacement:\n\tu1[][] flags { [[1, 0], []] }\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cyclic_and_deep_literal_arrays_render_without_recursion_on_256k_stack() {
+    // 1. Cyclic reference triggers `<recursive literal array 0x...>` and `any[][]` without looping.
+    let mut cyc = file_at(Version::new(24, 0, 0, 0));
+    cyc.literal_arrays
+        .push(crate::LiteralArray::with_source_offset(
+            0xabc,
+            vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))],
+        ));
+    let arr_ty = cyc.strings.get_or_intern("[[D");
+    let f = bare_field(
+        &mut cyc,
+        "cyc",
+        Type::Reference(arr_ty),
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(0),
+            source_offset: Some(0xabc),
+        }),
+    );
+    let mut m = bare_method(
+        &mut cyc,
+        "f",
+        0,
+        Some(body_of(vec![erek_abc_isa::insn::Returnundefined::new()])),
+    );
+    let anno_desc = cyc.strings.get_or_intern("LAnno;");
+    let elem = cyc.strings.get_or_intern("a");
+    m.annotations.compile_time.push(Annotation {
+        class_descriptor: anno_desc,
+        elements: vec![crate::AnnotationElem {
+            name: elem,
+            value: AnnotationValue::LiteralArray(vec![LiteralValue::LiteralArray(
+                LiteralArrayIdx(0),
+            )]),
+        }],
+    });
+    add_class(&mut cyc, "LAnno;", vec![], vec![f]);
+    add_class(&mut cyc, "L_GLOBAL;", vec![m], vec![]);
+    let cyc_text = String::from_utf8(emit_file(&cyc, "cyc.abc")).expect("utf8");
+    assert!(
+        cyc_text.contains("\tf64[][] cyc = [\"<recursive literal array 0xabc>\"]\n"),
+        "{cyc_text}"
+    );
+    assert!(
+        cyc_text.contains("LAnno:\n\tany[][][] a { [[\"<recursive literal array 0xabc>\"]] }\n"),
+        "{cyc_text}"
+    );
+
+    // 2. Deep 1,024-level nested literal array renders on a 256 KiB thread stack.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let depth = 1_024usize;
+            let mut deep = file_at(Version::new(24, 0, 0, 0));
+            deep.literal_arrays.push(crate::LiteralArray::new(vec![
+                LiteralValue::BuiltinTypeIndex(2),
+            ]));
+            for i in 1..depth {
+                deep.literal_arrays.push(crate::LiteralArray::new(vec![
+                    LiteralValue::LiteralArray(LiteralArrayIdx((i - 1) as u32)),
+                ]));
+            }
+            let arr_desc = deep.strings.get_or_intern("[Lpanda/String;");
+            let f = bare_field(
+                &mut deep,
+                "d",
+                Type::Reference(arr_desc),
+                Some(FieldValue::literal_array_ref(LiteralArrayIdx(
+                    (depth - 1) as u32,
+                ))),
+            );
+            add_class(&mut deep, "LDeep;", vec![], vec![f]);
+            let out = emit_file(&deep, "deep.abc");
+            assert!(out.windows(16).any(|w| w == b"[[[[[[[[[[[[[[[["));
+        })
+        .expect("spawn 256k thread")
+        .join()
+        .expect("join 256k thread");
+}
+
+#[test]
+fn diamond_literal_array_dag_truncates_in_bounded_time_and_memory() {
+    let mut file = file_at(Version::new(24, 0, 0, 0));
+    // A_40 = {DOUBLE 1.0} at index 0; A_{39..=0} each reference their child twice (2^40 leaves).
+    file.literal_arrays
+        .push(crate::LiteralArray::new(vec![LiteralValue::Double(1.0)]));
+    for prev in 0..40u32 {
+        let child = LiteralValue::LiteralArray(LiteralArrayIdx(prev));
+        file.literal_arrays
+            .push(crate::LiteralArray::new(vec![child.clone(), child]));
+    }
+    let root_idx = LiteralArrayIdx(40);
+
+    let arr_desc = file.strings.get_or_intern(format!("{}D", "[".repeat(41)));
+    let field = bare_field(
+        &mut file,
+        "bomb_field",
+        Type::Reference(arr_desc),
+        Some(FieldValue::literal_array_ref(root_idx)),
+    );
+    add_class(&mut file, "LBombRecord;", vec![], vec![field]);
+
+    let mut m = bare_method(
+        &mut file,
+        "f",
+        0,
+        Some(body_of(vec![erek_abc_isa::insn::Returnundefined::new()])),
+    );
+    let anno_desc = file.strings.get_or_intern("LBombAnno;");
+    let elem_name = file.strings.get_or_intern("bomb_ann");
+    m.annotations.compile_time.push(Annotation {
+        class_descriptor: anno_desc,
+        elements: vec![crate::AnnotationElem {
+            name: elem_name,
+            value: AnnotationValue::LiteralArray(vec![
+                LiteralValue::LiteralArray(LiteralArrayIdx(39)),
+                LiteralValue::LiteralArray(LiteralArrayIdx(39)),
+            ]),
+        }],
+    });
+    add_class(&mut file, "L_GLOBAL;", vec![m], vec![]);
+
+    let start = std::time::Instant::now();
+    let out = emit_file(&file, "bomb.abc");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "diamond DAG emit took {elapsed:?} (>= 10s)"
+    );
+    assert!(
+        out.len() < 8 * 1024 * 1024,
+        "diamond DAG output exceeded 8 MiB: {} bytes",
+        out.len()
+    );
+
+    let mut streamed = Vec::new();
+    emit_file_to_writer(&file, "bomb.abc", &mut streamed).expect("stream diamond DAG");
+    assert_eq!(streamed, out);
+
+    let text = String::from_utf8(out).expect("valid utf8");
+    let field_line = text
+        .lines()
+        .find(|l| l.contains(" bomb_field = "))
+        .expect("field default line");
+    assert!(field_line.contains("\"<truncated literal array>\""));
+    let field_rhs = field_line.split_once(" = ").expect("rhs").1;
+    assert_eq!(
+        field_rhs.bytes().filter(|&b| b == b'[').count(),
+        field_rhs.bytes().filter(|&b| b == b']').count(),
+        "field brackets must balance"
+    );
+
+    let ann_line = text
+        .lines()
+        .find(|l| l.contains(" bomb_ann { "))
+        .expect("annotation element line");
+    assert!(ann_line.contains("\"<truncated literal array>\""));
+    let ann_rhs = ann_line.split_once(" { ").expect("ann rhs").1;
+    assert_eq!(
+        ann_rhs.bytes().filter(|&b| b == b'[').count(),
+        ann_rhs.bytes().filter(|&b| b == b']').count(),
+        "annotation brackets must balance"
+    );
+}

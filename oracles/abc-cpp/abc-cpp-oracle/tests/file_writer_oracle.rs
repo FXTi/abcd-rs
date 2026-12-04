@@ -2309,7 +2309,7 @@ fn oracle_multi_index_header_region_splitting_over_65534() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Corpus-wide 5,517-fixture Pure-Rust `encode` -> C++ `abc_file_open` gate
+// 8. Corpus-wide 7,435-fixture Pure-Rust `encode` -> C++ `abc_file_open` gate
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize)]
@@ -2319,7 +2319,7 @@ struct CorpusRow {
 
 #[test]
 #[ignore = "requires hydrated exports/corpus/index.jsonl"]
-fn corpus_all_5517_abc_pure_rust_encode_validated_by_cpp_reader() {
+fn corpus_all_7435_abc_pure_rust_encode_validated_by_cpp_reader() {
     use rayon::prelude::*;
     use std::path::{Path, PathBuf};
 
@@ -2343,9 +2343,10 @@ fn corpus_all_5517_abc_pure_rust_encode_validated_by_cpp_reader() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse CorpusRow"))
         .collect();
-    assert!(
-        rows.len() >= 5_500,
-        "expected >= 5,500 corpus rows, got {}",
+    assert_eq!(
+        rows.len(),
+        7_435,
+        "expected 7,435 corpus rows, got {}",
         rows.len()
     );
 

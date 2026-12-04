@@ -378,30 +378,28 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         .is_some_and(|f| f.frame_abi == erek_ir::FrameAbi::HERMES_DEFAULT);
     let mut globals = BTreeSet::new();
     let mut record_globals = BTreeSet::new();
-    for inst in &module.insts {
-        match &inst.op {
-            Op::TryStoreGlobal { name, .. } => {
-                let n = sanitize(&sym_str(module, *name));
-                if globals.insert(n.clone()) {
-                    em.fn_names.reserve(&n);
-                }
-            }
-            Op::StoreGlobal { name, .. } => {
-                let n = sanitize(&sym_str(module, *name));
+    crate::names::for_each_live_inst(module, |inst| match &inst.op {
+        Op::TryStoreGlobal { name, .. } => {
+            let n = sanitize(&sym_str(module, *name));
+            if globals.insert(n.clone()) {
                 em.fn_names.reserve(&n);
-                if !is_hermes_abi {
-                    globals.insert(n);
-                }
             }
-            Op::StoreGlobalRecord { name, .. } => {
-                let n = sanitize(&sym_str(module, *name));
-                if record_globals.insert(n.clone()) {
-                    em.fn_names.reserve(&n);
-                }
-            }
-            _ => {}
         }
-    }
+        Op::StoreGlobal { name, .. } => {
+            let n = sanitize(&sym_str(module, *name));
+            em.fn_names.reserve(&n);
+            if !is_hermes_abi {
+                globals.insert(n);
+            }
+        }
+        Op::StoreGlobalRecord { name, .. } => {
+            let n = sanitize(&sym_str(module, *name));
+            if record_globals.insert(n.clone()) {
+                em.fn_names.reserve(&n);
+            }
+        }
+        _ => {}
+    });
     for g in &globals {
         writeln!(out, "var {g};")?;
     }
@@ -434,28 +432,26 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     // `export { name }` records a binding to reference.
     let mut local_slots = BTreeSet::new();
     let mut unresolved_ns_slots = BTreeSet::new();
-    for inst in &module.insts {
-        match &inst.op {
-            Op::LoadModuleVar {
-                index: sidx,
-                kind:
-                    erek_ir::ModuleVarKind::Local
-                    | erek_ir::ModuleVarKind::SendableLocal
-                    | erek_ir::ModuleVarKind::SendableClass,
-            }
-            | Op::StoreModuleVar { index: sidx, .. } => {
-                local_slots.insert(*sidx);
-            }
-            Op::GetModuleNamespace { index: ns_idx }
-                if record_env
-                    .and_then(|env| env.namespace_slots.get(ns_idx))
-                    .is_none() =>
-            {
-                unresolved_ns_slots.insert(*ns_idx);
-            }
-            _ => {}
+    crate::names::for_each_live_inst(module, |inst| match &inst.op {
+        Op::LoadModuleVar {
+            index: sidx,
+            kind:
+                erek_ir::ModuleVarKind::Local
+                | erek_ir::ModuleVarKind::SendableLocal
+                | erek_ir::ModuleVarKind::SendableClass,
         }
-    }
+        | Op::StoreModuleVar { index: sidx, .. } => {
+            local_slots.insert(*sidx);
+        }
+        Op::GetModuleNamespace { index: ns_idx }
+            if record_env
+                .and_then(|env| env.namespace_slots.get(ns_idx))
+                .is_none() =>
+        {
+            unresolved_ns_slots.insert(*ns_idx);
+        }
+        _ => {}
+    });
     // Top-level functions (computed ahead of local-slot predeclarations so an
     // active `DecompileExtension` can suppress duplicate `let <Struct>;` hoists
     // consistently with `--split-modules`).
@@ -861,48 +857,41 @@ pub(crate) fn consumed_functions_cached(
     method_refs: &ConstMethodRefCache,
 ) -> std::collections::BTreeSet<FuncId> {
     let n = module.functions.len();
-    let mut block_owner: std::collections::HashMap<erek_ir::BlockId, FuncId> =
-        std::collections::HashMap::new();
-    for (fi, fd) in module.functions.iter().enumerate() {
-        let fid = FuncId::new(fi as u32);
-        for &bid in &fd.blocks {
-            block_owner.entry(bid).or_insert(fid);
-        }
-    }
-
     let mut edges: Vec<BTreeSet<FuncId>> = vec![BTreeSet::new(); n];
-    let mut orphan_consumed: BTreeSet<FuncId> = BTreeSet::new();
-
-    let mut record_target = |owner: Option<FuncId>, target: FuncId| {
-        if let Some(own) = owner {
-            if target != own && target.index() < n {
-                edges[own.index()].insert(target);
-            } else if target.index() >= n {
-                orphan_consumed.insert(target);
-            }
-        } else {
-            orphan_consumed.insert(target);
+    let mut record_target = |own: FuncId, target: FuncId| {
+        if target != own && target.index() < n {
+            edges[own.index()].insert(target);
         }
     };
 
-    for inst in &module.insts {
-        let owner = block_owner.get(&inst.block).copied();
-        match &inst.op {
-            Op::DefineFunc { body, .. } => {
-                record_target(owner, *body);
-            }
-            Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                record_target(owner, cls.ctor);
-                for &target in method_refs.get(cls.members) {
-                    record_target(owner, target);
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let own = FuncId::new(fi as u32);
+        for &bid in &fd.blocks {
+            let Some(blk) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &blk.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::DefineFunc { body, .. } => {
+                        record_target(own, *body);
+                    }
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        record_target(own, cls.ctor);
+                        for &target in method_refs.get(cls.members) {
+                            record_target(own, target);
+                        }
+                    }
+                    Op::AllocObject { shape } => {
+                        for &target in method_refs.get(*shape) {
+                            record_target(own, target);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Op::AllocObject { shape } => {
-                for &target in method_refs.get(*shape) {
-                    record_target(owner, target);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -913,18 +902,12 @@ pub(crate) fn consumed_functions_cached(
         }
     }
 
-    let mut consumed: BTreeSet<FuncId> = orphan_consumed.clone();
+    let mut consumed: BTreeSet<FuncId> = BTreeSet::new();
     let mut visited = vec![false; n];
     let mut stack: Vec<FuncId> = Vec::new();
 
-    for &oc in &orphan_consumed {
-        if oc.index() < n && !visited[oc.index()] {
-            visited[oc.index()] = true;
-            stack.push(oc);
-        }
-    }
     for (fi, &deg) in in_degree.iter().enumerate() {
-        if deg == 0 && !visited[fi] {
+        if deg == 0 {
             visited[fi] = true;
             stack.push(FuncId::new(fi as u32));
         }

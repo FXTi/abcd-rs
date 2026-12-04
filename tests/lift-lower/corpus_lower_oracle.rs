@@ -385,11 +385,11 @@ for path in sorted(paths):
     }
 
     if full_run {
-        // 1119 original runtime-passed fixtures + 30 P4-T6 opcode-coverage
-        // fixtures (private-property-store/-in, 5 versions x 3 profiles)
-        // + 3 N73 call_this_range_with_name fixtures (runtime
-        // not-applicable, but rewrite-covered since the N73 fix).
-        assert_eq!(fixtures, 1152, "expected 1152 rewrite-covered fixtures");
+        // 1536 runtime-passed fixtures (1149 v1 + 387 official moduletest /
+        // compiler interpreter & sendable fixtures from #113) + 3 N73
+        // call_this_range_with_name fixtures (runtime not-applicable,
+        // rewrite-covered since the N73 fix).
+        assert_eq!(fixtures, 1539, "expected 1539 rewrite-covered fixtures");
     }
     assert!(fixtures > 0, "no fixtures selected");
     eprintln!(

@@ -66,6 +66,7 @@ fn stats_snapshot(r: &TaintReport) -> String {
 
 /// One fixture's order-independent contribution to the smoke aggregate.
 struct FixtureOut {
+    relative: String,
     hits: usize,
     path_edges: usize,
     gap_resolved: usize,
@@ -86,8 +87,8 @@ fn taint_smoke_all_fixtures() {
     let paths = common::runtime_passed_paths(&root);
     assert_eq!(
         paths.len(),
-        1149,
-        "expected the 1149 runtime-passed fixtures"
+        1536,
+        "expected the 1536 runtime-passed fixtures"
     );
 
     let config = smoke_config();
@@ -116,6 +117,7 @@ fn taint_smoke_all_fixtures() {
                 "determinism (applied summaries): {relative}"
             );
             FixtureOut {
+                relative: relative.clone(),
                 hits: a.hits.len(),
                 path_edges: a.path_edges,
                 gap_resolved: a.gap_sites_resolved,
@@ -139,6 +141,7 @@ fn taint_smoke_all_fixtures() {
     let mut agg = erek_taint::RegistryStats::default();
     let mut miss_log: std::collections::BTreeMap<String, usize> = Default::default();
     let mut hit_log: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut hit_fixtures: Vec<(String, usize)> = Vec::new();
 
     for f in per_fixture {
         total_hits += f.hits;
@@ -147,6 +150,7 @@ fn taint_smoke_all_fixtures() {
         gap_unresolved += f.gap_unresolved;
         if f.hits > 0 {
             fixtures_with_flows += 1;
+            hit_fixtures.push((f.relative, f.hits));
         }
         agg.lookups += f.lookups;
         agg.negative_cache_hits += f.negative_cache_hits;
@@ -161,7 +165,7 @@ fn taint_smoke_all_fixtures() {
         }
     }
 
-    eprintln!("SMOKE fixtures=1149 fixtures_with_flows={fixtures_with_flows}");
+    eprintln!("SMOKE fixtures=1536 fixtures_with_flows={fixtures_with_flows}");
     eprintln!("TAINT-FLOWS hits={total_hits}");
     eprintln!(
         "TAINT-COUNTERS lookups={} neg_cache_hits={} body_step={} native_keep={} unknown={}",
@@ -197,14 +201,50 @@ fn taint_smoke_all_fixtures() {
     );
     eprintln!("SMOKE-DETERMINISM runs=2 identical=true");
     assert!(agg.lookups > 0, "the corpus contains call sites");
-    // W5 (q-P2, maintainer-approved 2026-09-25): the design invariant is
-    // ZERO hits on the self-contained corpus — the fixtures never route
-    // entry params into `print`, so any hit is a false positive. Gate it
-    // (was: printed only, an FP regression would have been silent).
-    assert_eq!(
-        total_hits, 0,
-        "corpus taint smoke: any hit on the self-contained corpus is a false positive"
-    );
+    // W5 (q-P2) + #113 (`corpus-abc-v2`): across all 1,536 runtime-passed
+    // fixtures, 1,530 have ZERO flows from `func_main_0` params (`[func,
+    // new.target, this]`) into `print(...)`, while 2 upstream `moduletest`
+    // scripts (`allocatearraybuffer` × 3 profiles: `const v36 = this.Atomics;
+    // print(v36.and(v32, this, v36))`; `dataproperty` × 3 profiles:
+    // `const o = { ...this }; print(JSON.stringify(o))`) genuinely read
+    // top-level `this` (`a2`) and print derived values. Pin the exact
+    // `(fixture, hit_count)` list so any false positive on the remaining
+    // 1,530 fixtures (or missed true positive on these 6) fails CI.
+    if std::env::var("EREK_TAINT_SMOKE_SOURCE").as_deref() != Ok("all-params") {
+        let actual: Vec<(&str, usize)> =
+            hit_fixtures.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let expected: &[(&str, usize)] = &[
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/allocatearraybuffer/allocatearraybuffer/baseline/input.abc",
+                1,
+            ),
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/allocatearraybuffer/allocatearraybuffer/debug-info/input.abc",
+                1,
+            ),
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/allocatearraybuffer/allocatearraybuffer/optimized/input.abc",
+                1,
+            ),
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/dataproperty/dataproperty/baseline/input.abc",
+                2,
+            ),
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/dataproperty/dataproperty/debug-info/input.abc",
+                2,
+            ),
+            (
+                "24.0.0.0/upstream/ets_runtime/test/moduletest/dataproperty/dataproperty/optimized/input.abc",
+                2,
+            ),
+        ];
+        assert_eq!(
+            actual.as_slice(),
+            expected,
+            "corpus taint smoke: unexpected flow set against pinned true-positive table"
+        );
+    }
 }
 
 fn private_modules_abc_path() -> std::path::PathBuf {

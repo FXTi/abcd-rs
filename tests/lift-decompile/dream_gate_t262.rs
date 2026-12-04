@@ -59,7 +59,7 @@ fn gate_root() -> std::path::PathBuf {
 /// `abc<TAB>case<TAB>version<TAB>profile`. As a side effect the helper
 /// writes the FILTERED index (the verbatim test262 rows of the source
 /// index) to `<gate>/index.jsonl` for the compare script.
-fn t262_rows(root: &Path, gate: &Path) -> Vec<(String, String, String, String)> {
+fn t262_rows(root: &Path, gate: &Path) -> Vec<(String, String, String, String, String)> {
     std::fs::create_dir_all(gate).expect("create gate root");
     let output = std::process::Command::new("python3")
         .arg("-c")
@@ -74,7 +74,9 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
         if row.get("origin", {}).get("kind") == "test262" \
                 and row["runtime"]["status"] == "recorded":
             selected.append(line if line.endswith("\n") else line + "\n")
-            fields = [row["abc"], row["case"], row["version"], row["profile"]]
+            cmd = row.get("compile", {}).get("command", [])
+            cmode = "module" if "--module" in cmd else "script"
+            fields = [row["abc"], row["case"], row["version"], row["profile"], cmode]
             assert not any("\t" in f or "\n" in f for f in fields)
             rows.append("\t".join(fields))
 with open(sys.argv[2], "w", encoding="utf-8") as out:
@@ -97,12 +99,13 @@ for row in rows:
         .lines()
         .map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            assert_eq!(f.len(), 4, "bad manifest row: {l}");
+            assert_eq!(f.len(), 5, "bad manifest row: {l}");
             (
                 f[0].to_string(),
                 f[1].to_string(),
                 f[2].to_string(),
                 f[3].to_string(),
+                f[4].to_string(),
             )
         })
         .collect()
@@ -139,10 +142,10 @@ fn generate() -> usize {
     let root = common::corpus_root();
     let gate = gate_root();
     let rows = t262_rows(&root, &gate);
-    assert_eq!(rows.len(), 2685, "the recorded test262 corpus");
+    assert_eq!(rows.len(), 3533, "the recorded test262 corpus");
     assert!(
         rows.iter()
-            .all(|(_, _, v, p)| v == "24.0.0.0" && p == "baseline"),
+            .all(|(_, _, v, p, _)| v == "24.0.0.0" && p == "baseline"),
         "test262 rows are all 24.0.0.0/baseline"
     );
 
@@ -165,7 +168,7 @@ fn generate() -> usize {
     let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none();
     let outcomes: Vec<RowOutcome> = rows
         .par_iter()
-        .map(|(abc, case, version, profile)| {
+        .map(|(abc, case, version, profile, cmode)| {
             let data = std::fs::read(root.join(abc)).expect("read fixture");
             let opts = EmitOptions {
                 call_entry: true,
@@ -179,7 +182,8 @@ fn generate() -> usize {
                     let d2 = decompile_module(&module, &opts);
                     assert_eq!(d1.text, d2.text, "non-deterministic output in {abc}");
                 }
-                let is_module = !module.imports.is_empty()
+                let is_module = cmode == "module"
+                    || !module.imports.is_empty()
                     || !module.exports.is_empty()
                     || !module.module_requests.is_empty();
                 (d1, is_module)
@@ -410,4 +414,8 @@ fn dream_gate_t262_oracle() {
 /// decompile-bug ledger bucket is EMPTY — 2676.
 /// Round 5 (#86 D1, 2026-11-27): pre-throw exceptional PhiAssign hoisting
 /// fixed GeneratorPrototype/throw/try-catch-within-catch (delisted) — 2677.
-const T262_PASS_FLOOR: usize = 2677;
+/// #113 (`corpus-abc-v2`, 2026-12-04): widened `test262` via upstream
+/// `es2panda/test/test262harness.js` + `includes:` + `async` + `module`
+/// (`2,685` -> `3,533` rows): `3,500 / 3,533` pass; `33` documented rows
+/// in `scripts/test262-dream-divergences.json`.
+const T262_PASS_FLOOR: usize = 3500;
