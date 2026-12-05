@@ -1895,3 +1895,1034 @@ fn incompatible_and_conflicting_module_records_return_deterministic_errors() {
         ));
     }
 }
+
+/// `lower_module` -> `erek_abc_file::encode` -> `erek_abc_file::decode`
+/// round-trips `.record` fields carrying `u1[]` (`[Z`), `f64[][]` (`[[D`), and
+/// `panda.String[]` (`[Lpanda/String;`) literal-array defaults across root
+/// `Const::TypedArrayLiteral`, `Const::ArrayLiteral` wrapping
+/// `TypedArrayLiteral` / nested `ArrayLiteral`s, `Const::LiteralBufferRef`, and
+/// `None` (`#120`).
+#[test]
+fn standalone_lower_module_record_array_field_defaults_encode_and_decode() {
+    let mut m = Module::new();
+
+    // 0..2: external array-type descriptor classes (`[Z`, `[[D`, `[Lpanda/String;`).
+    let u1_arr_sym = m.sym.intern("[Z");
+    let f64_2d_sym = m.sym.intern("[[D");
+    let str_arr_sym = m.sym.intern("[Lpanda/String;");
+    let u1_arr_cid = ClassId::new(0);
+    let f64_2d_cid = ClassId::new(1);
+    let str_arr_cid = ClassId::new(2);
+    m.classes.push(ClassData::new(u1_arr_sym, u1_arr_sym));
+    m.classes.push(ClassData::new(f64_2d_sym, f64_2d_sym));
+    m.classes.push(ClassData::new(str_arr_sym, str_arr_sym));
+
+    // Build literal-array constant shapes:
+    let c_true = m.consts.intern(Const::Bool(true));
+    let c_false = m.consts.intern(Const::Bool(false));
+
+    // (a) Direct root `Const::TypedArrayLiteral` for `u1[]` (`[Z`): `[true, false, true]`.
+    let ta_u1_direct = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::U1,
+        items: vec![c_true, c_false, c_true],
+    });
+
+    // (b) `Const::ArrayLiteral` wrapping `Const::TypedArrayLiteral` for `u1[]` (`[Z`): `[false, true]`.
+    let ta_u1_inner = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::U1,
+        items: vec![c_false, c_true],
+    });
+    let arr_wrapping_u1 = m.consts.push_array(vec![ta_u1_inner]);
+
+    // (c) Nested 2D `f64[][]` (`[[D`): `[[1.5, -0.0, 42.25], [-99.5]]`.
+    let c_1_5 = m.consts.intern(Const::number(1.5));
+    let c_neg_zero = m.consts.intern(Const::Number((-0.0_f64).to_bits()));
+    let c_42_25 = m.consts.intern(Const::number(42.25));
+    let c_neg_99_5 = m.consts.intern(Const::number(-99.5));
+    let ta_row0 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_1_5, c_neg_zero, c_42_25],
+    });
+    let ta_row1 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_neg_99_5],
+    });
+    let row0_arr = m.consts.push_array(vec![ta_row0]);
+    let row1_arr = m.consts.push_array(vec![ta_row1]);
+    let matrix_f64_shape = m.consts.push_array(vec![row0_arr, row1_arr]);
+
+    // (d) `panda.String[]` (`[Lpanda/String;`) via `ArrayLiteral` wrapping `TypedArrayLiteral`:
+    //     `["alpha", "beta"]`, plus `Const::LiteralBufferRef` wrapping `["gamma"]`.
+    let s_alpha = m.sym.intern("alpha");
+    let s_beta = m.sym.intern("beta");
+    let s_gamma = m.sym.intern("gamma");
+    let c_alpha = m.consts.intern(Const::String(s_alpha));
+    let c_beta = m.consts.intern(Const::String(s_beta));
+    let c_gamma = m.consts.intern(Const::String(s_gamma));
+    let ta_strs = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::String,
+        items: vec![c_alpha, c_beta],
+    });
+    let arr_strs = m.consts.push_array(vec![ta_strs]);
+    let ta_gamma = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::String,
+        items: vec![c_gamma],
+    });
+    let buf_ref_strs = m.consts.push(Const::LiteralBufferRef(ta_gamma));
+
+    // 3: `.record LConfigRecord;` with typed array field defaults + unset `[Z` field.
+    let rec_desc = m.sym.intern("LConfigRecord;");
+    let mut rec_cls = ClassData::new(rec_desc, rec_desc);
+    rec_cls.modifiers = Modifiers::PUBLIC;
+    let f_flags_direct = m.sym.intern("flags_direct");
+    let f_flags_wrapped = m.sym.intern("flags_wrapped");
+    let f_matrix = m.sym.intern("matrix_f64");
+    let f_labels = m.sym.intern("labels_str");
+    let f_labels_buf = m.sym.intern("labels_buf_ref");
+    let f_unset = m.sym.intern("unset_arr");
+    let pub_static = Modifiers::PUBLIC | Modifiers::STATIC;
+    rec_cls.fields.extend([
+        FieldData {
+            name: f_flags_direct,
+            ty: Ty::Static(StaticTy::Reference(u1_arr_cid)),
+            modifiers: pub_static,
+            initial_value: Some(ta_u1_direct),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: f_flags_wrapped,
+            ty: Ty::Static(StaticTy::Reference(u1_arr_cid)),
+            modifiers: pub_static,
+            initial_value: Some(arr_wrapping_u1),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: f_matrix,
+            ty: Ty::Static(StaticTy::Reference(f64_2d_cid)),
+            modifiers: pub_static,
+            initial_value: Some(matrix_f64_shape),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: f_labels,
+            ty: Ty::Static(StaticTy::Reference(str_arr_cid)),
+            modifiers: pub_static,
+            initial_value: Some(arr_strs),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: f_labels_buf,
+            ty: Ty::Static(StaticTy::Reference(str_arr_cid)),
+            modifiers: pub_static,
+            initial_value: Some(buf_ref_strs),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: f_unset,
+            ty: Ty::Static(StaticTy::Reference(u1_arr_cid)),
+            modifiers: pub_static,
+            initial_value: None,
+            annotations: Vec::new(),
+        },
+    ]);
+    m.classes.push(rec_cls);
+
+    // 4: `L_GLOBAL;::func_main_0`.
+    let g_desc = m.sym.intern("L_GLOBAL;");
+    let mut g_cls = ClassData::new(g_desc, g_desc);
+    g_cls.modifiers = Modifiers::PUBLIC;
+    g_cls.methods.push(FuncId::new(0));
+    let g_cid = ClassId::new(m.classes.len() as u32);
+    m.classes.push(g_cls);
+
+    let main_sym = m.sym.intern("func_main_0");
+    let mut f0 = FunctionData::new(g_cid, main_sym, IrFunctionKind::Function);
+    f0.modifiers = pub_static;
+    let b0 = erek_ir::BlockId::new(0);
+    m.blocks.push(Block::default());
+    f0.blocks.push(b0);
+    m.insts.push(Inst {
+        op: Op::Return { value: None },
+        result: None,
+        block: b0,
+        loc: None,
+    });
+    m.blocks[0].insts.push(InstId::new(0));
+    m.functions.push(f0);
+
+    assert!(verify_module(&m).is_ok());
+
+    let lowered = lower_module(&m, Version::new(12, 0, 6, 0)).expect("lower_module");
+    let bytes = erek_abc_file::encode(&lowered).expect("encode record array fields");
+    let decoded = erek_abc_file::decode(&bytes).expect("decode record array fields");
+
+    for arr_desc in ["[Z", "[[D", "[Lpanda/String;"] {
+        let sid = decoded.strings.get(arr_desc).expect("array descriptor");
+        assert!(
+            decoded.classes[&sid].is_external,
+            "array descriptor {arr_desc} must encode as an external foreign class"
+        );
+    }
+
+    let rec_sid = decoded.strings.get("LConfigRecord;").expect("record class");
+    let u1_sid = decoded.strings.get("[Z").unwrap();
+    let f64_2d_sid = decoded.strings.get("[[D").unwrap();
+    let str_arr_sid = decoded.strings.get("[Lpanda/String;").unwrap();
+    let rec = &decoded.classes[&rec_sid];
+    assert_eq!(rec.fields.len(), 6);
+
+    // 0: `flags_direct`: `u1[] = [true, false, true]`
+    assert_eq!(rec.fields[0].field_type, Type::Reference(u1_sid));
+    let Some(FieldValue::LiteralArrayRef { index: idx0, .. }) = rec.fields[0].initial_value else {
+        panic!("expected LiteralArrayRef on flags_direct");
+    };
+    assert_eq!(
+        decoded.literal_arrays[idx0.index()].values,
+        vec![LiteralValue::ArrayU1(vec![true, false, true])]
+    );
+
+    // 1: `flags_wrapped`: `u1[] = [false, true]`
+    assert_eq!(rec.fields[1].field_type, Type::Reference(u1_sid));
+    let Some(FieldValue::LiteralArrayRef { index: idx1, .. }) = rec.fields[1].initial_value else {
+        panic!("expected LiteralArrayRef on flags_wrapped");
+    };
+    assert_eq!(
+        decoded.literal_arrays[idx1.index()].values,
+        vec![LiteralValue::ArrayU1(vec![false, true])]
+    );
+
+    // 2: `matrix_f64`: `f64[][] = [[1.5, -0.0, 42.25], [-99.5]]`
+    assert_eq!(rec.fields[2].field_type, Type::Reference(f64_2d_sid));
+    let Some(FieldValue::LiteralArrayRef { index: idx2, .. }) = rec.fields[2].initial_value else {
+        panic!("expected LiteralArrayRef on matrix_f64");
+    };
+    let outer_vals = &decoded.literal_arrays[idx2.index()].values;
+    assert_eq!(outer_vals.len(), 2);
+    let (LiteralValue::LiteralArray(r0_idx), LiteralValue::LiteralArray(r1_idx)) =
+        (&outer_vals[0], &outer_vals[1])
+    else {
+        panic!("expected 2 nested LiteralArray entries, got {outer_vals:?}");
+    };
+    let LiteralValue::ArrayF64(r0_f64) = &decoded.literal_arrays[r0_idx.index()].values[0] else {
+        panic!("expected ArrayF64 in row 0");
+    };
+    assert_eq!(r0_f64.len(), 3);
+    assert_eq!(r0_f64[0].to_bits(), 1.5_f64.to_bits());
+    assert_eq!(r0_f64[1].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(r0_f64[2].to_bits(), 42.25_f64.to_bits());
+    assert_eq!(
+        decoded.literal_arrays[r1_idx.index()].values,
+        vec![LiteralValue::ArrayF64(vec![-99.5])]
+    );
+
+    // 3: `labels_str`: `panda.String[] = ["alpha", "beta"]`
+    assert_eq!(rec.fields[3].field_type, Type::Reference(str_arr_sid));
+    let Some(FieldValue::LiteralArrayRef { index: idx3, .. }) = rec.fields[3].initial_value else {
+        panic!("expected LiteralArrayRef on labels_str");
+    };
+    let LiteralValue::ArrayString(sids3) = &decoded.literal_arrays[idx3.index()].values[0] else {
+        panic!("expected ArrayString on labels_str");
+    };
+    let strs3: Vec<&str> = sids3
+        .iter()
+        .map(|&s| decoded.strings.as_str(s).unwrap())
+        .collect();
+    assert_eq!(strs3, vec!["alpha", "beta"]);
+
+    // 4: `labels_buf_ref`: `panda.String[] = ["gamma"]`
+    assert_eq!(rec.fields[4].field_type, Type::Reference(str_arr_sid));
+    let Some(FieldValue::LiteralArrayRef { index: idx4, .. }) = rec.fields[4].initial_value else {
+        panic!("expected LiteralArrayRef on labels_buf_ref");
+    };
+    let LiteralValue::ArrayString(sids4) = &decoded.literal_arrays[idx4.index()].values[0] else {
+        panic!("expected ArrayString on labels_buf_ref");
+    };
+    assert_eq!(sids4.len(), 1);
+    assert_eq!(decoded.strings.as_str(sids4[0]), Some("gamma"));
+
+    // 5: `unset_arr`: `None`
+    assert_eq!(rec.fields[5].field_type, Type::Reference(u1_sid));
+    assert_eq!(rec.fields[5].initial_value, None);
+}
+
+/// `rewrite_file_owned` / `rewrite_file` on `.record` array field defaults (`#120`):
+/// - preserves untouched `FieldValue::LiteralArrayRef` verbatim (retaining BOTH
+///   `existing_idx` under duplicate literal arrays AND wire `source_offset`);
+/// - leaves `Type::U32` `scopeNames` (`_ESScopeNamesRecord` and per-class) and
+///   `typeSummaryOffset` `LiteralArrayRef`s untouched when `fdata.initial_value`
+///   is `None`;
+/// - updates existing array fields when `fdata.initial_value` changes shape or
+///   transitions from `None` -> `Some(...)`;
+/// - clears existing `[`-prefixed `Type::Reference` `LiteralArrayRef`s when
+///   `fdata.initial_value` becomes `None`;
+/// - materializes newly synthesized `.record` array fields on both existing and
+///   newly merged classes.
+#[test]
+fn rewrite_file_owned_preserves_mutates_clears_and_synthesizes_record_array_fields() {
+    use erek_abc_file::LiteralArray;
+
+    let mut strings = StringPool::new();
+    let u1_arr_sid = strings.get_or_intern("[Z");
+    let f64_arr_sid = strings.get_or_intern("[D");
+    let f64_2d_sid = strings.get_or_intern("[[D");
+    let str_arr_sid = strings.get_or_intern("[Lpanda/String;");
+    let scope_rec_sid = strings.get_or_intern(erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let scope_file_sid = strings.get_or_intern("entry.ets");
+    let unit_sid = strings.get_or_intern("LModuleUnit;");
+    let scope_names_sid = strings.get_or_intern(erek_abc_file::SCOPE_NAMES_FIELD);
+    let type_summary_sid = strings.get_or_intern(erek_abc_file::TYPE_SUMMARY_OFFSET_FIELD);
+    let f_untouched_dup_sid = strings.get_or_intern("untouched_dup");
+    let f_mutated_f64_sid = strings.get_or_intern("mutated_f64");
+    let f_populated_sid = strings.get_or_intern("populated_from_none");
+    let f_cleared_sid = strings.get_or_intern("cleared_strs");
+    let main_sid = strings.get_or_intern("func_main_0");
+    let old_tag_sid = strings.get_or_intern("old_tag");
+    let scope_var_sid = strings.get_or_intern("capturedVar");
+    let user_scope_sid = strings.get_or_intern("user_scope");
+
+    let literal_arrays = vec![
+        // 0 & 1: duplicate literal arrays `[true, false]` at distinct offsets!
+        LiteralArray::with_source_offset(0x1100, vec![LiteralValue::ArrayU1(vec![true, false])]),
+        LiteralArray::with_source_offset(0x2200, vec![LiteralValue::ArrayU1(vec![true, false])]),
+        // 2: initial `[10.0, 20.0]` for `mutated_f64`
+        LiteralArray::with_source_offset(0x3300, vec![LiteralValue::ArrayF64(vec![10.0, 20.0])]),
+        // 3: initial `["old_tag"]` for `cleared_strs`
+        LiteralArray::with_source_offset(
+            0x4400,
+            vec![LiteralValue::ArrayString(vec![old_tag_sid])],
+        ),
+        // 4: `scopeNames` literal array
+        LiteralArray::with_source_offset(
+            0x5500,
+            vec![
+                LiteralValue::Integer(1),
+                LiteralValue::String(scope_var_sid),
+            ],
+        ),
+        // 5: `typeSummaryOffset` literal array
+        LiteralArray::with_source_offset(0x6600, vec![LiteralValue::Integer(0)]),
+        // 6: overloaded `panda.String[] scopeNames = ["user_scope"]` literal array
+        LiteralArray::with_source_offset(
+            0x7700,
+            vec![LiteralValue::ArrayString(vec![user_scope_sid])],
+        ),
+    ];
+
+    let mk_foreign = |sid: StringId| Class {
+        descriptor: sid,
+        name: sid,
+        access_flags: AccessFlags::empty(),
+        source_lang: FileSourceLang::PandaAssembly,
+        source_file: None,
+        is_external: true,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: Vec::new(),
+        annotations: Annotations::default(),
+    };
+
+    let mut classes = BTreeMap::new();
+    for sid in [u1_arr_sid, f64_arr_sid, f64_2d_sid, str_arr_sid] {
+        classes.insert(sid, mk_foreign(sid));
+    }
+    classes.insert(
+        scope_rec_sid,
+        Class {
+            descriptor: scope_rec_sid,
+            name: scope_rec_sid,
+            access_flags: AccessFlags::PUBLIC,
+            source_lang: FileSourceLang::EcmaScript,
+            source_file: None,
+            is_external: false,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: Vec::new(),
+            fields: vec![Field {
+                name: scope_file_sid,
+                offset: 0x100,
+                field_type: Type::U32,
+                access_flags: AccessFlags::STATIC,
+                is_external: false,
+                initial_value: Some(FieldValue::LiteralArrayRef {
+                    index: LiteralArrayIdx(4),
+                    source_offset: Some(0x5500),
+                }),
+                annotations: Annotations::default(),
+            }],
+            annotations: Annotations::default(),
+        },
+    );
+    classes.insert(
+        unit_sid,
+        Class {
+            descriptor: unit_sid,
+            name: unit_sid,
+            access_flags: AccessFlags::PUBLIC,
+            source_lang: FileSourceLang::EcmaScript,
+            source_file: None,
+            is_external: false,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: vec![Method {
+                name: main_sid,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: FileFunctionKind::Function,
+                source_lang: FileSourceLang::EcmaScript,
+                is_external: false,
+                return_type: Some(Type::Tagged),
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 0,
+                    num_args: 0,
+                    code: MethodCode::Decoded(vec![erek_abc_isa::Bytecode::Returnundefined]),
+                    entities: erek_abc_file::MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Annotations::default(),
+                param_annotations: ParamAnnotations::default(),
+                debug: None,
+            }],
+            fields: vec![
+                Field {
+                    name: scope_names_sid,
+                    offset: 0x200,
+                    field_type: Type::U32,
+                    access_flags: AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(4),
+                        source_offset: Some(0x5500),
+                    }),
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    name: type_summary_sid,
+                    offset: 0x204,
+                    field_type: Type::U32,
+                    access_flags: AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(5),
+                        source_offset: Some(0x6600),
+                    }),
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    name: f_untouched_dup_sid,
+                    offset: 0x208,
+                    field_type: Type::Reference(u1_arr_sid),
+                    access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    is_external: false,
+                    // Intentionally points at duplicate `LiteralArrayIdx(1)` (not min `0`)!
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(1),
+                        source_offset: Some(0x2200),
+                    }),
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    name: f_mutated_f64_sid,
+                    offset: 0x20C,
+                    field_type: Type::Reference(f64_arr_sid),
+                    access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(2),
+                        source_offset: Some(0x3300),
+                    }),
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    name: f_populated_sid,
+                    offset: 0x210,
+                    field_type: Type::Reference(u1_arr_sid),
+                    access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: None,
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    name: f_cleared_sid,
+                    offset: 0x214,
+                    field_type: Type::Reference(str_arr_sid),
+                    access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(3),
+                        source_offset: Some(0x4400),
+                    }),
+                    annotations: Annotations::default(),
+                },
+                Field {
+                    // Overloaded `(scopeNames, [Lpanda/String;)` coexisting with `(scopeNames, u32)`!
+                    name: scope_names_sid,
+                    offset: 0x218,
+                    field_type: Type::Reference(str_arr_sid),
+                    access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    is_external: false,
+                    initial_value: Some(FieldValue::LiteralArrayRef {
+                        index: LiteralArrayIdx(6),
+                        source_offset: Some(0x7700),
+                    }),
+                    annotations: Annotations::default(),
+                },
+            ],
+            annotations: Annotations::default(),
+        },
+    );
+
+    let base_file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings,
+        classes,
+        literal_arrays,
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    // Build IR `Module` with untouched, mutated, cleared, and synthesized fields.
+    let mut m = Module::new();
+    let u1_arr_sym = m.sym.intern("[Z");
+    let f64_arr_sym = m.sym.intern("[D");
+    let f64_2d_sym = m.sym.intern("[[D");
+    let str_arr_sym = m.sym.intern("[Lpanda/String;");
+    let u1_cid = ClassId::new(0);
+    let f64_cid = ClassId::new(1);
+    let f64_2d_cid = ClassId::new(2);
+    let str_cid = ClassId::new(3);
+    m.classes.push(ClassData::new(u1_arr_sym, u1_arr_sym));
+    m.classes.push(ClassData::new(f64_arr_sym, f64_arr_sym));
+    m.classes.push(ClassData::new(f64_2d_sym, f64_2d_sym));
+    m.classes.push(ClassData::new(str_arr_sym, str_arr_sym));
+
+    // `_ESScopeNamesRecord` (`ClassId(4)`)
+    let scope_rec_sym = m
+        .sym
+        .intern(erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let scope_file_sym = m.sym.intern("entry.ets");
+    let mut scope_rec_cls = ClassData::new(scope_rec_sym, scope_rec_sym);
+    scope_rec_cls.modifiers = Modifiers::PUBLIC;
+    scope_rec_cls.fields.push(FieldData {
+        name: scope_file_sym,
+        ty: Ty::Static(StaticTy::U32),
+        modifiers: Modifiers::STATIC,
+        initial_value: None,
+        annotations: Vec::new(),
+    });
+    m.classes.push(scope_rec_cls);
+
+    // Const shapes in IR:
+    let c_true = m.consts.intern(Const::Bool(true));
+    let c_false = m.consts.intern(Const::Bool(false));
+    let ta_same_u1 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::U1,
+        items: vec![c_true, c_false],
+    });
+    let same_u1_wrapped = m.consts.push_array(vec![ta_same_u1]);
+
+    let c_99_5 = m.consts.intern(Const::number(99.5));
+    let c_neg_12_25 = m.consts.intern(Const::number(-12.25));
+    let c_0_5 = m.consts.intern(Const::number(0.5));
+    let new_f64_ta = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_99_5, c_neg_12_25, c_0_5],
+    });
+
+    let c_3_25 = m.consts.intern(Const::number(3.25));
+    let c_6_5 = m.consts.intern(Const::number(6.5));
+    let c_7_5 = m.consts.intern(Const::number(7.5));
+    let r0_ta = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_3_25],
+    });
+    let r1_ta = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_6_5, c_7_5],
+    });
+    let r0_arr = m.consts.push_array(vec![r0_ta]);
+    let r1_arr = m.consts.push_array(vec![r1_ta]);
+    let synth_2d_shape = m.consts.push_array(vec![r0_arr, r1_arr]);
+
+    let s_merged_a = m.sym.intern("merged_a");
+    let s_merged_b = m.sym.intern("merged_b");
+    let c_merged_a = m.consts.intern(Const::String(s_merged_a));
+    let c_merged_b = m.consts.intern(Const::String(s_merged_b));
+    let synth_strs_ta = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::String,
+        items: vec![c_merged_a, c_merged_b],
+    });
+    let synth_strs_shape = m.consts.push_array(vec![synth_strs_ta]);
+
+    let s_cap = m.sym.intern("capturedVar");
+    let c_one = m.consts.intern(Const::Int32(1));
+    let c_cap = m.consts.intern(Const::String(s_cap));
+    let scope_shape = m.consts.push_array(vec![c_one, c_cap]);
+
+    let s_user_scope = m.sym.intern("user_scope");
+    let c_user_scope = m.consts.intern(Const::String(s_user_scope));
+    let user_scope_ta = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::String,
+        items: vec![c_user_scope],
+    });
+    let user_scope_shape = m.consts.push_array(vec![user_scope_ta]);
+
+    // `LModuleUnit;` (`ClassId(5)`)
+    let unit_sym = m.sym.intern("LModuleUnit;");
+    let mut unit_cls = ClassData::new(unit_sym, unit_sym);
+    unit_cls.modifiers = Modifiers::PUBLIC;
+    unit_cls.scope_names = Some(scope_shape);
+    unit_cls.methods.push(FuncId::new(0));
+    let pub_static = Modifiers::PUBLIC | Modifiers::STATIC;
+    let sn_sym = m.sym.intern(erek_abc_file::SCOPE_NAMES_FIELD);
+    let ts_sym = m.sym.intern(erek_abc_file::TYPE_SUMMARY_OFFSET_FIELD);
+    let untouched_sym = m.sym.intern("untouched_dup");
+    let mutated_sym = m.sym.intern("mutated_f64");
+    let populated_sym = m.sym.intern("populated_from_none");
+    let cleared_sym = m.sym.intern("cleared_strs");
+    let synth_2d_sym = m.sym.intern("synth_2d");
+    unit_cls.fields.extend([
+        FieldData {
+            name: sn_sym,
+            ty: Ty::Static(StaticTy::U32),
+            modifiers: Modifiers::STATIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: ts_sym,
+            ty: Ty::Static(StaticTy::U32),
+            modifiers: Modifiers::STATIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: untouched_sym,
+            ty: Ty::Static(StaticTy::Reference(u1_cid)),
+            modifiers: pub_static,
+            initial_value: Some(same_u1_wrapped),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: mutated_sym,
+            ty: Ty::Static(StaticTy::Reference(f64_cid)),
+            modifiers: pub_static,
+            initial_value: Some(new_f64_ta),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: populated_sym,
+            ty: Ty::Static(StaticTy::Reference(u1_cid)),
+            modifiers: pub_static,
+            initial_value: Some(ta_same_u1),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: cleared_sym,
+            ty: Ty::Static(StaticTy::Reference(str_cid)),
+            modifiers: pub_static,
+            initial_value: None,
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: sn_sym,
+            ty: Ty::Static(StaticTy::Reference(str_cid)),
+            modifiers: pub_static,
+            initial_value: Some(user_scope_shape),
+            annotations: Vec::new(),
+        },
+        FieldData {
+            name: synth_2d_sym,
+            ty: Ty::Static(StaticTy::Reference(f64_2d_cid)),
+            modifiers: pub_static,
+            initial_value: Some(synth_2d_shape),
+            annotations: Vec::new(),
+        },
+    ]);
+    let unit_cid = ClassId::new(m.classes.len() as u32);
+    m.classes.push(unit_cls);
+
+    // Newly synthesized `--merge-abc` record class `LSynthRecord;` (`ClassId(6)`),
+    // also carrying BOTH `scope_names` (`u32 scopeNames`) and `panda.String[] scopeNames`!
+    let synth_rec_sym = m.sym.intern("LSynthRecord;");
+    let mut synth_rec_cls = ClassData::new(synth_rec_sym, synth_rec_sym);
+    synth_rec_cls.modifiers = Modifiers::PUBLIC;
+    synth_rec_cls.scope_names = Some(scope_shape);
+    synth_rec_cls.fields.push(FieldData {
+        name: sn_sym,
+        ty: Ty::Static(StaticTy::Reference(str_cid)),
+        modifiers: pub_static,
+        initial_value: Some(synth_strs_shape),
+        annotations: Vec::new(),
+    });
+    m.classes.push(synth_rec_cls);
+
+    let main_sym = m.sym.intern("func_main_0");
+    let mut f0 = FunctionData::new(unit_cid, main_sym, IrFunctionKind::Function);
+    f0.modifiers = pub_static;
+    let b0 = erek_ir::BlockId::new(0);
+    m.blocks.push(Block::default());
+    f0.blocks.push(b0);
+    m.insts.push(Inst {
+        op: Op::Return { value: None },
+        result: None,
+        block: b0,
+        loc: None,
+    });
+    m.blocks[0].insts.push(InstId::new(0));
+    m.functions.push(f0);
+
+    assert!(verify_module(&m).is_ok());
+
+    let rw_ref = rewrite_file(&m, &base_file, LowerOptions::default()).expect("rewrite_file");
+    let rw_owned =
+        rewrite_file_owned(&m, base_file, LowerOptions::default()).expect("rewrite_file_owned");
+    let enc_ref = erek_abc_file::encode(&rw_ref).expect("encode rw_ref");
+    let enc_owned = erek_abc_file::encode(&rw_owned).expect("encode rw_owned");
+    assert_eq!(enc_ref, enc_owned);
+
+    // 1. Standalone `_ESScopeNamesRecord` (`Type::U32`) preserved untouched!
+    assert_eq!(
+        rw_owned.classes[&scope_rec_sid].fields[0].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(4),
+            source_offset: Some(0x5500),
+        })
+    );
+
+    let out_unit = &rw_owned.classes[&unit_sid];
+    assert_eq!(out_unit.fields.len(), 8);
+
+    // 2. Per-class `scopeNames` and `typeSummaryOffset` (`Type::U32`) preserved untouched!
+    assert_eq!(
+        out_unit.fields[0].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(4),
+            source_offset: Some(0x5500),
+        })
+    );
+    assert_eq!(
+        out_unit.fields[1].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(5),
+            source_offset: Some(0x6600),
+        })
+    );
+
+    // 3. `untouched_dup` preserved BOTH duplicate `LiteralArrayIdx(1)` AND `source_offset: Some(0x2200)`!
+    assert_eq!(
+        out_unit.fields[2].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(1),
+            source_offset: Some(0x2200),
+        })
+    );
+
+    // 4. `mutated_f64` materialized `[99.5, -12.25, 0.5]` with `source_offset: None`!
+    let Some(FieldValue::LiteralArrayRef {
+        index: mut_idx,
+        source_offset: None,
+    }) = out_unit.fields[3].initial_value
+    else {
+        panic!(
+            "expected offsetless LiteralArrayRef on mutated_f64, got {:?}",
+            out_unit.fields[3].initial_value
+        );
+    };
+    assert_eq!(
+        rw_owned.literal_arrays[mut_idx.index()].values,
+        vec![LiteralValue::ArrayF64(vec![99.5, -12.25, 0.5])]
+    );
+
+    // 5. `populated_from_none` reused `base_index`'s min matching `LiteralArrayIdx(0)`!
+    assert_eq!(
+        out_unit.fields[4].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(0),
+            source_offset: None,
+        })
+    );
+
+    // 6. `cleared_strs` (`[Lpanda/String;` with `fdata.initial_value = None`) cleared to `None`!
+    assert_eq!(out_unit.fields[5].initial_value, None);
+
+    // 6b. Overloaded `panda.String[] scopeNames = ["user_scope"]` preserved alongside `u32 scopeNames`!
+    assert_eq!(out_unit.fields[6].field_type, Type::Reference(str_arr_sid));
+    assert_eq!(
+        out_unit.fields[6].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(6),
+            source_offset: Some(0x7700),
+        })
+    );
+
+    // 7. Newly synthesized field `synth_2d` on existing class `LModuleUnit;` materialized `[[3.25], [6.5, 7.5]]`!
+    let Some(FieldValue::LiteralArrayRef {
+        index: synth_2d_idx,
+        source_offset: None,
+    }) = out_unit.fields[7].initial_value
+    else {
+        panic!("expected LiteralArrayRef on synth_2d");
+    };
+    assert_eq!(
+        rw_owned.literal_arrays[synth_2d_idx.index()].values.len(),
+        2
+    );
+
+    // 8. Newly synthesized class `LSynthRecord;` materialized BOTH `panda.String[] scopeNames = ["merged_a", "merged_b"]`
+    //    AND `u32 scopeNames` (`ClassData::scope_names`) without colliding!
+    let out_synth_rec_sid = rw_owned.strings.get("LSynthRecord;").unwrap();
+    let out_synth_rec = &rw_owned.classes[&out_synth_rec_sid];
+    assert_eq!(out_synth_rec.fields.len(), 2);
+    assert_eq!(
+        out_synth_rec.fields[0].field_type,
+        Type::Reference(str_arr_sid)
+    );
+    let Some(FieldValue::LiteralArrayRef {
+        index: synth_strs_idx,
+        source_offset: None,
+    }) = out_synth_rec.fields[0].initial_value
+    else {
+        panic!("expected LiteralArrayRef on LSynthRecord::scopeNames ([Lpanda/String;)");
+    };
+    let LiteralValue::ArrayString(merged_sids) =
+        &rw_owned.literal_arrays[synth_strs_idx.index()].values[0]
+    else {
+        panic!("expected ArrayString on LSynthRecord::scopeNames ([Lpanda/String;)");
+    };
+    let merged_strs: Vec<&str> = merged_sids
+        .iter()
+        .map(|&s| rw_owned.strings.as_str(s).unwrap())
+        .collect();
+    assert_eq!(merged_strs, vec!["merged_a", "merged_b"]);
+    assert_eq!(out_synth_rec.fields[1].field_type, Type::U32);
+    assert_eq!(
+        out_synth_rec.fields[1].initial_value,
+        Some(FieldValue::LiteralArrayRef {
+            index: LiteralArrayIdx(4),
+            source_offset: None,
+        })
+    );
+
+    // 9. Decode encoded bytes and verify round-trip integrity!
+    let decoded = erek_abc_file::decode(&enc_owned).expect("decode rewritten record array fields");
+    let dec_unit_sid = decoded.strings.get("LModuleUnit;").unwrap();
+    let dec_unit = &decoded.classes[&dec_unit_sid];
+    assert_eq!(dec_unit.fields[5].initial_value, None);
+    let Some(FieldValue::LiteralArrayRef {
+        index: dec_user_scope_idx,
+        ..
+    }) = dec_unit.fields[6].initial_value
+    else {
+        panic!("expected decoded LiteralArrayRef on overloaded panda.String[] scopeNames");
+    };
+    let LiteralValue::ArrayString(dec_user_sids) =
+        &decoded.literal_arrays[dec_user_scope_idx.index()].values[0]
+    else {
+        panic!("expected ArrayString on overloaded panda.String[] scopeNames");
+    };
+    assert_eq!(dec_user_sids.len(), 1);
+    assert_eq!(decoded.strings.as_str(dec_user_sids[0]), Some("user_scope"));
+    let Some(FieldValue::LiteralArrayRef {
+        index: dec_mut_idx, ..
+    }) = dec_unit.fields[3].initial_value
+    else {
+        panic!("expected decoded LiteralArrayRef on mutated_f64");
+    };
+    assert_eq!(
+        decoded.literal_arrays[dec_mut_idx.index()].values,
+        vec![LiteralValue::ArrayF64(vec![99.5, -12.25, 0.5])]
+    );
+    let dec_synth_sid = decoded.strings.get("LSynthRecord;").unwrap();
+    assert_eq!(decoded.classes[&dec_synth_sid].fields.len(), 2);
+    assert!(matches!(
+        decoded.classes[&dec_synth_sid].fields[0].initial_value,
+        Some(FieldValue::LiteralArrayRef { .. })
+    ));
+    assert!(matches!(
+        decoded.classes[&dec_synth_sid].fields[1].initial_value,
+        Some(FieldValue::LiteralArrayRef { .. })
+    ));
+}
+
+/// Out-of-bounds `ConstId`s and untraceable/invalid literal-array shapes in
+/// `FieldData::initial_value` fail loudly with `LowerError::UntraceableEntity`
+/// (`EntityKind::LiteralarrayId`) in both `lower_module` and `rewrite_file_owned`
+/// (`#120`).
+#[test]
+fn invalid_or_out_of_bounds_field_literal_array_initializers_error_loudly() {
+    let mk_seed = || {
+        let mut m = Module::new();
+        let u1_sym = m.sym.intern("[Z");
+        let pstr_sym = m.sym.intern("Lpanda/String;");
+        m.classes.push(ClassData::new(u1_sym, u1_sym));
+        m.classes.push(ClassData::new(pstr_sym, pstr_sym));
+
+        let rec_sym = m.sym.intern("LBadRec;");
+        let f_sym = m.sym.intern("arr");
+        let f_i32_sym = m.sym.intern("scalar_i32");
+        let f_str_sym = m.sym.intern("scalar_str");
+        let c_true = m.consts.intern(Const::Bool(true));
+        let ok_ta = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U1,
+            items: vec![c_true],
+        });
+        let mut rec = ClassData::new(rec_sym, rec_sym);
+        rec.modifiers = Modifiers::PUBLIC;
+        rec.fields.extend([
+            FieldData {
+                name: f_sym,
+                ty: Ty::Static(StaticTy::Reference(ClassId::new(0))),
+                modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+                initial_value: Some(ok_ta),
+                annotations: Vec::new(),
+            },
+            FieldData {
+                name: f_i32_sym,
+                ty: Ty::Static(StaticTy::I32),
+                modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            },
+            FieldData {
+                name: f_str_sym,
+                ty: Ty::Static(StaticTy::Reference(ClassId::new(1))),
+                modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            },
+        ]);
+        m.classes.push(rec);
+        m
+    };
+
+    let seed = mk_seed();
+    let base_file = lower_module(&seed, Version::new(12, 0, 6, 0)).expect("seed valid base_file");
+
+    // 1. Out-of-bounds `ConstId(999)` on existing field:
+    {
+        let mut m = mk_seed();
+        m.classes[2].fields[0].initial_value = Some(ConstId::new(999));
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw: 999,
+            }) if func == FuncId::new(0)
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw: 999,
+            }) if func == FuncId::new(0)
+        ));
+    }
+
+    // 2. Untraceable `TypedArrayLiteral` (`U1` containing a `String` constant) on synthesized field:
+    {
+        let mut m = mk_seed();
+        let bad_str = m.sym.intern("not_a_bool");
+        let c_str = m.consts.intern(Const::String(bad_str));
+        let bad_ta = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U1,
+            items: vec![c_str],
+        });
+        let synth_f = m.sym.intern("synth_bad");
+        m.classes[2].fields.push(FieldData {
+            name: synth_f,
+            ty: Ty::Static(StaticTy::Reference(ClassId::new(0))),
+            modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+            initial_value: Some(bad_ta),
+            annotations: Vec::new(),
+        });
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == bad_ta.0
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == bad_ta.0
+        ));
+    }
+
+    // 3. Non-literal-array `Const` (`Const::Null`) on `[Z` array-ranked field:
+    {
+        let mut m = mk_seed();
+        let c_null = m.consts.intern(Const::Null);
+        m.classes[2].fields[0].initial_value = Some(c_null);
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == c_null.0
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == c_null.0
+        ));
+    }
+
+    // 4. Literal-array `Const` on non-array fields (`Ty::Static(StaticTy::I32)` and
+    //    non-`[` `Lpanda/String;` reference), both existing and synthesized:
+    for (is_synth, non_array_ty) in [
+        (false, Ty::Static(StaticTy::I32)),
+        (false, Ty::Static(StaticTy::Reference(ClassId::new(1)))),
+        (true, Ty::Static(StaticTy::I32)),
+        (true, Ty::Static(StaticTy::Reference(ClassId::new(1)))),
+    ] {
+        let mut m = mk_seed();
+        let c_one = m.consts.intern(Const::Int32(1));
+        let arr_cid = m.consts.push_array(vec![c_one]);
+        if is_synth {
+            let synth_name = m.sym.intern("synth_non_array");
+            m.classes[2].fields.push(FieldData {
+                name: synth_name,
+                ty: non_array_ty,
+                modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+                initial_value: Some(arr_cid),
+                annotations: Vec::new(),
+            });
+        } else if non_array_ty == Ty::Static(StaticTy::I32) {
+            m.classes[2].fields[1].initial_value = Some(arr_cid);
+        } else {
+            m.classes[2].fields[2].initial_value = Some(arr_cid);
+        }
+        assert!(matches!(
+            lower_module(&m, Version::new(12, 0, 6, 0)),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == arr_cid.0
+        ));
+        assert!(matches!(
+            rewrite_file(&m, &base_file, LowerOptions::default()),
+            Err(LowerError::UntraceableEntity {
+                func,
+                kind: EntityKind::LiteralarrayId,
+                raw,
+            }) if func == FuncId::new(0) && raw == arr_cid.0
+        ));
+    }
+}

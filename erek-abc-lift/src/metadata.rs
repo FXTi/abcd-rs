@@ -572,9 +572,11 @@ pub fn lift_class_header<'f>(
 
 /// Lift a class field; standalone `_ESModuleRecord`/`_ModuleRequestPhaseRecord`/
 /// `_ESScopeNamesRecord` blobs collect into the lifter's module-level side
-/// channels, while `--merge-abc` per-record `moduleRecordIdx` /
-/// `moduleRequestPhaseIdx` / `scopeNames` fields stay paired with their owning
-/// [`ClassData`].
+/// channels, `--merge-abc` per-record `moduleRecordIdx` /
+/// `moduleRequestPhaseIdx` / `scopeNames` (`Type::U32`) fields stay paired
+/// with their owning [`ClassData`], `typeSummaryOffset` (`Type::U32`, `ADR-10`)
+/// evaluates to `None`, and array-ranked `.record` field defaults (`[...`,
+/// `#113` / `#120`) lift losslessly into [`erek_ir::ConstPool`].
 fn lift_field<'f>(
     lf: &mut Lifter<'f>,
     field: &'f Field,
@@ -610,14 +612,19 @@ fn lift_field<'f>(
             None
         }
         Some(erek_abc_file::FieldValue::LiteralArrayRef { index, .. }) => {
-            // Standalone `_ESScopeNamesRecord` field: the field NAME is the
-            // source file; `--merge-abc` `scopeNames` field: attached to the
-            // owning record class itself. Other `LiteralArrayRef` fields
-            // (such as `typeSummaryOffset`, a compile-time TS type summary
-            // with zero runtime consumer — ADR-10 / #38) must NOT clobber
-            // `class_scope_names` and evaluate to `None`.
-            if is_standalone_scope_record
-                || lf.file.strings.resolve(field.name) == Some(erek_abc_file::SCOPE_NAMES_FIELD)
+            // Standalone `_ESScopeNamesRecord` (`Type::U32`) field: the field
+            // NAME is the source file; `--merge-abc` `scopeNames` (`Type::U32`)
+            // field: attached to the owning record class itself (`initial_value = None`).
+            // Array-ranked `.record` field defaults (`Type::Reference` whose
+            // MUTF-8 descriptor starts with `[`, `#113` / `#120`) lift
+            // losslessly into `ConstPool`. Other `Type::U32` `LiteralArrayRef`
+            // fields (such as `typeSummaryOffset`, a compile-time TS type
+            // summary with zero runtime consumer — ADR-10 / #38) must NOT
+            // clobber `class_scope_names` and evaluate to `None`.
+            if field.field_type == Type::U32
+                && (is_standalone_scope_record
+                    || lf.file.strings.resolve(field.name)
+                        == Some(erek_abc_file::SCOPE_NAMES_FIELD))
             {
                 let konst = resolve::const_for_literal_array(lf, index.0)?;
                 if is_standalone_scope_record {
@@ -625,8 +632,19 @@ fn lift_field<'f>(
                 } else {
                     *class_scope_names = Some(konst);
                 }
+                None
+            } else if matches!(
+                field.field_type,
+                Type::Reference(type_sid)
+                    if lf.file
+                        .strings
+                        .to_mutf8_bytes(type_sid)
+                        .is_some_and(|b| b.starts_with(b"["))
+            ) {
+                Some(resolve::const_for_literal_array(lf, index.0)?)
+            } else {
+                None
             }
-            None
         }
         Some(erek_abc_file::FieldValue::String(sid))
         | Some(erek_abc_file::FieldValue::JsonFileContent { content: sid, .. }) => {

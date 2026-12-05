@@ -99,7 +99,7 @@ fn method_access_flags(func_data: &erek_ir::FunctionData) -> AccessFlags {
     flags
 }
 
-fn ty_to_file(ty: &Ty, class_desc_sids: &[StringId]) -> Type {
+pub(super) fn ty_to_file(ty: &Ty, class_desc_sids: &[StringId]) -> Type {
     match ty {
         Ty::Static(StaticTy::U1) => Type::Bool,
         Ty::Static(StaticTy::I8) => Type::I8,
@@ -123,6 +123,18 @@ fn ty_to_file(ty: &Ty, class_desc_sids: &[StringId]) -> Type {
 }
 
 pub(super) fn is_external_class(cid: ClassId, cls: &ClassData, module: &Module) -> bool {
+    if module
+        .sym
+        .to_mutf8_bytes(cls.descriptor)
+        .is_some_and(|b| b.starts_with(b"["))
+        && cls.fields.is_empty()
+        && cls.methods.is_empty()
+        && cls.annotations.is_empty()
+        && module.class_es_module(cid).is_none()
+        && cls.scope_names.is_none()
+    {
+        return true;
+    }
     let desc = module.sym.as_str(cls.descriptor).unwrap_or("");
     if cls.role.is_global()
         || cls.role.is_module_record()

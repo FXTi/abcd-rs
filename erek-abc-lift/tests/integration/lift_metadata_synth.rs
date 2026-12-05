@@ -517,6 +517,422 @@ fn type_summary_offset_field_yields_no_initial_value_and_preserves_scope_names()
     );
 }
 
+#[test]
+fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_channels() {
+    use erek_abc_file::{LiteralArray, LiteralArrayIdx, LiteralValue, encode, pandasm};
+    use erek_ir::TypedArrayTag;
+
+    // 1. Binary `.abc` round-trip (`encode` -> `decode` -> `lift_file`) with
+    //    `ARRAY_*` typed literal segments (`u1[]` `[Z`, `f64[][]` `[[D`,
+    //    `panda.String[]` `[Lpanda/String;`) alongside `scopeNames` (`Type::U32`),
+    //    `typeSummaryOffset` (`Type::U32`), and standalone `_ESScopeNamesRecord`.
+    let mut strings = erek_abc_file::StringPool::default();
+    let cfg_desc = strings.get_or_intern("LConfig;");
+    let scope_rec_desc = strings.get_or_intern(erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let global_desc = strings.get_or_intern("L_GLOBAL;");
+
+    let ty_u1_arr = strings.get_or_intern("[Z");
+    let ty_f64_2d = strings.get_or_intern("[[D");
+    let ty_str_arr = strings.get_or_intern("[Lpanda/String;");
+
+    let f_flags = strings.get_or_intern("flags");
+    let f_matrix = strings.get_or_intern("matrix");
+    let f_tags = strings.get_or_intern("tags");
+    let f_scope = strings.get_or_intern(erek_abc_file::SCOPE_NAMES_FIELD);
+    let f_ts = strings.get_or_intern(erek_abc_file::TYPE_SUMMARY_OFFSET_FIELD);
+    let src_app = strings.get_or_intern("app.ts");
+
+    let tag_alpha = strings.get_or_intern("alpha");
+    let tag_beta = strings.get_or_intern("beta");
+    let cfg_scope_sid = strings.get_or_intern("cfg_scope");
+    let standalone_scope_sid = strings.get_or_intern("standalone_scope");
+
+    let mut main_method = model_method(
+        &mut strings,
+        "main",
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        FileFunctionKind::Function,
+    );
+    main_method.debug = Some(MethodDebugInfo {
+        source_file: Some(src_app),
+        source_code: None,
+        line_table: Vec::new(),
+        column_table: Vec::new(),
+        local_vars: Vec::new(),
+        params: Vec::new(),
+    });
+
+    let cfg_class = erek_abc_file::Class {
+        descriptor: cfg_desc,
+        name: cfg_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: vec![
+            erek_abc_file::Field {
+                name: f_flags,
+                offset: 0,
+                field_type: Type::Reference(ty_u1_arr),
+                access_flags: AccessFlags::PUBLIC,
+                is_external: false,
+                initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(0))),
+                annotations: Default::default(),
+            },
+            erek_abc_file::Field {
+                name: f_matrix,
+                offset: 0,
+                field_type: Type::Reference(ty_f64_2d),
+                access_flags: AccessFlags::PUBLIC,
+                is_external: false,
+                initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(3))),
+                annotations: Default::default(),
+            },
+            erek_abc_file::Field {
+                name: f_tags,
+                offset: 0,
+                field_type: Type::Reference(ty_str_arr),
+                access_flags: AccessFlags::PUBLIC,
+                is_external: false,
+                initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(4))),
+                annotations: Default::default(),
+            },
+            erek_abc_file::Field {
+                name: f_scope,
+                offset: 0,
+                field_type: Type::U32,
+                access_flags: AccessFlags::PUBLIC,
+                is_external: false,
+                initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(5))),
+                annotations: Default::default(),
+            },
+            erek_abc_file::Field {
+                name: f_ts,
+                offset: 0,
+                field_type: Type::U32,
+                access_flags: AccessFlags::PUBLIC,
+                is_external: false,
+                initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(6))),
+                annotations: Default::default(),
+            },
+        ],
+        annotations: Default::default(),
+    };
+
+    let scope_rec_class = erek_abc_file::Class {
+        descriptor: scope_rec_desc,
+        name: scope_rec_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: Vec::new(),
+        fields: vec![erek_abc_file::Field {
+            name: src_app,
+            offset: 0,
+            field_type: Type::U32,
+            access_flags: AccessFlags::PUBLIC,
+            is_external: false,
+            initial_value: Some(FieldValue::literal_array_ref(LiteralArrayIdx(7))),
+            annotations: Default::default(),
+        }],
+        annotations: Default::default(),
+    };
+
+    let global_class = erek_abc_file::Class {
+        descriptor: global_desc,
+        name: global_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![main_method],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+
+    let raw_model = erek_abc_file::File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings,
+        classes: [
+            (cfg_desc, cfg_class),
+            (scope_rec_desc, scope_rec_class),
+            (global_desc, global_class),
+        ]
+        .into_iter()
+        .collect(),
+        literal_arrays: vec![
+            LiteralArray::new(vec![LiteralValue::ArrayU1(vec![true, false, true])]), // 0: u1[]
+            LiteralArray::new(vec![LiteralValue::ArrayF64(vec![1.5, -2.25])]),       // 1: row0
+            LiteralArray::new(vec![LiteralValue::ArrayF64(Vec::new())]),             // 2: row1
+            LiteralArray::new(vec![
+                LiteralValue::LiteralArray(LiteralArrayIdx(1)),
+                LiteralValue::LiteralArray(LiteralArrayIdx(2)),
+            ]), // 3: f64[][]
+            LiteralArray::new(vec![LiteralValue::ArrayString(vec![tag_alpha, tag_beta])]), // 4: panda.String[]
+            LiteralArray::new(vec![LiteralValue::String(cfg_scope_sid)]), // 5: scopeNames
+            LiteralArray::new(vec![LiteralValue::Integer(777)]),          // 6: typeSummaryOffset
+            LiteralArray::new(vec![LiteralValue::String(standalone_scope_sid)]), // 7: _ESScopeNamesRecord
+        ],
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let abc_bytes = encode(&raw_model).expect("encode .abc with typed array field defaults");
+    let decoded = decode(&abc_bytes).expect("decode .abc with typed array field defaults");
+    let mut m = lift_file(&decoded).expect("lift decoded .abc");
+    verify_clean(&m);
+
+    let c_true = m.consts.intern(Const::Bool(true));
+    let c_false = m.consts.intern(Const::Bool(false));
+    let c_1_5 = m.consts.intern(Const::number(1.5));
+    let c_neg_2_25 = m.consts.intern(Const::number(-2.25));
+    let s_alpha = m.sym.intern("alpha");
+    let s_beta = m.sym.intern("beta");
+    let c_alpha = m.consts.intern(Const::String(s_alpha));
+    let c_beta = m.consts.intern(Const::String(s_beta));
+    let s_cfg_scope = m.sym.intern("cfg_scope");
+    let c_cfg_scope = m.consts.intern(Const::String(s_cfg_scope));
+    let s_st_scope = m.sym.intern("standalone_scope");
+    let c_st_scope = m.consts.intern(Const::String(s_st_scope));
+
+    let z_cls = class_id_of(&m, "[Z");
+    let dd_cls = class_id_of(&m, "[[D");
+    let ps_cls = class_id_of(&m, "[Lpanda/String;");
+    let cfg = &m.classes[class_id_of(&m, "LConfig;").index()];
+    let field_by = |name: &str| {
+        cfg.fields
+            .iter()
+            .find(|f| resolve(&m, f.name) == name)
+            .unwrap_or_else(|| panic!("missing field {name}"))
+    };
+
+    // u1[] (`[Z`) -> ArrayLiteral([TypedArrayLiteral { tag: U1, items: [true, false, true] }])
+    let f_u1 = field_by("flags");
+    assert_eq!(f_u1.ty, Ty::Static(StaticTy::Reference(z_cls)));
+    let u1_outer = f_u1.initial_value.expect("u1[] initial_value lifted");
+    let Some(Const::ArrayLiteral(u1_elems)) = m.consts.get(u1_outer) else {
+        panic!("expected outer ArrayLiteral for u1[]");
+    };
+    assert_eq!(u1_elems.len(), 1);
+    assert_eq!(
+        m.consts.get(u1_elems[0]),
+        Some(&Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U1,
+            items: vec![c_true, c_false, c_true],
+        })
+    );
+
+    // f64[][] (`[[D`) -> nested ArrayLiteral([row0, row1]) with TypedArrayLiteral(F64)
+    let f_dd = field_by("matrix");
+    assert_eq!(f_dd.ty, Ty::Static(StaticTy::Reference(dd_cls)));
+    let dd_outer = f_dd.initial_value.expect("f64[][] initial_value lifted");
+    let Some(Const::ArrayLiteral(rows)) = m.consts.get(dd_outer) else {
+        panic!("expected outer ArrayLiteral for f64[][]");
+    };
+    assert_eq!(rows.len(), 2);
+    let Some(Const::ArrayLiteral(r0)) = m.consts.get(rows[0]) else {
+        panic!("expected row0 ArrayLiteral");
+    };
+    assert_eq!(r0.len(), 1);
+    assert_eq!(
+        m.consts.get(r0[0]),
+        Some(&Const::TypedArrayLiteral {
+            tag: TypedArrayTag::F64,
+            items: vec![c_1_5, c_neg_2_25],
+        })
+    );
+    let Some(Const::ArrayLiteral(r1)) = m.consts.get(rows[1]) else {
+        panic!("expected row1 ArrayLiteral");
+    };
+    assert_eq!(r1.len(), 1);
+    assert_eq!(
+        m.consts.get(r1[0]),
+        Some(&Const::TypedArrayLiteral {
+            tag: TypedArrayTag::F64,
+            items: Vec::new(),
+        })
+    );
+
+    // panda.String[] (`[Lpanda/String;`) -> ArrayLiteral([TypedArrayLiteral { tag: String, items }])
+    let f_ps = field_by("tags");
+    assert_eq!(f_ps.ty, Ty::Static(StaticTy::Reference(ps_cls)));
+    let ps_outer = f_ps
+        .initial_value
+        .expect("panda.String[] initial_value lifted");
+    let Some(Const::ArrayLiteral(ps_elems)) = m.consts.get(ps_outer) else {
+        panic!("expected outer ArrayLiteral for panda.String[]");
+    };
+    assert_eq!(ps_elems.len(), 1);
+    assert_eq!(
+        m.consts.get(ps_elems[0]),
+        Some(&Const::TypedArrayLiteral {
+            tag: TypedArrayTag::String,
+            items: vec![c_alpha, c_beta],
+        })
+    );
+
+    // U32 `scopeNames` and `typeSummaryOffset` keep `initial_value == None`
+    let f_sc = field_by(erek_abc_file::SCOPE_NAMES_FIELD);
+    assert_eq!(f_sc.ty, Ty::Static(StaticTy::U32));
+    assert_eq!(f_sc.initial_value, None);
+    let cfg_scope_cid = cfg
+        .scope_names
+        .expect("scopeNames routed to ClassData::scope_names");
+    assert_eq!(
+        m.consts.get(cfg_scope_cid),
+        Some(&Const::ArrayLiteral(vec![c_cfg_scope]))
+    );
+
+    let f_tso = field_by(erek_abc_file::TYPE_SUMMARY_OFFSET_FIELD);
+    assert_eq!(f_tso.ty, Ty::Static(StaticTy::U32));
+    assert_eq!(f_tso.initial_value, None);
+
+    // Standalone `_ESScopeNamesRecord` keeps `initial_value == None` and routes to `DebugData::scope_names`
+    let st_cls =
+        &m.classes[class_id_of(&m, erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
+    assert_eq!(st_cls.fields[0].initial_value, None);
+    let main_fn = m
+        .functions
+        .iter()
+        .find(|f| resolve(&m, f.name) == "main")
+        .expect("main function");
+    let main_scope = main_fn
+        .debug
+        .as_ref()
+        .and_then(|d| d.scope_names)
+        .expect("standalone scope names attached to main");
+    assert_eq!(
+        m.consts.get(main_scope),
+        Some(&Const::ArrayLiteral(vec![c_st_scope]))
+    );
+
+    // 2. Pandasm round-trip (`parse_file` -> `encode` -> `decode` -> `lift_file`)
+    //    for `.record` element-list defaults (`u1[]`, `f64[][]`, `panda.String[]`),
+    //    including an array-ranked field named `scopeNames` (`[Z`, not `Type::U32`).
+    let pa_src = br#"# source binary: t.abc
+
+# ====================
+# LITERALS
+
+
+# ====================
+# RECORDS
+
+.language ECMAScript
+.record panda.String <external>
+
+.language ECMAScript
+.record _ESScopeNamesRecord {
+	u1[] arrField = [0]
+}
+
+.language ECMAScript
+.record RecDefaults {
+	u1[] flags = [1, 0]
+	f64[][] matrix = [[1.5, -2.5], []]
+	panda.String[] tags = ["hello", "world"]
+	u1[] scopeNames = [1]
+}
+
+# ====================
+# METHODS
+
+.language ECMAScript
+.function any f() <static> {
+	returnundefined
+}
+
+# ====================
+# STRING
+
+"#;
+    let pa_parsed = pandasm::parse_file(pa_src).expect("parse pandasm record defaults");
+    let pa_bytes = encode(&pa_parsed).expect("encode pandasm record defaults");
+    let pa_decoded = decode(&pa_bytes).expect("decode pandasm record defaults");
+    let mut m_pa = lift_file(&pa_decoded).expect("lift pandasm record defaults");
+    verify_clean(&m_pa);
+
+    let b_t = m_pa.consts.intern(Const::Bool(true));
+    let b_f = m_pa.consts.intern(Const::Bool(false));
+    let n_1_5 = m_pa.consts.intern(Const::number(1.5));
+    let n_neg_2_5 = m_pa.consts.intern(Const::number(-2.5));
+    let bti_0 = m_pa.consts.intern(Const::BuiltinTypeIndex(0));
+    let s_hello = m_pa.sym.intern("hello");
+    let s_world = m_pa.sym.intern("world");
+    let c_hello = m_pa.consts.intern(Const::String(s_hello));
+    let c_world = m_pa.consts.intern(Const::String(s_world));
+
+    let rec = &m_pa.classes[class_id_of(&m_pa, "LRecDefaults;").index()];
+    assert_eq!(
+        rec.scope_names, None,
+        "array-ranked `[Z` field named `scopeNames` must lift as a field default, not ClassData::scope_names"
+    );
+    let rec_field_init = |name: &str| {
+        rec.fields
+            .iter()
+            .find(|f| resolve(&m_pa, f.name) == name)
+            .unwrap_or_else(|| panic!("missing RecDefaults::{name}"))
+            .initial_value
+            .unwrap_or_else(|| panic!("expected Some(ConstId) on RecDefaults::{name}"))
+    };
+    assert_eq!(
+        m_pa.consts.get(rec_field_init("flags")),
+        Some(&Const::ArrayLiteral(vec![b_t, b_f]))
+    );
+    let pa_mat = rec_field_init("matrix");
+    let Some(Const::ArrayLiteral(pa_rows)) = m_pa.consts.get(pa_mat) else {
+        panic!("expected outer ArrayLiteral for pandasm f64[][]");
+    };
+    assert_eq!(pa_rows.len(), 2);
+    assert_eq!(
+        m_pa.consts.get(pa_rows[0]),
+        Some(&Const::ArrayLiteral(vec![n_1_5, n_neg_2_5]))
+    );
+    assert_eq!(
+        m_pa.consts.get(pa_rows[1]),
+        Some(&Const::ArrayLiteral(vec![bti_0]))
+    );
+    assert_eq!(
+        m_pa.consts.get(rec_field_init("tags")),
+        Some(&Const::ArrayLiteral(vec![c_hello, c_world]))
+    );
+    assert_eq!(
+        m_pa.consts.get(rec_field_init("scopeNames")),
+        Some(&Const::ArrayLiteral(vec![b_t]))
+    );
+    let st_rec =
+        &m_pa.classes[class_id_of(&m_pa, erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
+    let st_arr_cid = st_rec.fields[0]
+        .initial_value
+        .expect("array-ranked `[Z` field on _ESScopeNamesRecord lifts as field default");
+    assert_eq!(
+        m_pa.consts.get(st_arr_cid),
+        Some(&Const::ArrayLiteral(vec![b_f]))
+    );
+
+    // 3. Out-of-range `LiteralArrayRef` on an array-ranked field returns typed `LiftError`.
+    let mut bad_file = pa_decoded;
+    let rec_cls = bad_file
+        .classes
+        .get_mut(&bad_file.strings.get("LRecDefaults;").unwrap())
+        .unwrap();
+    rec_cls.fields[0].initial_value = Some(FieldValue::literal_array_ref(LiteralArrayIdx(999)));
+    assert!(matches!(
+        lift_file(&bad_file),
+        Err(LiftError::LiteralArrayOutOfRange(999))
+    ));
+}
+
 // ── The annotation element matrix (Builder round-trip) ───────────────
 
 #[test]

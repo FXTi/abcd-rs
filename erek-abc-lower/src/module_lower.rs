@@ -31,15 +31,15 @@ use erek_abc_file::{
 };
 use erek_abc_isa::EntityKind;
 use erek_ir::{
-    ClassId, ConstId, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module, ModuleRecordId,
-    ModuleRecordKind, ModuleRequest, Sym,
+    ClassId, Const, ConstId, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module,
+    ModuleRecordId, ModuleRecordKind, ModuleRequest, Sym,
 };
 use rayon::prelude::*;
 
 use self::materialize::Materializer;
 use self::metadata::{
     build_annotations, build_field_shell, build_method_shell, build_module_data, is_external_class,
-    modifiers_to_access_flags, source_lang_to_file,
+    modifiers_to_access_flags, source_lang_to_file, ty_to_file,
 };
 use crate::layout::LayoutResult;
 use crate::method_body::BaseEntityIndex;
@@ -127,11 +127,13 @@ pub fn rewrite_file_owned(
 
     // Ensure every class in `module.classes` exists in `out.classes` and
     // materialize synthesized classes' fields, `scope_names`, and `es_module`.
+    type FieldSlotMap = HashMap<(StringId, Type), usize>;
+
     let mut is_synth_class: Vec<bool> = Vec::with_capacity(module.classes.len());
     let mut field_slots: Vec<Vec<(StringId, usize)>> = Vec::with_capacity(module.classes.len());
     let mut synth_field_flags: Vec<Vec<bool>> = Vec::with_capacity(module.classes.len());
-    let mut synth_scope_name_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
-    let mut class_field_indices: HashMap<StringId, HashMap<StringId, usize>> = HashMap::new();
+    let mut deferred_lit_field_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
+    let mut class_field_indices: HashMap<StringId, (FieldSlotMap, usize)> = HashMap::new();
 
     for (ci, cls_data) in module.classes.iter().enumerate() {
         let cid = ClassId::new(ci as u32);
@@ -176,17 +178,25 @@ pub fn rewrite_file_owned(
         let mut cls_field_slots = Vec::with_capacity(cls_data.fields.len());
         let mut cls_synth_flags = Vec::with_capacity(cls_data.fields.len());
         if !cls_data.fields.is_empty() {
-            let existing_fields = out
-                .classes
-                .get(&desc_sid)
-                .map_or(&[][..], |c| c.fields.as_slice());
-            let field_map = class_field_indices.entry(desc_sid).or_insert_with(|| {
-                let mut map = HashMap::with_capacity(existing_fields.len() + cls_data.fields.len());
-                for (idx, ef) in existing_fields.iter().enumerate() {
-                    map.entry(ef.name).or_insert(idx);
-                }
-                map
-            });
+            let base_cls_fields_len = if is_new_cls {
+                0
+            } else {
+                out.classes.get(&desc_sid).map_or(0, |c| c.fields.len())
+            };
+            let (field_map, base_field_count) =
+                class_field_indices.entry(desc_sid).or_insert_with(|| {
+                    let existing_fields = out
+                        .classes
+                        .get(&desc_sid)
+                        .map_or(&[][..], |c| c.fields.as_slice());
+                    let mut map =
+                        HashMap::with_capacity(existing_fields.len() + cls_data.fields.len());
+                    for (idx, ef) in existing_fields.iter().enumerate() {
+                        map.entry((ef.name, ef.field_type)).or_insert(idx);
+                    }
+                    (map, base_cls_fields_len)
+                });
+            let base_field_count = *base_field_count;
             for fdata in &cls_data.fields {
                 let f_sid = intern_sym(&module.sym, &mut out.strings, fdata.name).ok_or(
                     LowerError::UntraceableEntity {
@@ -195,16 +205,92 @@ pub fn rewrite_file_owned(
                         raw: fdata.name.0,
                     },
                 )?;
-                if let Some(&pos) = field_map.get(&f_sid) {
+                let f_key = (f_sid, ty_to_file(&fdata.ty, &class_desc_sids));
+                let lit_iv = match fdata.initial_value {
+                    Some(iv_cid) => {
+                        let iv_const =
+                            module
+                                .consts
+                                .get(iv_cid)
+                                .ok_or(LowerError::UntraceableEntity {
+                                    func: FuncId::new(0),
+                                    kind: EntityKind::LiteralarrayId,
+                                    raw: iv_cid.0,
+                                })?;
+                        is_literal_array_field_const(iv_const).then_some(iv_cid)
+                    }
+                    None => None,
+                };
+                if let Some(&pos) = field_map.get(&f_key) {
+                    let File {
+                        strings, classes, ..
+                    } = &mut out;
+                    if let Some(cls) = classes.get_mut(&desc_sid)
+                        && let Some(existing_field) = cls.fields.get_mut(pos)
+                    {
+                        let is_array_ref =
+                            is_array_ref_field_type(existing_field.field_type, strings);
+                        if let Some(iv_cid) = fdata.initial_value
+                            && lit_iv.is_some() != is_array_ref
+                        {
+                            return Err(LowerError::UntraceableEntity {
+                                func: FuncId::new(0),
+                                kind: EntityKind::LiteralarrayId,
+                                raw: iv_cid.0,
+                            });
+                        }
+                        // Non-array existing base fields intentionally retain their wire
+                        // `FieldValue` (`ModuleData`, `ModuleRequestPhase`, `Type::U32`
+                        // `scopeNames`/`typeSummaryOffset`, and scalar/string provenance)
+                        // untouched during container-preserving rewrite; only array-ranked
+                        // `Type::Reference` (`[`-prefixed) fields sync mutations or clear to `None`.
+                        if pos < base_field_count {
+                            if let Some(iv_cid) = lit_iv {
+                                let already_matches = match existing_field.initial_value {
+                                    Some(FieldValue::LiteralArrayRef {
+                                        index: existing_idx,
+                                        ..
+                                    }) => {
+                                        base_index.literal_array_matches_const(existing_idx, iv_cid)
+                                    }
+                                    _ => false,
+                                };
+                                if !already_matches {
+                                    deferred_lit_field_slots.push((desc_sid, pos, iv_cid));
+                                }
+                            } else if fdata.initial_value.is_none()
+                                && is_array_ref
+                                && matches!(
+                                    existing_field.initial_value,
+                                    Some(FieldValue::LiteralArrayRef { .. })
+                                )
+                            {
+                                existing_field.initial_value = None;
+                            }
+                        }
+                    }
                     cls_field_slots.push((desc_sid, pos));
                     cls_synth_flags.push(false);
                 } else {
                     let shell =
                         build_field_shell(module, fdata, f_sid, &class_desc_sids, &mut out.strings);
+                    if let Some(iv_cid) = fdata.initial_value
+                        && lit_iv.is_some()
+                            != is_array_ref_field_type(shell.field_type, &out.strings)
+                    {
+                        return Err(LowerError::UntraceableEntity {
+                            func: FuncId::new(0),
+                            kind: EntityKind::LiteralarrayId,
+                            raw: iv_cid.0,
+                        });
+                    }
                     let cls = out.classes.get_mut(&desc_sid).expect("inserted above");
                     let pos = cls.fields.len();
                     cls.fields.push(shell);
-                    field_map.insert(f_sid, pos);
+                    field_map.insert(f_key, pos);
+                    if let Some(iv_cid) = lit_iv {
+                        deferred_lit_field_slots.push((desc_sid, pos, iv_cid));
+                    }
                     cls_field_slots.push((desc_sid, pos));
                     cls_synth_flags.push(true);
                 }
@@ -227,10 +313,10 @@ pub fn rewrite_file_owned(
                     initial_value: None,
                     annotations: Annotations::default(),
                 });
-                if let Some(field_map) = class_field_indices.get_mut(&desc_sid) {
-                    field_map.entry(sn_name).or_insert(slot_idx);
+                if let Some((field_map, _)) = class_field_indices.get_mut(&desc_sid) {
+                    field_map.entry((sn_name, Type::U32)).or_insert(slot_idx);
                 }
-                synth_scope_name_slots.push((desc_sid, slot_idx, sn_cid));
+                deferred_lit_field_slots.push((desc_sid, slot_idx, sn_cid));
             }
             if let Some(es_mod) = module.class_es_module(cid) {
                 let (md, phase_opt) = build_module_data(
@@ -258,8 +344,8 @@ pub fn rewrite_file_owned(
                     initial_value: Some(FieldValue::ModuleData(md)),
                     annotations: Annotations::default(),
                 });
-                if let Some(field_map) = class_field_indices.get_mut(&desc_sid) {
-                    field_map.entry(mr_name).or_insert(mr_idx);
+                if let Some((field_map, _)) = class_field_indices.get_mut(&desc_sid) {
+                    field_map.entry((mr_name, Type::U32)).or_insert(mr_idx);
                 }
                 if let (Some(ph), Some(pname)) = (phase_opt, pname_opt) {
                     let ph_idx = cls.fields.len();
@@ -272,8 +358,8 @@ pub fn rewrite_file_owned(
                         initial_value: Some(FieldValue::ModuleRequestPhase(ph)),
                         annotations: Annotations::default(),
                     });
-                    if let Some(field_map) = class_field_indices.get_mut(&desc_sid) {
-                        field_map.entry(pname).or_insert(ph_idx);
+                    if let Some((field_map, _)) = class_field_indices.get_mut(&desc_sid) {
+                        field_map.entry((pname, Type::U32)).or_insert(ph_idx);
                     }
                 }
             }
@@ -449,8 +535,8 @@ pub fn rewrite_file_owned(
         .take(module.functions.len())
         .collect();
     let mut body_ic_sizes: Vec<Option<u32>> = vec![None; module.functions.len()];
-    let mut resolved_scope_names: Vec<(StringId, usize, LiteralArrayIdx)> =
-        Vec::with_capacity(synth_scope_name_slots.len());
+    let mut resolved_lit_fields: Vec<(StringId, usize, LiteralArrayIdx)> =
+        Vec::with_capacity(deferred_lit_field_slots.len());
     {
         let File {
             strings,
@@ -483,16 +569,16 @@ pub fn rewrite_file_owned(
                 }
             }
         }
-        for &(desc_sid, f_idx, sn_cid) in &synth_scope_name_slots {
-            let sn_idx =
+        for &(desc_sid, f_idx, lit_cid) in &deferred_lit_field_slots {
+            let lit_idx =
                 materializer
-                    .literal_array_idx(sn_cid)
+                    .literal_array_idx(lit_cid)
                     .ok_or(LowerError::UntraceableEntity {
                         func: FuncId::new(0),
                         kind: EntityKind::LiteralarrayId,
-                        raw: sn_cid.0,
+                        raw: lit_cid.0,
                     })?;
-            resolved_scope_names.push((desc_sid, f_idx, sn_idx));
+            resolved_lit_fields.push((desc_sid, f_idx, lit_idx));
         }
     }
     debug_assert_eq!(
@@ -501,11 +587,11 @@ pub fn rewrite_file_owned(
         "module_emits_any_ic disagreed with lowered LayoutResult::ic_size > 0"
     );
 
-    for (desc_sid, f_idx, sn_idx) in resolved_scope_names {
+    for (desc_sid, f_idx, lit_idx) in resolved_lit_fields {
         if let Some(cls) = out.classes.get_mut(&desc_sid)
             && let Some(field) = cls.fields.get_mut(f_idx)
         {
-            field.initial_value = Some(FieldValue::literal_array_ref(sn_idx));
+            field.initial_value = Some(FieldValue::literal_array_ref(lit_idx));
         }
     }
 
@@ -642,9 +728,10 @@ pub fn lower_module_with_options(
     }
 
     // 2. Build skeleton classes and fields (tracking `(desc_sid, field_idx_in_cls)`
-    //    for every IR `(ClassId, FieldId)` and `scope_names` slot).
+    //    for every IR `(ClassId, FieldId)` and deferred literal-array field /
+    //    `scope_names` slot).
     let mut field_slots: Vec<Vec<(StringId, usize)>> = Vec::with_capacity(module.classes.len());
-    let mut scope_name_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
+    let mut deferred_lit_field_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
 
     for (ci, cls_data) in module.classes.iter().enumerate() {
         let cid = ClassId::new(ci as u32);
@@ -681,13 +768,36 @@ pub fn lower_module_with_options(
                     raw: fdata.name.0,
                 },
             )?;
-            fields.push(build_field_shell(
-                module,
-                fdata,
-                f_sid,
-                &class_desc_sids,
-                &mut file.strings,
-            ));
+            let lit_iv = match fdata.initial_value {
+                Some(iv_cid) => {
+                    let iv_const =
+                        module
+                            .consts
+                            .get(iv_cid)
+                            .ok_or(LowerError::UntraceableEntity {
+                                func: FuncId::new(0),
+                                kind: EntityKind::LiteralarrayId,
+                                raw: iv_cid.0,
+                            })?;
+                    is_literal_array_field_const(iv_const).then_some(iv_cid)
+                }
+                None => None,
+            };
+            let shell =
+                build_field_shell(module, fdata, f_sid, &class_desc_sids, &mut file.strings);
+            if let Some(iv_cid) = fdata.initial_value
+                && lit_iv.is_some() != is_array_ref_field_type(shell.field_type, &file.strings)
+            {
+                return Err(LowerError::UntraceableEntity {
+                    func: FuncId::new(0),
+                    kind: EntityKind::LiteralarrayId,
+                    raw: iv_cid.0,
+                });
+            }
+            if let Some(iv_cid) = lit_iv {
+                deferred_lit_field_slots.push((desc_sid, base_field_idx + fi, iv_cid));
+            }
+            fields.push(shell);
             cls_field_slots.push((desc_sid, base_field_idx + fi));
         }
         field_slots.push(cls_field_slots);
@@ -704,7 +814,7 @@ pub fn lower_module_with_options(
                 initial_value: None,
                 annotations: Annotations::default(),
             });
-            scope_name_slots.push((desc_sid, slot_idx, sn_cid));
+            deferred_lit_field_slots.push((desc_sid, slot_idx, sn_cid));
         }
         if let Some(es_mod) = module.class_es_module(cid) {
             let (md, phase_opt) = build_module_data(
@@ -865,8 +975,8 @@ pub fn lower_module_with_options(
     //    and attaching `MethodBody` + `PreparedDebugTables` directly onto
     //    `file.classes` without holding all `LayoutResult`s + `MethodBody`s at once.
     let mut body_ic_sizes: Vec<Option<u32>> = vec![None; module.functions.len()];
-    let mut resolved_scope_names: Vec<(StringId, usize, LiteralArrayIdx)> =
-        Vec::with_capacity(scope_name_slots.len());
+    let mut resolved_lit_fields: Vec<(StringId, usize, LiteralArrayIdx)> =
+        Vec::with_capacity(deferred_lit_field_slots.len());
     {
         let File {
             strings,
@@ -897,24 +1007,24 @@ pub fn lower_module_with_options(
                 }
             }
         }
-        for &(desc_sid, f_idx, sn_cid) in &scope_name_slots {
-            let sn_idx =
+        for &(desc_sid, f_idx, lit_cid) in &deferred_lit_field_slots {
+            let lit_idx =
                 materializer
-                    .literal_array_idx(sn_cid)
+                    .literal_array_idx(lit_cid)
                     .ok_or(LowerError::UntraceableEntity {
                         func: FuncId::new(0),
                         kind: EntityKind::LiteralarrayId,
-                        raw: sn_cid.0,
+                        raw: lit_cid.0,
                     })?;
-            resolved_scope_names.push((desc_sid, f_idx, sn_idx));
+            resolved_lit_fields.push((desc_sid, f_idx, lit_idx));
         }
     }
 
-    for (desc_sid, f_idx, sn_idx) in resolved_scope_names {
+    for (desc_sid, f_idx, lit_idx) in resolved_lit_fields {
         if let Some(cls) = file.classes.get_mut(&desc_sid)
             && let Some(field) = cls.fields.get_mut(f_idx)
         {
-            field.initial_value = Some(FieldValue::literal_array_ref(sn_idx));
+            field.initial_value = Some(FieldValue::literal_array_ref(lit_idx));
         }
     }
 
@@ -1425,6 +1535,25 @@ fn remap_ann_slice(elems: &mut [AnnotationElem], remap: &impl Fn(&mut MethodIdx)
             }
             _ => {}
         }
+    }
+}
+
+#[inline]
+const fn is_literal_array_field_const(c: &Const) -> bool {
+    matches!(
+        c,
+        Const::ArrayLiteral(_) | Const::TypedArrayLiteral { .. } | Const::LiteralBufferRef(_)
+    )
+}
+
+#[inline]
+fn is_array_ref_field_type(field_type: Type, strings: &StringPool) -> bool {
+    match field_type {
+        Type::Reference(type_sid) => strings
+            .raw_mutf8(type_sid)
+            .or_else(|| strings.resolve(type_sid).map(str::as_bytes))
+            .is_some_and(|b| b.starts_with(b"[")),
+        _ => false,
     }
 }
 

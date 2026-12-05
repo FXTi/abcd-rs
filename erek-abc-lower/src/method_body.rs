@@ -241,6 +241,7 @@ pub(crate) struct BaseEntityIndex {
     string_source_offsets: HashMap<StringId, u32>,
     method_count: usize,
     const_to_min_index: Vec<Option<LiteralArrayIdx>>,
+    lit_shapes: Vec<Option<ShapeId>>,
 }
 
 impl BaseEntityIndex {
@@ -268,16 +269,16 @@ impl BaseEntityIndex {
         }
 
         let num_lits = file.literal_arrays.len();
-        let const_to_min_index = if num_lits == 0 || module.consts.is_empty() {
-            Vec::new()
+        let (const_to_min_index, lit_shapes) = if num_lits == 0 || module.consts.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let mut shape_interner: HashMap<Vec<FlatLitElem>, ShapeId> =
                 HashMap::with_capacity(num_lits);
             let mut shape_to_min_index: HashMap<ShapeId, LiteralArrayIdx> =
                 HashMap::with_capacity(num_lits);
-            // `0` = unvisited, `1` = active on workstack, `2` = finished (`resolved` holds result).
+            // `0` = unvisited, `1` = active on workstack, `2` = finished (`lit_shapes` holds result).
             let mut state: Vec<u8> = vec![0; num_lits];
-            let mut resolved: Vec<Option<ShapeId>> = vec![None; num_lits];
+            let mut lit_shapes: Vec<Option<ShapeId>> = vec![None; num_lits];
 
             for idx in 0..num_lits as u32 {
                 if let Some(shape_id) = intern_file_literal_array(
@@ -285,7 +286,7 @@ impl BaseEntityIndex {
                     file,
                     method_count,
                     &mut state,
-                    &mut resolved,
+                    &mut lit_shapes,
                     &mut shape_interner,
                     idx,
                 ) {
@@ -295,7 +296,9 @@ impl BaseEntityIndex {
                 }
             }
 
-            build_const_literal_index(module, &shape_interner, &shape_to_min_index)
+            let const_to_min_index =
+                build_const_literal_index(module, &shape_interner, &shape_to_min_index);
+            (const_to_min_index, lit_shapes)
         };
 
         Self {
@@ -303,6 +306,7 @@ impl BaseEntityIndex {
             string_source_offsets,
             method_count,
             const_to_min_index,
+            lit_shapes,
         }
     }
 
@@ -339,6 +343,25 @@ impl BaseEntityIndex {
             .get(shape.index())
             .copied()
             .flatten()
+    }
+
+    /// `O(1)` tag-exact shape check: returns `true` iff `file.literal_arrays[existing_idx]`
+    /// and `module.consts[shape]` both resolved to the exact same interned [`ShapeId`],
+    /// preserving both `existing_idx` under duplicate literal arrays and wire
+    /// `source_offset` provenance (`#120`).
+    #[inline]
+    pub(crate) fn literal_array_matches_const(
+        &self,
+        existing_idx: LiteralArrayIdx,
+        shape: ConstId,
+    ) -> bool {
+        let Some(min_idx) = self.literal_array_idx(shape) else {
+            return false;
+        };
+        let Some(lit_sid) = self.lit_shapes.get(existing_idx.index()).copied().flatten() else {
+            return false;
+        };
+        self.lit_shapes.get(min_idx.index()).copied().flatten() == Some(lit_sid)
     }
 }
 
