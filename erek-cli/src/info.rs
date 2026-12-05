@@ -1,13 +1,13 @@
 //! `erek info` — readelf-style summary of an `.abc` or `.hbc` file.
 //!
 //! The report shows header metadata and entity counts matching the decoded
-//! [`erek_abc_file::File`] or [`erek_hbc_file::HbcFile`] model via
-//! [`erek_abc_file::inspect_summary`] / [`erek_hbc_file::inspect_summary`] —
+//! [`erek_abc::File`] or [`erek_hbc::HbcFile`] model via
+//! [`erek_abc::inspect_summary`] / [`erek_hbc::inspect_summary`] —
 //! nothing is invented. `--verify` verifies checksums/SHA-1 footers, debug
 //! metadata, and every method/function body's instruction and try-block
 //! stream, binding the verdict to the process exit code (0 pass, 2 fail).
 
-use erek_abc_file::{FileSummary, FileType, VerifySummary};
+use erek_abc::{FileSummary, FileType, VerifySummary};
 use serde::Serialize;
 
 use crate::CliError;
@@ -105,8 +105,8 @@ pub struct VerifyReport {
 pub fn report(module: &InputModule, verify: bool) -> Result<InfoReport, CliError> {
     match module.kind {
         erek_pkg::BytecodeKind::Abc => {
-            let summary: FileSummary = erek_abc_file::inspect_summary(&module.abc, verify)
-                .map_err(|e| {
+            let summary: FileSummary =
+                erek_abc::inspect_summary(&module.abc, verify).map_err(|e| {
                     CliError::Tool(format!(
                         "failed to decode {} ({}): {e}",
                         module.name, module.provenance
@@ -137,10 +137,10 @@ pub fn report_hbc(
             "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
         )));
     }
-    let summary = erek_hbc_file::inspect_summary(bytes)
+    let summary = erek_hbc::inspect_summary(bytes)
         .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
     let verify_report = if verify {
-        let file = erek_hbc_file::HbcFile::decode(bytes)
+        let file = erek_hbc::HbcFile::decode(bytes)
             .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
         let methods_checked = file.functions.len();
         let instructions_decoded = file.functions.iter().map(|f| f.instructions.len()).sum();
@@ -162,7 +162,7 @@ pub fn report_hbc(
         format_version: format!("hbc-v{}", hdr.version.as_u32()),
         file_type: "hermes".to_string(),
         checksum: 0,
-        header_size: erek_hbc_file::HEADER_SIZE as u32,
+        header_size: erek_hbc::HEADER_SIZE as u32,
         counts: Counts {
             strings: hdr.string_count as usize,
             classes: 1 + hdr.cjs_module_count as usize,
@@ -180,8 +180,8 @@ pub fn report_hbc(
                 cjs_modules: hdr.cjs_module_count as usize,
                 function_sources: hdr.function_source_count as usize,
                 v98_variant: hdr.v98_variant.map(|v| match v {
-                    erek_hbc_file::V98Variant::Early => "early",
-                    erek_hbc_file::V98Variant::Release => "release",
+                    erek_hbc::V98Variant::Early => "early",
+                    erek_hbc::V98Variant::Release => "release",
                 }),
                 obj_shape_tables: hdr.obj_shape_table_count as usize,
                 string_switch_imms: hdr.num_string_switch_imms as usize,
@@ -194,14 +194,14 @@ pub fn report_hbc(
 
 /// Zero-copy twin of [`report`] over an `.abc` buffer whose trailing 16 bytes
 /// are `[0u8; 16]` (`logical_len = padded_abc.len() - 16`), delegating to
-/// [`erek_abc_file::inspect_summary_zeropadded`].
+/// [`erek_abc::inspect_summary_zeropadded`].
 pub fn report_zeropadded(
     name: &str,
     provenance: &str,
     padded_abc: &[u8],
     verify: bool,
 ) -> Result<InfoReport, CliError> {
-    let summary: FileSummary = erek_abc_file::inspect_summary_zeropadded(padded_abc, verify)
+    let summary: FileSummary = erek_abc::inspect_summary_zeropadded(padded_abc, verify)
         .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
     Ok(build_report(
         name,

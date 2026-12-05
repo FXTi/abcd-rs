@@ -6,8 +6,8 @@
 //! marker line identities (`Inst.loc.line`) under [`erek_model_ohos::ohos_preset`],
 //! pairing every positive flow with a clean negative control (`fp = 0`).
 
-use erek_abc_file::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
 use erek_analysis::module_link::{ModuleLinkTable, merge_ir_modules_with_policy};
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, FunctionData, Inst, Value};

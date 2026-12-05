@@ -6,7 +6,7 @@ Format-independent SSA optimization passes (`IR → IR`) over [`erek_ir::Module`
 
 `erek-opt` transforms [`erek_ir::Module`](../erek-ir/README.md) in place while preserving [`erek_ir::verify_module`](../erek-ir/README.md) structural invariants, ECMAScript runtime semantics, and ArkCompiler VM exception-dispatch behavior.
 
-- **Strict format independence**: `[dependencies]` in [`Cargo.toml`](Cargo.toml) lists **only** `erek-ir` and pure-Rust zero-dep `libm` (for cross-platform deterministic IEEE-754 math) — never `erek-abc-file`, `erek-abc-isa`, `erek-abc-file-sys`, `erek-abc-isa-sys`, `erek-abc-lift`, or `erek-abc-lower`. Container and ISA crates appear exclusively in `[dev-dependencies]` for end-to-end `decode → lift → optimize → lower` regression tests.
+- **Strict format independence**: `[dependencies]` in [`Cargo.toml`](Cargo.toml) lists **only** `erek-ir` and pure-Rust zero-dep `libm` (for cross-platform deterministic IEEE-754 math) — never `erek-abc`, `erek-abc-ir`, `erek-hbc`, `erek-hbc-ir`, or any `*-sys` crate. Container and ISA crates appear exclusively in `[dev-dependencies]` for end-to-end `decode → lift → optimize → lower` regression tests.
 - **Total over arbitrary IR**: passes forbid `unsafe_code`, enforce zero direct/mutual/derived recursion, never panic on malformed or partially pruned arena data, and skip any construct that cannot be rewritten soundly.
 
 ## 2. Pass Pipeline
@@ -44,8 +44,8 @@ Full IR and pass specifications live in [`design/ir.md`](../design/ir.md) and so
 
 ```rust,no_run
 let bytes = std::fs::read("input.abc")?;
-let file = erek_abc_file::decode(&bytes)?;
-let mut module = erek_abc_lift::lift_file(&file)?;
+let file = erek_abc::decode(&bytes)?;
+let mut module = erek_abc_ir::lift::lift_file(&file)?;
 
 let _changed = erek_opt::optimize_module(&mut module);
 let report = erek_ir::verify_module(&module);

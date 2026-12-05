@@ -161,50 +161,27 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 name = "erek"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-isa",
- "erek-hbc-isa",
+ "erek-abc",
+ "erek-hbc",
  "erek-ir",
  "erek-pkg",
 ]
 
 [[package]]
-name = "erek-abc-file"
+name = "erek-abc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
- "erek-abc-isa",
  "hashbrown",
  "thiserror",
 ]
 
 [[package]]
-name = "erek-abc-isa"
+name = "erek-abc-ir"
 version = "0.1.0-alpha.1"
 dependencies = [
- "bitflags",
- "thiserror",
-]
-
-[[package]]
-name = "erek-abc-lift"
-version = "0.1.0-alpha.1"
-dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
+ "erek-abc",
  "erek-ir",
- "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "erek-abc-lower"
-version = "0.1.0-alpha.1"
-dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
- "erek-ir",
- "erek-opt",
  "hashbrown",
  "rayon",
  "thiserror",
@@ -214,8 +191,8 @@ dependencies = [
 name = "erek-analysis"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-lift",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-ir",
  "hashbrown",
 ]
@@ -225,16 +202,12 @@ name = "erek-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
- "erek-abc-lower",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-analysis",
  "erek-decompile",
- "erek-hbc-file",
- "erek-hbc-isa",
- "erek-hbc-lift",
- "erek-hbc-lower",
+ "erek-hbc",
+ "erek-hbc-ir",
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",
@@ -258,16 +231,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "erek-hbc-file"
-version = "0.1.0-alpha.1"
-dependencies = [
- "bitflags",
- "erek-hbc-isa",
- "thiserror",
-]
-
-[[package]]
-name = "erek-hbc-isa"
+name = "erek-hbc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
@@ -275,25 +239,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "erek-hbc-lift"
+name = "erek-hbc-ir"
 version = "0.1.0-alpha.1"
 dependencies = [
  "erek-decompile",
- "erek-hbc-file",
- "erek-hbc-isa",
+ "erek-hbc",
  "erek-ir",
  "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "erek-hbc-lower"
-version = "0.1.0-alpha.1"
-dependencies = [
- "erek-hbc-file",
- "erek-hbc-isa",
- "erek-hbc-lift",
- "erek-ir",
  "thiserror",
 ]
 
@@ -309,9 +261,8 @@ dependencies = [
 name = "erek-model-ohos"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-analysis",
  "erek-decompile",
  "erek-ir",
@@ -332,11 +283,11 @@ dependencies = [
 name = "erek-model-rnoh"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-lift",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-analysis",
- "erek-hbc-file",
- "erek-hbc-lift",
+ "erek-hbc",
+ "erek-hbc-ir",
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",
@@ -348,10 +299,8 @@ dependencies = [
 name = "erek-opt"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
- "erek-abc-lower",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-ir",
  "libm",
 ]
@@ -368,8 +317,8 @@ dependencies = [
 name = "erek-taint"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
- "erek-abc-lift",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-analysis",
  "erek-ir",
 ]
@@ -378,16 +327,12 @@ dependencies = [
 name = "erek-workspace"
 version = "0.0.0"
 dependencies = [
- "erek-abc-file",
- "erek-abc-isa",
- "erek-abc-lift",
- "erek-abc-lower",
+ "erek-abc",
+ "erek-abc-ir",
  "erek-analysis",
  "erek-decompile",
- "erek-hbc-file",
- "erek-hbc-isa",
- "erek-hbc-lift",
- "erek-hbc-lower",
+ "erek-hbc",
+ "erek-hbc-ir",
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",

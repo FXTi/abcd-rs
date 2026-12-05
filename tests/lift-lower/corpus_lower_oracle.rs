@@ -2,15 +2,15 @@
 //! manifest row with `runtime.status == "passed"` (1149 fixtures) plus
 //! the three runtime-not-applicable N73 `call_this_range_with_name`
 //! fixtures (the rewrite is their only gate; 1152 candidates),
-//! decode → `erek_abc_lift::lift_file` (v0.2 lift) → ir2 verify → lower →
+//! decode → `erek_abc_ir::lift::lift_file` (v0.2 lift) → ir2 verify → lower →
 //! encode, writing the result to `$EREK_LOWERED_DIR/<variant>/` for the
 //! black-box VM oracle (`scripts/compare-rewritten-corpus.py`).
 //!
 //! Two variants are produced per fixture (mirroring the v0.1 driver's
 //! `lift`/`opt` pair):
 //!
-//! - `v2lift`: decode → lift → verify → `erek_abc_lower::lower_function` +
-//!   `to_method_body` every function → splice → `erek_abc_file::encode` —
+//! - `v2lift`: decode → lift → verify → `erek_abc_ir::lower::lower_function` +
+//!   `to_method_body` every function → splice → `erek_abc::encode` —
 //!   also the byte-identity faithfulness baseline against the v0.1
 //!   pipeline's `lift` tree.
 //! - `v2opt`: decode → lift → verify → `erek_opt::optimize_module` →
@@ -103,7 +103,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use erek_abc_lower::LowerOptions;
+use erek_abc_ir::lower::LowerOptions;
 use erek_ir::verify_module;
 use erek_opt::inline::{InlinePolicy, InlineReport, inline_module};
 use erek_opt::optimize_module;
@@ -425,8 +425,8 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
     }
 }
 
-fn max_ic_slot_end(body: &erek_abc_file::MethodBody) -> u32 {
-    use erek_abc_isa::{BytecodeFlags, Operand};
+fn max_ic_slot_end(body: &erek_abc::MethodBody) -> u32 {
+    use erek_abc::isa::{BytecodeFlags, Operand};
     let mut max_end = 0u32;
     for bc in body.bytecodes().iter() {
         if !bc.has_flag(BytecodeFlags::IC_SLOT) && !bc.has_flag(BytecodeFlags::JIT_IC_SLOT) {
@@ -444,10 +444,7 @@ fn max_ic_slot_end(body: &erek_abc_file::MethodBody) -> u32 {
     max_end
 }
 
-fn slot_number_annotation(
-    file: &erek_abc_file::File,
-    method: &erek_abc_file::Method,
-) -> Option<u32> {
+fn slot_number_annotation(file: &erek_abc::File, method: &erek_abc::Method) -> Option<u32> {
     method
         .annotations
         .compile_time
@@ -461,13 +458,13 @@ fn slot_number_annotation(
         .flat_map(|ann| &ann.elements)
         .filter(|e| file.strings.resolve(e.name) == Some("SlotNumber"))
         .find_map(|e| match e.value {
-            erek_abc_file::AnnotationValue::U32(v) => Some(v),
+            erek_abc::AnnotationValue::U32(v) => Some(v),
             _ => None,
         })
 }
 
 fn assert_ic_slots_covered(encoded: &[u8], context: &str) {
-    let file = erek_abc_file::decode(encoded).expect("re-decode rewritten output");
+    let file = erek_abc::decode(encoded).expect("re-decode rewritten output");
     for class in file.classes.values() {
         for method in &class.methods {
             let Some(body) = &method.body else { continue };

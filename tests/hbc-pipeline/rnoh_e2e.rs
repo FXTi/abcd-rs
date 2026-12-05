@@ -3,10 +3,10 @@
 //! `erek-{abc,hbc}-lift`, `erek-model-rnoh`, `erek-decompile`, `erek-opt`, and
 //! `erek-{abc,hbc}-lower` (`#111`, `ADR-26` §3).
 
-use erek_abc_file::pandasm::parse_file;
+use erek_abc::pandasm::parse_file;
 use erek_decompile::{EmitOptions, decompile_module};
-use erek_hbc_file::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
-use erek_hbc_lower::lower_to_hbc_v99;
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
+use erek_hbc_ir::lower::lower_to_hbc_v99;
 use erek_ir::verify::verify_module;
 use erek_model_rnoh::{
     discover_rnoh_from_hap_bytes, link_rnoh_modules, rnoh_preset, run_rnoh_taint,
@@ -125,7 +125,7 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
 
 "#;
     let abc_file = parse_file(pa).expect("parse ArkTS pandasm");
-    let abc_bytes = erek_abc_file::encode(&abc_file).expect("encode .abc");
+    let abc_bytes = erek_abc::encode(&abc_file).expect("encode .abc");
 
     // 2. Synthesize RN v99 .hbc calling Linking.getInitialURL().then((u) => TurboModuleRegistry.getEnforcing("BridgeNav").launchTarget(u))
     let mut hb = HbcBuilder::new(HbcVersion::V99);
@@ -175,7 +175,7 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
             HbcOp::CreateClosure {
                 dst: Reg(6),
                 env: Reg(5),
-                func_id: erek_hbc_isa::FunctionId(1),
+                func_id: erek_hbc::isa::FunctionId(1),
             },
             HbcOp::Call2 {
                 dst: Reg(7),
@@ -249,12 +249,12 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
     assert_eq!(layout.hbc_indices.len(), 1);
 
     let abc_dec =
-        erek_abc_file::decode(pkg_mods[layout.abc_indices[0]].data.as_slice()).expect("dec abc");
+        erek_abc::decode(pkg_mods[layout.abc_indices[0]].data.as_slice()).expect("dec abc");
     let hbc_dec =
         HbcFile::decode(pkg_mods[layout.hbc_indices[0]].data.as_slice()).expect("dec hbc");
 
-    let mut abc_ir = erek_abc_lift::lift_file(&abc_dec).expect("lift abc");
-    let mut hbc_ir = erek_hbc_lift::lift_hbc(&hbc_dec).expect("lift hbc");
+    let mut abc_ir = erek_abc_ir::lift::lift_file(&abc_dec).expect("lift abc");
+    let mut hbc_ir = erek_hbc_ir::lift::lift_hbc(&hbc_dec).expect("lift hbc");
     assert!(verify_module(&abc_ir).is_ok());
     assert!(verify_module(&hbc_ir).is_ok());
 
@@ -302,11 +302,14 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
 
     erek_opt::optimize_module(&mut abc_ir);
     erek_opt::optimize_module(&mut hbc_ir);
-    let rw_abc_file =
-        erek_abc_lower::rewrite_file(&abc_ir, &abc_dec, erek_abc_lower::LowerOptions::default())
-            .expect("rewrite abc");
-    let rw_abc_bytes = erek_abc_file::encode(&rw_abc_file).expect("encode rewritten abc");
-    assert!(erek_abc_file::decode(&rw_abc_bytes).is_ok());
+    let rw_abc_file = erek_abc_ir::lower::rewrite_file(
+        &abc_ir,
+        &abc_dec,
+        erek_abc_ir::lower::LowerOptions::default(),
+    )
+    .expect("rewrite abc");
+    let rw_abc_bytes = erek_abc::encode(&rw_abc_file).expect("encode rewritten abc");
+    assert!(erek_abc::decode(&rw_abc_bytes).is_ok());
 
     let rw_hbc_bytes = lower_to_hbc_v99(&hbc_ir).expect("rewrite hbc to v99");
     let rw_hbc_dec = HbcFile::decode(&rw_hbc_bytes).expect("decode rewritten v99 hbc");

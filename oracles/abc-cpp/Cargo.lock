@@ -6,9 +6,8 @@ version = 4
 name = "abc-cpp-oracle"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
+ "erek-abc",
  "erek-abc-file-sys",
- "erek-abc-isa",
  "erek-abc-isa-sys",
  "rayon",
  "serde",
@@ -63,11 +62,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "erek-abc-file"
+name = "erek-abc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
- "erek-abc-isa",
  "hashbrown",
  "thiserror",
 ]
@@ -77,14 +75,6 @@ name = "erek-abc-file-sys"
 version = "0.1.0-alpha.1"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "erek-abc-isa"
-version = "0.1.0-alpha.1"
-dependencies = [
- "bitflags",
- "thiserror",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 //! N68/G6 node evidence (synthetic, no corpus required): three async
-//! mini-cases built through the `erek_abc_file::Builder` (real .abc files),
+//! mini-cases built through the `erek_abc::Builder` (real .abc files),
 //! lifted, decompiled, and executed under `node` — the dream gate's VM
 //! oracle is not-applicable for async (ark_js_vm does not schedule the
 //! host promise loop), so node carries the behavior evidence.
@@ -27,9 +27,9 @@
 //! root package's manifest dir IS the repo root — the corpus/target
 //! paths lost the crate-local `..`.
 
-use erek_abc_file::{AccessFlags, Builder, FunctionKind as FileKind, Type, decode};
-use erek_abc_isa::{Bytecode, Imm, Reg, encode as encode_bytecodes};
-use erek_abc_lift::lift_file;
+use erek_abc::isa::{Bytecode, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, FunctionKind as FileKind, Type, decode};
+use erek_abc_ir::lift::lift_file;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// Build a 12.x file whose global class carries one static ASYNC method
@@ -976,7 +976,7 @@ fn async_generator_corpus_node_check() {
         "24.0.0.0/local/async-generator/optimized/input.abc",
     ] {
         let data = std::fs::read(root.join(rel)).expect("read fixture");
-        let file = erek_abc_file::decode(&data).expect("decode fixture");
+        let file = erek_abc::decode(&data).expect("decode fixture");
         let module = lift_file(&file).expect("lift fixture");
         let d = decompile_module(&module, &EmitOptions::default());
         // The fold consumed the whole machine: no fallback honesty
@@ -1055,7 +1055,7 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
         let f: Vec<&str> = row.split('\t').collect();
         let (abc, version, profile) = (f[0], f[1], f[2]);
         let data = std::fs::read(root.join(abc)).expect("read fixture");
-        let file = erek_abc_file::decode(&data).expect("decode fixture");
+        let file = erek_abc::decode(&data).expect("decode fixture");
         let module = lift_file(&file).expect("lift fixture");
         let d = decompile_module(
             &module,
@@ -1119,7 +1119,7 @@ fn case_f() -> erek_ir::Module {
 }
 
 /// Case G: case C's bytecodes (`return await 5`) built through the
-/// `erek_abc_file::Builder` WITHOUT the async metadata tag — the
+/// `erek_abc::Builder` WITHOUT the async metadata tag — the
 /// end-to-end decode → lift → decompile path the wild pipeline runs.
 fn case_g() -> erek_ir::Module {
     let mut b = Builder::new();

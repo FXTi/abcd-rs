@@ -24,16 +24,13 @@ mimalloc = ["dep:mimalloc"]
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-erek-abc-file.workspace = true
-erek-hbc-isa.workspace = true
-erek-hbc-file.workspace = true
+erek-abc.workspace = true
+erek-hbc.workspace = true
 erek-pkg.workspace = true
 erek-ir.workspace = true
-erek-abc-lift.workspace = true
-erek-hbc-lift.workspace = true
+erek-abc-ir.workspace = true
+erek-hbc-ir.workspace = true
 erek-opt.workspace = true
-erek-abc-lower.workspace = true
-erek-hbc-lower.workspace = true
 erek-analysis.workspace = true
 erek-taint.workspace = true
 erek-decompile.workspace = true
@@ -51,10 +48,6 @@ toml.workspace = true
 [dependencies.mimalloc]
 workspace = true
 optional = true
-
-[dev-dependencies]
-# Synthetic-fixture construction for tests (zero binary fixtures rule).
-erek-abc-isa.workspace = true
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 //! End-to-end Hermes V1 (`v99`) `erek rewrite`, RNOH hybrid `.hap` cross-bridge
 //! `erek taint --preset rnoh`, and `erek info` V1 metadata CLI integration tests (`ADR-26` §2.2 & §3).
 //!
-//! 100% synthetic programmatic fixtures (`erek_hbc_file::HbcBuilder`,
-//! `erek_abc_file::pandasm::parse_file`, and pure-Rust STORED ZIP assembly) —
+//! 100% synthetic programmatic fixtures (`erek_hbc::HbcBuilder`,
+//! `erek_abc::pandasm::parse_file`, and pure-Rust STORED ZIP assembly) —
 //! zero binary blobs, zero recursion.
 
 use std::path::PathBuf;
@@ -13,9 +13,7 @@ use crate::common;
 use erek_cli::input::{self, ModuleSelection};
 use erek_cli::rewrite::{self, RewriteOptions};
 use erek_cli::taint;
-use erek_hbc_file::{
-    FunctionId, FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg, SldValue,
-};
+use erek_hbc::{FunctionId, FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg, SldValue};
 use erek_pkg::HBC_DELTA_MAGIC_U64;
 
 fn tempdir(tag: &str) -> PathBuf {
@@ -146,8 +144,8 @@ fn synth_rnoh_arkts_abc() -> Vec<u8> {
 # STRING
 
 "#;
-    let file = erek_abc_file::pandasm::parse_file(PA.as_bytes()).expect("parse pandasm");
-    erek_abc_file::encode(&file).expect("encode RNOH ArkTS .abc")
+    let file = erek_abc::pandasm::parse_file(PA.as_bytes()).expect("parse pandasm");
+    erek_abc::encode(&file).expect("encode RNOH ArkTS .abc")
 }
 
 fn synth_rnoh_rn_hbc(tm_name: &str, version: HbcVersion) -> Vec<u8> {
@@ -324,7 +322,7 @@ fn rewrite_opt_check_lowers_v96_and_v99_hbc_and_hybrid_rnoh_hap_to_v99() {
     ]);
 
     let out_abc_bytes = std::fs::read(out_dir.join("entry.abc")).expect("read entry.abc");
-    let out_abc = erek_abc_file::decode(&out_abc_bytes).expect("decode rewritten entry.abc");
+    let out_abc = erek_abc::decode(&out_abc_bytes).expect("decode rewritten entry.abc");
     assert!(out_abc.all_methods().count() >= 3);
 
     let out_hbc_bytes = std::fs::read(out_dir.join("entry__bundle.harmony.hbc"))
@@ -491,8 +489,8 @@ fn synth_rnoh_arkts_abc_with_webview_stub() -> Vec<u8> {
 # STRING
 
 "#;
-    let file = erek_abc_file::pandasm::parse_file(PA.as_bytes()).expect("parse pandasm");
-    erek_abc_file::encode(&file).expect("encode RNOH ArkTS .abc")
+    let file = erek_abc::pandasm::parse_file(PA.as_bytes()).expect("parse pandasm");
+    erek_abc::encode(&file).expect("encode RNOH ArkTS .abc")
 }
 
 #[test]

@@ -32,7 +32,7 @@ use crate::common;
 
 use std::collections::BTreeMap;
 
-use erek_abc_lift::lift_file;
+use erek_abc_ir::lift::lift_file;
 use erek_decompile::dump::dump_module;
 use erek_decompile::fitness::Fitness;
 use erek_decompile::recover::{OpStat, Outcome, recover_func};
@@ -80,7 +80,7 @@ fn corpus_stage_a_gate() {
         .map(|relative| {
             let relative = *relative;
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = erek_abc_file::decode(&data).expect("decode fixture");
+            let file = erek_abc::decode(&data).expect("decode fixture");
             let module = lift_file(&file).expect("lift fixture");
 
             // Determinism: two independent dumps are byte-identical.

@@ -277,11 +277,11 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     let start = std::time::Instant::now();
     let raw: std::sync::Arc<[u8]> =
         std::sync::Arc::from(std::fs::read(&path).expect("read modules.abc"));
-    let file = erek_abc_file::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
+    let file = erek_abc::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
     let config = erek_model_ohos::ohos_preset();
-    let ir = erek_abc_lift::lift_file_with_options(
+    let ir = erek_abc_ir::lift::lift_file_with_options(
         &file,
-        &erek_abc_lift::LiftOptions {
+        &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
         },
@@ -366,11 +366,11 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
     let start = std::time::Instant::now();
     let raw: std::sync::Arc<[u8]> =
         std::sync::Arc::from(std::fs::read(&path).expect("read modules.abc"));
-    let file = erek_abc_file::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
+    let file = erek_abc::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
     let config = erek_model_ohos::ohos_preset();
-    let ir = erek_abc_lift::lift_file_with_options(
+    let ir = erek_abc_ir::lift::lift_file_with_options(
         &file,
-        &erek_abc_lift::LiftOptions {
+        &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
         },
@@ -465,11 +465,11 @@ fn wild_haps_public_ohos_taint_scale_gate() {
         assert!(!modules.is_empty(), "expected .abc modules inside {rel}");
         for m in modules {
             let raw: std::sync::Arc<[u8]> = std::sync::Arc::from(m.data.as_slice());
-            let file = erek_abc_file::decode_lazy(raw)
+            let file = erek_abc::decode_lazy(raw)
                 .unwrap_or_else(|e| panic!("decode_lazy {rel}#{}: {e}", m.entry_name));
-            let ir = erek_abc_lift::lift_file_with_options(
+            let ir = erek_abc_ir::lift::lift_file_with_options(
                 &file,
-                &erek_abc_lift::LiftOptions {
+                &erek_abc_ir::lift::LiftOptions {
                     retain_tail_capacity: config.lifecycle_harness,
                     parallel: true,
                 },

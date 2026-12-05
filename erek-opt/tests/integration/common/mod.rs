@@ -1,6 +1,6 @@
 //! Shared test infrastructure for the `erek-opt` regression tests: a small
 //! hand-builder for [`erek_ir::Module`] (`erek-ir` has no `IRBuilder` — tests
-//! construct modules directly, same policy as `erek-abc-lower`'s tests) and a
+//! construct modules directly, same policy as `erek-abc-ir`'s tests) and a
 //! minimal deterministic bytecode interpreter for the end-to-end
 //! `lift → optimize → lower` tests.
 //!
@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use erek_abc_isa::Bytecode;
+use erek_abc::isa::Bytecode;
 use erek_ir::{
     Block, BlockId, ClassId, Const, ConstId, Edge, EdgeKind, FuncId, FunctionData, FunctionKind,
     Inst, InstId, Module, Op, Sym, Ty, Value, ValueDef, ValueId,

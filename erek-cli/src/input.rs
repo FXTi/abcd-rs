@@ -71,7 +71,7 @@ pub fn is_container(bytes: &[u8]) -> bool {
 
 /// Read `path` into a single allocation carrying a trailing 16-byte `[0u8; 16]`
 /// sentinel (`logical_len = buf.len() - 16`), suitable for zero-copy inspection
-/// via [`erek_abc_file::inspect_summary_zeropadded`].
+/// via [`erek_abc::inspect_summary_zeropadded`].
 pub fn read_padded_file(path: &Path) -> Result<Vec<u8>, CliError> {
     use std::io::Read;
 

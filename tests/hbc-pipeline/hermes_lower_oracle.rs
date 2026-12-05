@@ -10,9 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erek_hbc_file::{HbcFile, HbcVersion};
-use erek_hbc_lift::lift_hbc;
-use erek_hbc_lower::{LowerError, lower_to_hbc_v99};
+use erek_hbc::{HbcFile, HbcVersion};
+use erek_hbc_ir::lift::lift_hbc;
+use erek_hbc_ir::lower::{LowerError, lower_to_hbc_v99};
 use erek_ir::verify::verify_module;
 use erek_opt::optimize_module;
 

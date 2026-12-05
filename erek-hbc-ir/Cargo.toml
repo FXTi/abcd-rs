@@ -1,0 +1,24 @@
+[package]
+name = "erek-hbc-ir"
+description = "Bidirectional Meta Hermes (.hbc v84-v99) <-> EREK SSA IR lifter and v99 V1 bytecode lowerer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[lib]
+doctest = false
+
+[dependencies]
+erek-hbc = { workspace = true }
+erek-ir = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erek-decompile = { workspace = true }
+
+[lints]
+workspace = true

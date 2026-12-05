@@ -15,8 +15,7 @@
 //! Every pass operates on [`erek_ir::Module`] alone (`design/ir.md`). This
 //! crate's `Cargo.toml` `[dependencies]` list **only** `erek-ir` and pure-Rust
 //! zero-dep `libm` (for cross-platform deterministic IEEE-754 math) — never
-//! `erek-abc-file`, `erek-abc-isa`, `erek-abc-file-sys`, `erek-abc-isa-sys`, `erek-abc-lift`, or
-//! `erek-abc-lower`.
+//! `erek-abc`, `erek-abc-ir`, `erek-hbc`, `erek-hbc-ir`, or any `*-sys` crate.
 //!
 //! ## ECMAScript & exception soundness invariants (`design/decisions.md`)
 //!

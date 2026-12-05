@@ -183,7 +183,7 @@ pub(crate) fn log_timing(timings: bool, label: &str, phase: &str, elapsed: Durat
 pub(crate) fn emit_forensic_diagnostics(
     name: &str,
     provenance: &str,
-    diagnostics: &[erek_abc_file::DecodeDiagnostic],
+    diagnostics: &[erek_abc::DecodeDiagnostic],
 ) {
     for d in diagnostics {
         match d.offset {
@@ -209,19 +209,19 @@ pub(crate) fn decode_abc_arc(
     name: &str,
     provenance: &str,
     ctx: ExecContext,
-) -> Result<erek_abc_file::File, CliError> {
+) -> Result<erek_abc::File, CliError> {
     let t0 = ctx.timings.then(Instant::now);
     let file = if ctx.forensic {
-        let opts = erek_abc_file::DecodeOptions {
-            mode: erek_abc_file::DecodeMode::Forensic,
+        let opts = erek_abc::DecodeOptions {
+            mode: erek_abc::DecodeMode::Forensic,
             lazy_code: true,
         };
-        let (file, diagnostics) = erek_abc_file::decode_with_options(abc, &opts)
+        let (file, diagnostics) = erek_abc::decode_with_options(abc, &opts)
             .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
         emit_forensic_diagnostics(name, provenance, &diagnostics);
         file
     } else {
-        erek_abc_file::decode_lazy(abc)
+        erek_abc::decode_lazy(abc)
             .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?
     };
     if let Some(start) = t0 {
@@ -231,20 +231,20 @@ pub(crate) fn decode_abc_arc(
 }
 
 /// Lazily decode `abc`, lift to SSA IR with `lift_opts`, and immediately drop
-/// both the decoded [`erek_abc_file::File`] and `abc: Arc<[u8]>` before returning
+/// both the decoded [`erek_abc::File`] and `abc: Arc<[u8]>` before returning
 /// [`erek_ir::Module`].
 pub(crate) fn lift_abc_arc(
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    lift_opts: &erek_abc_lift::LiftOptions,
+    lift_opts: &erek_abc_ir::lift::LiftOptions,
     ctx: ExecContext,
 ) -> Result<erek_ir::Module, CliError> {
     let mut file = decode_abc_arc(abc, name, provenance, ctx)?;
     if ctx.forensic {
         // In forensic mode, methods whose corrupt code_item was skipped by
         // `decode_with_options` (or carried 0 instructions) become bodyless
-        // external stubs so `erek_abc_lift` preserves MethodIdx->FuncId parity and
+        // external stubs so `erek_abc_ir::lift` preserves MethodIdx->FuncId parity and
         // lifts all healthy methods cleanly.
         for cls in file.classes.values_mut() {
             for method in &mut cls.methods {
@@ -262,7 +262,7 @@ pub(crate) fn lift_abc_arc(
         }
     }
     let t_lift = ctx.timings.then(Instant::now);
-    let ir = erek_abc_lift::lift_file_with_options(&file, lift_opts)
+    let ir = erek_abc_ir::lift::lift_file_with_options(&file, lift_opts)
         .map_err(|e| CliError::Tool(format!("failed to lift {name} ({provenance}): {e}")))?;
     if let Some(start) = t_lift {
         log_timing(true, name, "lift", start.elapsed());
@@ -664,14 +664,14 @@ mod tests {
 
     #[test]
     fn lift_abc_arc_drops_raw_abc_backing_immediately_before_downstream_stages() {
-        use erek_abc_file::{AccessFlags, Builder, Type};
-        use erek_abc_isa::Bytecode;
+        use erek_abc::isa::Bytecode;
+        use erek_abc::{AccessFlags, Builder, Type};
 
         let mut b = Builder::new();
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
         b.deduplicate();
         let abc: Arc<[u8]> = Arc::from(b.finalize().expect("finalize"));
@@ -682,7 +682,7 @@ mod tests {
             abc,
             "drop_probe",
             "drop_probe.abc",
-            &erek_abc_lift::LiftOptions::default(),
+            &erek_abc_ir::lift::LiftOptions::default(),
             ExecContext::default(),
         )
         .expect("lift_abc_arc must succeed");

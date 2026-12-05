@@ -90,7 +90,7 @@ fn exported_corpus_wild_hap_gates() {
                 Ok(modules) => {
                     let mut errs = Vec::new();
                     for m in &modules {
-                        if let Err(e) = erek_abc_file::decode(m.data.as_slice()) {
+                        if let Err(e) = erek_abc::decode(m.data.as_slice()) {
                             errs.push(format!("{}: {}: {e}", pkg.path, m.entry_name));
                         }
                     }
@@ -131,12 +131,12 @@ fn exported_corpus_wild_hap_gates() {
         let mut opcode_hits = 0usize;
         let mut other_errors: Vec<String> = Vec::new();
         for m in &modules {
-            match erek_abc_file::decode(m.data.as_slice()) {
+            match erek_abc::decode(m.data.as_slice()) {
                 Ok(_) => ok += 1,
                 Err(e) => {
                     let msg = e.to_string();
                     // Spelling owned by erek-abc-file's BytecodeDecode wrapper
-                    // over erek_abc_isa::DecodeError::InvalidOpcode.
+                    // over erek_abc::isa::DecodeError::InvalidOpcode.
                     if msg.contains("invalid opcode") {
                         opcode_hits += 1;
                     } else {
@@ -178,14 +178,11 @@ fn exported_corpus_wild_hap_gates() {
     );
 }
 
-fn splice_and_encode(
-    file: &erek_abc_file::File,
-    module: &erek_ir::Module,
-) -> Result<Vec<u8>, String> {
+fn splice_and_encode(file: &erek_abc::File, module: &erek_ir::Module) -> Result<Vec<u8>, String> {
     let rebuilt =
-        erek_abc_lower::rewrite_file(module, file, erek_abc_lower::LowerOptions::default())
+        erek_abc_ir::lower::rewrite_file(module, file, erek_abc_ir::lower::LowerOptions::default())
             .map_err(|e| format!("rewrite_file: {e}"))?;
-    erek_abc_file::encode(&rebuilt).map_err(|e| format!("encode: {e}"))
+    erek_abc::encode(&rebuilt).map_err(|e| format!("encode: {e}"))
 }
 
 /// Full wild-OHOS `.hap` rewrite & legacy analysis gate (#32, #38):
@@ -241,16 +238,16 @@ fn exported_corpus_wild_hap_rewrite_gates() {
             };
             for m in &modules {
                 let label = format!("{}#{}", pkg.path, m.entry_name);
-                let file = match erek_abc_file::decode(m.data.as_slice()) {
+                let file = match erek_abc::decode(m.data.as_slice()) {
                     Ok(f) => f,
                     Err(e) => {
                         tally.failures.push(format!("{label}: decode: {e}"));
                         continue;
                     }
                 };
-                if file.version == erek_abc_file::Version::new(0, 0, 0, 2) {
-                    match erek_abc_file::encode(&file) {
-                        Err(erek_abc_file::Error::UnsupportedOutputVersion(_)) => {}
+                if file.version == erek_abc::Version::new(0, 0, 0, 2) {
+                    match erek_abc::encode(&file) {
+                        Err(erek_abc::Error::UnsupportedOutputVersion(_)) => {}
                         other => tally.failures.push(format!(
                             "{label}: expected UnsupportedOutputVersion(0.0.0.2), got {}",
                             other
@@ -259,7 +256,7 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                                 .unwrap_or_else(|| "Ok".to_string())
                         )),
                     }
-                    match erek_abc_lift::lift_file(&file) {
+                    match erek_abc_ir::lift::lift_file(&file) {
                         Ok(ir) => {
                             let r = erek_ir::verify_module(&ir);
                             if !r.is_ok() {
@@ -284,7 +281,7 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                     continue;
                 }
 
-                let ir = match erek_abc_lift::lift_file(&file) {
+                let ir = match erek_abc_ir::lift::lift_file(&file) {
                     Ok(ir) => ir,
                     Err(e) => {
                         tally.failures.push(format!("{label}: lift: {e}"));
@@ -307,10 +304,10 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                         continue;
                     }
                 };
-                let relift_ok = erek_abc_file::decode(&v2lift_bytes)
+                let relift_ok = erek_abc::decode(&v2lift_bytes)
                     .map_err(|e| format!("re-decode: {e}"))
                     .and_then(|f2| {
-                        erek_abc_lift::lift_file(&f2).map_err(|e| format!("re-lift: {e}"))
+                        erek_abc_ir::lift::lift_file(&f2).map_err(|e| format!("re-lift: {e}"))
                     })
                     .and_then(|ir2| {
                         let r = erek_ir::verify_module(&ir2);
@@ -344,10 +341,10 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                         continue;
                     }
                 };
-                let relift_opt_ok = erek_abc_file::decode(&v2opt_bytes)
+                let relift_opt_ok = erek_abc::decode(&v2opt_bytes)
                     .map_err(|e| format!("re-decode: {e}"))
                     .and_then(|f2| {
-                        erek_abc_lift::lift_file(&f2).map_err(|e| format!("re-lift: {e}"))
+                        erek_abc_ir::lift::lift_file(&f2).map_err(|e| format!("re-lift: {e}"))
                     })
                     .and_then(|ir2| {
                         let r = erek_ir::verify_module(&ir2);

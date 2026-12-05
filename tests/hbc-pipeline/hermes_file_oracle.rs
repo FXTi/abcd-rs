@@ -5,7 +5,7 @@
 use std::fs;
 use std::process::Command;
 
-use erek_hbc_file::{
+use erek_hbc::{
     DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
     FunctionDebugOffsets, FunctionId, FunctionSourceLocations, FunctionSpec, HbcBuilder,
     HbcDebugInfo, HbcFile, HbcOp, HbcString, HbcVersion, Label, LabelExceptionHandler, Reg,

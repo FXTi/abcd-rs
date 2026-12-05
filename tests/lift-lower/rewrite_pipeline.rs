@@ -5,9 +5,9 @@
 
 use std::fmt;
 
-use erek_abc_file::File;
-use erek_abc_lift::lift_file;
-use erek_abc_lower::{LowerError, rewrite_file};
+use erek_abc::File;
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::{LowerError, rewrite_file};
 use erek_ir::{Module, verify_module};
 
 /// Fixed SKIP category vocabulary (mirrors the v0.1 driver's; the
@@ -23,7 +23,7 @@ pub(crate) enum SkipCategory {
     LowerUntraceable(String),
     /// Any other lower / to_method_body (relocation) error.
     LowerOther,
-    /// `erek_abc_file::encode` failure.
+    /// `erek_abc::encode` failure.
     Encode,
     /// A panic caught by `catch_unwind`.
     Panic,
@@ -61,8 +61,7 @@ fn lower_category(error: &LowerError) -> SkipCategory {
 /// Front-end stage: read → decode → v0.2 lift → ir2 verify.
 pub(crate) fn front_end(path: &std::path::Path) -> Result<(File, Module), Skip> {
     let data = std::fs::read(path).map_err(|e| (SkipCategory::Lift, format!("read: {e}")))?;
-    let file =
-        erek_abc_file::decode(&data).map_err(|e| (SkipCategory::Lift, format!("decode: {e}")))?;
+    let file = erek_abc::decode(&data).map_err(|e| (SkipCategory::Lift, format!("decode: {e}")))?;
     let module = lift_file(&file).map_err(|e| (SkipCategory::Lift, format!("lift: {e}")))?;
     let report = verify_module(&module);
     if !report.is_ok() {
@@ -82,14 +81,14 @@ pub(crate) fn front_end(path: &std::path::Path) -> Result<(File, Module), Skip> 
 /// v0.1 pipeline's ADCE swept the seed INSTRUCTION in that case (the
 /// v0.2 seed is instruction-less, so the lower must skip the
 /// materialization — see `LowerOptions`).
-/// Lower every function of `module` via `erek_abc_lower::rewrite_file` (syncing
+/// Lower every function of `module` via `erek_abc_ir::lower::rewrite_file` (syncing
 /// `MethodBody::entities`, `_ESSlotNumberAnnotation` IC counts, synthesized
 /// pool entries, and reconstructed `MethodDebugInfo` — `#50`, `#57` `R3-H8`)
 /// and encode. Returns the encoded bytes and lowered function count.
 pub(crate) fn rewrite_fixture(
     module: &Module,
     file: &File,
-    options: erek_abc_lower::LowerOptions,
+    options: erek_abc_ir::lower::LowerOptions,
 ) -> Result<(Vec<u8>, usize), Skip> {
     let functions = module
         .functions
@@ -98,8 +97,8 @@ pub(crate) fn rewrite_fixture(
         .count();
     let rebuilt =
         rewrite_file(module, file, options).map_err(|e| (lower_category(&e), format!("{e}")))?;
-    let encoded = erek_abc_file::encode(&rebuilt)
-        .map_err(|e| (SkipCategory::Encode, format!("encode: {e}")))?;
+    let encoded =
+        erek_abc::encode(&rebuilt).map_err(|e| (SkipCategory::Encode, format!("encode: {e}")))?;
     Ok((encoded, functions))
 }
 

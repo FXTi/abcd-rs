@@ -21,14 +21,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use erek_abc_file::{
+use erek_abc::isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
+use erek_abc::{
     AccessFlags, CatchBlock, Class, ColumnEntry, EntityRef, File, FileType, FunctionKind,
     LineEntry, LiteralArray, LiteralArrayIdx, LiteralValue, LocalVarInfo, Method, MethodBody,
     MethodDebugInfo, MethodIdx, SourceLang, StringPool, TryBlock, Type, Version, decode, encode,
 };
-use erek_abc_isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
-use erek_abc_lift::lift_file;
-use erek_abc_lower::{LowerOptions, rewrite_file};
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::{LowerOptions, rewrite_file};
 use erek_ir::verify_module;
 use erek_opt::optimize_module;
 
@@ -91,7 +91,7 @@ fn build_test_file(
             num_vregs: 0,
             num_args: 3,
             code: vec![Bytecode::Returnundefined].into(),
-            entities: erek_abc_file::MethodEntities::new(),
+            entities: erek_abc::MethodEntities::new(),
             try_blocks: Vec::new(),
             ic_size: None,
         }),
@@ -985,8 +985,8 @@ fn r3_supercallthisrange_suppresses_ldfunction_in_v2lift_and_v2opt() {
 
 #[test]
 fn record_typed_literal_array_field_defaults_roundtrip_lift_opt_and_lower() {
-    use erek_abc_file::pandasm::{emit_file, parse_file_with_version};
-    use erek_abc_lower::{lower_module, rewrite_file_owned};
+    use erek_abc::pandasm::{emit_file, parse_file_with_version};
+    use erek_abc_ir::lower::{lower_module, rewrite_file_owned};
 
     let pa = br#"# source binary: rec_arr.abc
 

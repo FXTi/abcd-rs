@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use erek_abc_file::{AccessFlags, Builder as AbcBuilder, Type};
-use erek_abc_isa::Bytecode;
+use erek_abc::isa::Bytecode;
+use erek_abc::{AccessFlags, Builder as AbcBuilder, Type};
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::control::Dominators;
 use erek_analysis::dataflow::pta::{self, PtaConfig};
@@ -13,9 +13,9 @@ use erek_analysis::module_link::ModuleLinkTable;
 use erek_decompile::{
     EmitOptions, SplitFileKind, SplitPathPolicy, decompile_module, decompile_module_split,
 };
-use erek_hbc_file::{FunctionSpec, HbcBuilder, HbcFile, disassemble_hbc};
-use erek_hbc_isa::{FunctionId, HbcOp, HbcVersion, Reg, call_arg_reg};
-use erek_hbc_lift::lift_hbc;
+use erek_hbc::isa::{FunctionId, HbcOp, HbcVersion, Reg, call_arg_reg};
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, disassemble_hbc};
+use erek_hbc_ir::lift::lift_hbc;
 use erek_ir::{FuncId, verify_module};
 use erek_model_rn::{
     RN_CHANNEL_CANARY_POLICY, RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, build_rn_reactive_index,
@@ -88,7 +88,7 @@ fn build_tiny_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).expect("encode abc");
+    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).expect("encode abc");
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
     b.deduplicate();
     b.finalize().expect("finalize abc")

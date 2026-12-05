@@ -119,12 +119,10 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
         "erek",
         "erek-pkg",
         "erek-ir",
-        "erek-abc-isa",
-        "erek-abc-file",
-        "erek-hbc-isa",
-        "erek-hbc-file",
-        "erek-hbc-lift",
-        "erek-hbc-lower",
+        "erek-abc",
+        "erek-hbc",
+        "erek-abc-ir",
+        "erek-hbc-ir",
         "erek-model-ohos",
         "erek-model-rn",
         "erek-model-rnoh",
@@ -138,7 +136,7 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
     }
 
     for stale_dir in [
-        root.join("erek-abc-isa/templates"),
+        root.join("erek-abc/templates"),
         root.join("oracles/abc-cpp/erek-abc-isa-sys/templates"),
     ] {
         assert!(

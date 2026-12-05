@@ -1,0 +1,18 @@
+[package]
+name = "erek-hbc"
+description = "Pure Safe Rust Meta Hermes Bytecode (.hbc v84-v99) ISA codec, container reader, v99 HbcBuilder, and .hasm disassembler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["hermes", "bytecode", "hbc", "react-native", "ecmascript"]
+categories = ["compilers", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+bitflags = { workspace = true }

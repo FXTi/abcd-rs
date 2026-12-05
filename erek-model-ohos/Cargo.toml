@@ -23,9 +23,8 @@ erek-decompile = { workspace = true, optional = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-erek-abc-isa = { workspace = true }
-erek-abc-file = { workspace = true }
-erek-abc-lift = { workspace = true }
+erek-abc = { workspace = true }
+erek-abc-ir = { workspace = true }
 
 [lints]
 workspace = true

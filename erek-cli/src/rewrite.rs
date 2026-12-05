@@ -9,19 +9,19 @@
 //! instead of a corrupt file on disk.
 //!
 //! For `.abc`, whole-file lowering delegates to
-//! [`erek_abc_lower::rewrite_file_owned`]: the lifted module is verified
+//! [`erek_abc_ir::lower::rewrite_file_owned`]: the lifted module is verified
 //! ([`erek_ir::verify_module`]), optionally optimized, and lowered back onto the
 //! decoded [`File`] by value with synced constant/literal pools, IC slot sizing,
 //! and rebuilt per-method debug tables (`R3-H8`). For `.hbc`, whole-module
-//! lowering delegates to [`erek_hbc_lower::lower_to_hbc_v99_with_options`],
+//! lowering delegates to [`erek_hbc_ir::lower::lower_to_hbc_v99_with_options`],
 //! emitting deterministic (`N20`) Hermes V1 (`HbcVersion::V99`) bytecode.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use erek_abc_file::File;
-use erek_abc_lower::LowerOptions;
+use erek_abc::File;
+use erek_abc_ir::lower::LowerOptions;
 use erek_ir::verify_module;
 
 use crate::CliError;
@@ -138,7 +138,7 @@ fn rewrite_core(
 
     // Stage 1: lazily decode the input bytes (`MethodCode::Span`).
     let t_dec = timings.then(Instant::now);
-    let file = erek_abc_file::decode_lazy(abc_in)
+    let file = erek_abc::decode_lazy(abc_in)
         .map_err(|e| CliError::Tool(format!("{}: decode failed: {e}", ctx())))?;
     if let Some(start) = t_dec {
         crate::log_timing(true, &name, "decode", start.elapsed());
@@ -148,7 +148,7 @@ fn rewrite_core(
     // as the corpus pipeline's front_end: verify catches structural IR
     // bugs with precise errors before the lower trips over them).
     let t_lift = timings.then(Instant::now);
-    let mut ir = erek_abc_lift::lift_file(&file)
+    let mut ir = erek_abc_ir::lift::lift_file(&file)
         .map_err(|e| CliError::Tool(format!("{}: lift failed: {e}", ctx())))?;
     let report = verify_module(&ir);
     if !report.is_ok() {
@@ -177,7 +177,7 @@ fn rewrite_core(
     }
 
     // Stage 4: lower the IR back onto `file` by value via
-    // `erek_abc_lower::rewrite_file_owned` (freeing replaced MethodSpan bodies
+    // `erek_abc_ir::lower::rewrite_file_owned` (freeing replaced MethodSpan bodies
     // immediately without cloning `file`).
     let (methods, input_instructions) = shape(&file);
     let before_body_tags: Vec<&'static str> = if opts.check {
@@ -189,7 +189,7 @@ fn rewrite_core(
     };
     let lowered = ir.functions.iter().filter(|f| !f.blocks.is_empty()).count();
 
-    let rewritten_file = erek_abc_lower::rewrite_file_owned(&ir, file, LowerOptions::default())
+    let rewritten_file = erek_abc_ir::lower::rewrite_file_owned(&ir, file, LowerOptions::default())
         .map_err(|e| CliError::Tool(format!("{}: lower failed: {e}", ctx())))?;
     drop(ir);
 
@@ -201,7 +201,7 @@ fn rewrite_core(
 
     // Stage 5: encode the rewritten file, then drop the in-memory File before
     // `--check` re-decodes `abc` so two `File` models never coexist in RAM.
-    let abc = erek_abc_file::encode(&rewritten_file)
+    let abc = erek_abc::encode(&rewritten_file)
         .map_err(|e| CliError::Tool(format!("{}: encode failed: {e}", ctx())))?;
     drop(rewritten_file);
 
@@ -252,7 +252,7 @@ fn rewrite_hbc(
 
     // 1. Decode input `.hbc` (`v84`–`v99`) and drop raw backing bytes immediately.
     let t_dec = timings.then(Instant::now);
-    let file = erek_hbc_file::HbcFile::decode(&hbc_in)
+    let file = erek_hbc::HbcFile::decode(&hbc_in)
         .map_err(|e| CliError::Tool(format!("{}: decode failed: {e}", ctx())))?;
     drop(hbc_in);
     let methods = file.functions.len();
@@ -271,7 +271,7 @@ fn rewrite_hbc(
 
     // 2. Lift to SSA IR, drop decoded `HbcFile`, and run `verify_module`.
     let t_lift = timings.then(Instant::now);
-    let mut ir = erek_hbc_lift::lift_hbc(&file)
+    let mut ir = erek_hbc_ir::lift::lift_hbc(&file)
         .map_err(|e| CliError::Tool(format!("{}: lift failed: {e}", ctx())))?;
     drop(file);
     let report = verify_module(&ir);
@@ -302,9 +302,9 @@ fn rewrite_hbc(
 
     // 4. Lower to Hermes V1 (`v99`) and drop `ir`.
     let lowered = ir.functions.iter().filter(|f| !f.blocks.is_empty()).count();
-    let (out_bytes, _lower_stats) = erek_hbc_lower::lower_to_hbc_v99_with_options(
+    let (out_bytes, _lower_stats) = erek_hbc_ir::lower::lower_to_hbc_v99_with_options(
         &ir,
-        &erek_hbc_lower::LowerOptions::default(),
+        &erek_hbc_ir::lower::LowerOptions::default(),
     )
     .map_err(|e| CliError::Tool(format!("{}: lower failed: {e}", ctx())))?;
     drop(ir);
@@ -343,7 +343,7 @@ fn check_or_count_emitted_hbc(
     expected_methods: usize,
     before_nonempty: &[bool],
 ) -> Result<usize, CliError> {
-    let redecoded = erek_hbc_file::HbcFile::decode(hbc).map_err(|e| {
+    let redecoded = erek_hbc::HbcFile::decode(hbc).map_err(|e| {
         if check {
             CliError::Tool(format!(
                 "{}: --check: emitted bytes do not re-decode: {e}",
@@ -359,7 +359,7 @@ fn check_or_count_emitted_hbc(
         .map(|f| f.instructions.len())
         .sum();
     if check {
-        if redecoded.header.version != erek_hbc_isa::HbcVersion::V99 {
+        if redecoded.header.version != erek_hbc::isa::HbcVersion::V99 {
             return Err(CliError::Tool(format!(
                 "{}: --check: emitted .hbc version {:?} != HbcVersion::V99",
                 ctx(),
@@ -386,7 +386,7 @@ fn check_or_count_emitted_hbc(
                 )));
             }
         }
-        let relifted = erek_hbc_lift::lift_hbc(&redecoded).map_err(|e| {
+        let relifted = erek_hbc_ir::lift::lift_hbc(&redecoded).map_err(|e| {
             CliError::Tool(format!(
                 "{}: --check: emitted bytes failed to re-lift: {e}",
                 ctx()
@@ -413,7 +413,7 @@ fn check_emitted(
     expected_methods: usize,
     before_body_tags: &[&'static str],
 ) -> Result<usize, CliError> {
-    let redecoded = erek_abc_file::decode_lazy(Arc::from(abc)).map_err(|e| {
+    let redecoded = erek_abc::decode_lazy(Arc::from(abc)).map_err(|e| {
         CliError::Tool(format!(
             "{}: --check: emitted bytes do not re-decode: {e}",
             ctx()
@@ -435,7 +435,7 @@ fn check_emitted(
             )));
         }
     }
-    let relifted = erek_abc_lift::lift_file(&redecoded).map_err(|e| {
+    let relifted = erek_abc_ir::lift::lift_file(&redecoded).map_err(|e| {
         CliError::Tool(format!(
             "{}: --check: emitted bytes failed to re-lift: {e}",
             ctx()
@@ -454,7 +454,7 @@ fn check_emitted(
 }
 
 /// Short body-state tag for `--check` diagnostics.
-fn body_state(body: &Option<erek_abc_file::MethodBody>) -> &'static str {
+fn body_state(body: &Option<erek_abc::MethodBody>) -> &'static str {
     match body {
         Some(b) if b.insn_count() == 0 => "empty body",
         Some(_) => "body",
@@ -543,8 +543,8 @@ pub(crate) fn write_all_owned(
 mod tests {
     use super::*;
 
-    fn body_with(bytecodes: Vec<erek_abc_isa::Bytecode>) -> erek_abc_file::MethodBody {
-        erek_abc_file::MethodBody {
+    fn body_with(bytecodes: Vec<erek_abc::isa::Bytecode>) -> erek_abc::MethodBody {
+        erek_abc::MethodBody {
             num_vregs: 0,
             num_args: 0,
             code: bytecodes.into(),
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(body_state(&Some(body_with(Vec::new()))), "empty body");
         assert_eq!(
             body_state(&Some(body_with(vec![
-                erek_abc_isa::Bytecode::Returnundefined
+                erek_abc::isa::Bytecode::Returnundefined
             ]))),
             "body"
         );
@@ -572,10 +572,10 @@ mod tests {
 
     #[test]
     fn rewrite_opt_rebuilds_line_table_in_bounds_and_clears_stale_local_vars() {
-        use erek_abc_file::{
+        use erek_abc::isa::{Bytecode, Imm, Reg};
+        use erek_abc::{
             AccessFlags, Builder, LineEntry, LocalVarInfo, MethodDebugInfo, SourceLang, Type,
         };
-        use erek_abc_isa::{Bytecode, Imm, Reg};
 
         // 5-instruction constant-foldable body (`1 + 2` -> `3`), so `--opt`
         // shrinks `body.bytecodes` and any un-rebuilt `line_table` index 4 or
@@ -585,7 +585,7 @@ mod tests {
         let cls = b.add_global_class();
         b.class_set_source_lang(cls, SourceLang::EcmaScript);
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _offsets) = erek_abc_isa::encode(&[
+        let (code, _offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldai(Imm(1)),         // 0: acc = 1
             Bytecode::Sta(Reg(0)),          // 1: v0 = 1
             Bytecode::Ldai(Imm(2)),         // 2: acc = 2
@@ -597,7 +597,7 @@ mod tests {
         b.deduplicate();
         let seed_abc = b.finalize().expect("seed foldable abc must finalize");
 
-        let mut file = erek_abc_file::decode(&seed_abc).expect("decode seed abc");
+        let mut file = erek_abc::decode(&seed_abc).expect("decode seed abc");
         let src = file.strings.get_or_intern("main.js");
         let var_name = file.strings.get_or_intern("tmp");
         let ty = file.strings.get_or_intern("any");
@@ -623,8 +623,8 @@ mod tests {
                 });
             }
         }
-        let input_abc = erek_abc_file::encode(&file).expect("encode input abc with debug");
-        let check_in = erek_abc_file::decode(&input_abc).expect("re-decode input abc");
+        let input_abc = erek_abc::encode(&file).expect("encode input abc with debug");
+        let check_in = erek_abc::decode(&input_abc).expect("re-decode input abc");
         let (_, in_method) = check_in.all_methods().next().expect("one input method");
         let in_dbg = in_method.debug.as_ref().expect("input carries debug info");
         assert!(!in_dbg.line_table.is_empty());
@@ -647,7 +647,7 @@ mod tests {
         .expect("rewrite --opt --check must succeed");
         assert!(out.stats.optimized_changed);
 
-        let out_file = erek_abc_file::decode(&out.abc).expect("re-decode rewritten abc");
+        let out_file = erek_abc::decode(&out.abc).expect("re-decode rewritten abc");
         let (_, out_method) = out_file.all_methods().next().expect("one output method");
         let body = out_method.body.as_ref().expect("output method has body");
         assert!(body.insn_count() > 0);
@@ -676,8 +676,8 @@ mod tests {
 
     #[test]
     fn check_emitted_rejects_unliftable_or_corrupt_bytes_with_tool_error() {
-        use erek_abc_file::{AccessFlags, Builder, Type};
-        use erek_abc_isa::{Bytecode, Label};
+        use erek_abc::isa::{Bytecode, Label};
+        use erek_abc::{AccessFlags, Builder, Type};
 
         let ctx = || "rewrite probe (probe.abc)".to_string();
 
@@ -687,13 +687,13 @@ mod tests {
         assert!(err.to_string().contains("--check:"), "{err}");
 
         // Valid `.abc` carrying `jeqnull` decodes and passes method/body
-        // parity, then fails `erek_abc_lift::lift_file` inside `--check` (`ADR-07`).
+        // parity, then fails `erek_abc_ir::lift::lift_file` inside `--check` (`ADR-07`).
         let mut b = Builder::new();
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
         let (code, _offsets) =
-            erek_abc_isa::encode(&[Bytecode::Jeqnull(Label(0)), Bytecode::Returnundefined])
+            erek_abc::isa::encode(&[Bytecode::Jeqnull(Label(0)), Bytecode::Returnundefined])
                 .unwrap();
         b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 1, 0);
         b.deduplicate();
@@ -718,14 +718,14 @@ mod tests {
 
     #[test]
     fn check_emitted_enforces_exact_body_state_parity() {
-        use erek_abc_file::{AccessFlags, Builder, Type};
-        use erek_abc_isa::Bytecode;
+        use erek_abc::isa::Bytecode;
+        use erek_abc::{AccessFlags, Builder, Type};
 
         let mut b = Builder::new();
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 1, 3);
         b.deduplicate();
         let body_abc = b.finalize().unwrap();
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn check_or_count_emitted_hbc_enforces_version_count_and_body_parity() {
-        use erek_hbc_file::{FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg};
+        use erek_hbc::{FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg};
 
         let mut b99 = HbcBuilder::new(HbcVersion::V99);
         let g99 = b99.add_string("global");

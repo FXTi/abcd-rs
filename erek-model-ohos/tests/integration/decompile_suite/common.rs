@@ -4,8 +4,7 @@
 //!   blocks get terminators, results are wired to `ValueDef::Inst`, CFG
 //!   edges are recorded on the successor side).
 //! - Corpus harness (`corpus_root` / `manifest_paths`): the exported
-//!   GHCR corpus + python3 manifest pattern of
-//!   `erek-abc-lift/tests/corpus_lift_verify.rs`.
+//!   GHCR corpus + python3 manifest pattern of `erek-abc-ir`.
 
 // Each test binary uses a different subset.
 #![allow(

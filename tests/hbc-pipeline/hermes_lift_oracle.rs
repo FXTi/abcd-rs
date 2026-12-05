@@ -7,8 +7,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use erek_decompile::{EmitOptions, decompile_module};
-use erek_hbc_file::HbcFile;
-use erek_hbc_lift::{LiftOptions, lift_hbc_with_options};
+use erek_hbc::HbcFile;
+use erek_hbc_ir::lift::{LiftOptions, lift_hbc_with_options};
 use erek_ir::{modules_structurally_eq, verify_module};
 
 struct OracleCase {

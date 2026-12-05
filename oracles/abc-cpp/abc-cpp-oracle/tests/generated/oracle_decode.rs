@@ -3,7 +3,7 @@
 
 /// Decode a single instruction from raw bytes via C FFI (`erek_abc_isa_sys`),
 /// retained exclusively as the differential test oracle against
-/// [`erek_abc_isa::Bytecode::decode_modern`].
+/// [`erek_abc::isa::Bytecode::decode_modern`].
 ///
 /// # Safety
 ///
@@ -12,8 +12,8 @@
 pub unsafe fn oracle_decode_one(
     ptr: *const u8,
     opcode: u16,
-) -> Option<(erek_abc_isa::Bytecode, Option<i64>)> {
-    use erek_abc_isa::{Bytecode, EntityId, Imm, Label, Reg};
+) -> Option<(erek_abc::isa::Bytecode, Option<i64>)> {
+    use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg};
     match opcode as u32 {
         0 => {
             let _ = ptr;

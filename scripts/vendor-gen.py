@@ -6,7 +6,7 @@ Subcommands:
            commit (or `--from-local` checkout), write `vendor/UPSTREAM.toml`
            with a full per-file SHA-256 manifest, and run `codegen`.
   codegen  Regenerate all pre-generated C++ headers and Rust FFI/ISA bindings
-           under `vendor/generated/`, `erek-abc-isa/`, `erek-abc-file/`, and
+           under `vendor/generated/`, `erek-abc/`, `erek-hbc/`, and
            `oracles/abc-cpp/`.
   verify   Verify in CI that (1) every file in `vendor/arkcompiler_runtime_core/`
            matches `vendor/UPSTREAM.toml` with zero local edits or stray files,
@@ -44,10 +44,9 @@ VENDOR_GEN_DIR = VENDOR_DIR / "generated"
 
 ABC_CPP_ORACLE_ROOT = REPO_ROOT / "oracles" / "abc-cpp"
 ISA_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-isa-sys"
-ISA_DIR = REPO_ROOT / "erek-abc-isa"
-HBC_ISA_DIR = REPO_ROOT / "erek-hbc-isa"
+ABC_DIR = REPO_ROOT / "erek-abc"
+HBC_DIR = REPO_ROOT / "erek-hbc"
 FILE_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-file-sys"
-FILE_DIR = REPO_ROOT / "erek-abc-file"
 ORACLE_CRATE_DIR = ABC_CPP_ORACLE_ROOT / "abc-cpp-oracle"
 
 DEFAULT_REPO = "https://github.com/openharmony/arkcompiler_runtime_core.git"
@@ -1284,7 +1283,7 @@ def generate_legacy_table(bytecode_rs: pathlib.Path) -> str:
         "// Legacy (file format 0.0.0.2, OpenHarmony 3.0/3.1-era) opcode",
         "// translation table aligned with upstream `panda_file_translator.cpp`.",
         "",
-        "use crate::generated::{Bytecode, EntityId, Imm, Label, Reg};",
+        "use super::{Bytecode, EntityId, Imm, Label, Reg};",
         "",
         "/// One legacy opcode table entry.",
         "#[derive(Clone, Copy)]",
@@ -1444,12 +1443,12 @@ def default_targets() -> CodegenTargets:
         vendor_gen=VENDOR_GEN_DIR,
         isa_bridge_gen=ISA_SYS_DIR / "bridge" / "generated",
         isa_sys_src_gen=ISA_SYS_DIR / "src" / "generated",
-        isa_src_gen=ISA_DIR / "src" / "generated",
+        isa_src_gen=ABC_DIR / "src" / "isa" / "generated",
         isa_test_gen=ORACLE_CRATE_DIR / "tests" / "generated",
         file_sys_src_gen=FILE_SYS_DIR / "src" / "generated",
-        file_src_gen=FILE_DIR / "src" / "generated",
-        file_pandasm_gen=FILE_DIR / "src" / "pandasm" / "generated",
-        hbc_isa_src_gen=HBC_ISA_DIR / "src" / "generated",
+        file_src_gen=ABC_DIR / "src" / "generated",
+        file_pandasm_gen=ABC_DIR / "src" / "pandasm" / "generated",
+        hbc_isa_src_gen=HBC_DIR / "src" / "isa" / "generated",
     )
 
 
@@ -1520,7 +1519,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
     )
     run_rustfmt(isa_bindings_rs)
 
-    # 3. Pure-Rust erek-abc-isa generated tables + dev-only oracle helper + pandasm insn_ctor
+    # 3. Pure-Rust erek-abc::isa generated tables + dev-only oracle helper + pandasm insn_ctor
     bytecode_rs = targets.isa_src_gen / "bytecode.rs"
     bytecode_rs.write_text(panda_codegen.gen_bytecode_rs(isa_model), encoding="utf-8")
     run_rustfmt(bytecode_rs)
@@ -1576,13 +1575,13 @@ def run_codegen_into(targets: CodegenTargets) -> None:
         enum_cpp_checks, encoding="utf-8"
     )
 
-    # 5. Pure-Rust erek-hbc-isa generated multi-version tables (from vendor/hermes/)
+    # 5. Pure-Rust erek-hbc::isa generated multi-version tables (from vendor/hermes/)
     if HERMES_DIR.is_dir():
         try:
             hermes_codegen.generate_hermes_isa(
                 HERMES_DIR,
                 targets.hbc_isa_src_gen,
-                HBC_ISA_DIR / "spec" / "overlay.toml",
+                HBC_DIR / "spec" / "overlay.toml",
             )
         except RuntimeError as exc:
             fail(str(exc))
@@ -1758,12 +1757,12 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             (fresh.vendor_gen, committed.vendor_gen, "vendor/generated"),
             (fresh.isa_bridge_gen, committed.isa_bridge_gen, "oracles/abc-cpp/erek-abc-isa-sys/bridge/generated"),
             (fresh.isa_sys_src_gen, committed.isa_sys_src_gen, "oracles/abc-cpp/erek-abc-isa-sys/src/generated"),
-            (fresh.isa_src_gen, committed.isa_src_gen, "erek-abc-isa/src/generated"),
+            (fresh.isa_src_gen, committed.isa_src_gen, "erek-abc/src/isa/generated"),
             (fresh.isa_test_gen, committed.isa_test_gen, "oracles/abc-cpp/abc-cpp-oracle/tests/generated"),
             (fresh.file_sys_src_gen, committed.file_sys_src_gen, "oracles/abc-cpp/erek-abc-file-sys/src/generated"),
-            (fresh.file_src_gen, committed.file_src_gen, "erek-abc-file/src/generated"),
-            (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc-file/src/pandasm/generated"),
-            (fresh.hbc_isa_src_gen, committed.hbc_isa_src_gen, "erek-hbc-isa/src/generated"),
+            (fresh.file_src_gen, committed.file_src_gen, "erek-abc/src/generated"),
+            (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc/src/pandasm/generated"),
+            (fresh.hbc_isa_src_gen, committed.hbc_isa_src_gen, "erek-hbc/src/isa/generated"),
         ]:
             errs.extend(compare_dirs(want_d, got_d, lbl))
         if errs:

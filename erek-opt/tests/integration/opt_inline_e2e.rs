@@ -1,14 +1,14 @@
 //! Function inlining end-to-end tests (`design/ir.md`): real bytecode files →
-//! `erek_abc_lift::lift_file` → `erek_opt::inline::inline_module` →
-//! `erek_ir::verify_module` → `erek_abc_lower::lower_function` → the
+//! `erek_abc_ir::lift::lift_file` → `erek_opt::inline::inline_module` →
+//! `erek_ir::verify_module` → `erek_abc_ir::lower::lower_function` → the
 //! deterministic simulator, with the inline-OFF run as the behavioral
 //! oracle (inlining must not change observable behavior).
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder, CatchBlockDef, File, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
-use erek_abc_lift::lift_file;
-use erek_abc_lower::lower_function;
+use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, CatchBlockDef, File, Type};
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
 use erek_ir::{FuncId, Module};
 use erek_opt::inline::{InlinePolicy, inline_module};
@@ -61,10 +61,10 @@ fn build_call_file() -> File {
     .unwrap();
     let f = builder.class_add_method(class, "f", proto_void, AccessFlags::STATIC, &f_code, 1, 3);
     builder
-        .relocate_code_id(f, f_offsets[2], 0, erek_abc_file::CodeEntity::Method(g))
+        .relocate_code_id(f, f_offsets[2], 0, erek_abc::CodeEntity::Method(g))
         .unwrap();
     builder.deduplicate();
-    erek_abc_file::decode(&builder.finalize().unwrap()).unwrap()
+    erek_abc::decode(&builder.finalize().unwrap()).unwrap()
 }
 
 /// E2E: the inlined program behaves identically to the non-inlined one,
@@ -164,7 +164,7 @@ fn build_try_call_file() -> File {
     .unwrap();
     let f = builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &f_code, 0, 3);
     builder
-        .relocate_code_id(f, f_offsets[0], 0, erek_abc_file::CodeEntity::Method(g))
+        .relocate_code_id(f, f_offsets[0], 0, erek_abc::CodeEntity::Method(g))
         .unwrap();
     let code = builder.create_code(&f_code, 0, 0);
     builder.code_add_try_block(
@@ -179,7 +179,7 @@ fn build_try_call_file() -> File {
     );
     builder.method_set_code(f, code);
     builder.deduplicate();
-    erek_abc_file::decode(&builder.finalize().unwrap()).unwrap()
+    erek_abc::decode(&builder.finalize().unwrap()).unwrap()
 }
 
 /// E2E exception semantics: with the call site inside a try region, the

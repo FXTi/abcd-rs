@@ -13,16 +13,15 @@ doctest = false
 # Crate-graph invariant (design/analysis.md): taint analysis consumes
 # ONLY `erek-ir` (the IR) and `erek-analysis` (the IFDS solver, heap
 # model, call graph). It never depends on the format/pipeline crates
-# erek-abc-file/erek-abc-isa/erek-abc-lift/erek-abc-lower/erek-opt in the LIBRARY — the
-# corpus smoke test under tests/ pulls `erek-abc-file`/`erek-abc-lift` as
-# DEV-dependencies only (they drive decode → lift to obtain real modules).
+# erek-abc/erek-abc-ir/erek-hbc/erek-hbc-ir/erek-opt in the LIBRARY —
+# `erek-abc` and `erek-abc-ir` appear as DEV-dependencies only.
 [dependencies]
 erek-ir = { workspace = true }
 erek-analysis = { workspace = true }
 
 [dev-dependencies]
-erek-abc-file = { workspace = true }
-erek-abc-lift = { workspace = true }
+erek-abc = { workspace = true }
+erek-abc-ir = { workspace = true }
 
 [lints]
 workspace = true

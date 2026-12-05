@@ -610,8 +610,8 @@ for p in a["probes"]:
                     .join("input.abc"),
             )
             .unwrap_or_else(|e| panic!("{}: read compiled probe: {e}", probe.id));
-            let file = erek_abc_file::decode(&data).expect("decode probe");
-            let module = erek_abc_lift::lift_file(&file).expect("lift probe");
+            let file = erek_abc::decode(&data).expect("decode probe");
+            let module = erek_abc_ir::lift::lift_file(&file).expect("lift probe");
             let report = erek_taint::run_taint(&module, &config);
             let hits = hit_lines(&report);
 

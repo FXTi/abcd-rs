@@ -5,7 +5,7 @@
 use crate::common::{assemble_abc, build_and_lift_rnoh_hap, synth_launcher_and_push_abc};
 use erek_analysis::callgraph::ChannelDomain;
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_hbc_file::{
+use erek_hbc::{
     FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Label, LabelExceptionHandler,
     Reg as HbcReg, SldValue, call_this_reg_for,
 };

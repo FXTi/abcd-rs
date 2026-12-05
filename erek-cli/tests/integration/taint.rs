@@ -2,8 +2,8 @@
 //! synthesized .abc files (zero binary fixtures).
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
 use erek_cli::input::{self, ModuleSelection};
 use erek_cli::{taint, taint_config};
 
@@ -15,7 +15,7 @@ fn taint_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = print
         Bytecode::Sta(Reg(0)),                            // 1: v0 = print
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = TAINT (source)
@@ -45,7 +45,7 @@ fn id_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = id
         Bytecode::Sta(Reg(0)),                            // 1: v0 = id
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = TAINT (source)
@@ -312,7 +312,7 @@ fn params_seed_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(5)),                            // 0: acc = x
         Bytecode::Sta(Reg(0)),                            // 1: v0 = x
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = print
@@ -368,7 +368,7 @@ mod field_chain {
 
     fn run_store_chain(
         store: Bytecode,
-        wire: impl FnOnce(&mut Builder, erek_abc_file::MethodHandle, &[u32]),
+        wire: impl FnOnce(&mut Builder, erek_abc::MethodHandle, &[u32]),
     ) -> String {
         let mut b = Builder::new();
         b.set_api(12, "");
@@ -377,7 +377,7 @@ mod field_chain {
         let placeholder = EntityId(u16::MAX as u32);
         // `num_vregs = 2, num_args = 5`: `Reg(5)` is formal parameter 0 (`obj`),
         // `Reg(6)` is formal parameter 1 (`key`).
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldai(Imm(0)),                           // 0: key = 0
             Bytecode::Sta(Reg(0)),                            // 1: v0 = numeric key (0)
             Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = TAINT
@@ -442,7 +442,7 @@ mod field_chain {
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
         let placeholder = EntityId(u16::MAX as u32);
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = TAINT
             Bytecode::Ldobjbyname(Imm(0), placeholder),       // 1: acc = acc.a
             Bytecode::Ldobjbyname(Imm(1), placeholder),       // 2: acc = acc.b
@@ -480,7 +480,7 @@ fn debug_taint_abc(column: Option<u32>) -> Vec<u8> {
     b.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = print
         Bytecode::Sta(Reg(0)),                            // 1: v0 = print
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = TAINT
@@ -700,7 +700,7 @@ fn preset_ohos_resolves_and_rejects_unknown_presets() {
 
 #[test]
 fn report_linked_connects_cross_module_exports_to_ohos_sink() {
-    use erek_abc_file::ModuleRecordDef;
+    use erek_abc::ModuleRecordDef;
 
     let placeholder = EntityId(u16::MAX as u32);
 
@@ -734,7 +734,7 @@ fn report_linked_connects_cross_module_exports_to_ohos_sink() {
         .unwrap();
         b.field_set_value_literalarray(es_field, lit).unwrap();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc_isa::encode(&[
+        let (code, _) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)),
             Bytecode::Callarg0(Imm(0)),
             Bytecode::Stmodulevar(Imm(0)),
@@ -779,7 +779,7 @@ fn report_linked_connects_cross_module_exports_to_ohos_sink() {
         .unwrap();
         b.field_set_value_literalarray(es_field, lit).unwrap();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Ldexternalmodulevar(Imm(1)),

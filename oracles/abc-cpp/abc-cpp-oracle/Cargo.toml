@@ -1,6 +1,6 @@
 [package]
 name = "abc-cpp-oracle"
-description = "Vendored C++17 differential oracle suite for pure-Rust erek-abc-isa and erek-abc-file"
+description = "Vendored C++17 differential oracle suite for pure-Rust erek-abc"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -12,9 +12,8 @@ readme = "README.md"
 workspace = true
 
 [dev-dependencies]
-erek-abc-isa = { path = "../../../erek-abc-isa" }
+erek-abc = { path = "../../../erek-abc" }
 erek-abc-isa-sys = { path = "../erek-abc-isa-sys" }
-erek-abc-file = { path = "../../../erek-abc-file" }
 erek-abc-file-sys = { path = "../erek-abc-file-sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

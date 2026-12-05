@@ -15,8 +15,8 @@ doctest = false
 
 [dependencies]
 erek-pkg = { version = "0.1.0-alpha.1", path = "../erek-pkg" }
-erek-abc-isa = { version = "0.1.0-alpha.1", path = "../erek-abc-isa" }
-erek-hbc-isa = { version = "0.1.0-alpha.1", path = "../erek-hbc-isa" }
+erek-abc = { version = "0.1.0-alpha.1", path = "../erek-abc" }
+erek-hbc = { version = "0.1.0-alpha.1", path = "../erek-hbc" }
 erek-ir = { version = "0.1.0-alpha.1", path = "../erek-ir" }
 
 [lints]

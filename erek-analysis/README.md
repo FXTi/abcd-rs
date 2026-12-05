@@ -8,11 +8,11 @@ interprocedural dataflow / pointer-analysis infrastructure for `erek`.
 
 `erek-analysis` operates exclusively on the SSA intermediate representation
 (`erek_ir::Module`). Its `Cargo.toml` `[dependencies]` table contains
-**`erek-ir` and `hashbrown` only** — never `erek-abc-file`, `erek-abc-isa`,
-`erek-abc-lift`, `erek-abc-lower`, `erek-opt`, or framework-specific model
+**`erek-ir` and `hashbrown` only** — never `erek-abc`, `erek-abc-ir`,
+`erek-hbc`, `erek-hbc-ir`, `erek-opt`, or framework-specific model
 crates.
 
-Container and lifter crates (`erek-abc-file`, `erek-abc-lift`) appear solely under
+Container and lifter crates (`erek-abc`, `erek-abc-ir`) appear solely under
 `[dev-dependencies]` so integration tests can decode and lift real `.abc`
 fixtures end-to-end. Framework-specific SDK/component harvesters populate
 declarative policy and pre-indexed model structs (`module_link::SpecifierPolicy`,

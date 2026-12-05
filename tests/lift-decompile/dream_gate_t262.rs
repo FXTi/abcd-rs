@@ -155,8 +155,8 @@ fn generate() -> usize {
                 ..EmitOptions::default()
             };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let file = erek_abc_file::decode(&data).expect("decode fixture");
-                let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
+                let file = erek_abc::decode(&data).expect("decode fixture");
+                let module = erek_abc_ir::lift::lift_file(&file).expect("lift fixture");
                 let d1 = decompile_module(&module, &opts);
                 if check_determinism {
                     let d2 = decompile_module(&module, &opts);

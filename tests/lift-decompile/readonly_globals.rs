@@ -19,9 +19,9 @@
 //!
 //! Registered in `main.rs` as `mod readonly_globals;`.
 
-use erek_abc_file::{AccessFlags, Builder, CodeEntity, Type, decode};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc_lift::lift_file;
+use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc_ir::lift::lift_file;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 
 /// A 12.x file whose global class carries one static method

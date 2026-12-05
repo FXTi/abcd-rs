@@ -1,8 +1,8 @@
 //! `analyze` tests over synthesized .abc files (zero binary fixtures).
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder, CodeEntity, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Label, Reg};
+use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg};
+use erek_abc::{AccessFlags, Builder, CodeEntity, Type};
 use erek_cli::analyze::{self, AnalyzeOptions};
 use erek_cli::input::{self, ModuleSelection};
 
@@ -28,7 +28,7 @@ fn call_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (helper_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (helper_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let helper = b.class_add_method(
         cls,
         "helper",
@@ -40,7 +40,7 @@ fn call_abc() -> Vec<u8> {
     );
 
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: acc = closure(helper)
         Bytecode::Sta(Reg(0)),                             // 1: v0 = helper
         Bytecode::Lda(Reg(0)),                             // 2: acc = helper
@@ -69,7 +69,7 @@ fn branch_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc_isa::encode(&[
+    let (code, _) = erek_abc::isa::encode(&[
         Bytecode::Ldtrue,          // 0
         Bytecode::Jeqz(Label(4)),  // 1: false -> else
         Bytecode::Ldundefined,     // 2: then
@@ -268,7 +268,7 @@ fn call_kinds_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc_isa::encode(&[
+    let (code, offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = f
         Bytecode::Sta(Reg(0)),                            // 1: v0 = f
         Bytecode::Ldundefined,                            // 2
@@ -352,7 +352,7 @@ fn callgraph_text_renders_external_targets() {
     // drives it (every report field is public). A synthesized .abc cannot
     // carry an external class member — the Builder writes foreign methods
     // to the foreign region where decode does not surface them as members
-    // (erek-abc-file/tests/foreign_items.rs), and the lift reserves function
+    // (erek-abc/tests/integration/foreign_items.rs), and the lift reserves function
     // slots for class members only.
     let report = analyze::AnalyzeReport {
         module: "m".to_string(),
@@ -405,7 +405,7 @@ fn no_entry_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc_isa::encode(&[Bytecode::Return]).unwrap();
+    let (code, _offsets) = erek_abc::isa::encode(&[Bytecode::Return]).unwrap();
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 4, 0);
     b.deduplicate();
     b.finalize().expect("no_entry fixture must finalize")
@@ -449,7 +449,7 @@ fn pta_calls_abc() -> Vec<u8> {
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
 
-    let (ret_undef, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (ret_undef, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let local_target = b.class_add_method(
         cls,
         "local_target",
@@ -470,7 +470,7 @@ fn pta_calls_abc() -> Vec<u8> {
     );
 
     // `run_cb(cb)`: num_vregs = 1, num_args = 4 => formal 0 (`cb`) is Reg(4).
-    let (run_cb_code, _) = erek_abc_isa::encode(&[
+    let (run_cb_code, _) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(4)),      // 0: acc = cb
         Bytecode::Callarg0(Imm(0)), // 1: cb()
         Bytecode::Returnundefined,  // 2
@@ -487,7 +487,7 @@ fn pta_calls_abc() -> Vec<u8> {
     );
 
     // `invoke(box)`: num_vregs = 2, num_args = 4 => formal 0 (`box`) is Reg(5).
-    let (invoke_code, invoke_offsets) = erek_abc_isa::encode(&[
+    let (invoke_code, invoke_offsets) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(5)),                      // 0: acc = box
         Bytecode::Ldobjbyname(Imm(0), placeholder), // 1: acc = box.cb
         Bytecode::Sta(Reg(0)),                      // 2: v0 = g
@@ -509,7 +509,7 @@ fn pta_calls_abc() -> Vec<u8> {
     b.relocate_code_id(invoke, invoke_offsets[1], 0, CodeEntity::String(s_cb))
         .unwrap();
 
-    let (main_code, main_offsets) = erek_abc_isa::encode(&[
+    let (main_code, main_offsets) = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: acc = local_target
         Bytecode::Sta(Reg(0)),                             // 1: v0 = local_target
         Bytecode::Definefunc(Imm(1), placeholder, Imm(1)), // 2: acc = run_cb
@@ -781,7 +781,7 @@ fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
 
-    let (callee_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (callee_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let callee = b.class_add_method(
         cls,
         "shared_callee",
@@ -802,7 +802,7 @@ fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
     }
     insns.push(Bytecode::Returnundefined);
 
-    let (main_code, main_offsets) = erek_abc_isa::encode(&insns).unwrap();
+    let (main_code, main_offsets) = erek_abc::isa::encode(&insns).unwrap();
     let main = b.class_add_method(
         cls,
         "func_main_0",
@@ -841,7 +841,7 @@ fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
 
 #[test]
 fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
-    use erek_abc_file::{ModuleRecordDef, SourceLang};
+    use erek_abc::{ModuleRecordDef, SourceLang};
 
     let mut b = Builder::new();
     b.set_api(12, "");
@@ -880,7 +880,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
     b.field_set_value_literalarray(util_mod_field, util_lit)
         .unwrap();
 
-    let (noop_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (noop_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let direct_fn = b.class_add_method(
         util_cls,
         "directFn",
@@ -899,7 +899,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
         1,
         3,
     );
-    let (util_main_code, util_offsets) = erek_abc_isa::encode(&[
+    let (util_main_code, util_offsets) = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: directFn
         Bytecode::Stmodulevar(Imm(0)),                     // 1: export slot 0 = directFn
         Bytecode::Createemptyobject,                       // 2: {}
@@ -965,7 +965,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
         .unwrap();
 
     // `invoke(box)`: formal 0 (`box`) is `Reg(5)` (`num_vregs = 2, num_args = 4`).
-    let (invoke_code, invoke_offsets) = erek_abc_isa::encode(&[
+    let (invoke_code, invoke_offsets) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(5)),                      // 0: acc = box
         Bytecode::Ldobjbyname(Imm(0), placeholder), // 1: acc = box.cb
         Bytecode::Callarg0(Imm(1)),                 // 2: box.cb()
@@ -984,7 +984,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
     b.relocate_code_id(invoke_fn, invoke_offsets[1], 0, CodeEntity::String(s_cb))
         .unwrap();
 
-    let (idx_main_code, idx_offsets) = erek_abc_isa::encode(&[
+    let (idx_main_code, idx_offsets) = erek_abc::isa::encode(&[
         Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = directFn
         Bytecode::Callarg0(Imm(0)),            // 1: directFn()
         Bytecode::Ldexternalmodulevar(Imm(1)), // 2: acc = box
@@ -1054,7 +1054,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
 /// targetFn` ONLY when `Rung1AliasOracle` preserves the `OHOS_SPECIFIER_POLICY`
 /// `ModuleLinkTable` rather than rebuilding a `SpecifierPolicy::STANDARD` table.
 fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier: &str) -> Vec<u8> {
-    use erek_abc_file::{ModuleRecordDef, SourceLang};
+    use erek_abc::{ModuleRecordDef, SourceLang};
 
     let mut b = Builder::new();
     b.set_api(12, "");
@@ -1084,7 +1084,7 @@ fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier:
     b.field_set_value_literalarray(helper_mod_field, helper_lit)
         .unwrap();
 
-    let (noop_code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (noop_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let target_fn = b.class_add_method(
         helper_cls,
         "targetFn",
@@ -1094,7 +1094,7 @@ fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier:
         1,
         3,
     );
-    let (helper_main_code, helper_offsets) = erek_abc_isa::encode(&[
+    let (helper_main_code, helper_offsets) = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0: acc = targetFn
         Bytecode::Stmodulevar(Imm(0)),                     // 1: export slot 0 = targetFn
         Bytecode::Returnundefined,                         // 2
@@ -1142,7 +1142,7 @@ fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier:
         .unwrap();
 
     // `invoke(cb) { return cb(); }`: `num_vregs = 1, num_args = 4` => formal 0 (`cb`) is `Reg(4)`.
-    let (invoke_code, _) = erek_abc_isa::encode(&[
+    let (invoke_code, _) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(4)),      // 0: acc = cb
         Bytecode::Callarg0(Imm(0)), // 1: cb()
         Bytecode::Return,           // 2: return acc
@@ -1158,7 +1158,7 @@ fn ohmurl_rung1_callback_abc(helper_desc: &str, index_desc: &str, ohm_specifier:
         4,
     );
 
-    let (index_main_code, index_offsets) = erek_abc_isa::encode(&[
+    let (index_main_code, index_offsets) = erek_abc::isa::encode(&[
         Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = targetFn
         Bytecode::Sta(Reg(0)),                 // 1: v0 = targetFn
         Bytecode::Definefunc(Imm(0), placeholder, Imm(1)), // 2: acc = invoke

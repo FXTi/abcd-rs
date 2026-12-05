@@ -34,12 +34,12 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 All CI triggers are 100% automatic (`pull_request`, `push` to `main`, daily `schedule`, and `workflow_dispatch`) — **never** manual PR labels. Tier 1, Tier 2, and `corpus-build` launch concurrently at `t = 0` without false upstream serialization.
 
 ### Scope Detection (`1` instant job)
-- **`changes`** (`< 5s`, zero Rust setup): Diffs PR paths against `.cargo/`, `vendor/`, `oracles/abc-cpp/`, `bindings/`, `erek-cli/`, `erek-abc-lift/`, `erek-hbc-lift/`, `Cargo.lock`, and `.github/workflows/ci.yml` to trigger `asan-ubsan` and `tsan` automatically whenever FFI, C++ oracle, Rayon lifter, or dependency surfaces change (always `true` on `main`, nightly `schedule`, and `workflow_dispatch`).
+- **`changes`** (`< 5s`, zero Rust setup): Diffs PR paths against `.cargo/`, `vendor/`, `oracles/abc-cpp/`, `bindings/`, `erek-cli/`, `erek-abc-ir/`, `erek-hbc-ir/`, `Cargo.lock`, and `.github/workflows/ci.yml` to trigger `asan-ubsan` and `tsan` automatically whenever FFI, C++ oracle, Rayon lifter/lowerer, or dependency surfaces change (always `true` on `main`, nightly `schedule`, and `workflow_dispatch`).
 
 ### Tier 1 — Parallel Static, Packaging & MSRV Gates (`3` jobs at `t = 0`, every PR)
 1. **`lint`**: `cargo fmt` (workspace + `oracles/abc-cpp`), `cargo clippy --workspace --all-targets --locked -D warnings`, `--no-default-features` workspace & `erek-model-ohos` checks, `oracles/abc-cpp` clippy, `cargo doc -D warnings`, and `python3 scripts/vendor-gen.py verify` (ArkCompiler + Hermes ISA codegen).
 2. **`deny`**: `cargo-deny` license & advisory audit.
-3. **`release-readiness`**: MSRV `1.88` check (`default` + `--no-default-features`), `cargo package --locked` on publishable crates (`erek-pkg`, `erek-abc-isa`, `erek-hbc-isa`, `erek-ir`, `erek`), and `bindings/erek-py` `fmt` + `clippy` + `abi3-py39` wheel build + `pytest` suite (`bindings/erek-py/tests/test_erek_py.py`).
+3. **`release-readiness`**: MSRV `1.88` check (`default` + `--no-default-features`), `cargo package --locked` on publishable crates (`erek-pkg`, `erek-abc`, `erek-hbc`, `erek-ir`, `erek-abc-ir`, `erek-hbc-ir`, `erek`), and `bindings/erek-py` `fmt` + `clippy` + `abi3-py39` wheel build + `pytest` suite (`bindings/erek-py/tests/test_erek_py.py`).
 
 ### Tier 2 — Cross-OS & 32-Bit Compatibility (`5` fast PR lanes at `t = 0` + `4` extended lanes)
 - **PR Core (`build`, `cargo nextest`)**: `ubuntu-22.04-x64` (plus targeted `--doc`, `--no-default-features`, and `oracles/abc-cpp` L1 tests), `ubuntu-22.04-arm64`, `macos-arm64`, `windows-2022-x64` (MSVC), and `i686-unknown-linux-gnu` (32-bit pointer-width guard).
@@ -54,8 +54,8 @@ All CI triggers are 100% automatic (`pull_request`, `push` to `main`, daily `sch
 - **`hbc-oracle`** *(HTTPS `toolchain-hermes-v2` + `corpus-hbc-v2`, zero Docker)*: Unified `hbc-pipeline` executing `hermes_file_oracle`, `hermes_lift_oracle`, `hermes_lower_oracle`, `7,706`-fixture `hbc_corpus_offline_gate`, `hbc_v99_rewrite_vm_gate`, and `6,833`-row live `hermesc`/`hermes` `hbc_dream_gate` across `v84`, `v89`, `v96`, `v98`, and `v99`.
 
 ### Tier 4 — Automatic FFI Sanitizers & Scheduled/Main Coverage
-- **`asan-ubsan` & `tsan`** *(automatic when `changes.outputs.ffi_changed == 'true'`, plus `main` / nightly / `workflow_dispatch`)*: Nightly Clang + Rust `-Zbuild-std` Address/UB sanitizers on `oracles/abc-cpp` C++17 FFI and `erek-cli`, plus ThreadSanitizer across `oracles/abc-cpp` FFI boundaries and multi-threaded Rayon pipelines (`erek-abc-lift`, `erek-hbc-lift`, `erek-cli`).
-- **`coverage` (`3` parallel Codecov-flagged lanes on `main` / nightly / `workflow_dispatch`)**: `front` (`pkg` + `abc/hbc isa` + `abc/hbc file` + `abc/hbc lift` + `abc/hbc lower`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn` + `model-rnoh`), and `decompile-cli` (`decompile` + `cli` + `erek`), merging automatically via Codecov `flags`.
+- **`asan-ubsan` & `tsan`** *(automatic when `changes.outputs.ffi_changed == 'true'`, plus `main` / nightly / `workflow_dispatch`)*: Nightly Clang + Rust `-Zbuild-std` Address/UB sanitizers on `oracles/abc-cpp` C++17 FFI and `erek-cli`, plus ThreadSanitizer across `oracles/abc-cpp` FFI boundaries and multi-threaded Rayon pipelines (`erek-abc-ir`, `erek-hbc-ir`, `erek-cli`).
+- **`coverage` (`3` parallel Codecov-flagged lanes on `main` / nightly / `workflow_dispatch`)**: `front` (`pkg` + `abc` + `hbc` + `abc-ir` + `hbc-ir`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn` + `model-rnoh`), and `decompile-cli` (`decompile` + `cli` + `erek`), merging automatically via Codecov `flags`.
 
 ### Dependency Caching Policy
 - `Swatinem/rust-cache@v2` is enabled on standard build lanes with **`save-if: ${{ github.ref == 'refs/heads/main' }}`** so `main` warms clean dependency caches while PRs read without evicting the 10 GB cache quota. Coverage and sanitizer jobs remain uncached.

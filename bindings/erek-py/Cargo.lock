@@ -30,22 +30,23 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "erek"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-isa",
- "erek-hbc-isa",
+ "erek-abc",
+ "erek-hbc",
  "erek-ir",
  "erek-pkg",
 ]
 
 [[package]]
-name = "erek-abc-isa"
+name = "erek-abc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",
+ "hashbrown",
  "thiserror",
 ]
 
 [[package]]
-name = "erek-hbc-isa"
+name = "erek-hbc"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bitflags",

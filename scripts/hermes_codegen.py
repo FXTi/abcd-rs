@@ -2,13 +2,13 @@
 """Zero-recursion pure-Python Meta Hermes (.hbc) vendor verifier & ISA codegen.
 
 Consumes verbatim, SHA-256-locked MIT header/def bundles under `vendor/hermes/v{N}/`
-(never compiling Hermes C++) and generates `erek-hbc-isa/src/generated/`:
+(never compiling Hermes C++) and generates `erek-hbc/src/isa/generated/`:
   - `mod.rs`
   - `opcodes.rs`   (`HbcVersion`, `OperandType`, `RawMnemonic`, O(1) per-version tables)
   - `builtins.rs`  (`HbcBuiltin`, `HbcBuiltinKind`, O(1) per-version Builtins.def tables)
   - `regex.rs`     (`HbcRegexOpcode` from RegexOpcodes.def)
 
-Also enforces `ADR-26` §2.1 `erek-hbc-isa/spec/overlay.toml` completeness and
+Also enforces `ADR-26` §2.1 `erek-hbc/spec/overlay.toml` completeness and
 upstream doc-comment drift verification when `overlay.toml` is present.
 """
 

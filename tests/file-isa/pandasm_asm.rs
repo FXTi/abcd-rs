@@ -70,7 +70,7 @@ fn load_ledger() -> BTreeMap<String, BTreeSet<String>> {
 
 /// The fixture's file version, from its manifest path's first component
 /// (`9.0.0.0/…` — the same convention `main.rs` uses).
-fn version_of(rel: &str) -> erek_abc_isa::Version {
+fn version_of(rel: &str) -> erek_abc::isa::Version {
     rel.split('/')
         .next()
         .and_then(|v| {
@@ -78,7 +78,7 @@ fn version_of(rel: &str) -> erek_abc_isa::Version {
                 .map(|n| n.parse::<u8>().ok())
                 .collect::<Option<Vec<_>>>()
         })
-        .and_then(|v| (v.len() == 4).then(|| erek_abc_isa::Version::new(v[0], v[1], v[2], v[3])))
+        .and_then(|v| (v.len() == 4).then(|| erek_abc::isa::Version::new(v[0], v[1], v[2], v[3])))
         .unwrap_or_else(|| panic!("invalid version path in manifest row: {rel}"))
 }
 
@@ -521,13 +521,13 @@ fn exported_corpus_pandasm_asm_text_roundtrip() {
         // reconstruction and the emitter's literal-table collection path
         // (≤12 header table vs 13/24 unordered_set simulation), so it must
         // be right for byte identity.
-        let file = erek_abc_file::pandasm::parse_file_with_version(&reference, version_of(rel))
+        let file = erek_abc::pandasm::parse_file_with_version(&reference, version_of(rel))
             .map_err(|e| format!("{rel}: parse failed: {e}"))?;
         let source_name = std::path::Path::new(rel)
             .file_name()
             .and_then(|n| n.to_str())
             .expect("fixture basename");
-        let ours = erek_abc_file::pandasm::emit_file(&file, source_name);
+        let ours = erek_abc::pandasm::emit_file(&file, source_name);
         if ours == reference {
             Ok(())
         } else {
@@ -543,17 +543,16 @@ fn exported_corpus_pandasm_asm_text_roundtrip() {
 fn exported_corpus_pandasm_asm_binary_roundtrip() {
     run_gate("binary:", |root, rel, pandasm| {
         let reference = std::fs::read(root.join(pandasm)).expect("reference.pa");
-        let file = erek_abc_file::pandasm::parse_file_with_version(&reference, version_of(rel))
+        let file = erek_abc::pandasm::parse_file_with_version(&reference, version_of(rel))
             .map_err(|e| format!("{rel}: parse failed: {e}"))?;
-        let bytes =
-            erek_abc_file::encode(&file).map_err(|e| format!("{rel}: encode failed: {e}"))?;
+        let bytes = erek_abc::encode(&file).map_err(|e| format!("{rel}: encode failed: {e}"))?;
         let file2 =
-            erek_abc_file::decode(&bytes).map_err(|e| format!("{rel}: re-decode failed: {e}"))?;
+            erek_abc::decode(&bytes).map_err(|e| format!("{rel}: re-decode failed: {e}"))?;
         let source_name = std::path::Path::new(rel)
             .file_name()
             .and_then(|n| n.to_str())
             .expect("fixture basename");
-        let ours = erek_abc_file::pandasm::emit_file(&file2, source_name);
+        let ours = erek_abc::pandasm::emit_file(&file2, source_name);
         let (ours_c, reference_c) = (canonicalize(&ours), canonicalize(&reference));
         if ours_c == reference_c {
             Ok(())

@@ -52,8 +52,8 @@ fn app_file(tag: &str) -> (PathBuf, String) {
 fn pa_file(tag: &str) -> (PathBuf, String) {
     let dir = common::tempdir(tag);
     let abc = common::tiny_abc();
-    let file = erek_abc_file::decode(&abc).expect("decode tiny");
-    let pa = erek_abc_file::pandasm::emit_file(&file, "tiny.abc");
+    let file = erek_abc::decode(&abc).expect("decode tiny");
+    let pa = erek_abc::pandasm::emit_file(&file, "tiny.abc");
     let path = write_in(&dir, "tiny.pa", &pa);
     (dir, path)
 }
@@ -76,8 +76,8 @@ name = "print"
 }
 
 /// Decode the file at `path` (every writer command's output must decode).
-fn decode_written(path: &Path) -> erek_abc_file::File {
-    erek_abc_file::decode(&std::fs::read(path).unwrap()).expect("written file must decode")
+fn decode_written(path: &Path) -> erek_abc::File {
+    erek_abc::decode(&std::fs::read(path).unwrap()).expect("written file must decode")
 }
 
 // ---- extract ----
@@ -291,7 +291,7 @@ fn asm_check_and_version_flags() {
     ])
     .expect("asm --check --version");
     let file = decode_written(&out);
-    assert_eq!(file.version, erek_abc_file::Version::new(12, 0, 6, 0));
+    assert_eq!(file.version, erek_abc::Version::new(12, 0, 6, 0));
 }
 
 #[test]
@@ -615,17 +615,17 @@ fn stdout_helpers_and_binary_treat_broken_pipe_as_clean_exit_zero() {
     // End-to-end binary subprocess test: close the read end of a real OS pipe
     // before writing > 128 KiB so the write hits EPIPE / BrokenPipe and exits 0.
     let dir = common::tempdir("dispatch-broken-pipe-bin");
-    let mut b = erek_abc_file::Builder::new();
+    let mut b = erek_abc::Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
-    let proto = b.create_proto(erek_abc_file::Type::Void, &[]);
-    let (code, _) = erek_abc_isa::encode(&[erek_abc_isa::Bytecode::Returnundefined]).unwrap();
+    let proto = b.create_proto(erek_abc::Type::Void, &[]);
+    let (code, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
     for i in 0..400 {
         b.class_add_method(
             cls,
             &format!("fn_padding_long_symbol_name_{i:04}"),
             proto,
-            erek_abc_file::AccessFlags::STATIC,
+            erek_abc::AccessFlags::STATIC,
             &code,
             1,
             3,
@@ -805,8 +805,8 @@ fn timings_flag_writes_to_stderr_and_keeps_stdout_byte_identical() {
 
 #[test]
 fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
-    use erek_abc_file::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
-    use erek_abc_isa::{Bytecode, EntityId, Imm};
+    use erek_abc::isa::{Bytecode, EntityId, Imm};
+    use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
 
     // Build a 2-method `.abc`: `func_main_0` (healthy) + `decoy_bad` (whose
     // bytecode we corrupt with invalid opcode `0xfe`), PLUS flip the header
@@ -820,7 +820,7 @@ fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
 
     let s_ok = b.add_string("recovered_forensic_payload");
     let (ok_code, ok_offs) =
-        erek_abc_isa::encode(&[Bytecode::LdaStr(placeholder), Bytecode::Return]).unwrap();
+        erek_abc::isa::encode(&[Bytecode::LdaStr(placeholder), Bytecode::Return]).unwrap();
     let ok_m = b.class_add_method(
         cls,
         "func_main_0",
@@ -839,7 +839,7 @@ fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
         Bytecode::Ldai(Imm(0x42)),
         Bytecode::Return,
     ];
-    let (decoy_code, _) = erek_abc_isa::encode(&marker).unwrap();
+    let (decoy_code, _) = erek_abc::isa::encode(&marker).unwrap();
     b.class_add_method(
         cls,
         "decoy_bad",

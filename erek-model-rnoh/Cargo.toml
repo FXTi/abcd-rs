@@ -22,7 +22,7 @@ erek-model-rn = { workspace = true }
 erek-pkg = { workspace = true }
 
 [dev-dependencies]
-erek-abc-file = { workspace = true }
-erek-abc-lift = { workspace = true }
-erek-hbc-file = { workspace = true }
-erek-hbc-lift = { workspace = true }
+erek-abc = { workspace = true }
+erek-abc-ir = { workspace = true }
+erek-hbc = { workspace = true }
+erek-hbc-ir = { workspace = true }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use erek_decompile::SplitPathPolicy;
-use erek_hbc_isa::{DecodedInst, HbcOp, RawMnemonic, Reg};
+use erek_hbc::isa::{DecodedInst, HbcOp, RawMnemonic, Reg};
 
 use crate::input::InputModule;
 use crate::{CliError, ExecContext};
@@ -26,9 +26,9 @@ pub(crate) fn hex_lower_20(digest: &[u8; 20]) -> String {
 pub(crate) fn emit_hbc_forensic_diagnostics(
     name: &str,
     provenance: &str,
-    diagnostics: &[erek_hbc_file::DecodeDiagnostic],
+    diagnostics: &[erek_hbc::DecodeDiagnostic],
 ) {
-    use erek_hbc_file::DecodeDiagnostic as D;
+    use erek_hbc::DecodeDiagnostic as D;
 
     for d in diagnostics {
         let (kind, offset, msg): (&str, Option<usize>, String) = match d {
@@ -122,7 +122,7 @@ pub(crate) fn emit_hbc_forensic_diagnostics(
     }
 }
 
-/// Decode `bytes` into an owned [`erek_hbc_file::HbcFile`] in `Strict` or `Forensic`
+/// Decode `bytes` into an owned [`erek_hbc::HbcFile`] in `Strict` or `Forensic`
 /// mode, dropping `bytes: Arc<[u8]>` immediately after decoding and logging optional
 /// `decode` timing strictly to `stderr`.
 pub fn decode_hbc_arc(
@@ -130,7 +130,7 @@ pub fn decode_hbc_arc(
     name: &str,
     provenance: &str,
     ctx: ExecContext,
-) -> Result<erek_hbc_file::HbcFile, CliError> {
+) -> Result<erek_hbc::HbcFile, CliError> {
     if erek_pkg::detect_bytecode_kind(&bytes) == Some(erek_pkg::BytecodeKind::HbcDelta) {
         return Err(CliError::Tool(format!(
             "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
@@ -138,16 +138,16 @@ pub fn decode_hbc_arc(
     }
     let t0 = ctx.timings.then(Instant::now);
     let file = if ctx.forensic {
-        let opts = erek_hbc_file::DecodeOptions {
-            mode: erek_hbc_file::DecodeMode::Forensic,
-            ..erek_hbc_file::DecodeOptions::default()
+        let opts = erek_hbc::DecodeOptions {
+            mode: erek_hbc::DecodeMode::Forensic,
+            ..erek_hbc::DecodeOptions::default()
         };
-        let file = erek_hbc_file::HbcFile::decode_with_options(&bytes, opts)
+        let file = erek_hbc::HbcFile::decode_with_options(&bytes, opts)
             .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
         emit_hbc_forensic_diagnostics(name, provenance, &file.diagnostics);
         file
     } else {
-        erek_hbc_file::HbcFile::decode(&bytes)
+        erek_hbc::HbcFile::decode(&bytes)
             .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?
     };
     drop(bytes);
@@ -158,13 +158,13 @@ pub fn decode_hbc_arc(
 }
 
 /// Decode `bytes`, lift to SSA IR with `lift_opts`, and immediately drop both
-/// `bytes: Arc<[u8]>` and the intermediate [`erek_hbc_file::HbcFile`] before
+/// `bytes: Arc<[u8]>` and the intermediate [`erek_hbc::HbcFile`] before
 /// returning [`erek_ir::Module`].
 pub fn lift_hbc_arc(
     bytes: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    lift_opts: erek_hbc_lift::LiftOptions,
+    lift_opts: erek_hbc_ir::lift::LiftOptions,
     ctx: ExecContext,
 ) -> Result<erek_ir::Module, CliError> {
     let mut file = decode_hbc_arc(bytes, name, provenance, ctx)?;
@@ -214,7 +214,7 @@ pub fn lift_hbc_arc(
         }
     }
     let t_lift = ctx.timings.then(Instant::now);
-    let ir = erek_hbc_lift::lift_hbc_with_options(&file, lift_opts)
+    let ir = erek_hbc_ir::lift::lift_hbc_with_options(&file, lift_opts)
         .map_err(|e| CliError::Tool(format!("failed to lift {name} ({provenance}): {e}")))?;
     if let Some(start) = t_lift {
         crate::log_timing(true, name, "lift", start.elapsed());
@@ -236,17 +236,17 @@ pub(crate) fn lift_module_parts(
 ) -> Result<erek_ir::Module, CliError> {
     match kind {
         erek_pkg::BytecodeKind::Abc => {
-            let opts = erek_abc_lift::LiftOptions {
+            let opts = erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity,
                 parallel: true,
             };
             crate::lift_abc_arc(bytes, name, provenance, &opts, ctx)
         }
         erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => {
-            let opts = erek_hbc_lift::LiftOptions {
+            let opts = erek_hbc_ir::lift::LiftOptions {
                 retain_tail_capacity: retain_tail_capacity || recover_metro,
                 parallel: true,
-                ..erek_hbc_lift::LiftOptions::default()
+                ..erek_hbc_ir::lift::LiftOptions::default()
             };
             let mut ir = lift_hbc_arc(bytes, name, provenance, opts, ctx)?;
             if recover_metro {

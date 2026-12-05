@@ -1,0 +1,19 @@
+[package]
+name = "erek-abc"
+description = "Pure Safe Rust ArkCompiler (.abc) bytecode ISA, container reader/writer, and pandasm .pa assembler/disassembler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["arkcompiler", "bytecode", "abc", "panda"]
+categories = ["compilers", "parser-implementations"]
+
+[dependencies]
+thiserror.workspace = true
+bitflags.workspace = true
+hashbrown.workspace = true
+
+[lints]
+workspace = true

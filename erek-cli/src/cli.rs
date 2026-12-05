@@ -133,7 +133,7 @@ pub struct AsmArgs {
     /// .abc format version to write (a .pa carries no version; defaults to
     /// the current version, matching upstream ark_asm).
     #[arg(long, value_name = "M.m.p.b", value_parser = parse_version)]
-    pub version: Option<erek_abc_file::Version>,
+    pub version: Option<erek_abc::Version>,
     /// Re-decode the emitted bytes before they leave the process
     /// (writer self-check; a failure is a tool error and nothing is
     /// written).
@@ -142,7 +142,7 @@ pub struct AsmArgs {
 }
 
 /// Parse a `major.minor.patch.build` version string.
-fn parse_version(s: &str) -> Result<erek_abc_file::Version, String> {
+fn parse_version(s: &str) -> Result<erek_abc::Version, String> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.len() != 4 {
         return Err(format!("expected four dot-separated numbers, got {s:?}"));
@@ -153,7 +153,7 @@ fn parse_version(s: &str) -> Result<erek_abc_file::Version, String> {
             .parse::<u8>()
             .map_err(|_| format!("{part:?} is not a number in 0..=255"))?;
     }
-    Ok(erek_abc_file::Version::new(
+    Ok(erek_abc::Version::new(
         bytes[0], bytes[1], bytes[2], bytes[3],
     ))
 }
@@ -687,7 +687,7 @@ mod tests {
         let Command::Asm(a) = cli.command else {
             panic!("expected asm");
         };
-        assert_eq!(a.version, Some(erek_abc_file::Version::new(12, 0, 6, 0)));
+        assert_eq!(a.version, Some(erek_abc::Version::new(12, 0, 6, 0)));
         assert!(a.check);
         assert_eq!(a.output, Some(PathBuf::from("x.abc")));
     }

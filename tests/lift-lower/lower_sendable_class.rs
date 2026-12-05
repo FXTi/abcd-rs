@@ -32,10 +32,10 @@
 
 use std::path::PathBuf;
 
-use erek_abc_file::File;
-use erek_abc_isa::Bytecode;
-use erek_abc_lift::lift_file;
-use erek_abc_lower::{lower_function, to_method_body};
+use erek_abc::File;
+use erek_abc::isa::Bytecode;
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::{lower_function, to_method_body};
 use erek_ir::{FuncId, Module, Op, verify_module};
 
 fn corpus_root() -> PathBuf {
@@ -119,14 +119,14 @@ fn sendable_class_opcode_identity_roundtrips_v2() {
     let mut used: Option<(PathBuf, File, Module, usize)> = None;
     for path in &candidates {
         let data = std::fs::read(path).expect("fixture");
-        let file = erek_abc_file::decode(&data).expect("decode");
+        let file = erek_abc::decode(&data).expect("decode");
         let source_count = sendable_opcode_count(&file);
         if source_count == 0 {
             continue;
         }
         let module = match lift_file(&file) {
             Ok(m) => m,
-            Err(erek_abc_lift::LiftError::LiteralArrayOutOfRange(_)) => continue,
+            Err(erek_abc_ir::lift::LiftError::LiteralArrayOutOfRange(_)) => continue,
             Err(e) => panic!("v0.2 lift {}: {e}", path.display()),
         };
         used = Some((path.clone(), file, module, source_count));
@@ -188,8 +188,8 @@ fn sendable_class_opcode_identity_roundtrips_v2() {
             }
         }
     }
-    let encoded = erek_abc_file::encode(&rebuilt).expect("encode");
-    let rewritten = erek_abc_file::decode(&encoded).expect("decode rewritten");
+    let encoded = erek_abc::encode(&rebuilt).expect("encode");
+    let rewritten = erek_abc::decode(&encoded).expect("decode rewritten");
     assert_eq!(
         sendable_opcode_count(&rewritten),
         source_count,
