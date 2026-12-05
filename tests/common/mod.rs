@@ -136,8 +136,8 @@ pub fn runtime_passed_paths(root: &Path) -> Vec<String> {
 /// Decode + lift one corpus fixture to a module.
 pub fn lift_fixture(root: &Path, relative: &str) -> Module {
     let data = std::fs::read(root.join(relative)).expect("read fixture");
-    let file = erek_abc_file::decode(&data).expect("decode fixture");
-    erek_abc_lift::lift_file(&file).expect("lift fixture")
+    let file = erek_abc::decode(&data).expect("decode fixture");
+    erek_abc_ir::lift::lift_file(&file).expect("lift fixture")
 }
 
 /// Verbatim port of erek-ir/src/verify.rs's iterative dominator sets over

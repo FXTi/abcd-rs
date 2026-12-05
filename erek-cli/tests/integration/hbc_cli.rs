@@ -1,7 +1,7 @@
 //! End-to-end Hermes `.hbc` (`v84`–`v96`), `.apk`/`.aab`/`.ipa`/RNOH `.hap`
 //! container unpacking, Metro `--split-modules`, and `--preset rn` CLI integration tests.
 //!
-//! 100% synthetic in-memory fixtures (`erek_hbc_file::HbcBuilder`, `erek_abc_file::Builder`,
+//! 100% synthetic in-memory fixtures (`erek_hbc::HbcBuilder`, `erek_abc::Builder`,
 //! and pure-Rust ZIP `STORED` construction) — zero binary blobs, zero recursion.
 
 use std::path::PathBuf;
@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder as AbcBuilder, Type};
-use erek_abc_isa::Bytecode;
+use erek_abc::isa::Bytecode;
+use erek_abc::{AccessFlags, Builder as AbcBuilder, Type};
 use erek_cli::ExecContext;
 use erek_cli::hbc_bridge::lift_hbc_arc;
 use erek_cli::input::{self, ModuleSelection};
-use erek_hbc_file::{FunctionSpec, HbcBuilder};
-use erek_hbc_isa::{FunctionId, HbcOp, HbcVersion, Label, Reg, StringId, call_arg_reg};
+use erek_hbc::isa::{FunctionId, HbcOp, HbcVersion, Label, Reg, StringId, call_arg_reg};
+use erek_hbc::{FunctionSpec, HbcBuilder};
 use erek_pkg::{BytecodeKind, HBC_DELTA_MAGIC_U64};
 
 fn tempdir(tag: &str) -> PathBuf {
@@ -33,7 +33,7 @@ fn tiny_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).expect("encode abc");
+    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).expect("encode abc");
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
     b.deduplicate();
     b.finalize().expect("finalize abc")
@@ -493,7 +493,7 @@ fn info_verify_json_supports_hbc_v84_through_v96_and_rejects_tampered_sha1_or_de
         assert_eq!(rep.format_version, format!("hbc-v{}", ver.as_u32()));
         assert_eq!(rep.file_type, "hermes");
         assert_eq!(rep.checksum, 0);
-        assert_eq!(rep.header_size, erek_hbc_file::HEADER_SIZE as u32);
+        assert_eq!(rep.header_size, erek_hbc::HEADER_SIZE as u32);
         assert_eq!(rep.counts.literal_arrays, 0);
         assert_eq!(rep.counts.entity_index_entries, 0);
         assert_eq!(rep.verify.as_ref().map(|v| v.verdict), Some("ok"));
@@ -822,7 +822,7 @@ fn forensic_recovery_arc_zero_retention_and_rewrite_v99_hbc() {
         raw_arc,
         "drop_probe",
         "drop_probe.hbc",
-        erek_hbc_lift::LiftOptions::default(),
+        erek_hbc_ir::lift::LiftOptions::default(),
         ExecContext::default(),
     )
     .expect("lift_hbc_arc must succeed");
@@ -854,7 +854,7 @@ fn forensic_recovery_arc_zero_retention_and_rewrite_v99_hbc() {
         ],
     ));
     let mut corrupt = b.build().expect("build 2-fn hbc");
-    let decoded_clean = erek_hbc_file::HbcFile::decode(&corrupt).expect("decode clean");
+    let decoded_clean = erek_hbc::HbcFile::decode(&corrupt).expect("decode clean");
     let fn1_off = decoded_clean.functions[1].offset as usize;
     corrupt[fn1_off + 1] = 0x7F; // out-of-bounds Jmp displacement + invalid SHA-1 footer
 
@@ -897,7 +897,7 @@ fn forensic_recovery_arc_zero_retention_and_rewrite_v99_hbc() {
         rewritten_path.to_str().unwrap(),
     ]);
     let rewritten_bytes = std::fs::read(&rewritten_path).expect("read rewritten .hbc");
-    let redecoded = erek_hbc_file::HbcFile::decode(&rewritten_bytes).expect("decode v99 .hbc");
+    let redecoded = erek_hbc::HbcFile::decode(&rewritten_bytes).expect("decode v99 .hbc");
     assert_eq!(redecoded.header.version, HbcVersion::V99);
 }
 

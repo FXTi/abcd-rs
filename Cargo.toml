@@ -19,15 +19,11 @@ workspace = true
 resolver = "3"
 members = [
     "erek",
-    "erek-abc-isa",
-    "erek-abc-file",
-    "erek-hbc-isa",
-    "erek-hbc-file",
+    "erek-abc",
+    "erek-hbc",
     "erek-ir",
-    "erek-abc-lift",
-    "erek-abc-lower",
-    "erek-hbc-lift",
-    "erek-hbc-lower",
+    "erek-abc-ir",
+    "erek-hbc-ir",
     "erek-opt",
     "erek-analysis",
     "erek-taint",
@@ -70,15 +66,11 @@ rayon = "1"
 libm = { version = "0.2", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 
-erek-abc-isa = { version = "0.1.0-alpha.1", path = "erek-abc-isa" }
-erek-abc-file = { path = "erek-abc-file" }
-erek-hbc-isa = { version = "0.1.0-alpha.1", path = "erek-hbc-isa" }
-erek-hbc-file = { path = "erek-hbc-file" }
+erek-abc = { version = "0.1.0-alpha.1", path = "erek-abc" }
+erek-hbc = { version = "0.1.0-alpha.1", path = "erek-hbc" }
 erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
-erek-abc-lift = { path = "erek-abc-lift" }
-erek-abc-lower = { path = "erek-abc-lower" }
-erek-hbc-lift = { path = "erek-hbc-lift" }
-erek-hbc-lower = { path = "erek-hbc-lower" }
+erek-abc-ir = { version = "0.1.0-alpha.1", path = "erek-abc-ir" }
+erek-hbc-ir = { version = "0.1.0-alpha.1", path = "erek-hbc-ir" }
 erek-opt = { path = "erek-opt" }
 erek-analysis = { path = "erek-analysis" }
 erek-taint = { path = "erek-taint" }
@@ -93,13 +85,11 @@ erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
 
 # Dev-dependencies of the root package: exactly the crates the migrated
 # cross-crate suites under tests/ link against (plus serde_json for the
-# corpus-manifest parsing in tests/file-isa, matching erek-abc-file's dev-dep).
+# corpus-manifest parsing in tests/file-isa and tests/common).
 [dev-dependencies]
-erek-abc-isa = { workspace = true }
-erek-abc-file = { workspace = true }
+erek-abc = { workspace = true }
 erek-ir = { workspace = true }
-erek-abc-lift = { workspace = true }
-erek-abc-lower = { workspace = true }
+erek-abc-ir = { workspace = true }
 erek-opt = { workspace = true }
 erek-analysis = { workspace = true }
 erek-taint = { workspace = true }
@@ -107,10 +97,8 @@ erek-decompile = { workspace = true }
 erek-model-ohos = { workspace = true, features = ["decompile"] }
 erek-model-rn = { workspace = true }
 erek-model-rnoh = { workspace = true }
-erek-hbc-isa = { workspace = true }
-erek-hbc-file = { workspace = true }
-erek-hbc-lift = { workspace = true }
-erek-hbc-lower = { workspace = true }
+erek-hbc = { workspace = true }
+erek-hbc-ir = { workspace = true }
 erek-pkg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

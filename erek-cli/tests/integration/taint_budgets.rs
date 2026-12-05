@@ -3,8 +3,8 @@
 
 use crate::common;
 use crate::taint::{TAINT_TO_PRINT, run};
-use erek_abc_file::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
 use erek_cli::input;
 use erek_cli::{taint, taint_config};
 
@@ -25,7 +25,7 @@ fn pta_taint_abc() -> Vec<u8> {
     let placeholder = EntityId(u16::MAX as u32);
 
     // `sink_cb(x)`: num_vregs = 2, num_args = 4 => formal 0 (`x`) is Reg(5).
-    let (sink_code, sink_offsets) = erek_abc_isa::encode(&[
+    let (sink_code, sink_offsets) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(5)),                            // 0: acc = x
         Bytecode::Sta(Reg(0)),                            // 1: v0 = x
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = print
@@ -39,7 +39,7 @@ fn pta_taint_abc() -> Vec<u8> {
         .unwrap();
 
     // `invoke(box, val)`: num_vregs = 2, num_args = 5 => formal 0 (`box`) is Reg(5), formal 1 (`val`) is Reg(6).
-    let (inv_code, inv_offsets) = erek_abc_isa::encode(&[
+    let (inv_code, inv_offsets) = erek_abc::isa::encode(&[
         Bytecode::Lda(Reg(5)),                      // 0: acc = box
         Bytecode::Ldobjbyname(Imm(0), placeholder), // 1: acc = box.cb
         Bytecode::Sta(Reg(0)),                      // 2: v0 = f
@@ -55,7 +55,7 @@ fn pta_taint_abc() -> Vec<u8> {
     b.relocate_code_id(invoke, inv_offsets[1], 0, CodeEntity::String(s_cb))
         .unwrap();
 
-    let (main_code, main_offsets) = erek_abc_isa::encode(&[
+    let (main_code, main_offsets) = erek_abc::isa::encode(&[
         Bytecode::Createemptyobject,                        // 0: acc = {}
         Bytecode::Sta(Reg(0)),                              // 1: v0 = box
         Bytecode::Definefunc(Imm(0), placeholder, Imm(1)),  // 2: acc = sink_cb
@@ -193,7 +193,7 @@ fn taint_surfaces_pta_root_sliced_ohos_lifecycle_and_any_param_from_summaries() 
     let placeholder = EntityId(u16::MAX as u32);
 
     // `func_main_0() { let r = pick_tail("safe", TAINT); print(r); }`
-    let (main_code, main_offsets) = erek_abc_isa::encode(&[
+    let (main_code, main_offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = pick_tail
         Bytecode::Sta(Reg(0)),                            // 1: v0 = pick_tail
         Bytecode::LdaStr(placeholder),                    // 2: acc = "safe"
@@ -232,7 +232,7 @@ fn taint_surfaces_pta_root_sliced_ohos_lifecycle_and_any_param_from_summaries() 
     b.relocate_code_id(main, main_offsets[9], 0, CodeEntity::String(s_print))
         .unwrap();
 
-    let (noop, _) = erek_abc_isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let (noop, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     for idx in 0..512 {
         b.class_add_method(
             cls,
@@ -285,7 +285,7 @@ fn taint_surfaces_pta_root_sliced_ohos_lifecycle_and_any_param_from_summaries() 
 /// `<unnamed>` — under `erek taint --preset ohos`.
 #[test]
 fn issue74_ability_without_context_string_renders_dot_context_never_sym_placeholder() {
-    use erek_abc_file::ModuleRecordDef;
+    use erek_abc::ModuleRecordDef;
 
     let placeholder = EntityId(u16::MAX as u32);
     let mut b = Builder::new();
@@ -315,7 +315,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
     let proto = b.create_proto(Type::Void, &[]);
 
     // Constructor `EntryAbility(func, new.target, this)`: returns `this` (`Reg(2)`).
-    let (ctor_code, _) = erek_abc_isa::encode(&[Bytecode::Lda(Reg(2)), Bytecode::Return]).unwrap();
+    let (ctor_code, _) = erek_abc::isa::encode(&[Bytecode::Lda(Reg(2)), Bytecode::Return]).unwrap();
     let ctor = b.class_add_method(
         cls,
         "EntryAbility",
@@ -330,7 +330,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
     // `num_vregs = 6, num_args = 5` => `Reg(8)` = `this`, `Reg(9)` = `want`.
     // Logs BOTH `this` (whose `.context` field is populated by `__erek_ohos_harness__`)
     // and `want` via `hilog.info(0, "TAG", ...)` WITHOUT mentioning `"context"`!
-    let (oc_code, oc_offsets) = erek_abc_isa::encode(&[
+    let (oc_code, oc_offsets) = erek_abc::isa::encode(&[
         Bytecode::Ldexternalmodulevar(Imm(0)),      // 0: acc = hilog
         Bytecode::Sta(Reg(0)),                      // 1: v0 = hilog
         Bytecode::Ldobjbyname(Imm(0), placeholder), // 2: acc = hilog.info
@@ -363,7 +363,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
     b.literal_array_add_integer(members_lit, 1);
 
     // `func_main_0`: `class EntryAbility extends UIAbility { onCreate(...) { ... } }`
-    let (main_code, main_offsets) = erek_abc_isa::encode(&[
+    let (main_code, main_offsets) = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = UIAbility
         Bytecode::Sta(Reg(0)),                            // 1: v0 = UIAbility
         Bytecode::Defineclasswithbuffer(Imm(1), placeholder, placeholder, Imm(0), Reg(0)), // 2
@@ -396,7 +396,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
     let ability_abc = b.finalize().expect("ability fixture must finalize");
 
     // Precondition: `"context"` is NOT present anywhere in the `.abc` string pool!
-    let decoded = erek_abc_file::decode(&ability_abc).expect("decode ability fixture");
+    let decoded = erek_abc::decode(&ability_abc).expect("decode ability fixture");
     assert_eq!(
         decoded.strings.get("context"),
         None,
@@ -585,7 +585,7 @@ fn taint_ifds_step_budget_toml_and_cli_surface_loud_cap_telemetry() {
 
 #[test]
 fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
-    use erek_abc_file::ModuleRecordDef;
+    use erek_abc::ModuleRecordDef;
 
     let placeholder = EntityId(u16::MAX as u32);
 
@@ -626,7 +626,7 @@ fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
         .unwrap();
         b.field_set_value_literalarray(es_field, lit).unwrap();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = pasteboard
             Bytecode::Sta(Reg(0)),                 // 1: v0 = pasteboard
             Bytecode::Ldobjbyname(Imm(0), placeholder), // 2: acc = pasteboard.getSystemPasteboard
@@ -676,7 +676,7 @@ fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
         .unwrap();
         b.field_set_value_literalarray(es_field, lit).unwrap();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)), // 0: acc = tok
             Bytecode::Sta(Reg(0)),                 // 1: v0 = tok
             Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 2: acc = sinkPrint

@@ -468,7 +468,7 @@ fn probe_ohos_07_webview_jsbridge_proxy_whitelist() {
     assert_ohos_probe(&m, "07-webview-jsbridge-whitelist", None, &[701]);
 }
 
-/// Probe 8 — End-to-end `erek_abc_file::Builder` -> `decode` -> `lift_file` ->
+/// Probe 8 — End-to-end `erek_abc::Builder` -> `decode` -> `lift_file` ->
 /// `merge_ir_modules` -> `ohos_preset()` taint across two separate `.abc`
 /// containers (`shared_hsp.abc` exporting `@ohos.identifier.oaid.getOAID()`
 /// + `entry_hap.abc` importing `../shared_hsp` and sinking into `@ohos.hilog.info`).
@@ -507,7 +507,7 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
         b.field_set_value_literalarray(es_field, mod_la).unwrap();
 
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc_isa::encode(&[
+        let (code, _) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)), // acc = getOAID
             Bytecode::Callarg0(Imm(0)),            // acc = getOAID()
             Bytecode::Stmodulevar(Imm(0)),         // slot 0 = oaidVal
@@ -553,7 +553,7 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
         b.field_set_value_literalarray(es_field, mod_la).unwrap();
 
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, offsets) = erek_abc_isa::encode(&[
+        let (code, offsets) = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)),      // 0: acc = oaidVal
             Bytecode::Sta(Reg(0)),                      // 1: v0 = oaidVal
             Bytecode::Ldexternalmodulevar(Imm(1)),      // 2: acc = hilog
@@ -581,8 +581,8 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
         b.finalize().expect("hap finalize")
     };
 
-    let hsp_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hsp_bytes).unwrap()).unwrap();
-    let hap_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hap_bytes).unwrap()).unwrap();
+    let hsp_ir = erek_abc_ir::lift::lift_file(&erek_abc::decode(&hsp_bytes).unwrap()).unwrap();
+    let hap_ir = erek_abc_ir::lift::lift_file(&erek_abc::decode(&hap_bytes).unwrap()).unwrap();
     let merged = merge_ir_modules_with_policy(
         &[("shared/hsp", &hsp_ir), ("entry/index", &hap_ir)],
         OHOS_SPECIFIER_POLICY,

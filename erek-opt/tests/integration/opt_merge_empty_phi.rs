@@ -30,10 +30,10 @@
 //!    read frame garbage.
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder, File, Type};
-use erek_abc_isa::{Bytecode, Label, Reg, encode as encode_bytecodes};
-use erek_abc_lift::lift_file;
-use erek_abc_lower::lower_function;
+use erek_abc::isa::{Bytecode, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, File, Type};
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
 use erek_ir::{
     BlockId, CallKind, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, ValueId,
@@ -238,7 +238,7 @@ fn build_namespace_file() -> File {
     assert_eq!(offsets.len(), 8, "every instruction needs an offset");
     builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &bytes, 1, 0);
     builder.deduplicate();
-    erek_abc_file::decode(&builder.finalize().unwrap()).unwrap()
+    erek_abc::decode(&builder.finalize().unwrap()).unwrap()
 }
 
 /// Red test (3), e2e: lift → optimize → lower → simulate the namespace

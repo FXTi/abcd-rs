@@ -59,10 +59,8 @@ run_fast() {
 
 run_doctests() {
     cargo test --doc \
-        -p erek-abc-isa \
-        -p erek-abc-file \
-        -p erek-hbc-isa \
-        -p erek-hbc-file \
+        -p erek-abc \
+        -p erek-hbc \
         -p erek-pkg
 }
 

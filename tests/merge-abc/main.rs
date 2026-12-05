@@ -4,11 +4,11 @@
 //! `moduleRequestPhaseIdx`, `scopeNames`, and `jsonFileContent`) across all
 //! four tool pipelines:
 //!
-//! 1. `erek_abc_file::decode → encode` container round-trip;
-//! 2. `erek_abc_file::pandasm::{emit_file, parse_file_with_version} → encode`
+//! 1. `erek_abc::decode → encode` container round-trip;
+//! 2. `erek_abc::pandasm::{emit_file, parse_file_with_version} → encode`
 //!    disassembly/assembly round-trip;
-//! 3. `erek_abc_lift::lift_file → verify_module → [erek_opt::optimize_module] →
-//!    erek_abc_lower::{lower_function_with_options, to_method_body} → encode`
+//! 3. `erek_abc_ir::lift::lift_file → verify_module → [erek_opt::optimize_module] →
+//!    erek_abc_ir::lower::{lower_function_with_options, to_method_body} → encode`
 //!    full SSA rewrite (both `v2lift` and `v2opt`);
 //! 4. `erek_decompile::emit::decompile_module` JS emission & syntax check.
 //!
@@ -22,16 +22,16 @@
 
 use std::process::Command;
 
-use erek_abc_file::{
+use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_isa, insn};
+use erek_abc::{
     AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CatchBlock, FieldValue,
     File, FunctionKind as FileFunctionKind, JSON_FILE_CONTENT_FIELD, LiteralArray, LiteralArrayIdx,
     LiteralValue, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, Method, MethodBody,
     ModuleRecordDef, SCOPE_NAMES_FIELD, SourceLang, TryBlock, Type, Version, decode, encode,
     pandasm,
 };
-use erek_abc_isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_isa, insn};
-use erek_abc_lift::lift_file;
-use erek_abc_lower::{LowerOptions, lower_module_bodies};
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_decompile::emit::{EmitOptions, decompile_module};
 use erek_decompile::split::{SplitFileKind, decompile_module_split};
 use erek_ir::{Op, verify_module};
@@ -873,7 +873,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
     let s_typeof = file.strings.get_or_intern("_TypeOfInstruction");
     file.classes.insert(
         s_estype,
-        erek_abc_file::Class {
+        erek_abc::Class {
             descriptor: s_estype,
             name: s_estype,
             access_flags: AccessFlags::PUBLIC,
@@ -942,7 +942,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                 Bytecode::Return,                   // [10]
             ]
             .into(),
-            entities: erek_abc_file::MethodEntities::new(),
+            entities: erek_abc::MethodEntities::new(),
             try_blocks: Vec::new(),
             ic_size: Some(2),
         }),
@@ -971,7 +971,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                 Bytecode::Return,         // [5]
             ]
             .into(),
-            entities: erek_abc_file::MethodEntities::new(),
+            entities: erek_abc::MethodEntities::new(),
             try_blocks: vec![TryBlock {
                 start: 2,
                 len: 2,
@@ -1006,7 +1006,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
 
     file.classes.insert(
         s_send_desc,
-        erek_abc_file::Class {
+        erek_abc::Class {
             descriptor: s_send_desc,
             name: s_send_desc,
             access_flags: AccessFlags::PUBLIC,
@@ -1029,7 +1029,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                         num_vregs: 0,
                         num_args: 3,
                         code: vec![Bytecode::Lda(Reg(2)), Bytecode::Return].into(),
-                        entities: erek_abc_file::MethodEntities::new(),
+                        entities: erek_abc::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1050,7 +1050,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                         num_vregs: 0,
                         num_args: 3,
                         code: vec![Bytecode::Ldai(Imm(7)), Bytecode::Return].into(),
-                        entities: erek_abc_file::MethodEntities::new(),
+                        entities: erek_abc::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1083,7 +1083,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
                             Bytecode::Return,
                         ]
                         .into(),
-                        entities: erek_abc_file::MethodEntities::new(),
+                        entities: erek_abc::MethodEntities::new(),
                         try_blocks: Vec::new(),
                         ic_size: None,
                     }),
@@ -1107,7 +1107,7 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
         .expect("sendable getter method index") as u32;
     file.literal_arrays[class_la_idx as usize].values = vec![
         LiteralValue::String(s_get_val),
-        LiteralValue::Getter(erek_abc_file::MethodIdx(get_val_idx)),
+        LiteralValue::Getter(erek_abc::MethodIdx(get_val_idx)),
         LiteralValue::MethodAffiliate(0),
         LiteralValue::Integer(1),
         LiteralValue::LiteralArray(LiteralArrayIdx(field_la_idx)),
@@ -1116,14 +1116,14 @@ fn build_commercial_edge_merge_abc(version: Version) -> Vec<u8> {
         .body
         .as_mut()
         .unwrap()
-        .entities = erek_abc_file::MethodEntities::from_iter([
+        .entities = erek_abc::MethodEntities::from_iter([
         (
             (EntityKind::MethodId, 0),
-            erek_abc_file::EntityRef::Method(erek_abc_file::MethodIdx(send_ctor_idx)),
+            erek_abc::EntityRef::Method(erek_abc::MethodIdx(send_ctor_idx)),
         ),
         (
             (EntityKind::LiteralarrayId, 1),
-            erek_abc_file::EntityRef::LiteralArray(LiteralArrayIdx(class_la_idx)),
+            erek_abc::EntityRef::LiteralArray(LiteralArrayIdx(class_la_idx)),
         ),
     ]);
 

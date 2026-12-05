@@ -2,7 +2,7 @@
 //!
 //! `erek dis` must be BYTE-IDENTICAL to upstream `ark_disasm` (design
 //! cli-plan.md §4.1, maintainer ruling 2026-09-28). This test decodes every
-//! corpus fixture, renders it with [`erek_abc_file::pandasm::emit_file`], and
+//! corpus fixture, renders it with [`erek_abc::pandasm::emit_file`], and
 //! compares against the image-provided `reference.pa` BYTE BY BYTE — the
 //! instruction-level comparison in `main.rs` normalizes both sides; this
 //! gate normalizes nothing.
@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
-use erek_abc_file::decode;
+use erek_abc::decode;
 use rayon::prelude::*;
 
 /// Ledger of documented byte-level divergences (class name → abc paths).
@@ -124,7 +124,7 @@ fn exported_corpus_pandasm_byte_identical() {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .expect("fixture basename");
-            let ours = erek_abc_file::pandasm::emit_file(&file, source_name);
+            let ours = erek_abc::pandasm::emit_file(&file, source_name);
             let reference = std::fs::read(root.join(pandasm)).expect("reference.pa");
             if ours == reference {
                 None

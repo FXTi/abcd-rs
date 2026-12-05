@@ -1,5 +1,5 @@
 //! Differential oracle test suite for the 100% Pure Safe Rust `.abc` container
-//! writer (`erek_abc_file::Builder` & `erek_abc_file::encode_with_options`) vs.
+//! writer (`erek_abc::Builder` & `erek_abc::encode_with_options`) vs.
 //! the `[dev-dependencies]` C++ `erek_abc_file_sys` (`AbcBuilder` / `ItemContainer`).
 //!
 //! Asserts **byte-for-byte binary equality** (`rust_bytes == cpp_bytes`) across
@@ -13,13 +13,13 @@
 use std::ffi::{CString, c_char};
 use std::sync::Mutex;
 
-use erek_abc_file::{
+use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::{
     AccessFlags, AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, Builder,
     CatchBlockDef, CodeEntity, EncodeOptions, FunctionKind, MethodHandleType, ModuleRecordDef,
     SourceLang, StringId, Type, Version, decode, encode_with_options, validate_checksum,
 };
 use erek_abc_file_sys as sys;
-use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
 
 /// Upstream C++ `ItemContainer` mutates process-global static `api_` / `sub_api_`
 /// state (`ItemContainer::SetApi` / `SetSubApi`). Serialize C++ oracle builder
@@ -42,7 +42,7 @@ unsafe extern "C" fn ffi_relocate_code_id(
     // buffer of `code_size` bytes and `start < code_size`.
     let bytes = unsafe { std::slice::from_raw_parts_mut(code, code_size) };
     i32::from(
-        erek_abc_isa::relocate_entity_id(&mut bytes[start..], operand, EntityId(new_id)).is_ok(),
+        erek_abc::isa::relocate_entity_id(&mut bytes[start..], operand, EntityId(new_id)).is_ok(),
     )
 }
 
@@ -649,7 +649,7 @@ fn oracle_field_values_alignment_and_method_overload_sorting() {
 #[test]
 fn oracle_code_try_catch_staging_and_relocate_code_id() {
     let placeholder = EntityId(u16::MAX as u32);
-    let (caller_insns, offsets) = erek_abc_isa::encode(&[
+    let (caller_insns, offsets) = erek_abc::isa::encode(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Definefunc(Imm(1), placeholder, Imm(0)),
@@ -659,7 +659,7 @@ fn oracle_code_try_catch_staging_and_relocate_code_id() {
     ])
     .expect("encode caller bytecodes");
 
-    let (ret_insns, _) = erek_abc_isa::encode(&[
+    let (ret_insns, _) = erek_abc::isa::encode(&[
         Bytecode::Ldundefined,
         Bytecode::Returnundefined,
         Bytecode::Returnundefined,
@@ -963,7 +963,7 @@ fn oracle_code_try_catch_staging_and_relocate_code_id() {
     // Also test `CodeEntity::Class` and `CodeEntity::Field` (regular + foreign)
     // byte-for-byte against `AbcCodeEntityKind_ABC_CODE_CLASS` and `ABC_CODE_FIELD`
     // at API 9 (`[9, 0, 0, 0]`, where `FIELD` index tables are emitted!).
-    let (raw_ops, raw_offs) = erek_abc_isa::encode(&[
+    let (raw_ops, raw_offs) = erek_abc::isa::encode(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::LdaStr(placeholder),
         Bytecode::LdaStr(placeholder),
@@ -2167,14 +2167,14 @@ fn oracle_multi_index_header_region_splitting_over_65534() {
         bcs_a.push(Bytecode::LdaStr(placeholder));
     }
     bcs_a.push(Bytecode::Returnundefined);
-    let (code_a, offs_a) = erek_abc_isa::encode(&bcs_a).expect("encode m0");
+    let (code_a, offs_a) = erek_abc::isa::encode(&bcs_a).expect("encode m0");
 
     let mut bcs_b = Vec::with_capacity(N_B + 1);
     for _ in 0..N_B {
         bcs_b.push(Bytecode::LdaStr(placeholder));
     }
     bcs_b.push(Bytecode::Returnundefined);
-    let (code_b, offs_b) = erek_abc_isa::encode(&bcs_b).expect("encode m1");
+    let (code_b, offs_b) = erek_abc::isa::encode(&bcs_b).expect("encode m1");
 
     // Pre-build CStrings once so both builders consume identical string bytes fast.
     let total = N_A + N_B;

@@ -40,7 +40,7 @@ jobs:
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
-          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|bindings/|erek-cli/|erek-abc-lift/|erek-hbc-lift/|Cargo\.lock$|\.github/workflows/ci\.yml)'; then
+          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|bindings/|erek-cli/|erek-abc-ir/|erek-hbc-ir/|Cargo\.lock$|\.github/workflows/ci\.yml)'; then
             echo "ffi_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "ffi_changed=false" >> "$GITHUB_OUTPUT"
@@ -103,7 +103,7 @@ jobs:
           cargo +1.88 check --workspace --no-default-features --locked
           cargo +1.88 check -p erek-model-ohos --no-default-features --locked
       - name: Verify crates.io packaging on publishable crates
-        run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc-isa -p erek-hbc-isa -p erek-ir -p erek
+        run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc -p erek-hbc -p erek-ir -p erek-abc-ir -p erek-hbc-ir -p erek
       - name: Lint, build & pytest bindings/erek-py abi3 wheel
         run: |
           set -euo pipefail
@@ -164,8 +164,7 @@ jobs:
         if: matrix.label == 'ubuntu-22.04-x64'
         run: |
           cargo test --doc --locked \
-            -p erek-abc-isa -p erek-abc-file -p erek-hbc-isa \
-            -p erek-hbc-file -p erek-pkg
+            -p erek-abc -p erek-hbc -p erek-pkg
           cargo nextest run -p erek-cli -p erek-model-ohos --no-default-features --locked
           cargo nextest run --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
       - name: cargo nextest (i686-linux)
@@ -214,9 +213,8 @@ jobs:
       - if: matrix.kind == 'arm32'
         run: >-
           cargo test --locked --target armv7-unknown-linux-gnueabihf
-          -p erek-workspace -p erek -p erek-abc-isa
-          -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file
-          -p erek-pkg -p erek-ir -p erek-hbc-lift -p erek-hbc-lower
+          -p erek-workspace -p erek -p erek-abc -p erek-hbc
+          -p erek-pkg -p erek-ir -p erek-hbc-ir
           -p erek-model-rn -p erek-model-rnoh -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
@@ -487,7 +485,7 @@ jobs:
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           export RUSTFLAGS="-Zsanitizer=thread"
           cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-lift -p erek-hbc-lift -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek-abc-ir -p erek-hbc-ir -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
 
   coverage:
     name: Coverage (${{ matrix.lane }})
@@ -508,16 +506,15 @@ jobs:
           components: llvm-tools-preview
           corpus-mode: both
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: "Collect coverage (front: pkg + isa + file + lift + lower)"
+      - name: "Collect coverage (front: pkg + abc + hbc + abc-ir + hbc-ir)"
         if: matrix.lane == 'front'
         run: |
           set -euo pipefail
           ./scripts/fetch-corpus.sh hbc
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --release --locked \
-            -p erek-pkg -p erek-abc-isa -p erek-abc-file \
-            -p erek-hbc-isa -p erek-hbc-file \
-            -p erek-abc-lift -p erek-hbc-lift -p erek-abc-lower -p erek-hbc-lower \
+            -p erek-pkg -p erek-abc -p erek-hbc \
+            -p erek-abc-ir -p erek-hbc-ir \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-workspace \

@@ -8,13 +8,13 @@ use erek_cli::asm;
 #[test]
 fn dis_asm_roundtrip_preserves_shape() {
     let abc = common::tiny_abc();
-    let file = erek_abc_file::decode(&abc).expect("decode fixture");
-    let pa = erek_abc_file::pandasm::emit_file(&file, "tiny.abc");
+    let file = erek_abc::decode(&abc).expect("decode fixture");
+    let pa = erek_abc::pandasm::emit_file(&file, "tiny.abc");
 
     let reassembled = asm::assemble(&pa, "tiny.pa", None, true).expect("assemble");
-    let reparsed = erek_abc_file::decode(&reassembled).expect("decode assembled");
+    let reparsed = erek_abc::decode(&reassembled).expect("decode assembled");
 
-    let shape = |f: &erek_abc_file::File| {
+    let shape = |f: &erek_abc::File| {
         f.all_methods()
             .map(|(_, m)| {
                 (
@@ -35,16 +35,16 @@ fn dis_asm_roundtrip_preserves_shape() {
 #[test]
 fn assemble_with_explicit_version() {
     let abc = common::tiny_abc();
-    let file = erek_abc_file::decode(&abc).expect("decode fixture");
-    let pa = erek_abc_file::pandasm::emit_file(&file, "tiny.abc");
+    let file = erek_abc::decode(&abc).expect("decode fixture");
+    let pa = erek_abc::pandasm::emit_file(&file, "tiny.abc");
     let out = asm::assemble(
         &pa,
         "tiny.pa",
-        Some(erek_abc_file::Version::new(12, 0, 6, 0)),
+        Some(erek_abc::Version::new(12, 0, 6, 0)),
         true,
     )
     .expect("assemble with version");
-    let f = erek_abc_file::decode(&out).expect("decode");
+    let f = erek_abc::decode(&out).expect("decode");
     assert_eq!(f.version.major(), 12);
 }
 
@@ -57,13 +57,13 @@ fn unparsable_text_is_a_user_error() {
 #[test]
 fn unsupported_output_version_is_a_user_error() {
     let abc = common::tiny_abc();
-    let file = erek_abc_file::decode(&abc).expect("decode fixture");
-    let pa = erek_abc_file::pandasm::emit_file(&file, "tiny.abc");
+    let file = erek_abc::decode(&abc).expect("decode fixture");
+    let pa = erek_abc::pandasm::emit_file(&file, "tiny.abc");
 
     let err = asm::assemble(
         &pa,
         "tiny.pa",
-        Some(erek_abc_file::Version::new(0, 0, 0, 2)),
+        Some(erek_abc::Version::new(0, 0, 0, 2)),
         false,
     )
     .expect_err("0.0.0.2 output version must be rejected");

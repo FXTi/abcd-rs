@@ -1,8 +1,7 @@
 //! Shared helpers for `erek-analysis` corpus/integration tests.
 //!
 //! - Corpus harness (`corpus_root` / `manifest_paths`): the exported GHCR
-//!   corpus + python3 manifest pattern of
-//!   `erek-abc-lift/tests/corpus_lift_verify.rs`.
+//!   corpus + python3 manifest pattern of `erek-abc-ir`.
 //! - The dominator-agreement reference (`verify_reference_dom_sets` /
 //!   `check_function`): a VERBATIM port of `erek-ir/src/verify.rs`'s
 //!   private iterative dominator computation (`verify_dominance`, the N45

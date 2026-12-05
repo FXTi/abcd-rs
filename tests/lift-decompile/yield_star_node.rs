@@ -37,7 +37,7 @@
 //! data zero-in-repo), so the suite is corpus-dependent and
 //! `#[ignore]`d.
 
-use erek_abc_lift::lift_file;
+use erek_abc_ir::lift::lift_file;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 use std::path::PathBuf;
 
@@ -59,7 +59,7 @@ fn fixture(name: &str) -> PathBuf {
 /// syntactically inert under node).
 fn decompiled(name: &str) -> String {
     let data = std::fs::read(fixture(name)).expect("read fixture");
-    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    let file = erek_abc::decode(&data).expect("decode fixture");
     let module = lift_file(&file).expect("lift fixture");
     decompile_module(&module, &EmitOptions::default()).text
 }

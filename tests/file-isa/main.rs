@@ -4,7 +4,7 @@
 //! - Group J (`modules_abc_decodes_fully_with_v24_table`): full-opcode decode
 //!   against a local-only production `modules.abc` when present;
 //! - ISA round-trip (`exported_corpus_method_bytecodes_roundtrip_through_isa`):
-//!   `erek_abc_isa::encode` → `erek_abc_isa::decode` over every method of all 5,517
+//!   `erek_abc::isa::encode` → `erek_abc::isa::decode` over every method of all 5,517
 //!   corpus fixtures;
 //! - Group K (`pandasm_dis`): byte-for-byte `erek dis` identity against
 //!   upstream `ark_disasm` (`reference.pa`) across all 5,517 fixtures;
@@ -13,8 +13,8 @@
 //! - Entity & `--merge-abc` metadata identity rewrites (`arithmetic`,
 //!   `moduleRecordIdx`, `scopeNames`, `moduleRequestPhaseIdx`).
 
-use erek_abc_file::{FileSummary, LiteralValue, VerifySummary, decode, encode, inspect_summary};
-use erek_abc_isa::{Version, decode as decode_isa, encode as encode_isa};
+use erek_abc::isa::{Version, decode as decode_isa, encode as encode_isa};
+use erek_abc::{FileSummary, LiteralValue, VerifySummary, decode, encode, inspect_summary};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::io::{BufRead, BufReader};
@@ -91,7 +91,7 @@ pub(crate) fn manifest_abc_pandasm_rows(root: &std::path::Path) -> Vec<(String, 
 }
 
 fn summary_from_decoded(
-    file: &erek_abc_file::File,
+    file: &erek_abc::File,
     entity_index_entries: usize,
     verify: bool,
 ) -> FileSummary {
@@ -128,7 +128,7 @@ fn summary_from_decoded(
     }
 }
 
-fn assert_summary_matches_decoded(bytes: &[u8], file: &erek_abc_file::File, ctx: &str) {
+fn assert_summary_matches_decoded(bytes: &[u8], file: &erek_abc::File, ctx: &str) {
     let fast = inspect_summary(bytes, false)
         .unwrap_or_else(|e| panic!("inspect_summary(false) failed on {ctx}: {e}"));
     let verified = inspect_summary(bytes, true)
@@ -287,7 +287,7 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
                 .unwrap_or_else(|error| panic!("decode {relative}: {error}"));
             let output = encode(&file).unwrap_or_else(|error| panic!("encode {relative}: {error}"));
             let rewritten = decode(&output).expect("decode rewritten fixture");
-            let snapshot = |f: &erek_abc_file::File| {
+            let snapshot = |f: &erek_abc::File| {
                 f.all_methods()
                     .map(|(_, method)| {
                         let name = f.strings.resolve(method.name).unwrap().to_owned();
@@ -298,17 +298,17 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
                             .flat_map(|bc| {
                                 bc.entity_operands().into_iter().map(|(kind, id)| {
                                     let resolved = match body.entities[&(kind, id.0)] {
-                                        erek_abc_file::EntityRef::String { id: sid, .. } => {
+                                        erek_abc::EntityRef::String { id: sid, .. } => {
                                             f.strings.resolve(sid).unwrap().to_owned()
                                         }
-                                        erek_abc_file::EntityRef::Method(midx) => {
+                                        erek_abc::EntityRef::Method(midx) => {
                                             let (_, _, m) = f.method_by_idx(midx).unwrap();
                                             f.strings.resolve(m.name).unwrap().to_owned()
                                         }
-                                        erek_abc_file::EntityRef::ExternalMethod {
-                                            name, ..
-                                        } => f.strings.resolve(name).unwrap().to_owned(),
-                                        erek_abc_file::EntityRef::LiteralArray(lidx) => format!(
+                                        erek_abc::EntityRef::ExternalMethod { name, .. } => {
+                                            f.strings.resolve(name).unwrap().to_owned()
+                                        }
+                                        erek_abc::EntityRef::LiteralArray(lidx) => format!(
                                             "lit_len={}",
                                             f.literal_arrays[lidx.index()].values.len()
                                         ),
@@ -339,7 +339,7 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
 }
 
 /// Render a module/scope record field value into comparable strings.
-fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
+fn module_field_snapshots(f: &erek_abc::File) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (desc, cls) in &f.classes {
         for field in &cls.fields {
@@ -349,7 +349,7 @@ fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
                 f.strings.resolve(field.name).unwrap_or("?")
             );
             let value = match &field.initial_value {
-                Some(erek_abc_file::FieldValue::ModuleData(md)) => {
+                Some(erek_abc::FieldValue::ModuleData(md)) => {
                     let requests: Vec<&str> = md
                         .requests
                         .iter()
@@ -359,8 +359,8 @@ fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
                         .records
                         .iter()
                         .map(|rec| {
-                            use erek_abc_file::ModuleRecord::*;
-                            let r = |sid: erek_abc_file::StringId| {
+                            use erek_abc::ModuleRecord::*;
+                            let r = |sid: erek_abc::StringId| {
                                 f.strings.resolve(sid).unwrap_or("?").to_owned()
                             };
                             match rec {
@@ -398,15 +398,15 @@ fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
                         .collect();
                     format!("module({requests:?};{})", records.join(","))
                 }
-                Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => {
+                Some(erek_abc::FieldValue::ModuleRequestPhase(p)) => {
                     format!("phase({:?})", p.flags)
                 }
-                Some(erek_abc_file::FieldValue::LiteralArrayRef { index, .. }) => {
+                Some(erek_abc::FieldValue::LiteralArrayRef { index, .. }) => {
                     let values: Vec<String> = f.literal_arrays[index.index()]
                         .values
                         .iter()
                         .map(|v| match v {
-                            erek_abc_file::LiteralValue::String(sid) => {
+                            erek_abc::LiteralValue::String(sid) => {
                                 f.strings.resolve(*sid).unwrap_or("?").to_owned()
                             }
                             other => format!("{other:?}"),
@@ -414,7 +414,7 @@ fn module_field_snapshots(f: &erek_abc_file::File) -> Vec<(String, String)> {
                         .collect();
                     format!("scope({})", values.join(","))
                 }
-                Some(erek_abc_file::FieldValue::JsonFileContent { content, .. }) => {
+                Some(erek_abc::FieldValue::JsonFileContent { content, .. }) => {
                     format!("json({:?})", f.strings.resolve(*content).unwrap_or("?"))
                 }
                 other => format!("{other:?}"),
@@ -517,7 +517,7 @@ fn rewritten_corpus_module_request_phase_cases() {
                 .values()
                 .flat_map(|c| c.fields.iter())
                 .filter_map(|f| match &f.initial_value {
-                    Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
+                    Some(erek_abc::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
                     _ => None,
                 })
                 .collect();
@@ -540,7 +540,7 @@ fn rewritten_corpus_module_request_phase_cases() {
                 .values()
                 .flat_map(|c| c.fields.iter())
                 .filter_map(|f| match &f.initial_value {
-                    Some(erek_abc_file::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
+                    Some(erek_abc::FieldValue::ModuleRequestPhase(p)) => Some(p.flags.clone()),
                     _ => None,
                 })
                 .collect();
@@ -567,8 +567,8 @@ fn rewritten_corpus_module_request_phase_cases() {
 }
 
 /// Across all `7,435` exported corpus fixtures, verify that lazy zero-copy
-/// decoding (`erek_abc_file::decode_lazy`, `#49`) produces byte-identical `pandasm`
-/// disassembly to eager `erek_abc_file::decode` and keeps every method body in
+/// decoding (`erek_abc::decode_lazy`, `#49`) produces byte-identical `pandasm`
+/// disassembly to eager `erek_abc::decode` and keeps every method body in
 /// `MethodCode::Span` form without upfront `Vec<Bytecode>` materialization.
 #[test]
 #[ignore = "requires exported GHCR corpus"]
@@ -582,18 +582,18 @@ fn exported_corpus_decode_lazy_matches_eager_pandasm() {
             .unwrap_or_else(|e| panic!("fixture missing at {}: {e}", path.display()));
         let eager =
             decode(&data).unwrap_or_else(|e| panic!("decode failed at {}: {e:?}", path.display()));
-        let lazy = erek_abc_file::decode_lazy(std::sync::Arc::from(data.as_slice()))
+        let lazy = erek_abc::decode_lazy(std::sync::Arc::from(data.as_slice()))
             .unwrap_or_else(|e| panic!("decode_lazy failed at {}: {e:?}", path.display()));
         for (_, m) in lazy.all_methods() {
             if let Some(body) = &m.body {
                 assert!(
-                    matches!(body.code, erek_abc_file::MethodCode::Span(_)),
+                    matches!(body.code, erek_abc::MethodCode::Span(_)),
                     "{rel}: decode_lazy must retain MethodCode::Span"
                 );
             }
         }
-        let pa_eager = erek_abc_file::pandasm::emit_file(&eager, "corpus.abc");
-        let pa_lazy = erek_abc_file::pandasm::emit_file(&lazy, "corpus.abc");
+        let pa_eager = erek_abc::pandasm::emit_file(&eager, "corpus.abc");
+        let pa_lazy = erek_abc::pandasm::emit_file(&lazy, "corpus.abc");
         assert_eq!(pa_eager, pa_lazy, "{rel}: lazy vs eager pandasm mismatch");
     });
 }
@@ -611,18 +611,18 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
         let path = root.join(rel);
         let data = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("fixture missing at {}: {e}", path.display()));
-        let file = erek_abc_file::decode_lazy(std::sync::Arc::from(data))
+        let file = erek_abc::decode_lazy(std::sync::Arc::from(data))
             .unwrap_or_else(|e| panic!("decode_lazy failed at {}: {e:?}", path.display()));
-        let seq = erek_abc_lift::lift_file_with_options(
+        let seq = erek_abc_ir::lift::lift_file_with_options(
             &file,
-            &erek_abc_lift::LiftOptions {
+            &erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: false,
             },
         );
-        let par = erek_abc_lift::lift_file_with_options(
+        let par = erek_abc_ir::lift::lift_file_with_options(
             &file,
-            &erek_abc_lift::LiftOptions {
+            &erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: true,
             },
@@ -652,7 +652,7 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
 }
 
 /// Render one literal array offset-independently using an explicit workstack.
-fn render_literal_array_structural(file: &erek_abc_file::File, root_index: u32) -> String {
+fn render_literal_array_structural(file: &erek_abc::File, root_index: u32) -> String {
     enum Step<'a> {
         EnterArray(u32),
         ExitArray(u32),
@@ -731,7 +731,7 @@ fn render_literal_array_structural(file: &erek_abc_file::File, root_index: u32) 
     out
 }
 
-fn literal_snapshot(file: &erek_abc_file::File) -> BTreeSet<String> {
+fn literal_snapshot(file: &erek_abc::File) -> BTreeSet<String> {
     (0..file.literal_arrays.len() as u32)
         .map(|i| render_literal_array_structural(file, i))
         .collect()
@@ -801,19 +801,18 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
         eprintln!("modules.abc absent at {} — skipped", path.display());
         return;
     };
-    let file =
-        erek_abc_file::decode_lazy(std::sync::Arc::from(data)).expect("decode_lazy modules.abc");
-    let m_seq = erek_abc_lift::lift_file_with_options(
+    let file = erek_abc::decode_lazy(std::sync::Arc::from(data)).expect("decode_lazy modules.abc");
+    let m_seq = erek_abc_ir::lift::lift_file_with_options(
         &file,
-        &erek_abc_lift::LiftOptions {
+        &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
         },
     )
     .expect("sequential lift modules.abc");
-    let m_par = erek_abc_lift::lift_file_with_options(
+    let m_par = erek_abc_ir::lift::lift_file_with_options(
         &file,
-        &erek_abc_lift::LiftOptions {
+        &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: true,
             parallel: true,
         },
@@ -856,7 +855,7 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
 /// Across all 128 exported upstream `.pa` assembly & verifier-tests inputs
 /// (`runtime_core/tests/{checked,regression}`, `disassembler/tests`, and
 /// `tests/verifier-tests` — including malformed/boundary verifier `.pa`
-/// programs from `#113`), verify that `erek_abc_file::pandasm::parse_file`
+/// programs from `#113`), verify that `erek_abc::pandasm::parse_file`
 /// and binary `encode`/`decode` handle every input honestly with zero panics.
 #[test]
 #[ignore = "requires exported GHCR corpus"]
@@ -890,14 +889,14 @@ fn exported_corpus_pandasm_and_verifier_suites_zero_panic() {
         let path = pa_root.join(rel);
         let bytes =
             std::fs::read(&path).unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
-        match erek_abc_file::pandasm::parse_file(&bytes) {
+        match erek_abc::pandasm::parse_file(&bytes) {
             Ok(parsed) => {
                 raw_parsed_ok += 1;
                 if let Ok(enc) = encode(&parsed) {
                     let decoded = decode(&enc).unwrap_or_else(|e| {
                         panic!("{rel}: encoded bytes failed decode round-trip: {e:?}")
                     });
-                    let _ = erek_abc_lift::lift_file(&decoded);
+                    let _ = erek_abc_ir::lift::lift_file(&decoded);
                 }
             }
             Err(err) => {
@@ -948,14 +947,14 @@ fn exported_corpus_pandasm_and_verifier_suites_zero_panic() {
                  {fn_section}\n\
                  # ====================\n# STRING\n"
             );
-            if let Ok(parsed) = erek_abc_file::pandasm::parse_file(wrapped.as_bytes()) {
+            if let Ok(parsed) = erek_abc::pandasm::parse_file(wrapped.as_bytes()) {
                 wrapped_parsed_ok += 1;
                 if let Ok(enc) = encode(&parsed) {
                     wrapped_encoded_ok += 1;
                     let decoded = decode(&enc).unwrap_or_else(|e| {
                         panic!("{rel} (wrapped): encoded bytes failed decode round-trip: {e:?}")
                     });
-                    let _ = erek_abc_lift::lift_file(&decoded);
+                    let _ = erek_abc_ir::lift::lift_file(&decoded);
                 }
             }
         }

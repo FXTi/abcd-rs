@@ -137,8 +137,8 @@ fn generate() -> usize {
         .par_iter()
         .map(|(abc, case, version, profile, _status, cmode)| {
             let data = std::fs::read(root.join(abc)).expect("read fixture");
-            let file = erek_abc_file::decode(&data).expect("decode fixture");
-            let module = erek_abc_lift::lift_file(&file).expect("lift fixture");
+            let file = erek_abc::decode(&data).expect("decode fixture");
+            let module = erek_abc_ir::lift::lift_file(&file).expect("lift fixture");
 
             let opts = EmitOptions {
                 call_entry: true,

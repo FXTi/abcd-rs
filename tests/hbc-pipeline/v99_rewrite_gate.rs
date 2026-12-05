@@ -3,9 +3,9 @@
 
 use std::process::Command;
 
-use erek_abc_file::pandasm::parse_file;
-use erek_hbc_file::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
-use erek_hbc_lower::lower_to_hbc_v99;
+use erek_abc::pandasm::parse_file;
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
+use erek_hbc_ir::lower::lower_to_hbc_v99;
 use erek_ir::verify::verify_module;
 
 use crate::{hermes_cli_root, require_fixtures_strict};
@@ -27,7 +27,7 @@ fn l1_cross_engine_abc_and_legacy_hbc_to_v99_opt_rewrite_roundtrip() {
             HbcOp::CreateClosure {
                 dst: Reg(1),
                 env: Reg(0),
-                func_id: erek_hbc_isa::FunctionId(1),
+                func_id: erek_hbc::isa::FunctionId(1),
             },
             HbcOp::LoadConstUndefined { dst: Reg(2) },
             HbcOp::LoadConstInt {
@@ -77,7 +77,7 @@ fn l1_cross_engine_abc_and_legacy_hbc_to_v99_opt_rewrite_roundtrip() {
     ));
     let v96_bytes = b96.build().expect("build v96 hbc");
     let decoded96 = HbcFile::decode(&v96_bytes).expect("decode v96");
-    let mut ir_hbc = erek_hbc_lift::lift_hbc(&decoded96).expect("lift v96");
+    let mut ir_hbc = erek_hbc_ir::lift::lift_hbc(&decoded96).expect("lift v96");
     assert!(verify_module(&ir_hbc).is_ok());
     erek_opt::optimize_module(&mut ir_hbc);
     assert!(verify_module(&ir_hbc).is_ok());
@@ -88,7 +88,7 @@ fn l1_cross_engine_abc_and_legacy_hbc_to_v99_opt_rewrite_roundtrip() {
 
     let redecoded = HbcFile::decode(&out_v99).expect("decode emitted v99");
     assert_eq!(redecoded.header.version, HbcVersion::V99);
-    let relifted = erek_hbc_lift::lift_hbc(&redecoded).expect("relift v99");
+    let relifted = erek_hbc_ir::lift::lift_hbc(&redecoded).expect("relift v99");
     assert!(verify_module(&relifted).is_ok());
 
     // 2. Cross-engine ArkCompiler .abc -> lift_file -> optimize_module -> lower_to_hbc_v99!
@@ -117,9 +117,9 @@ fn l1_cross_engine_abc_and_legacy_hbc_to_v99_opt_rewrite_roundtrip() {
 
 "#;
     let abc_parsed = parse_file(pa).expect("parse pandasm");
-    let abc_bytes = erek_abc_file::encode(&abc_parsed).expect("encode abc");
-    let abc_decoded = erek_abc_file::decode(&abc_bytes).expect("decode abc");
-    let mut ir_abc = erek_abc_lift::lift_file(&abc_decoded).expect("lift abc");
+    let abc_bytes = erek_abc::encode(&abc_parsed).expect("encode abc");
+    let abc_decoded = erek_abc::decode(&abc_bytes).expect("decode abc");
+    let mut ir_abc = erek_abc_ir::lift::lift_file(&abc_decoded).expect("lift abc");
     assert!(verify_module(&ir_abc).is_ok());
     erek_opt::optimize_module(&mut ir_abc);
     assert!(verify_module(&ir_abc).is_ok());
@@ -127,7 +127,8 @@ fn l1_cross_engine_abc_and_legacy_hbc_to_v99_opt_rewrite_roundtrip() {
     let cross_v99 = lower_to_hbc_v99(&ir_abc).expect("cross-lower abc->v99");
     let cross_decoded = HbcFile::decode(&cross_v99).expect("decode cross-lowered v99");
     assert_eq!(cross_decoded.header.version, HbcVersion::V99);
-    let cross_relifted = erek_hbc_lift::lift_hbc(&cross_decoded).expect("relift cross-lowered v99");
+    let cross_relifted =
+        erek_hbc_ir::lift::lift_hbc(&cross_decoded).expect("relift cross-lowered v99");
     assert!(verify_module(&cross_relifted).is_ok());
 }
 
@@ -185,7 +186,7 @@ switch (obj.tag) {
 
     let orig_bytes = std::fs::read(&orig_hbc).expect("read orig.hbc");
     let hbc = HbcFile::decode(&orig_bytes).expect("decode v99 hbc");
-    let mut ir = erek_hbc_lift::lift_hbc(&hbc).expect("lift v99 hbc");
+    let mut ir = erek_hbc_ir::lift::lift_hbc(&hbc).expect("lift v99 hbc");
     assert!(verify_module(&ir).is_ok());
     erek_opt::optimize_module(&mut ir);
     assert!(verify_module(&ir).is_ok());

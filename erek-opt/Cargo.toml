@@ -15,20 +15,18 @@ doctest = false
 # opt = IR→IR, lower = IR→file. The passes are FORMAT-INDEPENDENT — they
 # see `erek_ir::Module` and nothing else. This crate's [dependencies]
 # must ONLY ever list `erek-ir` (the IR) and pure-Rust zero-dep `libm`
-# (deterministic IEEE-754 math) — never erek-abc-file, erek-abc-isa,
-# erek-abc-file-sys, erek-abc-isa-sys (the container/ISA layer), erek-abc-lift, or
-# erek-abc-lower. The format-coupled crates appear exclusively under
-# [dev-dependencies], where the regression tests build bytecode files and
-# drive the decode → lift → optimize → lower pipeline end-to-end.
+# (deterministic IEEE-754 math) — never erek-abc, erek-abc-ir,
+# erek-hbc, erek-hbc-ir, or any *-sys crate. The format-coupled crates
+# appear exclusively under [dev-dependencies], where the regression tests
+# build bytecode files and drive the decode → lift → optimize → lower
+# pipeline end-to-end.
 [dependencies]
 erek-ir = { workspace = true }
 libm = { workspace = true }
 
 [dev-dependencies]
-erek-abc-file = { workspace = true }
-erek-abc-isa = { workspace = true }
-erek-abc-lift = { workspace = true }
-erek-abc-lower = { workspace = true }
+erek-abc = { workspace = true }
+erek-abc-ir = { workspace = true }
 
 [lints]
 workspace = true

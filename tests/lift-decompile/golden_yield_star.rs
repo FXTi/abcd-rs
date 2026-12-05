@@ -46,7 +46,7 @@
 //! corpus export, so the suite became corpus-dependent and
 //! `#[ignore]`d); every expected string is unchanged.
 
-use erek_abc_lift::lift_file;
+use erek_abc_ir::lift::lift_file;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 use std::path::PathBuf;
 
@@ -68,7 +68,7 @@ fn fixture(name: &str) -> PathBuf {
 /// Decompile one fixture and strip the two-line header comment.
 fn decompiled(name: &str) -> String {
     let data = std::fs::read(fixture(name)).expect("read fixture");
-    let file = erek_abc_file::decode(&data).expect("decode fixture");
+    let file = erek_abc::decode(&data).expect("decode fixture");
     let module = lift_file(&file).expect("lift fixture");
     let d = decompile_module(&module, &EmitOptions::default());
     let mut lines: Vec<&str> = d.text.lines().collect();

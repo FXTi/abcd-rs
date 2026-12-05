@@ -3,8 +3,8 @@
 //! Specification: `design/decompile.md` & `design/ci.md` — enforced invariants:
 //!
 //! - **A — recompile acceptance.** Per core-25 package: `erek_pkg`
-//!   container extract → per module `erek_abc_file::decode` →
-//!   `erek_abc_lift::lift_file` → `verify_module` (0 errors) → decompile
+//!   container extract → per module `erek_abc::decode` →
+//!   `erek_abc_ir::lift::lift_file` → `verify_module` (0 errors) → decompile
 //!   with the dream gate's recompile config (`EmitOptions::call_entry`)
 //!   → the GHCR image's es2abc (24.0.0.0/baseline, script mode — 0/64
 //!   core-25 modules are ESM-flagged) **must accept** the emitted text
@@ -193,7 +193,7 @@ const HARD7: &[&str] = &[
 
 /// Total method count of a decoded file (the function-count metric the
 /// recheck applies to BOTH sides identically).
-fn file_method_count(file: &erek_abc_file::File) -> usize {
+fn file_method_count(file: &erek_abc::File) -> usize {
     file.classes.values().map(|c| c.methods.len()).sum()
 }
 
@@ -280,10 +280,9 @@ struct ModuleOut {
 /// rayon propagates the panic out of the parallel loop.
 fn process_module(pkg: &str, entry: &str, data: &[u8]) -> ModuleOut {
     let rel = format!("{pkg}#{entry}");
-    let file =
-        erek_abc_file::decode(data).unwrap_or_else(|e| panic!("wild-gate decode {rel}: {e}"));
-    let module =
-        erek_abc_lift::lift_file(&file).unwrap_or_else(|e| panic!("wild-gate lift {rel}: {e:?}"));
+    let file = erek_abc::decode(data).unwrap_or_else(|e| panic!("wild-gate decode {rel}: {e}"));
+    let module = erek_abc_ir::lift::lift_file(&file)
+        .unwrap_or_else(|e| panic!("wild-gate lift {rel}: {e:?}"));
     let report = erek_ir::verify_module(&module);
     assert!(
         report.errors.is_empty(),
@@ -462,8 +461,8 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
         .par_iter()
         .map(|(pkg, entry, data)| {
             let rel = format!("{pkg}#{entry}");
-            let file = erek_abc_file::decode(data).expect("decode wild module");
-            let module = erek_abc_lift::lift_file(&file).expect("lift wild module");
+            let file = erek_abc::decode(data).expect("decode wild module");
+            let module = erek_abc_ir::lift::lift_file(&file).expect("lift wild module");
             let split1 = decompile_module_split(&module, &arkui_opts);
             let split2 = decompile_module_split(&module, &arkui_opts);
             assert_eq!(
@@ -624,7 +623,7 @@ fn wild_gate_full() {
         let path = gate.join("abc").join(&out.rel);
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("wild-gate recompiled artifact {}: {e}", out.rel));
-        let file = erek_abc_file::decode(&bytes)
+        let file = erek_abc::decode(&bytes)
             .unwrap_or_else(|e| panic!("wild-gate recompiled decode {}: {e}", out.rel));
         let recompiled = file_method_count(&file);
         assert!(

@@ -3,7 +3,7 @@
 //! `resources/rawfile/bundle.harmony.js`, `ADR-26` §3, `#111`).
 
 use crate::common::{assemble_abc, build_and_lift_rnoh_hap, synth_launcher_and_push_abc};
-use erek_hbc_file::{FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg as HbcReg};
+use erek_hbc::{FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg as HbcReg};
 use erek_ir::verify::verify_module;
 use erek_model_ohos::OHOS_WANT_GLOBAL;
 use erek_model_rnoh::{link_rnoh_modules, rnoh_preset, run_rnoh_taint};

@@ -153,11 +153,11 @@ jobs:
             exit 1
           fi
           echo "codegen_rc=$codegen_rc" >> "$GITHUB_OUTPUT"
-          git add vendor/ oracles/abc-cpp/ erek-abc-isa/ erek-abc-file/
+          git add vendor/ oracles/abc-cpp/ erek-abc/ erek-hbc/
           {
             echo '### Drift summary (`vendor/` + pre-generated bindings)'
             echo '```'
-            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated oracles/abc-cpp erek-abc-isa erek-abc-file
+            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated oracles/abc-cpp erek-abc erek-hbc
             echo '```'
           } > drift-summary.md
           git commit -m "chore(vendor): sync arkcompiler_runtime_core to ${{ steps.tag.outputs.latest }}

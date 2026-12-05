@@ -8,24 +8,23 @@
 //! classification:
 //!
 //! - [`pkg`] (`erek-pkg`) — hardened in-memory PKZIP / `.hap` / `.hsp` / `.app` /
-//!   `.apk` / `.aab` / `.ipa` container unpacker with mandatory IEEE CRC-32 and
-//!   decompression-bomb guards.
-//! - [`abc_isa`] (`erek-abc-isa`) — table-driven ArkCompiler (`.abc`) bytecode
-//!   decoder (`0.0.0.2` and `9.0.0.0`–`24.0.0.0`), Fenwick branch-relaxing
-//!   encoder, and in-place entity relocator.
-//! - [`hbc_isa`] (`erek-hbc-isa`) — table-driven Meta Hermes (`.hbc` `v84`–`v99`)
-//!   bytecode decoder, narrowest-width Fenwick branch-relaxing encoder, and
-//!   4-byte aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` jump-table codec.
-//! - [`ir`] (`erek-ir`) — closed, container-neutral SSA intermediate
-//!   representation, Georgiadis Semi-NCA dominator tree, two-tier JS `Effects`,
-//!   and SSA verifier.
+//!   `.apk` / `.aab` / `.ipa` container unpacker, stored ZIP builder, and module partitioner.
+//! - [`abc`] / [`abc_isa`] (`erek-abc`) — pure Safe Rust ArkCompiler (`.abc`) container
+//!   reader/writer, `.pa` `pandasm` layer, and `isa` (`0.0.0.2` and `9.0.0.0`–`24.0.0.0`)
+//!   bytecode decoder, Fenwick branch-relaxing encoder, and entity relocator.
+//! - [`hbc`] / [`hbc_isa`] (`erek-hbc`) — pure Safe Rust Meta Hermes (`.hbc` `v84`–`v99`)
+//!   container reader, `v99` `HbcBuilder`, `.hasm` disassembler, and `isa` bytecode/switch codec.
+//! - [`ir`] (`erek-ir`) — self-contained SSA intermediate representation, Semi-NCA
+//!   dominators, `ssa_build`, `regalloc`, two-tier JS `Effects`, and SSA verifier.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-pub use erek_abc_isa as abc_isa;
-pub use erek_hbc_isa as hbc_isa;
+pub use erek_abc as abc;
+pub use erek_abc::isa as abc_isa;
+pub use erek_hbc as hbc;
+pub use erek_hbc::isa as hbc_isa;
 pub use erek_ir as ir;
 pub use erek_pkg as pkg;
 

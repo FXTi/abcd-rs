@@ -8,7 +8,7 @@
 
 - `tests/isa_oracle.rs` + `tests/generated/oracle_decode.rs` — Exhaustive `65,536` `u16` opcode decode/flags/relocation sweep, boundary operand & jump emission byte-identity vs. C++ `BytecodeEmitter`, and `Version` table parity.
 - `tests/file_reader_oracle.rs` — Differential reader parity vs. C++ `libpandafile` (`abc_file_open`, `ProtoDataAccessor`, `DebugInfoExtractor`, 4-bucket annotations, and legacy `0.0.0.2` archaeology probes).
-- `tests/file_writer_oracle.rs` — 7 synthetic **byte-for-byte binary equality** suites (`rust_bytes == cpp_bytes`) between pure Safe Rust `erek_abc_file::Builder` and C++ `ItemContainer` across `9.0.0.0`–`24.0.0.0`, annotations, LNP, ES modules, deduplication, and `> 65,534` multi-`IndexHeader` splitting, plus the `7,435`-fixture corpus pure-Rust `encode` → C++ `libpandafile` structural & checksum validation sweep (`abc_file_open`, `abc_file_validate_checksum`, class count, header version).
+- `tests/file_writer_oracle.rs` — 7 synthetic **byte-for-byte binary equality** suites (`rust_bytes == cpp_bytes`) between pure Safe Rust `erek_abc::Builder` and C++ `ItemContainer` across `9.0.0.0`–`24.0.0.0`, annotations, LNP, ES modules, deduplication, and `> 65,534` multi-`IndexHeader` splitting, plus the `7,435`-fixture corpus pure-Rust `encode` → C++ `libpandafile` structural & checksum validation sweep (`abc_file_open`, `abc_file_validate_checksum`, class count, header version).
 - `tests/vendor_name_pins.rs` — Vendor metadata string pins (`typeSummaryOffset`, `moduleRequestPhaseIdx`, `_ESScopeNamesRecord`, `scopeNames`) and exhaustive `FileType` / `AnnotationValueType` discriminant parity against `erek-abc-file-sys` C++ `static_assert`s.
 
 ## 3. Key Invariants

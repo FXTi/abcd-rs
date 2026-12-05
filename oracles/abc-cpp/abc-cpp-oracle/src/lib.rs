@@ -1,4 +1,4 @@
-//! Isolated C++17 differential-oracle harness crate for `erek-abc-isa` and `erek-abc-file`.
+//! Isolated C++17 differential-oracle harness crate for `erek-abc` (`isa` + container).
 //!
 //! All differential verification suites against `erek-abc-isa-sys` (`BytecodeInst` /
 //! `BytecodeEmitter`) and `erek-abc-file-sys` (`libpandafile` reader & `ItemContainer`

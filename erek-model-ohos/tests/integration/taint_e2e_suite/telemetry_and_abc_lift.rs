@@ -505,8 +505,8 @@ mod shallow_copy_hisysevent {
 }
 
 mod abc_lift_ohos_e2e {
-    use erek_abc_file::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
-    use erek_abc_isa::{Bytecode, EntityId, Imm, Reg};
+    use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+    use erek_abc::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
     use erek_analysis::module_link::merge_ir_modules_with_policy;
     use erek_ir::verify::verify_module;
     use erek_model_ohos::{OHOS_SPECIFIER_POLICY, ohos_preset};
@@ -543,7 +543,7 @@ mod abc_lift_ohos_e2e {
             .unwrap();
             b.field_set_value_literalarray(es_field, mod_la).unwrap();
             let proto = b.create_proto(Type::Void, &[]);
-            let (code, _) = erek_abc_isa::encode(&[
+            let (code, _) = erek_abc::isa::encode(&[
                 Bytecode::Ldexternalmodulevar(Imm(0)),
                 Bytecode::Callarg0(Imm(0)),
                 Bytecode::Stmodulevar(Imm(0)),
@@ -587,7 +587,7 @@ mod abc_lift_ohos_e2e {
             .unwrap();
             b.field_set_value_literalarray(es_field, mod_la).unwrap();
             let proto = b.create_proto(Type::Void, &[]);
-            let (code, offsets) = erek_abc_isa::encode(&[
+            let (code, offsets) = erek_abc::isa::encode(&[
                 Bytecode::Ldexternalmodulevar(Imm(0)),
                 Bytecode::Sta(Reg(0)),
                 Bytecode::Ldexternalmodulevar(Imm(1)),
@@ -615,8 +615,8 @@ mod abc_lift_ohos_e2e {
             b.finalize().expect("hap finalize")
         };
 
-        let hsp_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hsp_bytes).unwrap()).unwrap();
-        let hap_ir = erek_abc_lift::lift_file(&erek_abc_file::decode(&hap_bytes).unwrap()).unwrap();
+        let hsp_ir = erek_abc_ir::lift::lift_file(&erek_abc::decode(&hsp_bytes).unwrap()).unwrap();
+        let hap_ir = erek_abc_ir::lift::lift_file(&erek_abc::decode(&hap_bytes).unwrap()).unwrap();
         let merged = merge_ir_modules_with_policy(
             &[("shared/hsp", &hsp_ir), ("entry/index", &hap_ir)],
             OHOS_SPECIFIER_POLICY,

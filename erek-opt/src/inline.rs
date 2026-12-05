@@ -225,7 +225,7 @@ pub fn inline_module(module: &mut Module, policy: &InlinePolicy) -> InlineReport
 }
 
 /// Estimate `(ic8_slots, total_ic_slots)` consumed by `op` when lowered to
-/// ArkCompiler bytecode (`erek-abc-lower/src/isel.rs`, `N71`).
+/// ArkCompiler bytecode (`erek-abc-ir/src/lower/isel.rs`, `N71`).
 fn op_ic_slots(op: &Op) -> (usize, usize) {
     match op {
         Op::BinaryOp { .. } => (1, 1),

@@ -1,0 +1,22 @@
+[package]
+name = "erek-abc-ir"
+description = "Bidirectional ArkCompiler (.abc) <-> EREK SSA IR lifter, rewriter, and bytecode lowerer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[lib]
+doctest = false
+
+[dependencies]
+erek-abc = { workspace = true }
+erek-ir = { workspace = true }
+hashbrown = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ptr;
 
-use erek_abc_isa::{
+use erek_abc::isa::{
     Bytecode, BytecodeFlags, DecodeError, EntityId, ExceptionType, Imm, Label, MIN_PREFIX_OPCODE,
     ModernDecodeFault, Reg, RelocationError, Version, decode, encode, insn, relocate_entity_id,
 };

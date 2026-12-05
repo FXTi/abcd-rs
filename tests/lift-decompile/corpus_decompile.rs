@@ -214,7 +214,7 @@ fn partition_emitted_and_dead_functions(
 
     (live_emitted, dead_dropped)
 }
-use erek_abc_lift::lift_file;
+use erek_abc_ir::lift::lift_file;
 
 /// The node --check sample size (first N fixtures, manifest order).
 const NODE_SAMPLE: usize = 40;
@@ -336,7 +336,7 @@ fn corpus_decompile_gate() {
         .enumerate()
         .map(|(i, relative)| {
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = erek_abc_file::decode(&data).expect("decode fixture");
+            let file = erek_abc::decode(&data).expect("decode fixture");
             let module = lift_file(&file).expect("lift fixture");
 
             // Determinism: two independent runs on a 142-fixture stride across

@@ -10,8 +10,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use erek_decompile::{EmitOptions, SplitPathPolicy, decompile_module, decompile_module_split};
-use erek_hbc_file::{HbcFile, disassemble_hbc, validate_footer_hash};
-use erek_hbc_lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
+use erek_hbc::{HbcFile, disassemble_hbc, validate_footer_hash};
+use erek_hbc_ir::lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{modules_structurally_eq, verify_module};
 use erek_model_rn::{
     is_rn_external_sdk, peel_rn_logical_path, recover_metro_modules, strip_rn_descriptor,

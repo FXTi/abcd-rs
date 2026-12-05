@@ -17,7 +17,7 @@ mod corpus_callgraph_smoke;
 mod corpus_dom_agreement;
 mod corpus_regions;
 
-use erek_abc_lift::lift_file;
+use erek_abc_ir::lift::lift_file;
 use rayon::prelude::*;
 
 #[test]
@@ -45,7 +45,7 @@ fn corpus_analysis_gates() {
         .map(|row| {
             let relative = row.abc.as_str();
             let data = std::fs::read(root.join(relative)).expect("read fixture");
-            let file = erek_abc_file::decode(&data).expect("decode fixture");
+            let file = erek_abc::decode(&data).expect("decode fixture");
             let module = lift_file(&file).unwrap_or_else(|e| panic!("lift {relative}: {e}"));
             let report = erek_ir::verify_module(&module);
             assert!(

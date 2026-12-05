@@ -1,7 +1,7 @@
 //! `erek analyze` — structural analysis report over the lifted IR
 //! (design/cli.md §2, design/analysis.md §2).
 //!
-//! Pipeline: `.abc` → [`erek_abc_file::decode`] → [`erek_abc_lift::lift_file`] →
+//! Pipeline: `.abc` → [`erek_abc::decode`] → [`erek_abc_ir::lift::lift_file`] →
 //! erek-analysis. Every reported field traces to a public erek-analysis /
 //! erek-ir API — nothing is invented:
 //!

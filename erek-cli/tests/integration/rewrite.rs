@@ -19,12 +19,12 @@ use erek_cli::rewrite::{self, RewriteOptions};
 /// `degenerate_zero_arg_shape_rewrites_cleanly`; the success-path tests
 /// use this three-arg fixture as the realistic shape.
 fn rewritable_abc() -> Vec<u8> {
-    use erek_abc_file::{AccessFlags, Builder, Type};
+    use erek_abc::{AccessFlags, Builder, Type};
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc_isa::encode(&[erek_abc_isa::Bytecode::Return]).unwrap();
+    let (code, _offsets) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return]).unwrap();
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
     b.deduplicate();
     b.finalize().expect("rewritable fixture must finalize")
@@ -38,7 +38,7 @@ fn module_of(abc: &[u8], source: &str) -> input::InputModule {
 
 /// (method count, total instruction count) of a decoded .abc.
 fn shape(abc: &[u8]) -> (usize, usize) {
-    let file = erek_abc_file::decode(abc).expect("decode for shape");
+    let file = erek_abc::decode(abc).expect("decode for shape");
     let mut methods = 0;
     let mut instructions = 0;
     for (_class, method) in file.all_methods() {
@@ -113,8 +113,8 @@ fn rewrite_check_path_passes_on_valid_pipeline_output() {
     let out = rewrite::rewrite(&module, opts).expect("rewrite --check");
     // --check already re-decoded, re-lifted, and re-verified internally; confirm
     // independently that the emitted bytes decode, lift, and pass verify_module.
-    let redecoded = erek_abc_file::decode(&out.abc).expect("redecode");
-    let relifted = erek_abc_lift::lift_file(&redecoded).expect("relift");
+    let redecoded = erek_abc::decode(&out.abc).expect("redecode");
+    let relifted = erek_abc_ir::lift::lift_file(&redecoded).expect("relift");
     assert!(erek_ir::verify_module(&relifted).is_ok());
     let (out_methods, _) = shape(&out.abc);
     assert_eq!(out_methods, 1);
@@ -180,8 +180,8 @@ fn degenerate_zero_arg_shape_rewrites_cleanly() {
     // `common::tiny_abc()` declares `num_args = 0` — a shape no real
     // producer emits (es2abc always carries the three implicit frame
     // slots). It used to trip the lower's frame-initial-constant
-    // attribution (no anchor → UnallocatedOperand); fixed in erek-abc-lower
-    // (use-based attribution, see erek-abc-lower/tests/lower_frame_init_orphan.rs).
+    // attribution (no anchor → UnallocatedOperand); fixed in erek-abc-ir
+    // (use-based attribution, see erek-abc-ir/tests/integration/lower_frame_init_orphan.rs).
     // The CLI must now rewrite this shape successfully.
     let module = module_of(&common::tiny_abc(), "tiny.abc");
     let out = rewrite::rewrite(

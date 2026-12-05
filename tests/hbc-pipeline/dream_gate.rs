@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use erek_decompile::{EmitOptions, decompile_module};
-use erek_hbc_file::HbcFile;
-use erek_hbc_lift::{LiftOptions, lift_hbc_with_options};
+use erek_hbc::HbcFile;
+use erek_hbc_ir::lift::{LiftOptions, lift_hbc_with_options};
 use erek_ir::verify_module;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -195,7 +195,7 @@ fn evaluate_row(corpus_root: &Path, cli_root: &Path, row: &DreamRow) -> RowVerdi
     if let Ok(re_bytes) = fs::read(&hbc_path)
         && let Err(e) = HbcFile::decode(&re_bytes).and_then(|f| {
             if f.header.version.as_u32() != row.bytecode_version {
-                Err(erek_hbc_file::Error::UnsupportedVersion(
+                Err(erek_hbc::Error::UnsupportedVersion(
                     f.header.version.as_u32(),
                 ))
             } else {

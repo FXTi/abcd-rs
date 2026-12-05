@@ -6,10 +6,10 @@
     reason = "shared integration test helpers used selectively across integration suites"
 )]
 
-use erek_abc_file::decode as decode_abc;
-use erek_abc_lift::lift_file;
-use erek_hbc_file::HbcFile;
-use erek_hbc_lift::lift_hbc;
+use erek_abc::decode as decode_abc;
+use erek_abc_ir::lift::lift_file;
+use erek_hbc::HbcFile;
+use erek_hbc_ir::lift::lift_hbc;
 use erek_ir::{Module, verify_module};
 use erek_model_rnoh::{RnohContainerLayout, discover_rnoh_from_hap_bytes};
 use erek_pkg::ContainerKind;
@@ -157,21 +157,21 @@ pub fn build_and_lift_rnoh_hap(abc_bytes: &[u8], hbc_bytes: &[u8]) -> LiftedRnoh
 }
 
 /// Assemble pandasm `.pa` text into a binary `.abc` container via
-/// `erek_abc_file::pandasm::parse_file` + `erek_abc_file::encode`.
+/// `erek_abc::pandasm::parse_file` + `erek_abc::encode`.
 pub fn assemble_abc(pa_text: &str, async_methods: &[&str]) -> Vec<u8> {
-    let mut file = erek_abc_file::pandasm::parse_file(pa_text.as_bytes()).expect("parse pandasm");
+    let mut file = erek_abc::pandasm::parse_file(pa_text.as_bytes()).expect("parse pandasm");
     if !async_methods.is_empty() {
         for cls in file.classes.values_mut() {
             for m in &mut cls.methods {
                 if let Some(name) = file.strings.resolve(m.name)
                     && async_methods.contains(&name)
                 {
-                    m.function_kind = erek_abc_file::FunctionKind::AsyncFunction;
+                    m.function_kind = erek_abc::FunctionKind::AsyncFunction;
                 }
             }
         }
     }
-    erek_abc_file::encode(&file).expect("encode .abc")
+    erek_abc::encode(&file).expect("encode .abc")
 }
 
 /// Synthesize an in-memory ArkTS `.abc` container defining:

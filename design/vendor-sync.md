@@ -15,10 +15,10 @@
 | `oracles/abc-cpp/erek-abc-isa-sys/` | Excluded C++17 ISA FFI bridge (`bridge/generated/`, `src/generated/bindings.rs`) |
 | `oracles/abc-cpp/erek-abc-file-sys/` | Excluded C++17 `libpandafile` FFI bridge (`src/generated/bindings.rs`, `src/generated/enum_bindings.rs`) |
 | `oracles/abc-cpp/abc-cpp-oracle/tests/generated/` | Pre-generated C++ differential oracle decoder (`oracle_decode.rs`) |
-| `erek-abc-isa/src/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), and `.abc` version table (`version_table.rs`) |
-| `erek-abc-file/src/generated/`, `erek-abc-file/src/pandasm/generated/` | Pre-generated pure-Rust upstream enum/flag constants (`vendor_enums.rs`) and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
+| `erek-abc/src/isa/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), and `.abc` version table (`version_table.rs`) |
+| `erek-abc/src/generated/`, `erek-abc/src/pandasm/generated/` | Pre-generated pure-Rust upstream enum/flag constants (`vendor_enums.rs`) and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
 | `vendor/hermes/v{84,85,89,90,94,96,98,99}/`, `vendor/hermes/UPSTREAM.toml` | Verbatim MIT-licensed upstream Hermes header/def snapshots (`BytecodeList.def`, `Builtins.def`, `BytecodeFileFormat.h`, `BytecodeVersion.h`, `StringKind.h`, `DebugInfo.h`, `RegexBytecode.h`, `SHLocals.h`, `LICENSE`) and SHA-256 manifest; **never hand-edit** |
-| `erek-hbc-isa/src/generated/`, `erek-hbc-isa/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v99` `HbcOp` (`202` ops) / `HbcBuiltin` (`66` builtins) decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
+| `erek-hbc/src/isa/generated/`, `erek-hbc/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v99` `HbcOp` (`202` ops) / `HbcBuiltin` (`66` builtins) decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
 | `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/hermes_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/ISA codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`) |
 
 ---
@@ -46,5 +46,5 @@ python3 scripts/vendor-gen.py verify
    ```
 2. Compile and run `./scripts/test-local.sh all`:
    - Any upstream C++ enum discriminant or `AccessFlags` bit shift fails at compile time via `vendor/generated/file_bridge_enum_checks.h`.
-   - Any new `isa.yaml` opcode surfaces as a compile-time non-exhaustive `Bytecode` match in `erek-abc-isa` / `erek-abc-lift`—audit its runtime semantics in `arkcompiler_ets_runtime` before mapping it into `erek-ir` (`ADR-06`, `ADR-07`).
+   - Any new `isa.yaml` opcode surfaces as a compile-time non-exhaustive `Bytecode` match in `erek-abc` / `erek-abc-ir`—audit its runtime semantics in `arkcompiler_ets_runtime` before mapping it into `erek-ir` (`ADR-06`, `ADR-07`).
 3. Push and verify all `23` CI jobs (including cross-OS, 32-bit, ASan, `pandasm` byte-identity, `hbc-oracle`, and VM oracles).

@@ -3,7 +3,7 @@
 //! Zero binary fixtures: the mini ZIP writer below produces STORED-only
 //! archives (the restricted container dialect erek-pkg reads), and
 //! [`tiny_abc`] synthesizes a minimal valid .abc through
-//! `erek_abc_file::Builder` (precedent: tests/lift-decompile/n74_*.rs).
+//! `erek_abc::Builder` (precedent: tests/lift-decompile/n74_*.rs).
 #![allow(
     dead_code,
     reason = "shared fixture helpers are selectively used across integration test submodules"
@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use erek_abc_file::{AccessFlags, Builder, Type};
+use erek_abc::{AccessFlags, Builder, Type};
 
 // ---------------------------------------------------------------------------
 // Mini ZIP writer (STORED entries only — ~50 lines by design)
@@ -130,7 +130,7 @@ pub fn tiny_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc_isa::encode(&[erek_abc_isa::Bytecode::Return]).unwrap();
+    let (code, _offsets) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return]).unwrap();
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 0);
     b.deduplicate();
     b.finalize().expect("tiny_abc must finalize")
@@ -143,12 +143,12 @@ pub fn tiny_abc() -> Vec<u8> {
 /// cleanly, so CLI commands reach their lift stage and must map the failure to
 /// a tool error.
 pub fn lift_fail_abc() -> Vec<u8> {
-    use erek_abc_isa::{Bytecode, Label};
+    use erek_abc::isa::{Bytecode, Label};
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc_isa::encode(&[
+    let (code, _offsets) = erek_abc::isa::encode(&[
         Bytecode::Jeqnull(Label(0)), // 0: unsupported fused compare-branch
         Bytecode::Returnundefined,   // 1
     ])
@@ -162,12 +162,12 @@ pub fn lift_fail_abc() -> Vec<u8> {
 /// erek-opt pipeline reports a change (the `optimized_changed` stat and
 /// the dispatch layer's ", optimized" summary tag).
 pub fn foldable_abc() -> Vec<u8> {
-    use erek_abc_isa::{Bytecode, Imm, Reg};
+    use erek_abc::isa::{Bytecode, Imm, Reg};
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc_isa::encode(&[
+    let (code, _offsets) = erek_abc::isa::encode(&[
         Bytecode::Ldai(Imm(1)),         // 0: acc = 1
         Bytecode::Sta(Reg(0)),          // 1: v0 = 1
         Bytecode::Ldai(Imm(2)),         // 2: acc = 2

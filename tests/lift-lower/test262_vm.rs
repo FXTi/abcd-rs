@@ -1,7 +1,7 @@
 //! Opt-in test262 VM-oracle suite (test262 P2): for every manifest row
 //! with `origin.kind == "test262"` (2685 fixtures, all
 //! `runtime.status == "recorded"` — a raw behavior record baked into the
-//! image, never a pass/fail judgment), decode → `erek_abc_lift::lift_file`
+//! image, never a pass/fail judgment), decode → `erek_abc_ir::lift::lift_file`
 //! (v0.2 lift) → ir2 verify → lower → encode through the SAME
 //! `front_end` + `rewrite_fixture` pipeline as `corpus_lower_oracle`
 //! (v2lift variant, default `LowerOptions`), writing candidates to
@@ -104,7 +104,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use erek_abc_lower::LowerOptions;
+use erek_abc_ir::lower::LowerOptions;
 use rayon::prelude::*;
 
 use super::rewrite_pipeline::{front_end, guarded, rewrite_fixture};

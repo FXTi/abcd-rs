@@ -1,7 +1,7 @@
 //! `erek taint` — source→sink taint analysis over one module
 //! (design/cli.md §2, design/analysis.md §3).
 //!
-//! Pipeline: `.abc` → [`erek_abc_file::decode`] → [`erek_abc_lift::lift_file`] →
+//! Pipeline: `.abc` → [`erek_abc::decode`] → [`erek_abc_ir::lift::lift_file`] →
 //! [`erek_taint::run_taint`] with a [`TaintConfig`] parsed from the
 //! `--config` TOML file ([`crate::taint_config`]). The report carries
 //! every [`erek_taint::SinkHit`] — sink name, call site, source location, tainted

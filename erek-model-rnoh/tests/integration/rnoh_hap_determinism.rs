@@ -3,7 +3,7 @@
 //! tests for `erek-model-rnoh` (`ADR-26` §3, `#111`).
 
 use crate::common::{assemble_abc, build_and_lift_rnoh_hap, synth_launcher_and_push_abc};
-use erek_hbc_file::{FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg as HbcReg};
+use erek_hbc::{FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg as HbcReg};
 use erek_ir::{modules_structurally_eq, verify_module};
 use erek_model_rnoh::{
     RNOH_PRESET_VERSION, RNOH_RULES, apply_rnoh_preset, is_rnoh_external_sdk, link_rnoh_modules,

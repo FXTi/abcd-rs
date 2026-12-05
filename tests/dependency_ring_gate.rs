@@ -5,12 +5,12 @@
 //! 1. Every workspace member's `normal` and `build` internal workspace
 //!    dependencies must be a subset of its layer allowlist (any unknown new
 //!    workspace crate fails closed until added explicitly here).
-//! 2. Zero-dependency leaf crates (`erek-ir`, `erek-abc-isa`, `erek-hbc-isa`,
+//! 2. Zero-dependency leaf crates (`erek-ir`, `erek-abc`, `erek-hbc`,
 //!    `erek-pkg`) carry zero internal workspace dependencies across `normal`,
 //!    `build`, AND `dev` edges (`erek-opt` enforces its strict `normal` +
 //!    `build` allowlist `&["erek-ir"]` while permitting container / pipeline
 //!    `[dev-dependencies]`).
-//! 3. Zero `erek-abc-*` <-> `erek-hbc-*` cross-pillar dependencies.
+//! 3. Zero `erek-abc*` <-> `erek-hbc*` cross-pillar dependencies.
 //! 4. Zero upward edges from core crates into `erek-model-*` or `erek-cli`.
 //! 5. Only `erek-cli` may depend on `mimalloc` (`ADR-12`).
 
@@ -28,12 +28,10 @@ fn cargo_bin() -> String {
 
 fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> {
     Some(match pkg {
-        // Layer 1: Container & ISA Base
-        "erek-abc-isa" | "erek-hbc-isa" | "erek-pkg" => &[],
-        "erek-abc-file" => &["erek-abc-isa"],
-        "erek-hbc-file" => &["erek-hbc-isa"],
+        // Layer 1: Container & ISA Base (Zero-Dep Leaves)
+        "erek-abc" | "erek-hbc" | "erek-pkg" => &[],
 
-        // Layer 2: Semantic SSA IR
+        // Layer 2: Semantic SSA IR (Zero-Dep Leaf)
         "erek-ir" => &[],
 
         // Layer 3: IR Passes & Analysis
@@ -42,11 +40,9 @@ fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> 
         "erek-taint" => &["erek-ir", "erek-analysis"],
         "erek-decompile" => &["erek-ir"],
 
-        // Layer 4: Format Converters
-        "erek-abc-lift" => &["erek-abc-file", "erek-abc-isa", "erek-ir"],
-        "erek-abc-lower" => &["erek-ir", "erek-abc-file", "erek-abc-isa"],
-        "erek-hbc-lift" => &["erek-hbc-file", "erek-hbc-isa", "erek-ir"],
-        "erek-hbc-lower" => &["erek-ir", "erek-hbc-file", "erek-hbc-isa"],
+        // Layer 4: Bidirectional Format <-> IR Bridges
+        "erek-abc-ir" => &["erek-abc", "erek-ir"],
+        "erek-hbc-ir" => &["erek-hbc", "erek-ir"],
 
         // Layer 4b: Platform Model Packs (Stages 1B / 2 / 3)
         "erek-model-ohos" => &["erek-ir", "erek-analysis", "erek-taint", "erek-decompile"],
@@ -61,7 +57,7 @@ fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> 
         ],
 
         // Layer 5: Pure-Rust Top-Level Facade & Root Integration Harness
-        "erek" => &["erek-pkg", "erek-abc-isa", "erek-hbc-isa", "erek-ir"],
+        "erek" => &["erek-pkg", "erek-abc", "erek-hbc", "erek-ir"],
         "erek-workspace" => &[],
 
         _ => return None,
@@ -122,15 +118,26 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
                 ));
             }
 
+            // ADR-27: Layer-0 foundational leaves must stay `rayon`-free.
+            if matches!(name, "erek-ir" | "erek-abc" | "erek-hbc" | "erek-pkg")
+                && (dep_name == "rayon" || dep_name == "rayon-core")
+            {
+                violations.push(format!(
+                    "[{name}] zero-dependency leaf crate must not depend on `{dep_name}` ({kind})"
+                ));
+            }
+
             if !workspace_names.contains(dep_name) {
                 continue;
             }
             internal_edges.push((dep_name.to_owned(), kind.to_owned()));
 
-            // Zero `erek-abc-*` <-> `erek-hbc-*` cross-pillar edges across ALL dependency kinds.
-            if (name.starts_with("erek-abc-") && dep_name.starts_with("erek-hbc-"))
-                || (name.starts_with("erek-hbc-") && dep_name.starts_with("erek-abc-"))
-            {
+            // Zero `erek-abc*` <-> `erek-hbc*` cross-pillar edges across ALL dependency kinds.
+            let is_abc = name == "erek-abc" || name.starts_with("erek-abc-");
+            let is_hbc = name == "erek-hbc" || name.starts_with("erek-hbc-");
+            let dep_abc = dep_name == "erek-abc" || dep_name.starts_with("erek-abc-");
+            let dep_hbc = dep_name == "erek-hbc" || dep_name.starts_with("erek-hbc-");
+            if (is_abc && dep_hbc) || (is_hbc && dep_abc) {
                 violations.push(format!(
                     "[{name}] forbidden cross-pillar dependency on `{dep_name}` ({kind})"
                 ));
@@ -155,11 +162,8 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
                 ));
             }
 
-            // Strict dev-dependency purity for foundational leaf crates (`erek-ir`, `*-isa`, `erek-pkg`).
-            if matches!(
-                name,
-                "erek-ir" | "erek-abc-isa" | "erek-hbc-isa" | "erek-pkg"
-            ) {
+            // Strict dev-dependency purity for foundational leaf crates (`erek-ir`, `erek-abc`, `erek-hbc`, `erek-pkg`).
+            if matches!(name, "erek-ir" | "erek-abc" | "erek-hbc" | "erek-pkg") {
                 violations.push(format!(
                     "[{name}] zero-dependency leaf crate must not depend on workspace crate `{dep_name}` ({kind})"
                 ));

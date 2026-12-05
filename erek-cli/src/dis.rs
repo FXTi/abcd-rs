@@ -1,11 +1,11 @@
 //! `erek dis` — disassemble `.abc` to pandasm `.pa` text or `.hbc` (`v84`–`v99`) to Hermes `.hasm` text.
 //!
-//! For `.abc`, the emitter (`erek_abc_file::pandasm::emit_file`) is byte-identical
+//! For `.abc`, the emitter (`erek_abc::pandasm::emit_file`) is byte-identical
 //! to upstream `ark_disasm`, enforced per-push by the corpus byte-diff gate
 //! (`tests/file-isa/pandasm_dis.rs`, design/cli.md §2, design/decisions.md ADR-11).
 //! Output is raw BYTES, not String: upstream prints string contents unescaped,
 //! so valid `.pa` output is not necessarily UTF-8. For `.hbc`,
-//! [`erek_hbc_file::disassemble_hbc_to_writer`] streams deterministic
+//! [`erek_hbc::disassemble_hbc_to_writer`] streams deterministic
 //! `hbcdump`-style `.hasm` text directly to the output sink.
 
 use std::io::{BufWriter, Write as _};
@@ -36,7 +36,7 @@ impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
 }
 
 fn emit_counted<W: std::io::Write>(
-    file: &erek_abc_file::File,
+    file: &erek_abc::File,
     source_name: &str,
     out: W,
 ) -> std::io::Result<usize> {
@@ -47,15 +47,12 @@ fn emit_counted<W: std::io::Write>(
             bytes: 0,
         },
     );
-    erek_abc_file::pandasm::emit_file_to_writer(file, source_name, &mut writer)?;
+    erek_abc::pandasm::emit_file_to_writer(file, source_name, &mut writer)?;
     writer.flush()?;
     Ok(writer.get_ref().bytes)
 }
 
-fn emit_hbc_counted<W: std::io::Write>(
-    file: &erek_hbc_file::HbcFile,
-    out: W,
-) -> std::io::Result<usize> {
+fn emit_hbc_counted<W: std::io::Write>(file: &erek_hbc::HbcFile, out: W) -> std::io::Result<usize> {
     let mut writer = BufWriter::with_capacity(
         IO_BUF_CAPACITY,
         CountingWriter {
@@ -63,7 +60,7 @@ fn emit_hbc_counted<W: std::io::Write>(
             bytes: 0,
         },
     );
-    erek_hbc_file::disassemble_hbc_to_writer(file, &mut writer)?;
+    erek_hbc::disassemble_hbc_to_writer(file, &mut writer)?;
     writer.flush()?;
     Ok(writer.get_ref().bytes)
 }
@@ -77,7 +74,7 @@ pub fn disassemble(module: &InputModule) -> Result<Vec<u8>, CliError> {
             &module.provenance,
             ExecContext::default(),
         )?;
-        return Ok(erek_hbc_file::disassemble_hbc(&file).into_bytes());
+        return Ok(erek_hbc::disassemble_hbc(&file).into_bytes());
     }
     let file = crate::decode_abc_arc(
         Arc::clone(&module.abc),
@@ -85,7 +82,7 @@ pub fn disassemble(module: &InputModule) -> Result<Vec<u8>, CliError> {
         &module.provenance,
         ExecContext::default(),
     )?;
-    Ok(erek_abc_file::pandasm::emit_file(
+    Ok(erek_abc::pandasm::emit_file(
         &file,
         &source_name_of(&module.provenance),
     ))

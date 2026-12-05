@@ -15,7 +15,7 @@ fn type_summary_offset_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_type_summary_field_name() });
     assert_eq!(
-        erek_abc_file::TYPE_SUMMARY_OFFSET_FIELD,
+        erek_abc::TYPE_SUMMARY_OFFSET_FIELD,
         vendor,
         "vendor renamed typeSummaryOffset (ark::TYPE_SUMMARY_FIELD_NAME)"
     );
@@ -26,7 +26,7 @@ fn module_request_phase_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_module_request_phase_idx() });
     assert_eq!(
-        erek_abc_file::MODULE_REQUEST_PHASE_FIELD,
+        erek_abc::MODULE_REQUEST_PHASE_FIELD,
         vendor,
         "vendor renamed moduleRequestPhaseIdx (ark::MODULE_REQUEST_PAHSE_IDX)"
     );
@@ -37,7 +37,7 @@ fn scope_names_record_descriptor_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_scope_names_record() });
     assert_eq!(
-        erek_abc_file::ES_SCOPE_NAMES_RECORD_DESCRIPTOR,
+        erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR,
         format!("L{vendor};"),
         "vendor renamed _ESScopeNamesRecord (ark::SCOPE_NAME_RECORD)"
     );
@@ -48,7 +48,7 @@ fn scope_names_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_scope_names_field_name() });
     assert_eq!(
-        erek_abc_file::SCOPE_NAMES_FIELD,
+        erek_abc::SCOPE_NAMES_FIELD,
         vendor,
         "vendor renamed scopeNames (ark::SCOPE_NAMES)"
     );
@@ -57,20 +57,20 @@ fn scope_names_field_matches_vendor() {
 #[test]
 fn file_type_discriminants_match_sys_and_vendor() {
     assert_eq!(
-        erek_abc_file::FileType::Invalid as i8,
+        erek_abc::FileType::Invalid as i8,
         sys::FileType::Invalid as i8
     );
     assert_eq!(
-        erek_abc_file::FileType::Dynamic as i8,
+        erek_abc::FileType::Dynamic as i8,
         sys::FileType::Dynamic as i8
     );
     assert_eq!(
-        erek_abc_file::FileType::Static as i8,
+        erek_abc::FileType::Static as i8,
         sys::FileType::Static as i8
     );
     for raw in i8::MIN..=i8::MAX {
         assert_eq!(
-            erek_abc_file::FileType::try_from(raw).map(|t| t as i8),
+            erek_abc::FileType::try_from(raw).map(|t| t as i8),
             sys::FileType::try_from(raw).map(|t| t as i8),
             "FileType discriminant mismatch at raw i8 {raw}"
         );
@@ -79,7 +79,7 @@ fn file_type_discriminants_match_sys_and_vendor() {
 
 #[test]
 fn annotation_value_type_all_tags_match_sys_and_vendor() {
-    use erek_abc_file::{
+    use erek_abc::{
         AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Class, Field, File,
         FileType, FunctionKind, LiteralValue, Method, MethodHandleType, ParamAnnotations,
         ResolvedMethodHandle, SourceLang, StringPool, Type, Version, decode, encode,
@@ -427,7 +427,7 @@ fn annotation_value_type_all_tags_match_sys_and_vendor() {
 
     let mut with_untyped_array = encoded.clone();
     with_untyped_array[types_base + 20] = Sys::Array as u8;
-    let csum = erek_abc_file::adler32_abc(&with_untyped_array[12..]);
+    let csum = erek_abc::adler32_abc(&with_untyped_array[12..]);
     with_untyped_array[8..12].copy_from_slice(&csum.to_le_bytes());
     let err_arr = decode(&with_untyped_array).expect_err("untyped Sys::Array tag must fail decode");
     assert!(
@@ -437,7 +437,7 @@ fn annotation_value_type_all_tags_match_sys_and_vendor() {
 
     let mut with_unknown = encoded.clone();
     with_unknown[types_base] = Sys::Unknown as u8;
-    let csum = erek_abc_file::adler32_abc(&with_unknown[12..]);
+    let csum = erek_abc::adler32_abc(&with_unknown[12..]);
     with_unknown[8..12].copy_from_slice(&csum.to_le_bytes());
     let err_unk = decode(&with_unknown).expect_err("Sys::Unknown tag must fail decode");
     assert!(

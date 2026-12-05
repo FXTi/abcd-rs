@@ -10,10 +10,10 @@
 //! control-flow path.
 
 use crate::common;
-use erek_abc_file::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
-use erek_abc_isa::{Bytecode, EntityId, Imm, Label, encode as encode_bytecodes};
-use erek_abc_lift::lift_file;
-use erek_abc_lower::lower_function;
+use erek_abc::isa::{Bytecode, EntityId, Imm, Label, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
+use erek_abc_ir::lift::lift_file;
+use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
 use erek_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op};
 use erek_opt::optimize_module;
@@ -210,7 +210,7 @@ fn build_try_file() -> File {
     ];
     let (bytes, offsets) = encode_bytecodes(&code_seq).unwrap();
     // Try blocks attach via a separate CodeHandle (inline code would
-    // orphan); see erek-abc-file's encode path for the same pattern.
+    // orphan); see erek-abc's encode path for the same pattern.
     let method = builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &[], 0, 0);
     let code = builder.create_code(&bytes, 0, 0);
     builder.code_add_try_block(
@@ -229,7 +229,7 @@ fn build_try_file() -> File {
         .relocate_code_id(method, offsets[1], 0, CodeEntity::String(g_name))
         .unwrap();
     builder.deduplicate();
-    erek_abc_file::decode(&builder.finalize().unwrap()).unwrap()
+    erek_abc::decode(&builder.finalize().unwrap()).unwrap()
 }
 
 fn func_by_name(module: &Module, name: &str) -> FuncId {
