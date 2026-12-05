@@ -982,3 +982,87 @@ fn r3_supercallthisrange_suppresses_ldfunction_in_v2lift_and_v2opt() {
         assert_eq!(super_calls, 2, "opt={opt}: expected 2 Supercallthisrange");
     }
 }
+
+#[test]
+fn record_typed_literal_array_field_defaults_roundtrip_lift_opt_and_lower() {
+    use erek_abc_file::pandasm::{emit_file, parse_file_with_version};
+    use erek_abc_lower::{lower_module, rewrite_file_owned};
+
+    let pa = br#"# source binary: rec_arr.abc
+
+# ====================
+# LITERALS
+
+# ====================
+# RECORDS
+
+.record Rec {
+	u1[] flags = [1, 0, 1]
+	f64[][] mat = [[1.5, -2.25], [3]]
+	panda.String[] tags = ["alpha", "beta"]
+}
+
+# ====================
+# METHODS
+
+.language ECMAScript
+.function any func_main_0(any a0, any a1, any a2) <static> {
+	ldai 0x2a
+	return
+}
+
+# ====================
+# STRING
+
+"#;
+    let parsed = parse_file_with_version(pa, V12).expect("parse .record array field defaults");
+    let orig_bytes = encode(&parsed).expect("encode original .abc");
+    let orig_decoded = decode(&orig_bytes).expect("decode original .abc");
+    let expected_pa = String::from_utf8(emit_file(&orig_decoded, "rec_arr.abc")).unwrap();
+    assert!(
+        expected_pa.contains("u1[] flags = [1, 0, 1]"),
+        "{expected_pa}"
+    );
+    assert!(
+        expected_pa.contains("f64[][] mat = [[1.5, -2.25], [3]]"),
+        "{expected_pa}"
+    );
+    assert!(
+        expected_pa.contains("panda.String[] tags = [\"alpha\", \"beta\"]"),
+        "{expected_pa}"
+    );
+
+    for opt in [false, true] {
+        let mut ir = lift_file(&orig_decoded).expect("lift .abc");
+        assert!(verify_module(&ir).is_ok());
+        if opt {
+            let _ = optimize_module(&mut ir);
+            assert!(verify_module(&ir).is_ok());
+        }
+
+        // 1. `rewrite_file_owned` (`erek rewrite` path):
+        let rw_file = rewrite_file_owned(&ir, orig_decoded.clone(), LowerOptions::default())
+            .expect("rewrite");
+        let rw_bytes = encode(&rw_file).expect("encode rewritten .abc");
+        let rw_decoded = decode(&rw_bytes).expect("decode rewritten .abc");
+        let rw_pa = String::from_utf8(emit_file(&rw_decoded, "rec_arr.abc")).unwrap();
+        assert!(
+            rw_pa.contains("u1[] flags = [1, 0, 1]")
+                && rw_pa.contains("f64[][] mat = [[1.5, -2.25], [3]]")
+                && rw_pa.contains("panda.String[] tags = [\"alpha\", \"beta\"]"),
+            "opt={opt} rewrite_file_owned lost .record array field defaults:\n{rw_pa}"
+        );
+
+        // 2. `lower_module` (standalone zero-base-file path):
+        let standalone_file = lower_module(&ir, V12).expect("lower_module standalone");
+        let st_bytes = encode(&standalone_file).expect("encode standalone .abc");
+        let st_decoded = decode(&st_bytes).expect("decode standalone .abc");
+        let st_pa = String::from_utf8(emit_file(&st_decoded, "rec_arr.abc")).unwrap();
+        assert!(
+            st_pa.contains("u1[] flags = [1, 0, 1]")
+                && st_pa.contains("f64[][] mat = [[1.5, -2.25], [3]]")
+                && st_pa.contains("panda.String[] tags = [\"alpha\", \"beta\"]"),
+            "opt={opt} lower_module lost .record array field defaults:\n{st_pa}"
+        );
+    }
+}
