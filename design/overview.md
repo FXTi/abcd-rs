@@ -6,7 +6,7 @@
 
 ## 1. Layered Workspace Architecture
 
-The default Cargo workspace comprises **20 pure-Rust crates** (`19` library/CLI crates + `erek-workspace` integration tests) organized around a strict one-way dependency ring separating `.abc`/`.hbc`/ZIP container codecs and OS/framework model packs (`erek-model-ohos`, `erek-model-rn`, `erek-model-rnoh`) from the engine-neutral semantic SSA IR and core analysis/decompile engines (with vendored C++17 `.abc` oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
+The default Cargo workspace comprises **19 pure-Rust crates** (`18` library/CLI crates + `erek-workspace` integration tests) organized around a strict one-way dependency ring separating `.abc`/`.hbc`/ZIP container codecs and OS/framework model packs (`erek-model-ohos`, `erek-model-rn`, `erek-model-rnoh`) from the engine-neutral semantic SSA IR and core analysis/decompile engines (with vendored C++17 `.abc` oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
 
 ```mermaid
 flowchart TD
@@ -17,14 +17,13 @@ flowchart TD
     MOD_RN["erek-model-rn (RN/Metro/TurboModule pack)"]
     DEC["erek-decompile (JS/TS + Split + DecompileExtension)"]
     TNT["erek-taint (IFDS + ECMA-262 summaries)"]
-    ANA["erek-analysis (CFG / Dom / Builtins / IFDS / PTA)"]
+    ANA["erek-analysis (Builtins / IFDS / PTA / CallGraph)"]
     OPT["erek-opt (Peephole / SCCP / ADCE / CopyProp / Inline)"]
     ALFT["erek-abc-lift (File → IR)"]
     HLFT["erek-hbc-lift (HbcFile → IR)"]
-    LCORE["erek-lift-core (CFG + Braun SSA + TryRegion core)"]
     ALWR["erek-abc-lower (IR → File)"]
     HLWR["erek-hbc-lower (IR → v99 .hbc)"]
-    IR["erek-ir (97-op SSA IR + Verifier)"]
+    IR["erek-ir (97-op SSA IR + ssa_build + regalloc + Verifier)"]
     AFIL["erek-abc-file (.abc decode / encode / pandasm)"]
     AISA["erek-abc-isa (.abc Bytecode codec)"]
     HFIL["erek-hbc-file (.hbc decode / v99 HbcBuilder / .hasm)"]
@@ -34,13 +33,12 @@ flowchart TD
     MOD_RNOH --> IR & ANA & TNT & MOD_OH & MOD_RN & PKG
     MOD_OH --> IR & ANA & TNT & DEC
     MOD_RN --> IR & ANA & TNT
-    DEC --> IR & ANA
+    DEC --> IR
     TNT --> IR & ANA
     ANA --> IR
     OPT --> IR
-    ALFT --> AFIL & IR & AISA & LCORE
-    HLFT --> HFIL & IR & HISA & LCORE
-    LCORE --> IR
+    ALFT --> AFIL & IR & AISA
+    HLFT --> HFIL & IR & HISA
     ALWR --> IR & AFIL & AISA
     HLWR --> IR & HFIL & HISA
     AFIL --> AISA
@@ -57,9 +55,8 @@ flowchart TD
 | `erek-hbc-isa` | Safe `202`-op Hermes `HbcOp` enum (`v84`–`v99`), `SwitchImm`/`UIntSwitchImm`/`StringSwitchImm` `CodeSlice` codec, Fenwick encoder, and `66`-entry `HbcBuiltin` catalog |
 | `erek-hbc-file` | Pure Safe Rust `.hbc` `decode` (`v84`–`v99`, `Strict`/`Forensic`), `ShapeTable`/SLD/RegExp/`DebugInfo` codecs, FIPS 180-4 SHA-1 verifier, `v99`-capable `HbcBuilder`, and `.hasm` disassembler |
 | `oracles/abc-cpp` | Excluded C++17 differential oracle workspace (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) |
-| `erek-pkg` | Pure-Rust, zero-C magic-byte unpacker for `.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH packages |
-| `erek-ir` | Frontend-neutral `97`-op SSA IR (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `frame::FrameAbi`, `verify_module`) |
-| `erek-lift-core` | Shared frontend-neutral bytecode CFG partitioner (`InsnControl::Switch`), iterative Braun `SsaBuilder`, lexical-augmented `TryRegion` dominators, and post-lift helpers |
+| `erek-pkg` | Pure-Rust, zero-C magic-byte unpacker, stored ZIP writer, and module partitioner for `.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH packages |
+| `erek-ir` | Self-contained `97`-op SSA IR kernel (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `FrameAbi`, `ssa_build` CFG + Braun SSA, `regalloc` CSSA dominance-tree coloring, `dom`/`graph`/`scc`/`usedef`, `FuncBuilder`, `verify_module`) |
 | `erek-abc-lift` | `File → Module` converter: entity resolution, literal trees, ES module records, Braun SSA construction, and exception CFG |
 | `erek-hbc-lift` | `HbcFile → Module` converter (`v84`–`v99`): `FrameAbi::HERMES_DEFAULT`, V1 `ShapeTable` & lexical environments, SLD literals, iterator/coroutine diamonds, and `DebugData` |
 | `erek-opt` | `Module → Module` SSA passes: `Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, and opt-in intra-module `inline` |

@@ -3,11 +3,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use erek_ir::{Block, BlockId, Edge, EdgeKind, FunctionData, IndexedDom, InstId, Op, ValueId};
+use crate::{Block, BlockId, Edge, EdgeKind, FunctionData, IndexedDom, InstId, Op, ValueId};
 
-use crate::arenas::IrArenas;
-use crate::cfg::RegOrAcc;
-use crate::ssa::SsaBuilder;
+use crate::ssa_build::arenas::IrArenas;
+use crate::ssa_build::cfg::RegOrAcc;
+use crate::ssa_build::ssa::SsaBuilder;
 
 /// Zero-allocation `O(1)` mapper for contiguous `fd.blocks` starting at
 /// `block_base`, with a sparse lookup fallback when `fd.blocks` is non-dense.
@@ -186,8 +186,8 @@ pub fn prune_non_throwing_exceptional_edges<A: IrArenas>(
 }
 
 /// `N18` dead-island sweep: remove blocks unreachable over the fixed point of
-/// `Normal` terminator edges ([`erek_ir::cfg::normal_succs`]) and lexical
-/// [`erek_ir::TryRegion`] coverage — whenever any block in `region.protected` is
+/// `Normal` terminator edges ([`crate::cfg::normal_succs`]) and lexical
+/// [`crate::TryRegion`] coverage — whenever any block in `region.protected` is
 /// reachable, all `region.catches` handlers stay reachable (`ADR-24` `X5`)
 /// without adding non-throwing [`EdgeKind::Exceptional`] edges to `Block.preds`.
 ///
@@ -223,7 +223,7 @@ pub fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, blo
             .insts
             .last()
             .and_then(|&iid| arenas.insts().get(iid.index()))
-            .map(|inst| erek_ir::cfg::normal_succs(&inst.op))
+            .map(|inst| crate::cfg::normal_succs(&inst.op))
             .unwrap_or_default();
         for &succ in normal.as_slice() {
             if let Some(si) = rel_map.get(succ)

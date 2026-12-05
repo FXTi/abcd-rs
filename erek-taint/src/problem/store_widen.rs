@@ -273,64 +273,15 @@ impl<'m> TaintProblem<'m> {
         }
 
         // Strictly iterative (zero-recursion) Tarjan SCC over `0..total_nodes`:
-        let mut dfn = vec![0u32; total_nodes];
-        let mut low = vec![0u32; total_nodes];
-        let mut on_stack = vec![false; total_nodes];
+        let sccs = erek_ir::tarjan_scc(total_nodes, |u| adj[u as usize].iter().copied());
         let mut raw_comp = vec![u32::MAX; total_nodes];
-        let mut raw_scc_size: Vec<u32> = Vec::new();
-        let mut tarjan_stack: Vec<usize> = Vec::new();
-        let mut work_stack: Vec<(usize, usize)> = Vec::new();
-        let mut timer = 0u32;
-
-        for start in 0..total_nodes {
-            if dfn[start] != 0 {
-                continue;
+        let mut raw_scc_size: Vec<u32> = Vec::with_capacity(sccs.len());
+        for (cid, members) in sccs.iter().enumerate() {
+            let cid_u32 = cid as u32;
+            for &u in members {
+                raw_comp[u as usize] = cid_u32;
             }
-            timer += 1;
-            dfn[start] = timer;
-            low[start] = timer;
-            on_stack[start] = true;
-            tarjan_stack.push(start);
-            work_stack.push((start, 0));
-
-            while let Some((u, pos)) = work_stack.last_mut() {
-                let u_idx = *u;
-                let children = &adj[u_idx];
-                if *pos < children.len() {
-                    let w = children[*pos] as usize;
-                    *pos += 1;
-                    if dfn[w] == 0 {
-                        timer += 1;
-                        dfn[w] = timer;
-                        low[w] = timer;
-                        on_stack[w] = true;
-                        tarjan_stack.push(w);
-                        work_stack.push((w, 0));
-                    } else if on_stack[w] && dfn[w] < low[u_idx] {
-                        low[u_idx] = dfn[w];
-                    }
-                } else {
-                    let _ = work_stack.pop();
-                    if let Some(&(parent, _)) = work_stack.last()
-                        && low[u_idx] < low[parent]
-                    {
-                        low[parent] = low[u_idx];
-                    }
-                    if low[u_idx] == dfn[u_idx] {
-                        let cid = raw_scc_size.len() as u32;
-                        let mut sz = 0u32;
-                        while let Some(popped) = tarjan_stack.pop() {
-                            on_stack[popped] = false;
-                            raw_comp[popped] = cid;
-                            sz += 1;
-                            if popped == u_idx {
-                                break;
-                            }
-                        }
-                        raw_scc_size.push(sz);
-                    }
-                }
-            }
+            raw_scc_size.push(members.len() as u32);
         }
 
         let mut raw_to_cyclic = vec![u32::MAX; raw_scc_size.len()];

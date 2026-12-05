@@ -319,6 +319,7 @@ fn pinned_store_skipped_when_source_and_dest_are_co_located() {
         .collect(),
         phi_copies: Default::default(),
         handler_phi_stores: vec![(entry, seed, phi)],
+        store_plan: Default::default(),
         num_regs: 2,
         copy_temp: None,
         call_window_base: None,

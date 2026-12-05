@@ -24,7 +24,6 @@ members = [
     "erek-hbc-isa",
     "erek-hbc-file",
     "erek-ir",
-    "erek-lift-core",
     "erek-abc-lift",
     "erek-abc-lower",
     "erek-hbc-lift",
@@ -76,7 +75,6 @@ erek-abc-file = { path = "erek-abc-file" }
 erek-hbc-isa = { version = "0.1.0-alpha.1", path = "erek-hbc-isa" }
 erek-hbc-file = { path = "erek-hbc-file" }
 erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
-erek-lift-core = { path = "erek-lift-core" }
 erek-abc-lift = { path = "erek-abc-lift" }
 erek-abc-lower = { path = "erek-abc-lower" }
 erek-hbc-lift = { path = "erek-hbc-lift" }
@@ -111,7 +109,6 @@ erek-model-rn = { workspace = true }
 erek-model-rnoh = { workspace = true }
 erek-hbc-isa = { workspace = true }
 erek-hbc-file = { workspace = true }
-erek-lift-core = { workspace = true }
 erek-hbc-lift = { workspace = true }
 erek-hbc-lower = { workspace = true }
 erek-pkg = { workspace = true }

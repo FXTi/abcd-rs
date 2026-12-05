@@ -78,4 +78,12 @@ pub enum Error {
     /// `read()` was asked for an entry that does not exist.
     #[error("entry not found: {0}")]
     EntryNotFound(String),
+    /// An archive entry path is unsafe or invalid for writing (`StoredZipBuilder`).
+    #[error("invalid archive entry path {name:?}: {reason}")]
+    InvalidEntryPath {
+        /// Rejected entry path.
+        name: String,
+        /// Validation failure reason.
+        reason: &'static str,
+    },
 }

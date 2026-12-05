@@ -1,17 +1,17 @@
-//! Integration tests for `erek_lift_core::cfg` and `erek_lift_core::arenas`:
+//! Integration tests for `erek_ir::ssa_build::cfg` and `erek_ir::ssa_build::arenas`:
 //! leader partitioning, multi-arm switch deduplication, `R2-C2` throwing-aware
 //! `try` boundary splitting, `R2-C1` handler-liveness pre-write splitting
 //! (both accumulator-seeded and `Catch`-dest-reg-seeded handlers), `CfgError`
 //! bounds validation, `LocalArenas`, `emit_inst`, and `shrink_function_data`.
 
+use erek_ir::ssa_build::{
+    CfgError, CfgInsn, InsnControl, IrArenas, LocalArenas, RawCatch, RawTryBlock, RegOrAcc,
+    build_raw_cfg, emit_inst, shrink_function_data,
+};
 use erek_ir::{
     Block, BlockId, Catch, ClassId, ColumnEntry, Const, DebugData, Edge, EdgeKind, FunctionData,
     FunctionKind, LineEntry, LocalName, LocalScope, Module, Op, Sym, TryRegion, Ty, Value,
     ValueDef, ValueId,
-};
-use erek_lift_core::{
-    CfgError, CfgInsn, InsnControl, IrArenas, LocalArenas, RawCatch, RawTryBlock, RegOrAcc,
-    build_raw_cfg, emit_inst, shrink_function_data,
 };
 
 /// Neutral synthetic VM instruction covering both accumulator+register and

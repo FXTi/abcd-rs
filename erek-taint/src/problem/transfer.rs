@@ -2175,63 +2175,12 @@ pub(super) fn propagate_summary_elem_readers(
     }
 
     // Iterative Tarjan's SCC (`sccs` emitted in reverse topological order: `0` = sink).
-    let mut index = vec![u32::MAX; n];
-    let mut lowlink = vec![u32::MAX; n];
-    let mut on_stack = vec![false; n];
+    let sccs = erek_ir::tarjan_scc(n, |u| adj[u as usize].iter().copied());
     let mut scc_of = vec![u32::MAX; n];
-    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n);
-    let mut call_stack: Vec<(u32, usize)> = Vec::new();
-    let mut sccs: Vec<Vec<u32>> = Vec::new();
-    let mut next_index = 0u32;
-
-    for start in 0..n {
-        if index[start] != u32::MAX {
-            continue;
-        }
-        index[start] = next_index;
-        lowlink[start] = next_index;
-        next_index += 1;
-        on_stack[start] = true;
-        tarjan_stack.push(start as u32);
-        call_stack.push((start as u32, 0));
-
-        while let Some((u_u32, edge_idx)) = call_stack.last_mut() {
-            let u = *u_u32 as usize;
-            let ei = *edge_idx;
-            if ei < adj[u].len() {
-                *edge_idx += 1;
-                let w = adj[u][ei] as usize;
-                if index[w] == u32::MAX {
-                    index[w] = next_index;
-                    lowlink[w] = next_index;
-                    next_index += 1;
-                    on_stack[w] = true;
-                    tarjan_stack.push(w as u32);
-                    call_stack.push((w as u32, 0));
-                } else if on_stack[w] {
-                    lowlink[u] = lowlink[u].min(index[w]);
-                }
-            } else {
-                call_stack.pop();
-                if let Some(&(parent_u32, _)) = call_stack.last() {
-                    let p = parent_u32 as usize;
-                    lowlink[p] = lowlink[p].min(lowlink[u]);
-                }
-                if lowlink[u] == index[u] {
-                    let cid = sccs.len() as u32;
-                    let mut comp = Vec::new();
-                    while let Some(w_u32) = tarjan_stack.pop() {
-                        let w = w_u32 as usize;
-                        on_stack[w] = false;
-                        scc_of[w] = cid;
-                        comp.push(w_u32);
-                        if w == u {
-                            break;
-                        }
-                    }
-                    sccs.push(comp);
-                }
-            }
+    for (cid, comp) in sccs.iter().enumerate() {
+        let cid_u32 = cid as u32;
+        for &w_u32 in comp {
+            scc_of[w_u32 as usize] = cid_u32;
         }
     }
 

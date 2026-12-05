@@ -55,7 +55,7 @@ All CI triggers are 100% automatic (`pull_request`, `push` to `main`, daily `sch
 
 ### Tier 4 — Automatic FFI Sanitizers & Scheduled/Main Coverage
 - **`asan-ubsan` & `tsan`** *(automatic when `changes.outputs.ffi_changed == 'true'`, plus `main` / nightly / `workflow_dispatch`)*: Nightly Clang + Rust `-Zbuild-std` Address/UB sanitizers on `oracles/abc-cpp` C++17 FFI and `erek-cli`, plus ThreadSanitizer across `oracles/abc-cpp` FFI boundaries and multi-threaded Rayon pipelines (`erek-abc-lift`, `erek-hbc-lift`, `erek-cli`).
-- **`coverage` (`3` parallel Codecov-flagged lanes on `main` / nightly / `workflow_dispatch`)**: `front` (`pkg` + `abc/hbc isa` + `abc/hbc file` + `lift-core` + `abc/hbc lift` + `abc/hbc lower`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn` + `model-rnoh`), and `decompile-cli` (`decompile` + `cli` + `erek`), merging automatically via Codecov `flags`.
+- **`coverage` (`3` parallel Codecov-flagged lanes on `main` / nightly / `workflow_dispatch`)**: `front` (`pkg` + `abc/hbc isa` + `abc/hbc file` + `abc/hbc lift` + `abc/hbc lower`), `middle` (`ir` + `opt` + `analysis` + `taint` + `model-ohos` + `model-rn` + `model-rnoh`), and `decompile-cli` (`decompile` + `cli` + `erek`), merging automatically via Codecov `flags`.
 
 ### Dependency Caching Policy
 - `Swatinem/rust-cache@v2` is enabled on standard build lanes with **`save-if: ${{ github.ref == 'refs/heads/main' }}`** so `main` warms clean dependency caches while PRs read without evicting the 10 GB cache quota. Coverage and sanitizer jobs remain uncached.

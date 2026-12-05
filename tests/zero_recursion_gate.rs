@@ -34,7 +34,6 @@ const CRATES: &[&str] = &[
     "erek-hbc-file",
     "erek-pkg",
     "erek-ir",
-    "erek-lift-core",
     "erek-abc-lift",
     "erek-hbc-lift",
     "erek-opt",

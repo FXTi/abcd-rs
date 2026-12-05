@@ -69,23 +69,41 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod build;
 pub mod cfg;
+pub mod collections;
 pub mod consts;
+pub mod dom;
 pub mod effects;
 pub mod frame;
 pub mod function;
+pub mod graph;
 pub mod id;
 pub mod module;
 pub mod op;
+pub mod parallel_copy;
+pub mod query;
+pub mod regalloc;
 pub mod remap;
+pub mod scc;
+pub mod ssa_build;
 pub mod symbol;
 pub mod ty;
+pub mod usedef;
 pub mod verify;
 
+pub use build::FuncBuilder;
+
 pub use cfg::{
-    DomTree, ExceptionHandlerMap, IndexedDom, NormalSuccs, augmented_succs,
-    augmented_succs_throwing, augmented_succs_with_map, block_may_throw, block_succs, compute_rpo,
-    compute_rpo_with, inst_succs, normal_succs,
+    DomTree, Dominators, ExceptionHandlerMap, IndexedDom, NormalSuccs, PostDominators,
+    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, back_edges,
+    back_edges_in_blocks, block_may_throw, block_succs, compute_rpo, compute_rpo_with, inst_succs,
+    natural_loop, normal_succs, reachable_blocks, reachable_from,
+};
+pub use collections::{
+    BitSet, BitSetOnesIter, DeltaScratch, DetBuildHasher, DetHashMap, DetHashSet, DetIntHasher,
+    HybridBitSet, HybridBitSetIter, WordAcc, det_hash, det_hash_map_with_capacity,
+    det_hash_set_with_capacity,
 };
 pub use consts::{Const, ConstPool, ConstPoolOverflow, LitMethodKind, TypedArrayTag};
 pub use effects::{AllocKind, CallEffect, Effects, MemClasses};
@@ -105,9 +123,16 @@ pub use op::{
     LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, SuperCheck,
     SuperKey, SwitchData, UnOp,
 };
+pub use parallel_copy::{CopyResolveError, resolve_parallel_copies};
+pub use query::{
+    const_id_of, const_str, const_string_sym, peel_closure_func, peel_movs,
+    peel_movs_and_hole_checks,
+};
 pub use remap::{FragmentRemapper, IdRemapper, modules_structurally_eq, remap_module_body};
+pub use scc::tarjan_scc;
 pub use symbol::{SymbolTable, SymbolTableOverflow};
 pub use ty::{DynPrim, StaticTy, Ty};
+pub use usedef::UseDefChains;
 pub use verify::{
     VerifyError, VerifyErrorKind, VerifyReport, VerifyWarning, VerifyWarningKind, verify_func,
     verify_module,

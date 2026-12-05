@@ -6,7 +6,7 @@ Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`desi
 
 `erek-decompile` consumes a lifted `erek_ir::Module` and emits readable, semantics-preserving JS/TS/ArkTS source code.
 
-- **Strict crate-graph boundary**: the library depends **only** on `erek-ir` and `erek-analysis` (plus `rayon` for deterministic parallel per-function preparation). It never depends on container or ISA crates (`erek-abc-file*`, `erek-abc-isa*`), nor on `erek-abc-lift`, `erek-abc-lower`, or `erek-opt`.
+- **Strict crate-graph boundary**: the library depends **strictly** on `erek-ir` as its sole internal workspace dependency (`0` dependency on `erek-analysis`, plus `rayon` for deterministic parallel per-function preparation). It never depends on `erek-analysis`, container or ISA crates (`erek-abc-file*`, `erek-abc-isa*`, `erek-hbc-file*`, `erek-hbc-isa*`), nor on `erek-abc-lift`, `erek-abc-lower`, `erek-hbc-lift`, `erek-hbc-lower`, or `erek-opt`.
 - **Pipeline contract (`design/decompile.md` §3.2)**: **never run `erek-opt::inline` before decompilation**. Function inlining erases source call boundaries — the primary structural unit readers rely on — and expression recovery expects pre-inlined SSA definitions and per-function `FunctionData::dialect` / `FunctionData::frame_abi` (`FrameAbi::DYNAMIC_DEFAULT` `[func][new.target][this]`, `FrameAbi::HERMES_DEFAULT` `[this]`, and `Dialect::StaticArkTS` typed frames; [`design/ir.md`](../design/ir.md)).
 
 ## Three-Stage Pipeline & Presentation Modes

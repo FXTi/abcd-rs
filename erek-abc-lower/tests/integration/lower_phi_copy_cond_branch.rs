@@ -88,11 +88,9 @@ fn phi_copies_for_untaken_successor_clobber_taken_path() {
     let alloc = RegAlloc {
         allocation,
         phi_copies,
-        handler_phi_stores: Vec::new(),
         num_regs: 6,
         copy_temp: Some(RegSlot::Reg(15)),
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     };
 
     let rpo = regalloc::compute_rpo(&module, func);

@@ -7,12 +7,11 @@
 //! they are reviewed, hand-written expectations — not snapshots.
 
 use crate::common;
-use erek_analysis::dataflow::UseDefChains;
 use erek_decompile::dump::{dump_func, dump_module};
 use erek_decompile::recover::{builder_hook, recover_func};
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{BinOp, CallKind, CmpOp, PropKey, SuperCheck, SuperKey, UnOp};
-use erek_ir::{Const, DebugData, Edge, EdgeKind, LocalName, LocalScope, Op};
+use erek_ir::{Const, DebugData, Edge, EdgeKind, LocalName, LocalScope, Op, UseDefChains};
 
 use common::*;
 

@@ -13,6 +13,9 @@ pub enum RegOrAcc {
     Reg(u16),
 }
 
+/// Frontend-neutral alias for [`RegOrAcc`].
+pub type SlotOrAcc = RegOrAcc;
+
 /// Control-flow transfer behavior of a single decoded bytecode instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InsnControl {
@@ -48,8 +51,8 @@ pub trait CfgInsn {
     /// Control-flow transfer behavior of this instruction at index `pc`.
     fn control(&self, pc: usize) -> InsnControl;
 
-    /// Returns `true` if translating this instruction can emit any [`erek_ir::Op`]
-    /// whose [`erek_ir::Op::effects`] has `may_throw == true`.
+    /// Returns `true` if translating this instruction can emit any [`crate::Op`]
+    /// whose [`crate::Op::effects`] has `may_throw == true`.
     fn may_throw_ir(&self) -> bool;
 
     /// Invoke `f` for every virtual location read by this instruction.

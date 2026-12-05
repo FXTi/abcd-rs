@@ -84,7 +84,6 @@ mod uncaught;
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -157,57 +156,8 @@ type ModuleSlotUsers = HashMap<(ClassId, u32), Vec<FuncId>>;
 type ProxyBridgePropIndex = HashMap<ValueId, Vec<(Sym, ValueId)>>;
 type VariadicOpsMap = DetHashMap<FuncId, Box<[(InstId, Option<u16>)]>>;
 
-/// Deterministic fixed-seed integer mixer for lookup-only internal memo tables
-/// (`N20`-safe, zero `unsafe`, zero `RandomState` SipHash overhead).
-#[derive(Default)]
-pub(crate) struct DetIntHasher(u64);
-
-impl DetIntHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for DetIntHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &c in chunks {
-            self.mix(u64::from_le_bytes(c));
-        }
-        if !rem.is_empty() {
-            let mut buf = [0u8; 8];
-            buf[..rem.len()].copy_from_slice(rem);
-            self.mix(u64::from_le_bytes(buf));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-pub(crate) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DetIntHasher>>;
-pub(crate) type DetHashSet<K> = HashSet<K, BuildHasherDefault<DetIntHasher>>;
+pub(crate) type DetHashMap<K, V> = erek_ir::collections::DetHashMap<K, V>;
+pub(crate) type DetHashSet<K> = erek_ir::collections::DetHashSet<K>;
 
 /// The taint problem over a module + call graph + the rung-selected
 /// alias oracle ([`Oracle`]: rung-0 baseline, rung-1 demand-driven

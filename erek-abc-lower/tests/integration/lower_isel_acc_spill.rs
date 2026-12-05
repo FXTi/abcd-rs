@@ -52,12 +52,8 @@ fn byvalue_store_reads_the_computed_object_from_its_home() {
             (v, RegSlot::Reg(1)),
             (p, RegSlot::Reg(2)),
         ]),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs: 3,
-        copy_temp: None,
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     };
 
     let suppression = fusion::analyze(&module, &module.functions[func.index()].blocks);

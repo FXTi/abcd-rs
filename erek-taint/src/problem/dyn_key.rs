@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::callgraph::ClosedDispatchOracle;
+use erek_analysis::dataflow::classify_dyn_prop_key;
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_analysis::dataflow::{classify_dyn_prop_key, const_string_sym};
 use erek_ir::op::SuperKey;
+use erek_ir::query::const_string_sym;
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
 use erek_ir::{
     BinOp, BlockId, CallKind, ClassId, Const, ConstId, FuncId, InstId, LexEnvKind, LitMethodKind,

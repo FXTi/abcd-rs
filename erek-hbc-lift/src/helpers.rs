@@ -4,12 +4,12 @@
 //! `WeakMap` brand checks, `setFunctionName`, `makeAsyncIterator`, `ThrowIfUndefined`,
 //! and `ThrowIfThisInitialized`).
 
+use erek_ir::ssa_build::{emit_inst, shrink_function_data};
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, Dialect, Edge, EdgeKind,
     EnvBase, FrameAbi, FuncRole, FunctionData, FunctionKind, LexEnvKind, Module, Op, OwnStoreKind,
     PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
 };
-use erek_lift_core::{emit_inst, shrink_function_data};
 
 use crate::backend::SharedModuleBase;
 use crate::prescan::{CreateGenHelpers, HelperFuncIds, MakeAsyncIterHelpers, SpawnAsyncHelpers};

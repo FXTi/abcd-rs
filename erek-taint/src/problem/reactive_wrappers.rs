@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use erek_analysis::builtins::is_console_telemetry_builtin;
-use erek_analysis::dataflow::heap::peel_movs;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::dataflow::{ParamBinding, param_binding};
 use erek_ir::op::UnOp;
+use erek_ir::query::peel_movs_and_hole_checks;
 use erek_ir::{
     CallKind, ClassId, Const, ConstId, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
     ValueDef, ValueId,
@@ -42,26 +42,6 @@ impl ThinChannelWrapper {
             Self::Writer { inner_calls, .. } | Self::Reader { inner_calls, .. } => inner_calls,
         }
     }
-}
-
-#[inline]
-fn peel_movs_and_hole_checks(module: &Module, mut val: ValueId) -> ValueId {
-    for _ in 0..32 {
-        let pv = peel_movs(module, val);
-        let Some(ValueDef::Inst(iid)) = module.value(pv).map(|v| v.def) else {
-            return pv;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(
-                Op::ThrowUndefinedIfHole { value, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value, .. },
-            ) if *value != pv => {
-                val = *value;
-            }
-            _ => return pv,
-        }
-    }
-    peel_movs(module, val)
 }
 
 #[inline]

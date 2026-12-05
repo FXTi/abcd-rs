@@ -901,11 +901,33 @@ fn wave42_delta_scratch_zero_copy_ultra_sparse_spilled_and_factored_slab_settlin
     let (_, peak_dn_cap) = scratch.active_or_spare_caps();
     assert!(peak_dn_cap >= 120);
 
+    let is_spilled = |s: &HybridBitSet| !s.is_inline_zero_cap() && !s.is_dense();
+    let spilled_cap = |s: &mut HybridBitSet| -> Option<usize> {
+        if !is_spilled(s) {
+            return None;
+        }
+        let mut tmp = DeltaScratch::new();
+        tmp.drain_from(s);
+        let (sp, _) = tmp.active_or_spare_caps();
+        *s = std::mem::take(&mut tmp.set);
+        Some(sp)
+    };
+    let dense_cap = |s: &mut HybridBitSet| -> Option<usize> {
+        if !s.is_dense() {
+            return None;
+        }
+        let mut tmp = DeltaScratch::new();
+        tmp.drain_from(s);
+        let (_, dn) = tmp.active_or_spare_caps();
+        *s = std::mem::take(&mut tmp.set);
+        Some(dn)
+    };
+
     let mut prime_sp = HybridBitSet::new();
     for k in 0..30u32 {
         prime_sp.insert((k * 10) * 64 + 7);
     }
-    assert!(prime_sp.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&prime_sp));
     acc.or_bitset(&prime_sp);
     acc.drain_into_scratch(&mut scratch);
     let (peak_sp_cap, retained_dn_cap) = scratch.active_or_spare_caps();
@@ -917,14 +939,14 @@ fn wave42_delta_scratch_zero_copy_ultra_sparse_spilled_and_factored_slab_settlin
     for w in 0..6u32 {
         small_sp.insert(w * 64 + 11);
     }
-    let orig_sp_ptr_cap = small_sp.spilled_ptr_and_cap().unwrap();
-    assert!(orig_sp_ptr_cap.1 < peak_sp_cap);
+    let orig_sp_cap = spilled_cap(&mut small_sp).unwrap();
+    assert!(orig_sp_cap < peak_sp_cap);
     scratch.drain_from(&mut small_sp);
     assert!(small_sp.is_inline_zero_cap() && small_sp.is_empty());
     assert_eq!(
-        scratch.set.spilled_ptr_and_cap(),
-        Some(orig_sp_ptr_cap),
-        "DeltaScratch::drain_from must move Spilled Vec pointer with zero element copying"
+        spilled_cap(&mut scratch.set),
+        Some(orig_sp_cap),
+        "DeltaScratch::drain_from must move Spilled Vec buffer with zero element copying"
     );
     assert_eq!(scratch.active_or_spare_caps(), (peak_sp_cap, peak_dn_cap));
 
@@ -932,21 +954,21 @@ fn wave42_delta_scratch_zero_copy_ultra_sparse_spilled_and_factored_slab_settlin
     for w in 0..40u32 {
         small_dn.insert(w * 64 + 17);
     }
-    let orig_dn_ptr_cap = small_dn.dense_ptr_and_cap().unwrap();
-    assert!(orig_dn_ptr_cap.1 < peak_dn_cap);
+    let orig_dn_cap = dense_cap(&mut small_dn).unwrap();
+    assert!(orig_dn_cap < peak_dn_cap);
     scratch.drain_from(&mut small_dn);
     assert!(small_dn.is_inline_zero_cap() && small_dn.is_empty());
     assert_eq!(
-        scratch.set.dense_ptr_and_cap(),
-        Some(orig_dn_ptr_cap),
-        "DeltaScratch::drain_from must move Dense Vec pointer with zero element copying"
+        dense_cap(&mut scratch.set),
+        Some(orig_dn_cap),
+        "DeltaScratch::drain_from must move Dense Vec buffer with zero element copying"
     );
     assert_eq!(scratch.active_or_spare_caps(), (peak_sp_cap, peak_dn_cap));
 
     // Next `WordAcc::drain_into_scratch` reuses the retained `peak_sp_cap` buffer!
     acc.or_bitset(&prime_sp);
     acc.drain_into_scratch(&mut scratch);
-    assert_eq!(scratch.set.spilled_ptr_and_cap().unwrap().1, peak_sp_cap);
+    assert_eq!(spilled_cap(&mut scratch.set), Some(peak_sp_cap));
 
     // 3. Ultra-sparse `200`-block set (`stride 10` words, `max_w = 1990`, `< 25%` occupancy)
     //    stays `Spilled` across `insert`, `union_with`, `propagate_into`, and `WordAcc`!
@@ -959,13 +981,13 @@ fn wave42_delta_scratch_zero_copy_ultra_sparse_spilled_and_factored_slab_settlin
     }
     assert_eq!(ultra_sparse.len(), 200);
     assert!(
-        ultra_sparse.spilled_ptr_and_cap().is_some() && !ultra_sparse.is_dense(),
+        is_spilled(&ultra_sparse),
         "200 ultra-sparse blocks (< 25% occupancy) must stay Spilled"
     );
     assert_eq!(ultra_sparse.iter().collect::<BTreeSet<_>>(), exp_ultra);
     acc.or_bitset(&ultra_sparse);
     acc.drain_into_scratch(&mut scratch);
-    assert!(scratch.set.spilled_ptr_and_cap().is_some() && !scratch.set.is_dense());
+    assert!(is_spilled(&scratch.set));
 
     // 4. `FactoredGraph` sparse `v_delta` slab recycling + dual `(VId, UncVId)` settling
     //    in both arrival orders (normal-then-uncaught AND uncaught-then-normal).

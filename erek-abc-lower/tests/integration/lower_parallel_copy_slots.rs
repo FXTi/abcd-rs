@@ -68,11 +68,9 @@ fn run_edge_copies(
     let alloc = RegAlloc {
         allocation,
         phi_copies,
-        handler_phi_stores: Vec::new(),
         num_regs: 16,
         copy_temp: Some(RegSlot::Reg(15)),
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     };
 
     let rpo = regalloc::compute_rpo(&module, func);

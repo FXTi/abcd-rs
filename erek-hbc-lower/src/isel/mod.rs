@@ -19,6 +19,7 @@ use erek_hbc_file::V1_PROPERTY_CACHING_DISABLED;
 use erek_hbc_isa::{
     HbcBuiltin, HbcOp, HbcVersion, Label, Reg, call_arg_reg_for, call_this_reg_for,
 };
+use erek_ir::regalloc::HandlerStorePlan;
 use erek_ir::{
     BinOp, BlockId, CallKind, Const, EdgeKind, FuncId, FunctionData, Loc, Modifiers, Module, Op,
     OwnStoreKind, Sym, ValueDef, ValueId,
@@ -673,7 +674,7 @@ pub(crate) struct FunctionLowerOut {
 fn emit_entry_prologue(
     ctx: &mut IselCtx<'_, '_>,
     declared_globals: &[Sym],
-    inline_phi_stores: &HashMap<(BlockId, ValueId), Vec<ValueId>>,
+    store_plan: &HandlerStorePlan,
 ) -> Result<(), LowerError> {
     if let Some(cls_reg) = ctx.alloc.cls_env_reg {
         ctx.emit(HbcOp::GetParentEnvironment {
@@ -707,7 +708,7 @@ fn emit_entry_prologue(
                 ctx.emit(HbcOp::LoadConstUndefined { dst: d8 });
             }
             ctx.finish_dst(wb, d8);
-            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, inline_phi_stores)?;
+            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, store_plan)?;
         }
         cursor += 1;
     }
@@ -716,7 +717,7 @@ fn emit_entry_prologue(
             let (d8, wb) = ctx.prepare_dst_reg8(Some(pval), 0)?;
             ctx.emit(HbcOp::GetNewTarget { dst: d8 });
             ctx.finish_dst(wb, d8);
-            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, inline_phi_stores)?;
+            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, store_plan)?;
         }
         cursor += 1;
     }
@@ -753,7 +754,7 @@ fn emit_entry_prologue(
                 });
                 ctx.finish_dst(wb, d8);
             }
-            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, inline_phi_stores)?;
+            emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, store_plan)?;
         }
         cursor += 1;
     }
@@ -770,7 +771,7 @@ fn emit_entry_prologue(
             param_idx: formal_idx,
         });
         ctx.finish_dst(wb, d8);
-        emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, inline_phi_stores)?;
+        emit_post_def_phi_stores(ctx, ctx.cur_bb, pval, store_plan)?;
         cursor += 1;
         formal_idx += 1;
     }
@@ -792,7 +793,7 @@ fn emit_entry_prologue(
             lazy_reg: s_lazy,
         });
         ctx.finish_dst(wb, d8);
-        emit_post_def_phi_stores(ctx, ctx.cur_bb, argc_val, inline_phi_stores)?;
+        emit_post_def_phi_stores(ctx, ctx.cur_bb, argc_val, store_plan)?;
     }
 
     if let Some(ce_reg) = ctx.alloc.cur_env_reg {
@@ -824,7 +825,7 @@ fn emit_entry_prologue(
     for cval in entry_consts {
         if let Some(ValueDef::Const(cid)) = ctx.module.value(cval).map(|v| v.def) {
             compute::lower_load_const(ctx, Some(cval), cid)?;
-            emit_post_def_phi_stores(ctx, ctx.cur_bb, cval, inline_phi_stores)?;
+            emit_post_def_phi_stores(ctx, ctx.cur_bb, cval, store_plan)?;
         }
     }
 
@@ -835,9 +836,10 @@ fn emit_post_def_phi_stores(
     ctx: &mut IselCtx<'_, '_>,
     bb: BlockId,
     val: ValueId,
-    inline_phi_stores: &HashMap<(BlockId, ValueId), Vec<ValueId>>,
+    store_plan: &HandlerStorePlan,
 ) -> Result<(), LowerError> {
-    if let Some(phi_targets) = inline_phi_stores.get(&(bb, val)) {
+    let phi_targets = store_plan.after_def(bb, val);
+    if !phi_targets.is_empty() {
         let src_r = ctx.reg_of(val)?;
         for &phi_res in phi_targets {
             let dst_r = ctx.reg_of(phi_res)?;
@@ -872,20 +874,7 @@ pub(crate) fn lower_function(
         .unwrap_or(false);
     let is_strict = func.modifiers.contains(Modifiers::STRICT);
     let facts = prescan_function_for_isel(module, info, &alloc.rpo, &alloc.entry_consts, is_root);
-
-    let call_tail = if facts.max_call_argc > 0 {
-        facts
-            .max_call_argc
-            .checked_add(7)
-            .ok_or(LowerError::RegisterOverflow(func_id))?
-    } else {
-        0
-    };
-    let frame_size = alloc
-        .num_local_regs
-        .checked_add(call_tail)
-        .ok_or(LowerError::RegisterOverflow(func_id))?
-        .max(1);
+    let frame_size = alloc.sh_locals_frame_size(func_id, facts.max_call_argc)?;
 
     let formal_start = func.frame_abi.slots.formal_offset();
     let formal_end = func
@@ -900,43 +889,8 @@ pub(crate) fn lower_function(
         rpo_of_bb.insert(bb, idx);
     }
 
-    // Partition `alloc.handler_phi_stores` into block-start stores vs post-definition stores (`N21`).
-    let mut def_in_bb: HashSet<(BlockId, ValueId)> = HashSet::new();
     let entry_bb = alloc.rpo[0];
-    for &pv in &func.params {
-        def_in_bb.insert((entry_bb, pv));
-    }
-    for &cv in &alloc.entry_consts {
-        def_in_bb.insert((entry_bb, cv));
-    }
-    for &bb in &alloc.rpo {
-        if let Some(blk) = module.block(bb) {
-            for &iid in &blk.insts {
-                if let Some(inst) = module.inst(iid)
-                    && !inst.op.is_phi()
-                    && let Some(res) = inst.result
-                {
-                    def_in_bb.insert((bb, res));
-                }
-            }
-        }
-    }
-
-    let mut block_start_phi_stores: HashMap<BlockId, Vec<(ValueId, ValueId)>> = HashMap::new();
-    let mut inline_phi_stores: HashMap<(BlockId, ValueId), Vec<ValueId>> = HashMap::new();
-    for &(pred_bb, src_v, phi_res) in &alloc.handler_phi_stores {
-        if def_in_bb.contains(&(pred_bb, src_v)) {
-            inline_phi_stores
-                .entry((pred_bb, src_v))
-                .or_default()
-                .push(phi_res);
-        } else {
-            block_start_phi_stores
-                .entry(pred_bb)
-                .or_default()
-                .push((src_v, phi_res));
-        }
-    }
+    let store_plan = &alloc.store_plan;
 
     let mut handler_excs_by_bb: HashMap<BlockId, Vec<ValueId>> = HashMap::new();
     for tr in &func.try_regions {
@@ -1031,15 +985,13 @@ pub(crate) fn lower_function(
         }
 
         if r_idx == 0 {
-            emit_entry_prologue(&mut ctx, &facts.declared_globals, &inline_phi_stores)?;
+            emit_entry_prologue(&mut ctx, &facts.declared_globals, store_plan)?;
         }
 
-        if let Some(start_stores) = block_start_phi_stores.get(&bb) {
-            for &(src_v, phi_res) in start_stores {
-                let src_r = ctx.reg_of(src_v)?;
-                let dst_r = ctx.reg_of(phi_res)?;
-                ctx.emit_mov(dst_r, src_r);
-            }
+        for &(src_v, phi_res) in store_plan.at_block_entry(bb) {
+            let src_r = ctx.reg_of(src_v)?;
+            let dst_r = ctx.reg_of(phi_res)?;
+            ctx.emit_mov(dst_r, src_r);
         }
 
         if let Some(blk) = module.block(bb) {
@@ -1052,7 +1004,7 @@ pub(crate) fn lower_function(
                 if !inst.op.is_phi()
                     && let Some(res_v) = inst.result
                 {
-                    emit_post_def_phi_stores(&mut ctx, bb, res_v, &inline_phi_stores)?;
+                    emit_post_def_phi_stores(&mut ctx, bb, res_v, store_plan)?;
                 }
             }
         }
@@ -1111,13 +1063,7 @@ pub(crate) fn lower_function(
         0
     });
     if min_required_argc > 0 {
-        let min_tail = min_required_argc
-            .checked_add(7)
-            .ok_or(LowerError::RegisterOverflow(func_id))?;
-        let min_frame = alloc
-            .num_local_regs
-            .checked_add(min_tail)
-            .ok_or(LowerError::RegisterOverflow(func_id))?;
+        let min_frame = alloc.sh_locals_frame_size(func_id, min_required_argc)?;
         if frame_size < min_frame {
             return Err(LowerError::RegisterOverflow(func_id));
         }

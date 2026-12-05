@@ -191,10 +191,12 @@ fn read_all(archive: &ZipArchive<'_>, input: &[u8]) {
         }
     }
     if let Ok(modules) = erek_pkg::pkg_modules(input) {
+        let _ = erek_pkg::partition_modules(&modules);
         for m in &modules {
             let _ = m.manifest_summary();
         }
     }
+    let _ = erek_pkg::unpack_and_partition(input);
     let _ = erek_pkg::classify_payload(input);
     let _ = erek_pkg::detect_bytecode_kind(input);
     let _ = erek_pkg::peek_hbc_version(input);

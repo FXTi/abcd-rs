@@ -531,28 +531,21 @@ pub fn select_with_options(
     let mut entry_consts = regalloc::frame_init_consts(module, func_id);
     entry_consts.sort_unstable_by(|a, b| b.cmp(a));
 
-    let mut after_def_stores: HashMap<ValueId, Vec<(ValueId, ValueId)>> = HashMap::new();
-    let mut block_start_stores: HashMap<BlockId, Vec<(ValueId, ValueId)>> = HashMap::new();
-    for &(pred, src, dst) in &alloc.handler_phi_stores {
-        let defined_in_pred = match module.value(src).map(|v| v.def) {
-            Some(ValueDef::Inst(i)) => module
-                .inst(i)
-                .is_some_and(|inst| !inst.op.is_phi() && inst.block == pred),
-            Some(ValueDef::Const(_)) => pred == entry_block,
-            _ => false,
-        };
-        if defined_in_pred {
-            after_def_stores.entry(src).or_default().push((src, dst));
-        } else {
-            block_start_stores.entry(pred).or_default().push((src, dst));
-        }
-    }
-    for stores in block_start_stores.values_mut() {
-        stores.sort_unstable();
-    }
-    for stores in after_def_stores.values_mut() {
-        stores.sort_unstable();
-    }
+    let fallback_store_plan;
+    let store_plan = if !alloc.handler_phi_stores.is_empty()
+        && alloc.store_plan.inst_write_through.is_empty()
+        && alloc.store_plan.value_write_through.is_empty()
+        && alloc.store_plan.block_entry_write_through.is_empty()
+    {
+        fallback_store_plan = erek_ir::regalloc::partition_handler_phi_stores(
+            module,
+            func_id,
+            &alloc.handler_phi_stores,
+        );
+        &fallback_store_plan
+    } else {
+        &alloc.store_plan
+    };
 
     let mut block_inst_pcs: HashMap<BlockId, Vec<(InstId, usize)>> =
         HashMap::with_capacity(rpo.len());
@@ -660,8 +653,9 @@ pub fn select_with_options(
 
         // R3-X3: Sequentialize parallel handler-phi stores in slot space so
         // swaps/WAR chains never overwrite an unread source.
-        if let Some(stores) = block_start_stores.get(&bb) {
-            emit_pinned_stores(func_id, stores, alloc, &mut codes)?;
+        let block_entry_stores = store_plan.at_block_entry(bb);
+        if !block_entry_stores.is_empty() {
+            emit_pinned_stores(func_id, block_entry_stores, alloc, &mut codes)?;
         }
 
         if bb == entry_block {
@@ -678,8 +672,11 @@ pub fn select_with_options(
                 } else {
                     tracker = AccContent::Unknown;
                 }
-                if let Some(stores) = after_def_stores.get(&cval) {
-                    emit_pinned_stores(func_id, stores, alloc, &mut codes)?;
+                let const_targets = store_plan.after_def(entry_block, cval);
+                if !const_targets.is_empty() {
+                    let pairs: Vec<(ValueId, ValueId)> =
+                        const_targets.iter().map(|&dst| (cval, dst)).collect();
+                    emit_pinned_stores(func_id, &pairs, alloc, &mut codes)?;
                 }
             }
         }
@@ -696,10 +693,9 @@ pub fn select_with_options(
 
             ctx.select_inst(bb, node, &mut codes, &mut tracker)?;
 
-            if let Some(v) = node.result
-                && let Some(stores) = after_def_stores.get(&v)
-            {
-                emit_pinned_stores(func_id, stores, alloc, &mut codes)?;
+            let after_inst_stores = store_plan.after_inst(inst);
+            if !after_inst_stores.is_empty() {
+                emit_pinned_stores(func_id, after_inst_stores, alloc, &mut codes)?;
             }
         }
 

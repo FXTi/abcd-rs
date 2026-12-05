@@ -6,7 +6,7 @@
 
 ## 1. Architectural Rules
 
-- **Pure IR + Analysis Consumer**: Depends **only** on `erek-ir` and `erek-analysis` in `[dependencies]`.
+- **Pure IR Consumer**: Depends **only** on `erek-ir` in `[dependencies]` (zero dependency on `erek-analysis`).
 - **Pipeline Ordering Rule**: Never run `erek_opt::inline::inline_module` before `erek-decompile`—inlining erases function boundaries.
 - **Fallback Honesty**: Silent miscompilation is forbidden. Any IR operation or state-machine shape that cannot be proven equivalent to surface syntax emits an explicit `Expr::Fallback` / `Stmt::Fallback` node, increments `DecompileStats`, and is enforced by two-way self-cleaning corpus ledgers.
 - **Zero Recursion & Bit-Exact Determinism**: Every region walk, AST fold, scope pass, and expression/statement printer uses explicit heap workstacks (`256 KiB` stack-safe) and produces deterministic output (`N20`).

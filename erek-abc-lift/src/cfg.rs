@@ -1,16 +1,16 @@
-//! Panda `.abc` adapter onto [`erek_lift_core`] CFG construction (`ADR-26` §2,
-//! `#110`).
+//! Panda `.abc` adapter onto [`erek_ir::ssa_build`] CFG construction (`ADR-26` §2,
+//! `#110`, `#125`).
 //!
 //! Wraps decoded [`Bytecode`] instructions and [`TryBlock`] ranges as
 //! [`CfgInsn`] / [`RawTryBlock`] descriptors and delegates basic-block leader
 //! partitioning, throwing-aware `try` boundary splitting (`R2-C2`), and
 //! handler-liveness pre-write block splitting (`R2-C1`) to
-//! [`erek_lift_core::build_raw_cfg`].
+//! [`erek_ir::ssa_build::build_raw_cfg`].
 
 use erek_abc_file::TryBlock;
 use erek_abc_isa::{Bytecode, BytecodeFlags};
-pub use erek_lift_core::RawCfg;
-use erek_lift_core::{
+pub use erek_ir::ssa_build::RawCfg;
+use erek_ir::ssa_build::{
     CfgError, CfgInsn, InsnControl, RawCatch, RawTryBlock, RegOrAcc, build_raw_cfg,
 };
 

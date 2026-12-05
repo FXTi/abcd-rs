@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use erek_analysis::dataflow::const_string_sym;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::op::SuperKey;
+use erek_ir::query::const_string_sym;
 use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueId};
 
 use crate::names::call_base_value;

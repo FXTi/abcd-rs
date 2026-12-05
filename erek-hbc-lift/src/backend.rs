@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use erek_hbc_file::{HbcFile, HbcString, SldValue};
 use erek_hbc_isa::{BigIntId, StringId};
+use erek_ir::ssa_build::{IrArenas, LocalArenas};
 use erek_ir::{
     BlockId, ClassId, Const, ConstId, ConstPool, FuncId, FunctionData, IdRemapper, InstId, Module,
     ModuleRecordId, Sym, SymbolTable, ValueDef, ValueId,
 };
-use erek_lift_core::{IrArenas, LocalArenas};
 
 use crate::error::LiftError;
 

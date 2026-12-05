@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub use erek_analysis::callgraph::ChannelDomain;
 use erek_analysis::callgraph::ReactiveModelIndex;
-use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, peel_movs};
+use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::{FuncBitSet, StaticLexEnvIndex};
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::query::peel_movs;
 use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
 /// Scoped class property key `(record_class_id, enclosing_define_class_site, prop_sym)`.

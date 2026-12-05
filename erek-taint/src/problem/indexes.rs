@@ -9,8 +9,9 @@ use erek_analysis::callgraph::CallGraph;
 pub(crate) use erek_analysis::dataflow::classify_dyn_prop_key;
 use erek_analysis::dataflow::heap::is_keyed_alloc;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-pub(crate) use erek_analysis::dataflow::{const_string_sym, is_any_index_compatible_prop_str};
+pub(crate) use erek_analysis::dataflow::is_any_index_compatible_prop_str;
 use erek_analysis::module_link::ModuleLinkTable;
+pub(crate) use erek_ir::query::const_string_sym;
 use erek_ir::{
     BlockId, CallKind, ClassId, Const, DefineClassData, FuncId, InstId, LitMethodKind, Module, Op,
     Sym, ValueDef, ValueId,

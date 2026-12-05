@@ -880,7 +880,7 @@ fn mark_function_loop_blocks(
         return;
     };
 
-    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut adj: Vec<Vec<u32>> = Vec::with_capacity(n);
     let mut has_self_edge = vec![false; n];
     for (u_idx, &bb) in blocks.iter().enumerate() {
         let mut succ_indices = Vec::new();
@@ -889,68 +889,17 @@ fn mark_function_loop_blocks(
                 if v_idx == u_idx {
                     has_self_edge[u_idx] = true;
                 }
-                succ_indices.push(v_idx);
+                succ_indices.push(v_idx as u32);
             }
         }
         adj.push(succ_indices);
     }
 
-    let mut index_of = vec![u32::MAX; n];
-    let mut lowlink = vec![u32::MAX; n];
-    let mut on_stack = vec![false; n];
-    let mut scc_stack: Vec<usize> = Vec::with_capacity(n);
-    let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
-    let mut next_index = 0u32;
-
-    for root in 0..n {
-        if index_of[root] != u32::MAX {
-            continue;
-        }
-        index_of[root] = next_index;
-        lowlink[root] = next_index;
-        next_index += 1;
-        on_stack[root] = true;
-        scc_stack.push(root);
-        dfs_stack.push((root, 0));
-
-        while let Some((u_ref, edge_idx)) = dfs_stack.last_mut() {
-            let u = *u_ref;
-            if *edge_idx < adj[u].len() {
-                let w = adj[u][*edge_idx];
-                *edge_idx += 1;
-                if index_of[w] == u32::MAX {
-                    index_of[w] = next_index;
-                    lowlink[w] = next_index;
-                    next_index += 1;
-                    on_stack[w] = true;
-                    scc_stack.push(w);
-                    dfs_stack.push((w, 0));
-                } else if on_stack[w] && index_of[w] < lowlink[u] {
-                    lowlink[u] = index_of[w];
-                }
-            } else {
-                dfs_stack.pop();
-                if let Some(&(parent, _)) = dfs_stack.last()
-                    && lowlink[u] < lowlink[parent]
-                {
-                    lowlink[parent] = lowlink[u];
-                }
-                if lowlink[u] == index_of[u] {
-                    let mut scc = Vec::new();
-                    while let Some(w) = scc_stack.pop() {
-                        on_stack[w] = false;
-                        scc.push(w);
-                        if w == u {
-                            break;
-                        }
-                    }
-                    if scc.len() >= 2 || (scc.len() == 1 && has_self_edge[u]) {
-                        for member_idx in scc {
-                            if let Some(slot) = loop_blocks.get_mut(blocks[member_idx].index()) {
-                                *slot = true;
-                            }
-                        }
-                    }
+    for scc in erek_ir::tarjan_scc(n, |u| adj[u as usize].iter().copied()) {
+        if scc.len() >= 2 || (scc.len() == 1 && has_self_edge[scc[0] as usize]) {
+            for member_idx in scc {
+                if let Some(slot) = loop_blocks.get_mut(blocks[member_idx as usize].index()) {
+                    *slot = true;
                 }
             }
         }
@@ -1546,55 +1495,7 @@ pub fn key_may_alias(a: &HeapRef, b: &HeapRef) -> Tribool {
     Tribool::Unknown
 }
 
-#[inline]
-fn mov_src(module: &Module, val: ValueId) -> Option<ValueId> {
-    let ValueDef::Inst(iid) = module.value(val)?.def else {
-        return None;
-    };
-    match &module.inst(iid)?.op {
-        Op::Mov { src } => Some(*src),
-        _ => None,
-    }
-}
-
-/// Peel `Op::Mov` copies backward to the underlying non-`Mov` SSA definition
-/// in `O(hops)` time and `O(1)` space using Floyd's tortoise-and-hare cycle
-/// detection with zero heap allocation (`#82`).
-#[must_use]
-pub fn peel_movs(module: &Module, val: ValueId) -> ValueId {
-    let Some(mut slow) = mov_src(module, val) else {
-        return val;
-    };
-    let Some(mut fast) = mov_src(module, slow) else {
-        return slow;
-    };
-    while slow != fast {
-        let Some(f1) = mov_src(module, fast) else {
-            return fast;
-        };
-        let Some(f2) = mov_src(module, f1) else {
-            return f1;
-        };
-        let Some(s1) = mov_src(module, slow) else {
-            return slow;
-        };
-        slow = s1;
-        fast = f2;
-    }
-    // Malformed `Op::Mov` cycle: return the canonical minimum `ValueId` on the cycle.
-    let mut min_v = slow;
-    let mut cur = slow;
-    while let Some(next) = mov_src(module, cur) {
-        if next < min_v {
-            min_v = next;
-        }
-        if next == slow {
-            break;
-        }
-        cur = next;
-    }
-    min_v
-}
+pub use erek_ir::peel_movs;
 
 /// Check in `O(hops)` time and `O(1)` space (zero heap allocation) whether
 /// peeling `Op::Mov` copies from `val` reaches an `Op::Phi` merge (or a

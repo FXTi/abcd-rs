@@ -16,14 +16,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use erek_hbc_file::{HbcFile, HbcFunction, SldValue};
 use erek_hbc_isa::{HbcOp, Label, Reg, ShapeId};
+use erek_ir::ssa_build::{
+    IrArenas, RawBlock, RegOrAcc, SsaBuilder, compute_lexical_augmented_idom, emit_inst,
+    prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
+};
 use erek_ir::{
     Block, BlockId, CallKind, Catch, Const, ConstId, Dialect, Edge, EdgeKind, EnvBase, FrameAbi,
     FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc, Modifiers, Op, OwnStoreKind,
     TryRegion, Ty, Value, ValueDef, ValueId,
-};
-use erek_lift_core::{
-    IrArenas, RegOrAcc, SsaBuilder, compute_lexical_augmented_idom, emit_inst,
-    prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
 };
 
 use crate::backend::HbcLiftBackend;
@@ -766,11 +766,7 @@ fn alloc_block<B: HbcLiftBackend>(fd: &mut FunctionData, backend: &mut B) -> Blo
     bid
 }
 
-fn needs_commit_block(
-    func: &HbcFunction,
-    facts: &FuncBytecodeFacts,
-    rb: &erek_lift_core::RawBlock,
-) -> bool {
+fn needs_commit_block(func: &HbcFunction, facts: &FuncBytecodeFacts, rb: &RawBlock) -> bool {
     if rb.catch_succs.is_empty() || rb.end <= rb.start {
         return false;
     }

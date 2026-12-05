@@ -1,9 +1,10 @@
 //! Dense deterministic `PtrId` / `ObjId` interning and per-node delta worklist
 //! graph core for Rung-2 PTA (`#98`, `N20`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::collections::VecDeque;
+use std::hash::Hash;
 
+pub(super) use erek_ir::collections::{DetHashMap, DetHashSet, det_hash};
 use hashbrown::HashTable;
 
 #[cfg(test)]
@@ -11,69 +12,6 @@ pub(super) use super::bitset::DeltaScratch;
 pub(super) use super::bitset::HybridBitSet;
 use super::solver::FireStep;
 use super::{Obj, PackedCtx, Ptr};
-
-/// Fast deterministic 64-bit integer mixer for lookup-only PTA tables (`N20`).
-#[derive(Default)]
-pub(super) struct DetIntHasher(u64);
-
-impl Hasher for DetIntHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^ (h >> 33)
-    }
-
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline(always)]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_u16(&mut self, i: u16) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline(always)]
-    fn write_isize(&mut self, i: isize) {
-        self.write_u64(i as u64);
-    }
-}
-
-pub(super) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DetIntHasher>>;
-pub(super) type DetHashSet<K> = HashSet<K, BuildHasherDefault<DetIntHasher>>;
-
-#[inline(always)]
-fn det_hash<T: Hash>(val: &T) -> u64 {
-    let mut h = DetIntHasher::default();
-    val.hash(&mut h);
-    h.finish()
-}
 
 /// Dense first-touch pointer node identifier (`N20`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

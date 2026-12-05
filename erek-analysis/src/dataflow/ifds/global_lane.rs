@@ -7,9 +7,9 @@
 //! while recording deterministic first-publication [`GlobalOrigin`] provenance.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 
 use erek_ir::{InstId, Module};
+use hashbrown::hash_map::Entry;
 
 use super::solver::{DetHashMap, DetHashSet};
 use super::{FactId, IfdsProblem};

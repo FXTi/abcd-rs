@@ -13,6 +13,9 @@ use crate::id::{BlockId, FuncId};
 use crate::module::Module;
 use crate::op::Op;
 
+pub use crate::dom::{Dominators, PostDominators};
+pub use crate::usedef::UseDefChains;
+
 /// Deduplicated normal-edge terminator targets of an [`Op`], stored inline on
 /// the stack for `0..=2` targets and spilling to the heap only for `>= 3`-way
 /// [`Op::Switch`] terminators (`#107`).
@@ -846,16 +849,31 @@ impl DomTree {
     /// predecessors are automatically ignored per `N64`). Returns `None` if
     /// `func_id` is invalid or has no blocks.
     pub fn compute_normal(module: &Module, func_id: FuncId) -> Option<Self> {
-        Self::build_internal(module, func_id, false)
+        Self::build_internal(module, func_id, None, false)
     }
 
     /// Compute the exception-augmented dominator tree (`Normal` + `Exceptional`
     /// edges) for `func_id`. Returns `None` if `func_id` is invalid or has no blocks.
     pub fn compute_augmented(module: &Module, func_id: FuncId) -> Option<Self> {
-        Self::build_internal(module, func_id, true)
+        Self::build_internal(module, func_id, None, true)
     }
 
-    fn build_internal(module: &Module, func_id: FuncId, include_exceptional: bool) -> Option<Self> {
+    /// Compute the exception-augmented dominator tree for `func_id` reusing a
+    /// prebuilt [`ExceptionHandlerMap`].
+    pub fn compute_augmented_with_map(
+        module: &Module,
+        func_id: FuncId,
+        exc_map: &ExceptionHandlerMap,
+    ) -> Option<Self> {
+        Self::build_internal(module, func_id, Some(exc_map), true)
+    }
+
+    fn build_internal(
+        module: &Module,
+        func_id: FuncId,
+        prebuilt_map: Option<&ExceptionHandlerMap>,
+        include_exceptional: bool,
+    ) -> Option<Self> {
         let func = module.func(func_id)?;
         if func.blocks.is_empty() {
             return None;
@@ -865,8 +883,13 @@ impl DomTree {
         for (i, &bb) in func.blocks.iter().enumerate() {
             block_to_idx.entry(bb).or_insert(i);
         }
-        let exc_map = if include_exceptional {
+        let owned_map = if include_exceptional && prebuilt_map.is_none() {
             ExceptionHandlerMap::build(module, func_id)
+        } else {
+            None
+        };
+        let exc_map = if include_exceptional {
+            prebuilt_map.or(owned_map.as_ref())
         } else {
             None
         };
@@ -995,6 +1018,100 @@ impl DomTree {
     pub fn strictly_dominates(&self, a: BlockId, b: BlockId) -> bool {
         a != b && self.dominates(a, b)
     }
+}
+
+/// Blocks reachable from `entry` under `succ`, in deterministic BFS order (`N20`).
+#[must_use]
+pub fn reachable_from(entry: BlockId, succ: &dyn Fn(BlockId) -> Vec<BlockId>) -> Vec<BlockId> {
+    let mut out = Vec::new();
+    let mut seen: crate::collections::DetHashSet<BlockId> =
+        crate::collections::DetHashSet::default();
+    let mut queue = std::collections::VecDeque::from([entry]);
+    seen.insert(entry);
+    while let Some(b) = queue.pop_front() {
+        out.push(b);
+        for s in succ(b) {
+            if seen.insert(s) {
+                queue.push_back(s);
+            }
+        }
+    }
+    out
+}
+
+/// Blocks of `func` reachable from the entry under `succ`, in BFS discovery
+/// order (`N20`). The entry itself is first; an entry-less function yields an
+/// empty vector.
+#[must_use]
+pub fn reachable_blocks(
+    module: &Module,
+    func: FuncId,
+    succ: &dyn Fn(BlockId) -> Vec<BlockId>,
+) -> Vec<BlockId> {
+    let Some(entry) = module.func(func).and_then(|f| f.entry()) else {
+        return Vec::new();
+    };
+    reachable_from(entry, succ)
+}
+
+/// All back edges `(from, header)` within an explicit `blocks` slice: edges
+/// whose target dominates their source under `dom` (`N20`).
+#[must_use]
+pub fn back_edges_in_blocks(
+    blocks: &[BlockId],
+    dom: &Dominators,
+    succ: &dyn Fn(BlockId) -> Vec<BlockId>,
+) -> Vec<(BlockId, BlockId)> {
+    let block_set: crate::collections::DetHashSet<BlockId> = blocks.iter().copied().collect();
+    let mut edges = Vec::new();
+    for &b in blocks {
+        for s in succ(b) {
+            if block_set.contains(&s) && dom.dominates(s, b) {
+                edges.push((b, s));
+            }
+        }
+    }
+    edges
+}
+
+/// All back edges `(from, header)` of `func`: edges whose target dominates
+/// their source under `dom`. Iteration follows `func.blocks` order then `succ`
+/// order (`N20`).
+#[must_use]
+pub fn back_edges(
+    module: &Module,
+    func: FuncId,
+    dom: &Dominators,
+    succ: &dyn Fn(BlockId) -> Vec<BlockId>,
+) -> Vec<(BlockId, BlockId)> {
+    let Some(f) = module.func(func) else {
+        return Vec::new();
+    };
+    back_edges_in_blocks(&f.blocks, dom, succ)
+}
+
+/// The natural loop of back edge `(latch -> header)`: `{header}` plus every
+/// block that reaches `latch` over reversed `preds` edges without passing
+/// through `header`, sorted deterministically by [`BlockId`] (`N20`).
+#[must_use]
+pub fn natural_loop(
+    header: BlockId,
+    latch: BlockId,
+    preds: &dyn Fn(BlockId) -> Vec<BlockId>,
+) -> Vec<BlockId> {
+    let mut members = std::collections::BTreeSet::from([header]);
+    let mut stack = vec![latch];
+    while let Some(m) = stack.pop() {
+        if m == header || !members.insert(m) {
+            continue;
+        }
+        for p in preds(m) {
+            if !members.contains(&p) {
+                stack.push(p);
+            }
+        }
+    }
+    members.into_iter().collect()
 }
 
 /// Pre-throw (`entry_pt`) / post-normal-exit (`norm_pt`) split dominance graph
@@ -1697,5 +1814,74 @@ mod tests {
         assert_eq!(dt.idom(b4), Some(b0));
         assert!(dt.dominates(b0, b4));
         assert!(!dt.dominates(b1, b4));
+    }
+
+    #[test]
+    fn reachable_blocks_back_edges_and_natural_loops_handle_self_nested_and_dead_blocks() {
+        use crate::build::FuncBuilder;
+        use crate::frame::FrameAbi;
+        use crate::module::Dialect;
+
+        let mut m = Module::new();
+        let name = m.sym.intern("loops");
+        let mut b = FuncBuilder::new(
+            &mut m,
+            name,
+            FunctionKind::Function,
+            Dialect::DynamicEcma,
+            FrameAbi::HERMES_DEFAULT,
+            &[Ty::Any],
+        );
+        let p0 = b.param(0).unwrap();
+        // b0 (entry) -> b1 (outer header) -> b2 (inner header & self-loop) -> b3 (outer latch) -> {b1, b4 (exit)}; b5 dead
+        let b0 = b.entry_block();
+        let b1 = b.new_block();
+        let b2 = b.new_block();
+        let b3 = b.new_block();
+        let b4 = b.new_block();
+        let b5 = b.new_block();
+
+        b.branch(b1);
+
+        b.switch_to_block(b1);
+        b.branch(b2);
+
+        b.switch_to_block(b2);
+        b.cond_branch(p0, b2, b3);
+
+        b.switch_to_block(b3);
+        b.cond_branch(p0, b1, b4);
+
+        b.switch_to_block(b4);
+        b.ret(None);
+
+        b.switch_to_block(b5);
+        b.branch(b1);
+
+        let fid = b.finish();
+        let succ = |bb: BlockId| block_succs(&m, bb);
+        assert_eq!(reachable_from(b0, &succ), vec![b0, b1, b2, b3, b4]);
+        assert_eq!(reachable_blocks(&m, fid, &succ), vec![b0, b1, b2, b3, b4]);
+        assert!(reachable_blocks(&m, FuncId::new(99), &succ).is_empty());
+
+        let dom = Dominators::over(&m, fid, &succ);
+        let bes = back_edges(&m, fid, &dom, &succ);
+        assert_eq!(bes, vec![(b2, b2), (b3, b1)]);
+        assert_eq!(back_edges_in_blocks(&[b1, b2], &dom, &succ), vec![(b2, b2)]);
+        assert!(back_edges(&m, FuncId::new(99), &dom, &succ).is_empty());
+
+        let preds = |bb: BlockId| -> Vec<BlockId> {
+            m.block(bb)
+                .map(|blk| {
+                    blk.preds
+                        .iter()
+                        .filter(|e| e.kind == EdgeKind::Normal && e.from != b5)
+                        .map(|e| e.from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(natural_loop(b2, b2, &preds), vec![b2]);
+        assert_eq!(natural_loop(b1, b3, &preds), vec![b1, b2, b3]);
     }
 }

@@ -5,8 +5,8 @@
 use crate::common::{ZipEntry, build_zip, hermes_hbc_payload, panda_abc_payload};
 use erek_pkg::{
     BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
-    ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, classify_payload, detect_bytecode_kind,
-    peek_abc_version, peek_hbc_version,
+    ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
+    detect_bytecode_kind, peek_abc_version, peek_hbc_version,
 };
 
 #[test]
@@ -24,6 +24,7 @@ fn magic_constants_and_bytecode_kind_predicates() {
     );
     assert_eq!(&ZIP_LOCAL_MAGIC, b"PK\x03\x04");
     assert_eq!(&ZIP_EMPTY_EOCD_MAGIC, b"PK\x05\x06");
+    assert_eq!(&ZIP_SPANNED_MAGIC, b"PK\x07\x08");
 
     assert!(BytecodeKind::Abc.is_abc());
     assert!(!BytecodeKind::Abc.is_hbc());
@@ -113,14 +114,21 @@ fn classify_payload_distinguishes_zip_plain_js_and_short_slices() {
     let empty_zip = build_zip(&[]).bytes;
     assert_eq!(classify_payload(&non_empty_zip), PayloadKind::Zip);
     assert_eq!(classify_payload(&empty_zip), PayloadKind::Zip);
+    assert_eq!(classify_payload(&ZIP_SPANNED_MAGIC), PayloadKind::Zip);
+    assert_eq!(
+        classify_payload(b"PK\x07\x08spanned-archive-prefix"),
+        PayloadKind::Zip
+    );
     assert_eq!(detect_bytecode_kind(&non_empty_zip), None);
     assert_eq!(detect_bytecode_kind(&empty_zip), None);
+    assert_eq!(detect_bytecode_kind(&ZIP_SPANNED_MAGIC), None);
 
     let plain_inputs: &[&[u8]] = &[
         b"",
         b"P",
         b"PK",
         b"PK\x03",
+        b"PK\x07",
         b"PANDA\x00\x00",
         b"var __BUNDLE_START_TIME__=this.nativePerformanceNow?nativePerformanceNow():Date.now();",
         b"(function(global){'use strict'; __d(function(g,r,i,a,m,e,d){});})(this);",

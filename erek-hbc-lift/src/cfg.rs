@@ -1,11 +1,11 @@
-//! Hermes `.hbc` (`v84`–`v99`) → `erek-lift-core` CFG adapter, version-aware
+//! Hermes `.hbc` (`v84`–`v99`) → `erek_ir::ssa_build` CFG adapter, version-aware
 //! frame-tail call validation (`SHLocals` slot in `v98`–`v99`), `try`-region
 //! post-throw splitting (`R2-D1`), and local pattern pre-analysis.
 
 use erek_hbc_file::{HbcFile, HbcFunction};
 use erek_hbc_isa::{HbcBuiltin, HbcOp, HbcVersion, Reg, call_arg_reg_for, call_this_reg_for};
-use erek_lift_core::{
-    CfgInsn, InsnControl, RawCatch, RawCfg, RawTryBlock, RegOrAcc, build_raw_cfg,
+use erek_ir::ssa_build::{
+    CfgError, CfgInsn, InsnControl, RawCatch, RawCfg, RawTryBlock, RegOrAcc, build_raw_cfg,
 };
 
 use crate::error::LiftError;
@@ -29,7 +29,7 @@ pub(crate) enum ReifiedEnvOp {
 
 /// Per-function pre-CFG facts and validation results.
 pub(crate) struct FuncBytecodeFacts {
-    /// Built `erek-lift-core` basic-block CFG.
+    /// Built `erek_ir::ssa_build` basic-block CFG.
     pub raw_cfg: RawCfg,
     /// Grouped `try` blocks in inner-first dispatch priority (`R2-M7`).
     pub raw_try_blocks: Vec<RawTryBlock>,
@@ -259,7 +259,7 @@ pub(crate) fn build_hbc_cfg(
     if n == 0 {
         return Err(LiftError::Cfg {
             func_id: func.id,
-            source: erek_lift_core::CfgError::EmptyBytecode,
+            source: CfgError::EmptyBytecode,
         });
     }
 

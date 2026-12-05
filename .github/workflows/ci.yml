@@ -216,7 +216,7 @@ jobs:
           cargo test --locked --target armv7-unknown-linux-gnueabihf
           -p erek-workspace -p erek -p erek-abc-isa
           -p erek-abc-file -p erek-hbc-isa -p erek-hbc-file
-          -p erek-pkg -p erek-ir -p erek-lift-core -p erek-hbc-lift -p erek-hbc-lower
+          -p erek-pkg -p erek-ir -p erek-hbc-lift -p erek-hbc-lower
           -p erek-model-rn -p erek-model-rnoh -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
@@ -516,7 +516,7 @@ jobs:
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --release --locked \
             -p erek-pkg -p erek-abc-isa -p erek-abc-file \
-            -p erek-hbc-isa -p erek-hbc-file -p erek-lift-core \
+            -p erek-hbc-isa -p erek-hbc-file \
             -p erek-abc-lift -p erek-hbc-lift -p erek-abc-lower -p erek-hbc-lower \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \

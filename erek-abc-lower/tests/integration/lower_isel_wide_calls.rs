@@ -145,6 +145,7 @@ fn high_register_store_and_reload_routes_through_low_scratch() {
         ]),
         phi_copies: HashMap::new(),
         handler_phi_stores: Vec::new(),
+        store_plan: Default::default(),
         num_regs: 302,
         copy_temp: None,
         // High-register mode: the reserved low scratch block at 250..=254

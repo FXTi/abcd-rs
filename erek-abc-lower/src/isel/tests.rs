@@ -4,7 +4,7 @@
 //! operand order, and narrow `u8` immediate overflow / invalid `SuperSpread`
 //! error diagnostics.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use erek_abc_isa::{Bytecode, Reg};
 use erek_ir::{FuncId, ValueId};
@@ -19,12 +19,8 @@ const F: FuncId = FuncId(0);
 fn alloc_with(slots: &[(ValueId, u16)]) -> RegAlloc {
     RegAlloc {
         allocation: slots.iter().map(|&(v, r)| (v, RegSlot::Reg(r))).collect(),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs: 8,
-        copy_temp: None,
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     }
 }
 

@@ -10,17 +10,17 @@ readme = "README.md"
 [lib]
 doctest = false
 
-# Crate-graph invariant (design/decompile.md §3.1): erek-decompile is a pure
-# consumer of erek-ir + erek-analysis and must NEVER depend on the format crates
-# (erek-abc-file/erek-abc-isa/erek-abc-file-sys/erek-abc-isa-sys) nor on erek-abc-lift/erek-abc-lower/
-# erek-opt. Full corpus and wild-package recompile gates live in workspace-level
+# Crate-graph invariant (design/decompile.md §3.1): erek-decompile's sole
+# internal workspace dependency is `erek-ir` (`0` dependency on `erek-analysis`,
+# format crates `erek-abc-file*`/`erek-abc-isa*`/`erek-hbc-file*`/`erek-hbc-isa*`,
+# or `erek-abc-lift`/`erek-abc-lower`/`erek-hbc-lift`/`erek-hbc-lower`/`erek-opt`).
+# Full corpus and wild-package recompile gates live in workspace-level
 # `tests/lift-decompile/`.
 #
 # Pipeline rule (design/decompile.md §3.2): the `erek-opt` `inline` pass
 # must never run before decompile — it destroys function boundaries.
 [dependencies]
 erek-ir = { workspace = true }
-erek-analysis = { workspace = true }
 rayon = { workspace = true }
 
 [lints]

@@ -162,77 +162,32 @@ impl HarnessHeapEscape {
         let k = esc_nodes.len();
 
         // Iterative Tarjan's SCC over `0..k` along forward `active_edges` (`zero recursion`).
-        // Tarjan emits SCC IDs `0..num_sccs` in reverse topological order (`u -> v` with
-        // `comp[u] != comp[v]` guarantees `comp[u] > comp[v]`).
+        // `erek_ir::tarjan_scc` emits SCC IDs `0..num_sccs` in reverse topological order
+        // (`u -> v` with `comp[u] != comp[v]` guarantees `comp[u] > comp[v]`).
         let (num_sccs, comp_of) = if is_rung2
             && k > 0
             && let Some(edges) = active_edges
         {
-            let mut timer = 0u32;
-            let mut dfn = vec![0u32; k];
-            let mut low = vec![0u32; k];
-            let mut on_stack = vec![false; k];
+            let sccs = erek_ir::tarjan_scc(k, |u| {
+                edges
+                    .get(&esc_nodes[u as usize])
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|ch_site| {
+                        site_to_node
+                            .get(ch_site.index())
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                    })
+            });
             let mut comp = vec![u32::MAX; k];
-            let mut tarjan_stack: Vec<usize> = Vec::new();
-            let mut work_stack: Vec<(usize, usize)> = Vec::new();
-            let mut scc_count = 0u32;
-
-            for start in 0..k {
-                if dfn[start] != 0 {
-                    continue;
-                }
-                timer += 1;
-                dfn[start] = timer;
-                low[start] = timer;
-                on_stack[start] = true;
-                tarjan_stack.push(start);
-                work_stack.push((start, 0));
-
-                while let Some((u, pos)) = work_stack.last_mut() {
-                    let u_idx = *u;
-                    let children = edges.get(&esc_nodes[u_idx]).map_or(&[][..], Vec::as_slice);
-                    if *pos < children.len() {
-                        let ch_site = children[*pos];
-                        *pos += 1;
-                        let Some(&w_u32) = site_to_node.get(ch_site.index()) else {
-                            continue;
-                        };
-                        if w_u32 == u32::MAX {
-                            continue;
-                        }
-                        let w = w_u32 as usize;
-                        if dfn[w] == 0 {
-                            timer += 1;
-                            dfn[w] = timer;
-                            low[w] = timer;
-                            on_stack[w] = true;
-                            tarjan_stack.push(w);
-                            work_stack.push((w, 0));
-                        } else if on_stack[w] && dfn[w] < low[u_idx] {
-                            low[u_idx] = dfn[w];
-                        }
-                    } else {
-                        let _ = work_stack.pop();
-                        if let Some(&(parent, _)) = work_stack.last()
-                            && low[u_idx] < low[parent]
-                        {
-                            low[parent] = low[u_idx];
-                        }
-                        if low[u_idx] == dfn[u_idx] {
-                            let cid = scc_count;
-                            scc_count += 1;
-                            while let Some(popped) = tarjan_stack.pop() {
-                                on_stack[popped] = false;
-                                comp[popped] = cid;
-                                if popped == u_idx {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+            for (cid, members) in sccs.iter().enumerate() {
+                let cid_u32 = cid as u32;
+                for &u in members {
+                    comp[u as usize] = cid_u32;
                 }
             }
-            (scc_count as usize, comp)
+            (sccs.len(), comp)
         } else {
             let comp: Vec<u32> = (0..k as u32).collect();
             (k, comp)

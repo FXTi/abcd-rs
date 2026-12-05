@@ -3,9 +3,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use erek_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey, peel_movs};
+use erek_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId, FlowSink};
 use erek_analysis::dataflow::{ParamBinding, param_binding};
+use erek_ir::query::peel_movs;
 use erek_ir::{FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};

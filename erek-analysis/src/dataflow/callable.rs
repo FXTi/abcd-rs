@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
-use erek_ir::{BinOp, Const, ConstId, FuncId, Inst, Module, Op, Sym, UnOp, ValueDef, ValueId};
+use erek_ir::{BinOp, Const, ConstId, FuncId, Inst, Module, Op, UnOp, ValueDef, ValueId};
 
 use super::heap::{FieldKey, peel_movs};
 use crate::frame::frame_slots_of;
@@ -76,24 +76,7 @@ pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
     true
 }
 
-/// Resolve `value` (peeled across `Op::Mov` chains) to an interned [`Sym`] when
-/// defined by `Const::String(sym)`.
-#[must_use]
-pub fn const_string_sym(module: &Module, value: ValueId) -> Option<Sym> {
-    let root = peel_movs(module, value);
-    let cid = match module.value(root)?.def {
-        ValueDef::Const(c) => c,
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(c) => *c,
-            _ => return None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-    };
-    match module.consts.get(cid) {
-        Some(Const::String(s)) => Some(*s),
-        _ => None,
-    }
-}
+pub use erek_ir::query::const_string_sym;
 
 /// Whether property string `s` may alias a numeric/index property key (`AnyIndex`).
 #[must_use]

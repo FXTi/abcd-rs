@@ -11,7 +11,6 @@
 //! directly.
 
 use crate::common;
-use std::collections::HashMap;
 
 use erek_abc_isa::{Bytecode, EntityId, EntityKind, Imm, Reg};
 use erek_abc_lower::regalloc::{RegAlloc, RegSlot};
@@ -29,12 +28,8 @@ const PARAM: i64 = 777;
 fn pinned_alloc(slots: &[(ValueId, u16)], num_regs: u16) -> RegAlloc {
     RegAlloc {
         allocation: slots.iter().map(|&(v, r)| (v, RegSlot::Reg(r))).collect(),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs,
-        copy_temp: None,
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     }
 }
 

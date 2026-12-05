@@ -79,12 +79,9 @@ fn keys_are_mov_filled_into_the_consecutive_window() {
     ]);
     let alloc = RegAlloc {
         allocation,
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs: 23,
-        copy_temp: None,
         call_window_base: Some(20),
-        low_scratch_base: None,
+        ..Default::default()
     };
     let suppression = fusion::analyze(&module, &module.functions[func.index()].blocks);
     let rpo = regalloc::compute_rpo(&module, func);
