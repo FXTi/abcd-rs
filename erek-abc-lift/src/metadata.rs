@@ -35,7 +35,7 @@ use erek_ir::{
     SourceLang, StaticTy, Sym, Ty, ValueId,
 };
 
-use erek_lift_core::IrArenas;
+use erek_ir::ssa_build::IrArenas;
 
 use crate::resolve;
 use crate::translate::FnLift;

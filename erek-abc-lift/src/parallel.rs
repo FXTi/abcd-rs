@@ -23,12 +23,12 @@ use std::sync::{Arc, OnceLock};
 use rayon::prelude::*;
 
 use erek_abc_file::{Class, File, Method};
+use erek_ir::ssa_build::LocalArenas;
 use erek_ir::{
     BlockId, ClassData, ClassId, Const, ConstId, Dialect, ExportDecl, FieldId, FuncId,
     FunctionData, IdRemapper, ImportDecl, InstId, ModuleRecord, ModuleRequest, Sym, SymbolTable,
     ValueId,
 };
-use erek_lift_core::LocalArenas;
 
 use crate::metadata::{self, LegacyModuleSlotIndex};
 use crate::resolve::{self, LitWrap};

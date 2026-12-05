@@ -98,11 +98,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+use erek_ir::cfg::{Dominators, PostDominators, back_edges_in_blocks, block_succs, reachable_from};
 use erek_ir::{BlockId, EdgeKind, FuncId, Module, TryRegion};
-
-use erek_analysis::control::{
-    Dominators, PostDominators, back_edges_in_blocks, block_succs, reachable_from,
-};
 
 mod analysis;
 use analysis::*;

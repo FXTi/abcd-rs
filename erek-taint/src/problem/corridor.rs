@@ -1738,65 +1738,20 @@ impl<'m> TaintProblem<'m> {
         }
 
         // Iterative Tarjan's SCC over `0..k` (zero recursion!).
-        let mut timer = 0u32;
-        let mut dfn = vec![0u32; k];
-        let mut low = vec![0u32; k];
-        let mut on_stack = vec![false; k];
+        let sccs = erek_ir::tarjan_scc(k, |u| adj[u as usize].iter().map(|&w| w as u32));
         let mut comp_of = vec![u32::MAX; k];
-        let mut tarjan_stack: Vec<usize> = Vec::new();
-        let mut work_stack: Vec<(usize, usize)> = Vec::new();
-        let mut comp_min_func: Vec<FuncId> = Vec::new();
-
-        for start in 0..k {
-            if dfn[start] != 0 {
-                continue;
-            }
-            timer += 1;
-            dfn[start] = timer;
-            low[start] = timer;
-            on_stack[start] = true;
-            tarjan_stack.push(start);
-            work_stack.push((start, 0));
-
-            while let Some((u, pos)) = work_stack.last_mut() {
-                let u_idx = *u;
-                if *pos < adj[u_idx].len() {
-                    let w = adj[u_idx][*pos];
-                    *pos += 1;
-                    if dfn[w] == 0 {
-                        timer += 1;
-                        dfn[w] = timer;
-                        low[w] = timer;
-                        on_stack[w] = true;
-                        tarjan_stack.push(w);
-                        work_stack.push((w, 0));
-                    } else if on_stack[w] && dfn[w] < low[u_idx] {
-                        low[u_idx] = dfn[w];
-                    }
-                } else {
-                    let _ = work_stack.pop();
-                    if let Some(&(parent, _)) = work_stack.last()
-                        && low[u_idx] < low[parent]
-                    {
-                        low[parent] = low[u_idx];
-                    }
-                    if low[u_idx] == dfn[u_idx] {
-                        let cid = comp_min_func.len() as u32;
-                        let mut min_f = nodes[u_idx];
-                        while let Some(popped) = tarjan_stack.pop() {
-                            on_stack[popped] = false;
-                            comp_of[popped] = cid;
-                            if nodes[popped] < min_f {
-                                min_f = nodes[popped];
-                            }
-                            if popped == u_idx {
-                                break;
-                            }
-                        }
-                        comp_min_func.push(min_f);
-                    }
+        let mut comp_min_func: Vec<FuncId> = Vec::with_capacity(sccs.len());
+        for (cid, comp) in sccs.into_iter().enumerate() {
+            let cid_u32 = cid as u32;
+            let mut min_f = nodes[comp[0] as usize];
+            for u in comp {
+                let u_idx = u as usize;
+                comp_of[u_idx] = cid_u32;
+                if nodes[u_idx] < min_f {
+                    min_f = nodes[u_idx];
                 }
             }
+            comp_min_func.push(min_f);
         }
 
         let mut comp_has_in_edge = vec![false; comp_min_func.len()];

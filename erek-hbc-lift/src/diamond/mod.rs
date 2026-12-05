@@ -15,8 +15,8 @@ mod value;
 pub(crate) use value::{TypeOfClause, decompose_typeof_mask};
 
 use erek_ir::cfg::normal_succs;
+use erek_ir::ssa_build::{IrArenas, emit_inst};
 use erek_ir::{Block, BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, ValueId};
-use erek_lift_core::{IrArenas, emit_inst};
 
 use crate::backend::HbcLiftBackend;
 

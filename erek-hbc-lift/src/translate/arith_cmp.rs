@@ -4,8 +4,8 @@
 //! conditional branches (`JLess*` / `JNotLess*`).
 
 use erek_hbc_isa::{HbcOp, Label, Reg};
+use erek_ir::ssa_build::{IrArenas, RegOrAcc, emit_inst};
 use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, SwitchData, UnOp, ValueId};
-use erek_lift_core::{IrArenas, emit_inst};
 
 use crate::backend::HbcLiftBackend;
 use crate::diamond::{PendingDiamond, TypeOfClause, decompose_typeof_mask};
@@ -271,7 +271,7 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                 } else {
                     let undef_v = ctx
                         .ssa
-                        .frame_initial(erek_lift_core::RegOrAcc::Reg(0), ctx.backend.arenas_mut());
+                        .frame_initial(RegOrAcc::Reg(0), ctx.backend.arenas_mut());
                     let entries = ctx.backend.arenas().blocks()[bb.index()]
                         .preds
                         .iter()

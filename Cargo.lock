@@ -192,7 +192,6 @@ dependencies = [
  "erek-abc-file",
  "erek-abc-isa",
  "erek-ir",
- "erek-lift-core",
  "rayon",
  "thiserror",
 ]
@@ -254,7 +253,6 @@ dependencies = [
 name = "erek-decompile"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-analysis",
  "erek-ir",
  "rayon",
 ]
@@ -284,7 +282,6 @@ dependencies = [
  "erek-hbc-file",
  "erek-hbc-isa",
  "erek-ir",
- "erek-lift-core",
  "rayon",
  "thiserror",
 ]
@@ -305,14 +302,6 @@ name = "erek-ir"
 version = "0.1.0-alpha.1"
 dependencies = [
  "hashbrown",
- "thiserror",
-]
-
-[[package]]
-name = "erek-lift-core"
-version = "0.1.0-alpha.1"
-dependencies = [
- "erek-ir",
  "thiserror",
 ]
 
@@ -371,7 +360,6 @@ dependencies = [
 name = "erek-pkg"
 version = "0.1.0-alpha.1"
 dependencies = [
- "erek-abc-file",
  "miniz_oxide",
  "thiserror",
 ]
@@ -401,7 +389,6 @@ dependencies = [
  "erek-hbc-lift",
  "erek-hbc-lower",
  "erek-ir",
- "erek-lift-core",
  "erek-model-ohos",
  "erek-model-rn",
  "erek-model-rnoh",

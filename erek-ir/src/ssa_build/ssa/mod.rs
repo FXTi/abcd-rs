@@ -15,12 +15,12 @@ mod collapse;
 
 use std::collections::{HashMap, HashSet};
 
-use erek_ir::{BlockId, ConstId, Edge, EdgeKind, InstId, Op, Ty, Value, ValueDef, ValueId};
+use crate::{BlockId, ConstId, Edge, EdgeKind, InstId, Op, Ty, Value, ValueDef, ValueId};
 
-use crate::arenas::{IrArenas, emit_inst};
-use crate::cfg::RawBlock;
+use crate::ssa_build::arenas::{IrArenas, emit_inst};
+use crate::ssa_build::cfg::RawBlock;
 
-pub use crate::cfg::RegOrAcc;
+pub use crate::ssa_build::cfg::RegOrAcc;
 
 /// Per-block SSA state: maps each virtual location to its current SSA value.
 type BlockDefs = HashMap<RegOrAcc, ValueId>;

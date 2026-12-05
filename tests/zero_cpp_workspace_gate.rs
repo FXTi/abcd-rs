@@ -118,11 +118,11 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
     for krate in [
         "erek",
         "erek-pkg",
+        "erek-ir",
         "erek-abc-isa",
         "erek-abc-file",
         "erek-hbc-isa",
         "erek-hbc-file",
-        "erek-lift-core",
         "erek-hbc-lift",
         "erek-hbc-lower",
         "erek-model-ohos",

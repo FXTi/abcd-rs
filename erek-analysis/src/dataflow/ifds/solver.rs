@@ -2,11 +2,11 @@
 //! deterministic integer hashing, and factored two-phase balanced/unbalanced
 //! IFDS tabulation engine (`#78`, `#84`, `#96`, `#99`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use erek_ir::cfg::ExceptionHandlerMap;
+pub(super) use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet, WordAcc};
@@ -26,47 +26,6 @@ const FLAG_CALL_MAY_THROW_UNCAUGHT: u8 = 1 << 1;
 const FLAG_IS_EXIT: u8 = 1 << 2;
 const FLAG_IS_RETURN: u8 = 1 << 3;
 const FLAG_CALL_HAS_EXC_HANDLER: u8 = 1 << 4;
-
-/// Fast deterministic 64-bit integer hasher for lookup-only solver tables (`#99`, `N20`).
-#[derive(Default)]
-pub(super) struct DetIntHasher(u64);
-
-impl Hasher for DetIntHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^ (h >> 33)
-    }
-
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-pub(super) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DetIntHasher>>;
-pub(super) type DetHashSet<K> = HashSet<K, BuildHasherDefault<DetIntHasher>>;
 
 /// Compact per-function supergraph slice materialized lazily on first visit (`#78`).
 #[derive(Default)]

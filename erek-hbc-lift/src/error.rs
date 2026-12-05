@@ -6,7 +6,7 @@
 //! lifts to verified `erek_ir::Module` IR.
 
 use erek_hbc_isa::{BigIntId, FunctionId, HbcVersion, RegExpId, ShapeId, StringId};
-use erek_lift_core::CfgError;
+use erek_ir::ssa_build::CfgError;
 
 /// Errors returned when lifting an [`erek_hbc_file::HbcFile`] into [`erek_ir::Module`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -146,12 +146,12 @@ pub enum LiftError {
         func_id: FunctionId,
     },
 
-    /// Basic-block CFG partitioning or bounds check failed in [`erek_lift_core`].
+    /// Basic-block CFG partitioning or bounds check failed in [`erek_ir::ssa_build`].
     #[error("CFG error in {func_id}: {source}")]
     Cfg {
         /// Owning function ID.
         func_id: FunctionId,
-        /// Underlying `erek-lift-core` CFG error.
+        /// Underlying `erek_ir::ssa_build` CFG error.
         #[source]
         source: CfgError,
     },

@@ -55,20 +55,24 @@ mod error;
 mod magic;
 mod manifest;
 mod pkg;
+mod writer;
 mod zip;
 
 pub use container::{
-    AbcModule, CONFIG_JSON, Container, MAX_CONTAINER_DEPTH, MODULE_ABC, MODULE_JSON, PATCH_JSON,
-    abc_modules, abc_modules_with_limits,
+    AbcModule, CONFIG_JSON, Container, MAX_CONTAINER_DEPTH, MODULE_ABC, MODULE_JSON,
+    ModulePartition, PATCH_JSON, abc_modules, abc_modules_with_limits, partition_modules,
+    unpack_and_partition,
 };
 pub use error::Error;
 pub use magic::{
     BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
-    ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, classify_payload, detect_bytecode_kind,
-    peek_abc_version, peek_hbc_version,
+    ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
+    detect_bytecode_kind, peek_abc_version, peek_hbc_version,
 };
 pub use manifest::{ManifestSummary, parse_manifest_summary};
 pub use pkg::{ContainerKind, PkgModule, pkg_modules, pkg_modules_with_limits};
+pub use writer::StoredZipBuilder;
 pub use zip::{
     Compression, EntryData, EntryMeta, Limits, METHOD_DEFLATE, METHOD_STORED, ZipArchive,
+    crc32_ieee,
 };

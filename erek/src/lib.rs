@@ -30,13 +30,13 @@ pub use erek_ir as ir;
 pub use erek_pkg as pkg;
 
 /// Magic header bytes of an OpenHarmony / Panda `.abc` container (`"PANDA\0\0\0"`).
-pub const ABC_MAGIC: [u8; 8] = *b"PANDA\0\0\0";
+pub const ABC_MAGIC: [u8; 8] = pkg::PANDA_MAGIC;
 
 /// Little-endian 64-bit magic value of an execution-form Meta Hermes `.hbc` bundle.
-pub const HBC_MAGIC: u64 = 0x1F19_03C1_03BC_1FC6;
+pub const HBC_MAGIC: u64 = pkg::HBC_MAGIC_U64;
 
 /// Little-endian 64-bit magic value of a delta-form Meta Hermes `.hbc` bundle (`!HBC_MAGIC`).
-pub const HBC_DELTA_MAGIC: u64 = !HBC_MAGIC;
+pub const HBC_DELTA_MAGIC: u64 = pkg::HBC_DELTA_MAGIC_U64;
 
 /// Detected binary payload or archive format from leading wire magic bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,38 +68,23 @@ pub enum PayloadFormat {
 ///
 /// Real-world mobile bundles frequently ship bytecode under `.bundle` or `.js` filenames
 /// (such as `index.android.bundle`, `main.jsbundle`, or `resources/rawfile/bundle.harmony.js`).
-/// This function inspects only leading magic bytes in `O(1)` time with zero heap allocation.
+/// This function delegates to [`erek_pkg::classify_payload`] and peeks header versions in
+/// `O(1)` time with zero heap allocation.
 #[must_use]
 pub fn classify_payload(bytes: &[u8]) -> PayloadFormat {
-    if let Some(magic8) = bytes.get(..8) {
-        if magic8 == ABC_MAGIC {
-            let version = bytes.get(12..16).and_then(|s| <[u8; 4]>::try_from(s).ok());
-            return PayloadFormat::Abc { version };
-        }
-        if let Ok(arr8) = <[u8; 8]>::try_from(magic8) {
-            let m = u64::from_le_bytes(arr8);
-            if m == HBC_MAGIC {
-                let version = bytes
-                    .get(8..12)
-                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                    .map(u32::from_le_bytes);
-                return PayloadFormat::Hbc { version };
-            }
-            if m == HBC_DELTA_MAGIC {
-                let version = bytes
-                    .get(8..12)
-                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                    .map(u32::from_le_bytes);
-                return PayloadFormat::HbcDelta { version };
-            }
-        }
+    match pkg::classify_payload(bytes) {
+        pkg::PayloadKind::Bytecode(pkg::BytecodeKind::Abc) => PayloadFormat::Abc {
+            version: pkg::peek_abc_version(bytes),
+        },
+        pkg::PayloadKind::Bytecode(pkg::BytecodeKind::Hbc) => PayloadFormat::Hbc {
+            version: pkg::peek_hbc_version(bytes),
+        },
+        pkg::PayloadKind::Bytecode(pkg::BytecodeKind::HbcDelta) => PayloadFormat::HbcDelta {
+            version: pkg::peek_hbc_version(bytes),
+        },
+        pkg::PayloadKind::Zip => PayloadFormat::ZipArchive,
+        pkg::PayloadKind::Unknown => PayloadFormat::Unknown,
     }
-    if let Some(magic4) = bytes.get(..4)
-        && matches!(magic4, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
-    {
-        return PayloadFormat::ZipArchive;
-    }
-    PayloadFormat::Unknown
 }
 
 #[cfg(test)]

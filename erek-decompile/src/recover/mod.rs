@@ -35,12 +35,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use erek_analysis::dataflow::UseDefChains;
 use erek_ir::function::{Edge, EdgeKind, Loc, Value, ValueDef};
 use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
 use erek_ir::module::{FunctionKind, Module};
 use erek_ir::op::{CallKind, CmpOp, Op, PropKey, SuperKey};
-use erek_ir::{ConstId, Sym};
+use erek_ir::{ConstId, Sym, UseDefChains};
 
 use crate::consts::{lit_of, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str};
 use crate::expr::{Expr, IterOp, Lit, NodeStatus, ObjEntry};

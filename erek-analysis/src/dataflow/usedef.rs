@@ -1,109 +1,13 @@
-//! Per-function use-def chains in deterministic program order.
-//!
-//! Definitions are already free in the IR ([`erek_ir::Value::def`]); what
-//! an analysis repeatedly pays for is the reverse map. [`UseDefChains`]
-//! builds the use lists of one function in deterministic order (block
-//! order, then instruction order, then operand order).
+//! Per-function use-def chains in deterministic program order re-exported
+//! directly from [`erek_ir::usedef`] (`N20`, `#125`).
 
-use std::collections::HashMap;
-
-use erek_ir::{FuncId, InstId, Module, ValueDef, ValueId};
-
-/// Per-function use-def chains.
-#[derive(Clone, Debug)]
-pub struct UseDefChains {
-    /// The function these chains describe.
-    pub func: FuncId,
-    /// Value → using instructions, in deterministic program order
-    /// (function block order, instruction order, operand order).
-    uses: HashMap<ValueId, Vec<InstId>>,
-    /// Value → phi instructions using it with the incoming edge each use
-    /// arrives on (phi uses are edge uses — `design/ir.md`).
-    phi_uses: HashMap<ValueId, Vec<(InstId, erek_ir::Edge)>>,
-}
-
-impl UseDefChains {
-    /// Build the chains of `func` (empty for an unknown/bodyless one).
-    pub fn build(module: &Module, func: FuncId) -> Self {
-        let mut chains = UseDefChains {
-            func,
-            uses: HashMap::new(),
-            phi_uses: HashMap::new(),
-        };
-        let Some(f) = module.func(func) else {
-            return chains;
-        };
-        for &b in &f.blocks {
-            let Some(block) = module.block(b) else {
-                continue;
-            };
-            for &iid in &block.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let erek_ir::Op::Phi { entries } = &inst.op {
-                    for (edge, v) in entries {
-                        chains.phi_uses.entry(*v).or_default().push((iid, *edge));
-                    }
-                    // Phi entries also appear in `for_each_operand`; skip the
-                    // plain use list for phis so each use is reported once
-                    // (with its edge, which is the semantically meaningful
-                    // form).
-                    continue;
-                }
-                inst.op.for_each_operand(|v| {
-                    chains.uses.entry(v).or_default().push(iid);
-                });
-            }
-        }
-        chains
-    }
-
-    /// The definition of `value` (straight from the IR arena).
-    pub fn def_of(module: &Module, value: ValueId) -> Option<ValueDef> {
-        module.value(value).map(|v| v.def)
-    }
-
-    /// The instructions using `value` (phi uses excluded — see
-    /// [`UseDefChains::phi_users`]; phis are edge uses and are reported
-    /// with their incoming edge instead).
-    pub fn users_of(&self, value: ValueId) -> &[InstId] {
-        self.uses.get(&value).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    /// The phi uses of `value`: `(phi instruction, incoming edge)` pairs.
-    pub fn phi_users(&self, value: ValueId) -> &[(InstId, erek_ir::Edge)] {
-        self.phi_uses.get(&value).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    /// All instructions using `value` (plain + phi), phi entries last in
-    /// `(inst)` form. Convenience for clients that do not care about the
-    /// edge provenance.
-    pub fn all_users(&self, value: ValueId) -> Vec<InstId> {
-        let mut all = self.users_of(value).to_vec();
-        all.extend(self.phi_users(value).iter().map(|(i, _)| *i));
-        all
-    }
-
-    /// All values used by `inst` (the op's operand list).
-    pub fn used_by(module: &Module, inst: InstId) -> Vec<ValueId> {
-        let Some(i) = module.inst(inst) else {
-            return Vec::new();
-        };
-        let mut out = match i.op.arity() {
-            erek_ir::Arity::Exact(n) => Vec::with_capacity(n),
-            erek_ir::Arity::Variadic => Vec::new(),
-        };
-        i.op.for_each_operand(|v| out.push(v));
-        out
-    }
-}
+pub use erek_ir::UseDefChains;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use erek_ir::{EdgeKind, Op};
+    use erek_ir::{EdgeKind, Op, ValueDef};
 
     #[test]
     fn uses_and_defs() {
@@ -116,8 +20,6 @@ mod tests {
         emit_void(&mut m, entry, Op::Return { value: Some(sum) });
 
         let chains = UseDefChains::build(&m, f);
-        // p used once (BinaryOp operand list dedups nothing — the same
-        // value twice is two operand slots but one Vec push each).
         assert_eq!(chains.users_of(p).len(), 2);
         assert_eq!(chains.users_of(a).len(), 2);
         assert_eq!(chains.users_of(sum).len(), 1);

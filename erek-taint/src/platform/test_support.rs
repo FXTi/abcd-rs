@@ -7,12 +7,12 @@ use erek_analysis::callgraph::reactive::{
     recognize_reactive_setter_body,
 };
 use erek_analysis::dataflow::StaticLexEnvIndex;
-use erek_analysis::dataflow::heap::peel_movs;
 use erek_analysis::lifecycle::{
     ContextPropSpec, EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHookCall,
     SharedPreambleInit, plan_module_init_entries,
 };
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::query::peel_movs;
 use erek_ir::{
     CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym,
     ValueDef, ValueId,

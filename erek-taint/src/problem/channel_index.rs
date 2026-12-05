@@ -359,70 +359,23 @@ impl<'m> TaintProblem<'m> {
             for (ai, &f) in active_user_funcs.iter().enumerate() {
                 func_to_act[f.index()] = ai as u32;
             }
-            let mut dfn = vec![0u32; n_act];
-            let mut low = vec![0u32; n_act];
-            let mut on_stack = vec![false; n_act];
+            let raw_sccs = erek_ir::tarjan_scc(n_act, |u| {
+                let u_fid = active_user_funcs[u as usize];
+                g_user_adj[u_fid.index()]
+                    .iter()
+                    .map(|w_fid| func_to_act[w_fid.index()])
+            });
             let mut scc_of = vec![u32::MAX; n_act];
-            let mut sccs: Vec<Vec<FuncId>> = Vec::new();
-            let mut t_stack: Vec<usize> = Vec::new();
-            let mut w_stack: Vec<(usize, usize)> = Vec::new();
-            let mut timer = 0u32;
-
-            for start in 0..n_act {
-                if dfn[start] != 0 {
-                    continue;
+            let mut sccs: Vec<Vec<FuncId>> = Vec::with_capacity(raw_sccs.len());
+            for (cid, comp) in raw_sccs.into_iter().enumerate() {
+                let cid_u32 = cid as u32;
+                let mut members = Vec::with_capacity(comp.len());
+                for u_ai in comp {
+                    scc_of[u_ai as usize] = cid_u32;
+                    members.push(active_user_funcs[u_ai as usize]);
                 }
-                timer += 1;
-                dfn[start] = timer;
-                low[start] = timer;
-                on_stack[start] = true;
-                t_stack.push(start);
-                w_stack.push((start, 0));
-
-                while let Some((u, pos)) = w_stack.last_mut() {
-                    let u_ai = *u;
-                    let u_fid = active_user_funcs[u_ai];
-                    let children = &g_user_adj[u_fid.index()];
-                    if *pos < children.len() {
-                        let w_fid = children[*pos];
-                        *pos += 1;
-                        let w_ai = func_to_act[w_fid.index()] as usize;
-                        if w_ai >= n_act {
-                            continue;
-                        }
-                        if dfn[w_ai] == 0 {
-                            timer += 1;
-                            dfn[w_ai] = timer;
-                            low[w_ai] = timer;
-                            on_stack[w_ai] = true;
-                            t_stack.push(w_ai);
-                            w_stack.push((w_ai, 0));
-                        } else if on_stack[w_ai] && dfn[w_ai] < low[u_ai] {
-                            low[u_ai] = dfn[w_ai];
-                        }
-                    } else {
-                        let _ = w_stack.pop();
-                        if let Some(&(parent, _)) = w_stack.last()
-                            && low[u_ai] < low[parent]
-                        {
-                            low[parent] = low[u_ai];
-                        }
-                        if low[u_ai] == dfn[u_ai] {
-                            let cid = sccs.len() as u32;
-                            let mut members = Vec::new();
-                            while let Some(popped) = t_stack.pop() {
-                                on_stack[popped] = false;
-                                scc_of[popped] = cid;
-                                members.push(active_user_funcs[popped]);
-                                if popped == u_ai {
-                                    break;
-                                }
-                            }
-                            members.sort_unstable();
-                            sccs.push(members);
-                        }
-                    }
-                }
+                members.sort_unstable();
+                sccs.push(members);
             }
 
             let mut scc_has_pred = vec![false; sccs.len()];

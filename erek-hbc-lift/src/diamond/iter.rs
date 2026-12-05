@@ -1,10 +1,10 @@
 //! ES6 `IteratorNext` and `IteratorClose` post-SSA diamond expansions.
 
+use erek_ir::ssa_build::{IrArenas, emit_inst};
 use erek_ir::{
     CallKind, Catch, CmpOp, Edge, EdgeKind, FunctionData, InstId, Loc, Op, TryRegion, Ty, Value,
     ValueDef, ValueId,
 };
-use erek_lift_core::{IrArenas, emit_inst};
 
 use crate::backend::HbcLiftBackend;
 

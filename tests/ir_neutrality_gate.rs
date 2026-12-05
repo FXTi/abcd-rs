@@ -273,7 +273,7 @@ fn erek_ir_and_erek_opt_contain_zero_frontend_or_framework_string_literals() {
     let mut violations = Vec::new();
     let mut scanned_rs_files = 0usize;
 
-    for krate in ["erek-ir", "erek-lift-core", "erek-opt"] {
+    for krate in ["erek-ir", "erek-opt"] {
         let krate_dir = root.join(krate);
         let rs_files = collect_rs_files_iterative(&krate_dir);
         assert!(

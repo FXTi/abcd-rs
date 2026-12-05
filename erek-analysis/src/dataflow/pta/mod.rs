@@ -58,7 +58,7 @@ mod solver;
 mod tests;
 mod this_filter;
 
-pub(crate) use bitset::{DeltaScratch, HybridBitSet, WordAcc};
+pub use bitset::{DeltaScratch, HybridBitSet, HybridBitSetIter, WordAcc};
 use channel_canary::StorageCanaryGroup;
 
 pub use env::EnvAnswer;

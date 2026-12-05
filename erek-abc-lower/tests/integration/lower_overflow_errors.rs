@@ -14,7 +14,6 @@
 //! never dereferenced, and coloring never sees them.
 
 use crate::common;
-use std::collections::HashMap;
 
 use erek_abc_lower::LowerError;
 use erek_abc_lower::fusion::Suppression;
@@ -38,12 +37,9 @@ fn pinned_alloc(
 ) -> RegAlloc {
     RegAlloc {
         allocation: slots.iter().map(|&(v, r)| (v, RegSlot::Reg(r))).collect(),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs,
-        copy_temp: None,
         call_window_base,
-        low_scratch_base: None,
+        ..Default::default()
     }
 }
 

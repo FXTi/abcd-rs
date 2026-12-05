@@ -33,12 +33,8 @@ fn delobjprop_object_in_register_key_in_acc() {
     // Homes: key k in R0, object o in R1.
     let alloc = RegAlloc {
         allocation: HashMap::from([(k, RegSlot::Reg(0)), (o, RegSlot::Reg(1))]),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
         num_regs: 2,
-        copy_temp: None,
-        call_window_base: None,
-        low_scratch_base: None,
+        ..Default::default()
     };
 
     let suppression = fusion::analyze(&module, &module.functions[func.index()].blocks);

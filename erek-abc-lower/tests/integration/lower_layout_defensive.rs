@@ -25,15 +25,7 @@ use common::V2Builder;
 
 /// An empty hand-built allocation (no phi copies by default).
 fn empty_alloc() -> RegAlloc {
-    RegAlloc {
-        allocation: HashMap::new(),
-        phi_copies: HashMap::new(),
-        handler_phi_stores: Vec::new(),
-        num_regs: 0,
-        copy_temp: None,
-        call_window_base: None,
-        low_scratch_base: None,
-    }
+    RegAlloc::default()
 }
 
 /// An isel result mapping each `(block, codes)` pair verbatim.

@@ -8,8 +8,8 @@ use erek_hbc_file::{
     DebugSourceLocation, FunctionSourceLocations, HbcDebugInfo, HbcFile, HbcFunction,
 };
 use erek_hbc_isa::{Reg, StringId};
+use erek_ir::ssa_build::IrArenas;
 use erek_ir::{ColumnEntry, Const, ConstId, DebugData, FunctionData, LineEntry, Loc, Sym};
-use erek_lift_core::IrArenas;
 
 use crate::backend::HbcLiftBackend;
 

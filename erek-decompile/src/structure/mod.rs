@@ -81,10 +81,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use erek_analysis::control::block_succs;
-use erek_ir::BlockId;
+use erek_ir::cfg::block_succs;
 use erek_ir::module::Module;
 use erek_ir::op::{CmpOp, UnOp};
+use erek_ir::{BlockId, UseDefChains};
 
 use crate::expr::Expr;
 use crate::recover::{RecoveredFunc, Stmt};
@@ -227,7 +227,7 @@ pub(in crate::structure) struct Ctx<'m> {
     /// cannot throw `ReferenceError` / TDZ on bare `Expr::Ident` read (`D1`/`D2`).
     pub(in crate::structure) safe_idents: HashSet<String>,
     /// Lazily-built SSA use-def chains for `clean_while_main_ok` (`D2`).
-    pub(in crate::structure) chains: Option<erek_analysis::dataflow::UseDefChains>,
+    pub(in crate::structure) chains: Option<UseDefChains>,
     /// Monotonic token counter for deferred cross-arm/irreducible catch resolution.
     pub(in crate::structure) deferred_try_counter: usize,
     /// Pending `(tok, region, handlers, wraps)` jobs scheduled onto `run_emit_tasks`

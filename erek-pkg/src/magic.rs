@@ -26,6 +26,9 @@ pub const ZIP_LOCAL_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// 4-byte PKZIP empty-archive end-of-central-directory signature (`"PK\x05\x06"`).
 pub const ZIP_EMPTY_EOCD_MAGIC: [u8; 4] = *b"PK\x05\x06";
 
+/// 4-byte PKZIP spanned/split archive signature (`"PK\x07\x08"`).
+pub const ZIP_SPANNED_MAGIC: [u8; 4] = *b"PK\x07\x08";
+
 /// Magic-verified VM bytecode format carried by a payload or archive entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BytecodeKind {
@@ -94,7 +97,9 @@ pub fn classify_payload(bytes: &[u8]) -> PayloadKind {
         return PayloadKind::Bytecode(kind);
     }
     if let Some(prefix) = bytes.get(..4)
-        && (prefix == ZIP_LOCAL_MAGIC || prefix == ZIP_EMPTY_EOCD_MAGIC)
+        && (prefix == ZIP_LOCAL_MAGIC
+            || prefix == ZIP_EMPTY_EOCD_MAGIC
+            || prefix == ZIP_SPANNED_MAGIC)
     {
         return PayloadKind::Zip;
     }
@@ -128,8 +133,8 @@ pub fn peek_abc_version(bytes: &[u8]) -> Option<[u8; 4]> {
 mod tests {
     use super::{
         BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
-        ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, classify_payload, detect_bytecode_kind,
-        peek_abc_version, peek_hbc_version,
+        ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
+        detect_bytecode_kind, peek_abc_version, peek_hbc_version,
     };
 
     #[test]
@@ -166,6 +171,7 @@ mod tests {
 
         assert_eq!(classify_payload(&ZIP_LOCAL_MAGIC), PayloadKind::Zip);
         assert_eq!(classify_payload(&ZIP_EMPTY_EOCD_MAGIC), PayloadKind::Zip);
+        assert_eq!(classify_payload(&ZIP_SPANNED_MAGIC), PayloadKind::Zip);
         assert_eq!(
             classify_payload(b"var __BUNDLE_START_TIME__=Date.now();"),
             PayloadKind::Unknown

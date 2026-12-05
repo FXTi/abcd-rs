@@ -6,6 +6,33 @@ use super::super::bitset::WordAcc;
 use super::super::graph::{DeltaScratch, HybridBitSet, ObjId, PtaGraph};
 use super::*;
 
+#[inline]
+fn is_spilled(s: &HybridBitSet) -> bool {
+    !s.is_inline_zero_cap() && !s.is_dense()
+}
+
+fn spilled_cap(s: &mut HybridBitSet) -> Option<usize> {
+    if !is_spilled(s) {
+        return None;
+    }
+    let mut scratch = DeltaScratch::new();
+    scratch.drain_from(s);
+    let (sp, _) = scratch.active_or_spare_caps();
+    *s = std::mem::take(&mut scratch.set);
+    Some(sp)
+}
+
+fn dense_cap(s: &mut HybridBitSet) -> Option<usize> {
+    if !s.is_dense() {
+        return None;
+    }
+    let mut scratch = DeltaScratch::new();
+    scratch.drain_from(s);
+    let (_, dn) = scratch.active_or_spare_caps();
+    *s = std::mem::take(&mut scratch.set);
+    Some(dn)
+}
+
 #[test]
 fn hybrid_bitset_inline_to_spilled_promotion_remove_and_ascending_order() {
     let mut s = HybridBitSet::new();
@@ -116,16 +143,16 @@ fn hybrid_bitset_in_place_union_and_bitwise_queries_zero_realloc_and_btreeset_eq
     // 1. Spilled in-place `union_with` fast paths: zero reallocation when words already exist!
     let base_items: Vec<u32> = (0..16).map(|w| w * 128 + 3).collect();
     let (mut dst, mut dst_ref) = build_set(&base_items);
-    let (ptr0, cap0) = dst.spilled_ptr_and_cap().expect("must be spilled");
+    let cap0 = spilled_cap(&mut dst).expect("must be spilled");
 
-    // 1a) `added_bits == 0` -> returns `0`, buffer pointer unchanged.
+    // 1a) `added_bits == 0` -> returns `0`, buffer capacity unchanged.
     let subset_items: Vec<u32> = base_items.iter().step_by(2).copied().collect();
     let (sub_hs, _) = build_set(&subset_items);
     assert_eq!(dst.union_with(&sub_hs), 0);
-    assert_eq!(dst.spilled_ptr_and_cap(), Some((ptr0, cap0)));
+    assert_eq!(spilled_cap(&mut dst), Some(cap0));
 
     // 1b) `new_words == 0` (new bits strictly inside existing 64-bit word blocks) ->
-    //     in-place mask OR with zero heap allocation (`ptr0` unchanged)!
+    //     in-place mask OR with zero heap allocation (`cap0` unchanged)!
     let same_word_new: Vec<u32> = (0..16).map(|w| w * 128 + 41).collect();
     let (same_w_hs, same_w_ref) = build_set(&same_word_new);
     let added = dst.union_with(&same_w_hs);
@@ -133,8 +160,8 @@ fn hybrid_bitset_in_place_union_and_bitwise_queries_zero_realloc_and_btreeset_eq
     assert_eq!(added, 16);
     assert_eq!(dst.len(), dst_ref.len());
     assert_eq!(
-        dst.spilled_ptr_and_cap(),
-        Some((ptr0, cap0)),
+        spilled_cap(&mut dst),
+        Some(cap0),
         "in-place word OR must not reallocate Vec<(u32, u64)>"
     );
     assert_eq!(
@@ -156,7 +183,7 @@ fn hybrid_bitset_in_place_union_and_bitwise_queries_zero_realloc_and_btreeset_eq
 
     // 1d) Inline (`<= 4` items) unioned with Spilled (`> 4` items).
     let (mut inl, mut inl_ref) = build_set(&[5, 128 + 3, 9999]);
-    assert!(inl.spilled_ptr_and_cap().is_none());
+    assert!(!is_spilled(&inl));
     let added_from_spilled = inl.union_with(&dst);
     let prev_inl = inl_ref.len();
     inl_ref.extend(&dst_ref);
@@ -174,7 +201,7 @@ fn hybrid_bitset_in_place_union_and_bitwise_queries_zero_realloc_and_btreeset_eq
     }
     shrunk_spilled.remove(140);
     shrunk_spilled.remove(280);
-    assert!(shrunk_spilled.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&shrunk_spilled));
     assert_eq!(shrunk_spilled.len(), 3);
     let shrunk_ref: BTreeSet<u32> = [10u32, 70, 210].into_iter().collect();
 
@@ -313,7 +340,7 @@ fn hybrid_bitset_spilled_to_dense_upgrade_cross_repr_eq_and_zero_leak_drain_into
         assert!(s.insert(w * 64 + (w % 61)));
     }
     assert_eq!(s.len(), 32);
-    assert!(s.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&s));
     assert!(!s.is_dense());
 
     // 33rd distinct 64-bit word auto-upgrades `Spilled -> Dense`.
@@ -355,7 +382,7 @@ fn hybrid_bitset_spilled_to_dense_upgrade_cross_repr_eq_and_zero_leak_drain_into
         "removing bits keeps retained Dense repr"
     );
     let (spilled_20, _) = build_set(&(0..20u32).map(|w| w * 64 + 3).collect::<Vec<_>>());
-    assert!(spilled_20.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&spilled_20));
     assert_eq!(dense_shrunk, spilled_20);
     assert_eq!(spilled_20, dense_shrunk);
 
@@ -380,26 +407,26 @@ fn hybrid_bitset_spilled_to_dense_upgrade_cross_repr_eq_and_zero_leak_drain_into
         "drained Dense source must reset to zero-heap Inline"
     );
     assert!(dst_scratch.is_dense());
-    let (_, dense_cap) = dst_scratch.dense_ptr_and_cap().unwrap();
+    let dense_cap0 = dense_cap(&mut dst_scratch).unwrap();
     assert_eq!(dst_scratch.iter().collect::<BTreeSet<_>>(), src_dense_bt);
 
-    // Drain a smaller `Dense` set into `Dense` `dst_scratch`: retains `dense_cap`.
+    // Drain a smaller `Dense` set into `Dense` `dst_scratch`: retains `dense_cap0`.
     let (mut src_dense2, src_dense2_bt) =
         build_set(&(0..45u32).map(|w| w * 64 + 9).collect::<Vec<_>>());
     assert!(src_dense2.is_dense());
     src_dense2.drain_into(&mut dst_scratch);
     assert!(src_dense2.is_inline_zero_cap() && src_dense2.is_empty());
     assert!(dst_scratch.is_dense());
-    assert!(dst_scratch.dense_ptr_and_cap().unwrap().1 >= dense_cap);
+    assert!(dense_cap(&mut dst_scratch).unwrap() >= dense_cap0);
     assert_eq!(dst_scratch.iter().collect::<BTreeSet<_>>(), src_dense2_bt);
 
     // Drain a `Spilled` set (`12` blocks) into `dst_scratch`: `dst_scratch` becomes `Spilled`!
     let (mut src_spilled, src_spilled_bt) =
         build_set(&(0..12u32).map(|w| w * 64 + 11).collect::<Vec<_>>());
-    assert!(src_spilled.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&src_spilled));
     src_spilled.drain_into(&mut dst_scratch);
     assert!(src_spilled.is_inline_zero_cap() && src_spilled.is_empty());
-    assert!(dst_scratch.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&dst_scratch));
     assert_eq!(dst_scratch.iter().collect::<BTreeSet<_>>(), src_spilled_bt);
 
     // Drain an `Inline` set into `dst_scratch`: `dst_scratch` becomes `Inline`!
@@ -512,7 +539,7 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
     let (sparse_35, sparse_35_bt) = build_set(&sparse_35_vec);
     assert_eq!(sparse_35.len(), 35);
     assert!(
-        sparse_35.spilled_ptr_and_cap().is_some() && !sparse_35.is_dense(),
+        is_spilled(&sparse_35),
         "35 blocks spanning word 500 (< 25% occupancy) must remain Spilled"
     );
 
@@ -520,7 +547,7 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
     let (mut sp_half1, _) = build_set(&sparse_35_vec[..18]);
     let (sp_half2, _) = build_set(&sparse_35_vec[18..]);
     assert_eq!(sp_half1.union_with(&sp_half2), 17);
-    assert!(sp_half1.spilled_ptr_and_cap().is_some() && !sp_half1.is_dense());
+    assert!(is_spilled(&sp_half1));
     assert_eq!(sp_half1.iter().collect::<BTreeSet<_>>(), sparse_35_bt);
 
     let mut dense_50_vec: Vec<u32> = (0..49u32).map(|i| (i * 3) * 64 + 7).collect();
@@ -555,11 +582,11 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
 
     let (mut big_spilled, big_spilled_bt) =
         build_set(&(0..24u32).map(|w| w * 64 + 13).collect::<Vec<_>>());
-    assert!(big_spilled.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&big_spilled));
     pool.drain_from(&mut big_spilled);
     assert!(big_spilled.is_inline_zero_cap() && big_spilled.is_empty());
     assert!(
-        pool.set.spilled_ptr_and_cap().is_some() && !pool.set.is_dense(),
+        is_spilled(&pool.set),
         "draining Spilled after Dense must keep pool.set Spilled"
     );
     let (peak_spilled_cap, retained_dn) = pool.active_or_spare_caps();
@@ -585,10 +612,10 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
     // retains `peak_spilled_cap` for subsequent `WordAcc::drain_into_scratch` cycles!
     let (mut small_sp, small_sp_bt) =
         build_set(&(0..6u32).map(|w| w * 64 + 29).collect::<Vec<_>>());
-    let orig_small_sp = small_sp.spilled_ptr_and_cap().unwrap();
+    let orig_small_sp_cap = spilled_cap(&mut small_sp).unwrap();
     pool.drain_from(&mut small_sp);
     assert!(small_sp.is_inline_zero_cap() && small_sp.is_empty());
-    assert_eq!(pool.set.spilled_ptr_and_cap(), Some(orig_small_sp));
+    assert_eq!(spilled_cap(&mut pool.set), Some(orig_small_sp_cap));
     assert_eq!(
         pool.active_or_spare_caps(),
         (peak_spilled_cap, peak_dense_cap)
@@ -598,10 +625,10 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
     // Drain smaller `Dense` (`50` blocks) -> zero-copy pointer move, while `spare_dense`
     // retains `peak_dense_cap`!
     let mut small_dn = dense_50.clone();
-    let orig_small_dn = small_dn.dense_ptr_and_cap().unwrap();
+    let orig_small_dn_cap = dense_cap(&mut small_dn).unwrap();
     pool.drain_from(&mut small_dn);
     assert!(small_dn.is_inline_zero_cap() && small_dn.is_empty());
-    assert_eq!(pool.set.dense_ptr_and_cap(), Some(orig_small_dn));
+    assert_eq!(dense_cap(&mut pool.set), Some(orig_small_dn_cap));
     assert_eq!(
         pool.active_or_spare_caps(),
         (peak_spilled_cap, peak_dense_cap)
@@ -620,8 +647,8 @@ fn wave21_delta_scratch_single_pass_propagate_and_density_gated_upgrade() {
         build_set(&(10..65u32).map(|w| (w * 2) * 64 + 7).collect::<Vec<_>>()),
     ];
     assert!(tiers[1].0.is_inline_zero_cap());
-    assert!(tiers[2].0.spilled_ptr_and_cap().is_some());
-    assert!(tiers[3].0.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&tiers[2].0));
+    assert!(is_spilled(&tiers[3].0));
     assert!(tiers[4].0.is_dense());
     assert!(tiers[5].0.is_dense());
 
@@ -677,7 +704,7 @@ fn wave23_density_guarded_upgrade_keeps_ultra_sparse_high_words_spilled() {
     }
     assert_eq!(s.len(), 128);
     assert!(
-        s.spilled_ptr_and_cap().is_some() && !s.is_dense(),
+        is_spilled(&s),
         "128 ultra-sparse blocks (max_w = 1143) must remain Spilled"
     );
     assert_eq!(s.iter().collect::<BTreeSet<_>>(), expected);
@@ -687,7 +714,7 @@ fn wave23_density_guarded_upgrade_keeps_ultra_sparse_high_words_spilled() {
     expected.insert(trigger_id);
     assert_eq!(s.len(), 129);
     assert!(
-        s.spilled_ptr_and_cap().is_some() && !s.is_dense(),
+        is_spilled(&s),
         "129th ultra-sparse block (< 25% occupancy) must remain Spilled"
     );
     assert_eq!(s.iter().collect::<BTreeSet<_>>(), expected);
@@ -706,11 +733,11 @@ fn wave23_density_guarded_upgrade_keeps_ultra_sparse_high_words_spilled() {
         exp_ab.insert(id_a);
         exp_ab.insert(id_b);
     }
-    assert!(half_a.spilled_ptr_and_cap().is_some() && half_b.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&half_a) && is_spilled(&half_b));
 
     let mut u_ab = half_a.clone();
     assert_eq!(u_ab.union_with(&half_b), 70);
-    assert!(u_ab.spilled_ptr_and_cap().is_some() && !u_ab.is_dense());
+    assert!(is_spilled(&u_ab));
     assert_eq!(u_ab.iter().collect::<BTreeSet<_>>(), exp_ab);
 
     let mut dense_a = HybridBitSet::new();
@@ -733,10 +760,13 @@ fn wave23_density_guarded_upgrade_keeps_ultra_sparse_high_words_spilled() {
     assert!(p_anc.is_dense());
     assert_eq!(p_anc.iter().collect::<BTreeSet<_>>(), exp_dense);
     assert_eq!(p_del.len(), 70);
-    let (_, retained_dense_cap) = p_anc.dense_ptr_and_cap().unwrap();
+    let retained_dense_cap = dense_cap(&mut p_anc).unwrap();
     p_anc.clear();
     assert!(p_anc.is_empty());
-    assert_eq!(p_anc.dense_ptr_and_cap().unwrap().1, retained_dense_cap);
+    assert!(p_anc.is_dense());
+    let mut cap_check = DeltaScratch::new();
+    cap_check.drain_from(&mut p_anc);
+    assert_eq!(cap_check.active_or_spare_caps().1, retained_dense_cap);
 }
 
 #[test]
@@ -806,7 +836,7 @@ fn wave23_word_acc_multi_tier_union_and_scratch_recycling_zero_residual_bits() {
     acc.drain_into_scratch(&mut scratch);
     assert!(acc.is_empty() && acc.all_words_zero());
     assert!(
-        scratch.set.spilled_ptr_and_cap().is_some() && !scratch.set.is_dense(),
+        is_spilled(&scratch.set),
         "27 dirty words spanning max_w = 900 (< 25% occupancy, <= 128 blocks) must materialize Spilled"
     );
     let mut exp_spilled = sp_a_bt.clone();
@@ -848,7 +878,7 @@ fn wave23_word_acc_multi_tier_union_and_scratch_recycling_zero_residual_bits() {
     acc.or_bitset(&sp_a);
     acc.drain_into_scratch(&mut scratch);
     assert!(acc.is_empty() && acc.all_words_zero());
-    assert!(scratch.set.spilled_ptr_and_cap().is_some());
+    assert!(is_spilled(&scratch.set));
     assert_eq!(scratch.set.iter().collect::<BTreeSet<_>>(), sp_a_bt);
 
     acc.or_bitset(&inl_lo);

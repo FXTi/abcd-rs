@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use erek_analysis::dataflow::const_string_sym;
 use erek_analysis::dataflow::heap::{FieldKey, SiteInfo};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId, FlowSink};
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::query::const_string_sym;
 use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};

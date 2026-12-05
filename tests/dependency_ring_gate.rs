@@ -5,11 +5,11 @@
 //! 1. Every workspace member's `normal` and `build` internal workspace
 //!    dependencies must be a subset of its layer allowlist (any unknown new
 //!    workspace crate fails closed until added explicitly here).
-//! 2. Zero-dependency leaf crates (`erek-ir`, `erek-abc-isa`, `erek-hbc-isa`)
-//!    carry zero internal workspace dependencies across `normal`, `build`, AND
-//!    `dev` edges (`erek-pkg` and `erek-opt` enforce their strict `normal` +
-//!    `build` allowlists `&[]` / `&["erek-ir"]` while permitting container /
-//!    pipeline `[dev-dependencies]`).
+//! 2. Zero-dependency leaf crates (`erek-ir`, `erek-abc-isa`, `erek-hbc-isa`,
+//!    `erek-pkg`) carry zero internal workspace dependencies across `normal`,
+//!    `build`, AND `dev` edges (`erek-opt` enforces its strict `normal` +
+//!    `build` allowlist `&["erek-ir"]` while permitting container / pipeline
+//!    `[dev-dependencies]`).
 //! 3. Zero `erek-abc-*` <-> `erek-hbc-*` cross-pillar dependencies.
 //! 4. Zero upward edges from core crates into `erek-model-*` or `erek-cli`.
 //! 5. Only `erek-cli` may depend on `mimalloc` (`ADR-12`).
@@ -35,18 +35,17 @@ fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> 
 
         // Layer 2: Semantic SSA IR
         "erek-ir" => &[],
-        "erek-lift-core" => &["erek-ir"],
 
         // Layer 3: IR Passes & Analysis
         "erek-opt" => &["erek-ir"],
         "erek-analysis" => &["erek-ir"],
         "erek-taint" => &["erek-ir", "erek-analysis"],
-        "erek-decompile" => &["erek-ir", "erek-analysis"],
+        "erek-decompile" => &["erek-ir"],
 
         // Layer 4: Format Converters
-        "erek-abc-lift" => &["erek-abc-file", "erek-abc-isa", "erek-ir", "erek-lift-core"],
+        "erek-abc-lift" => &["erek-abc-file", "erek-abc-isa", "erek-ir"],
         "erek-abc-lower" => &["erek-ir", "erek-abc-file", "erek-abc-isa"],
-        "erek-hbc-lift" => &["erek-hbc-file", "erek-hbc-isa", "erek-ir", "erek-lift-core"],
+        "erek-hbc-lift" => &["erek-hbc-file", "erek-hbc-isa", "erek-ir"],
         "erek-hbc-lower" => &["erek-ir", "erek-hbc-file", "erek-hbc-isa"],
 
         // Layer 4b: Platform Model Packs (Stages 1B / 2 / 3)
@@ -148,12 +147,7 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
             // Core crates must never depend on `erek-model-*` across any edge kind.
             if matches!(
                 name,
-                "erek-ir"
-                    | "erek-opt"
-                    | "erek-analysis"
-                    | "erek-taint"
-                    | "erek-decompile"
-                    | "erek-lift-core"
+                "erek-ir" | "erek-opt" | "erek-analysis" | "erek-taint" | "erek-decompile"
             ) && dep_name.starts_with("erek-model-")
             {
                 violations.push(format!(
@@ -161,8 +155,11 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
                 ));
             }
 
-            // Strict dev-dependency purity for foundational leaf crates (`erek-ir`, `*-isa`).
-            if matches!(name, "erek-ir" | "erek-abc-isa" | "erek-hbc-isa") {
+            // Strict dev-dependency purity for foundational leaf crates (`erek-ir`, `*-isa`, `erek-pkg`).
+            if matches!(
+                name,
+                "erek-ir" | "erek-abc-isa" | "erek-hbc-isa" | "erek-pkg"
+            ) {
                 violations.push(format!(
                     "[{name}] zero-dependency leaf crate must not depend on workspace crate `{dep_name}` ({kind})"
                 ));

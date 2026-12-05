@@ -81,7 +81,8 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 /// Compute the IEEE 802.3 CRC-32 checksum of `bytes` (polynomial `0xEDB8_8320`).
-pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+#[must_use]
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
         let idx = ((crc as u8) ^ b) as usize;

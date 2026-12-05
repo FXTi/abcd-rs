@@ -1,18 +1,18 @@
-//! Integration tests for `erek_lift_core::ssa` and `erek_lift_core::post`:
+//! Integration tests for `erek_ir::ssa_build::ssa` and `erek_ir::ssa_build::post`:
 //! diamond/loop/cyclic trivial-phi cascade collapse, mixed `Normal + Exceptional`
 //! handler `Acc` phis, zero-predecessor `lexical_dom_pred` resolution,
 //! `seal_ready_successors`, `prune_non_throwing_exceptional_edges` (`#100`),
 //! `sweep_dead_blocks` (`N18`, `ADR-24` `X5`), and `256 KiB`-stack `2,500`-block
 //! deep-chain verification.
 
+use erek_ir::ssa_build::{
+    RawBlock, RegOrAcc, SsaBuilder, compute_lexical_augmented_idom, emit_inst,
+    prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
+};
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ColumnEntry, Const, DebugData,
     Edge, EdgeKind, FuncId, FunctionData, FunctionKind, LineEntry, LocalName, LocalScope, Module,
     Op, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
-};
-use erek_lift_core::{
-    RawBlock, RegOrAcc, SsaBuilder, compute_lexical_augmented_idom, emit_inst,
-    prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
 };
 
 fn fresh_module_and_ssa() -> (Module, SsaBuilder) {

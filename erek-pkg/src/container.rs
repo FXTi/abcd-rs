@@ -1,5 +1,7 @@
-//! Container sniffing (`.hap` / `.hsp` / `.hqf` vs `.app`) and the
-//! `abc_modules` / `abc_modules_with_limits` extraction entry points.
+//! Container sniffing (`.hap` / `.hsp` / `.hqf` vs `.app`), OpenHarmony
+//! `abc_modules` / `abc_modules_with_limits` extraction, and VM-neutral
+//! multi-bytecode partitioning (`ModulePartition`, `partition_modules`,
+//! `unpack_and_partition`).
 //!
 //! Classification is driven by the *entry set*, never by file extension:
 //!
@@ -15,7 +17,9 @@
 use std::sync::Arc;
 
 use crate::Error;
+use crate::magic::BytecodeKind;
 use crate::manifest::{ManifestSummary, parse_manifest_summary};
+use crate::pkg::{PkgModule, pkg_modules};
 use crate::zip::{Compression, EntryData, EntryMeta, Limits, ZipArchive};
 
 /// Fixed path of the first-class Ark bytecode entry inside a module
@@ -357,4 +361,67 @@ pub fn abc_modules_with_limits(bytes: &[u8], limits: Limits) -> Result<Vec<AbcMo
         return Err(Error::NoAbcEntry);
     }
     Ok(out)
+}
+
+/// Deterministic (`N20`) index partition of unpacked [`PkgModule`] entries by
+/// magic-verified [`BytecodeKind`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModulePartition {
+    /// Ordered indices into the unpacked [`PkgModule`] slice carrying
+    /// [`BytecodeKind::Abc`] payloads (for example `ets/modules.abc`).
+    pub abc_indices: Vec<usize>,
+    /// Ordered indices into the unpacked [`PkgModule`] slice carrying standard
+    /// execution-form [`BytecodeKind::Hbc`] payloads (for example
+    /// `resources/rawfile/bundle.harmony.js` or `assets/index.android.bundle`).
+    pub hbc_indices: Vec<usize>,
+    /// Ordered indices into the unpacked [`PkgModule`] slice carrying
+    /// delta-optimizing [`BytecodeKind::HbcDelta`] payloads (excluded from
+    /// [`Self::is_hybrid_abc_hbc`]).
+    pub hbc_delta_indices: Vec<usize>,
+}
+
+impl ModulePartition {
+    /// Returns `true` when the container holds at least one [`BytecodeKind::Abc`]
+    /// module and at least one execution-form [`BytecodeKind::Hbc`] bundle
+    /// (ignoring [`BytecodeKind::HbcDelta`]).
+    #[must_use]
+    #[inline]
+    pub fn is_hybrid_abc_hbc(&self) -> bool {
+        !self.abc_indices.is_empty() && !self.hbc_indices.is_empty()
+    }
+}
+
+/// Partition an unpacked [`PkgModule`] slice into deterministic `.abc`,
+/// execution-form `.hbc`, and `.hbc`-delta index lists by [`BytecodeKind`].
+#[must_use]
+pub fn partition_modules(modules: &[PkgModule<'_>]) -> ModulePartition {
+    let mut abc_indices = Vec::new();
+    let mut hbc_indices = Vec::new();
+    let mut hbc_delta_indices = Vec::new();
+    for (idx, module) in modules.iter().enumerate() {
+        match module.kind {
+            BytecodeKind::Abc => abc_indices.push(idx),
+            BytecodeKind::Hbc => hbc_indices.push(idx),
+            BytecodeKind::HbcDelta => hbc_delta_indices.push(idx),
+        }
+    }
+    ModulePartition {
+        abc_indices,
+        hbc_indices,
+        hbc_delta_indices,
+    }
+}
+
+/// Unpack `bytes` via [`pkg_modules`] under [`Limits::DEFAULT`] and partition
+/// the resulting bytecode payloads by [`BytecodeKind`].
+///
+/// # Errors
+///
+/// Propagates [`Error`] if `bytes` is not a valid archive, violates safety
+/// limits or CRC-32 checks, or contains zero magic-verified bytecode payloads
+/// ([`Error::NoBytecodeEntry`]).
+pub fn unpack_and_partition(bytes: &[u8]) -> Result<(Vec<PkgModule<'_>>, ModulePartition), Error> {
+    let modules = pkg_modules(bytes)?;
+    let partition = partition_modules(&modules);
+    Ok((modules, partition))
 }

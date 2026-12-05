@@ -1,8 +1,8 @@
 //! Shared helpers for `erek-decompile` tests.
 //!
-//! Hand-built module scaffolding (mirrors `erek-analysis`'s testutil:
-//! blocks get terminators, results are wired to `ValueDef::Inst`, CFG
-//! edges are recorded on the successor side).
+//! Hand-built `erek-ir` module scaffolding (blocks get terminators,
+//! results are wired to `ValueDef::Inst`, CFG edges are recorded on the
+//! successor side).
 
 // Each test module uses a different subset.
 #![allow(

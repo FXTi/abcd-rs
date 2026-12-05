@@ -2,10 +2,10 @@
 //! (`OrdinaryCreateFromConstructor`), standalone `SelectObject`, `CoerceThisNS`,
 //! and `HermesBuiltin.getMethod`.
 
+use erek_ir::ssa_build::IrArenas;
 use erek_ir::{
     CallKind, CmpOp, Const, Edge, EdgeKind, FunctionData, InstId, Loc, Op, Sym, UnOp, ValueId,
 };
-use erek_lift_core::IrArenas;
 
 use crate::backend::{HbcLiftBackend, WellKnownSyms};
 

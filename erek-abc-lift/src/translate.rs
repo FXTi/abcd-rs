@@ -153,7 +153,7 @@ use erek_ir::{
     ValueId,
 };
 
-use erek_lift_core::{IrArenas, RegOrAcc, SsaBuilder, emit_inst};
+use erek_ir::ssa_build::{IrArenas, RegOrAcc, SsaBuilder, emit_inst};
 
 use crate::cfg::RawCfg;
 use crate::resolve;

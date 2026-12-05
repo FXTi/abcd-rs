@@ -3,16 +3,16 @@
 
 use std::collections::HashSet;
 
-use erek_ir::{BlockId, FunctionData, InstId, LocalScope, Op, ValueId};
+use crate::{BlockId, FunctionData, InstId, LocalScope, Op, ValueId};
 
-use crate::arenas::IrArenas;
-use crate::cfg::RegOrAcc;
+use crate::ssa_build::arenas::IrArenas;
+use crate::ssa_build::cfg::RegOrAcc;
 
 use super::SsaBuilder;
 
 impl SsaBuilder {
     /// Replace a post-SSA [`Op::Phi`] (`phi_inst -> phi_val` in `block`) whose
-    /// incoming [`erek_ir::EdgeKind::Exceptional`] edges were all pruned (`#100`),
+    /// incoming [`crate::EdgeKind::Exceptional`] edges were all pruned (`#100`),
     /// recording its alias and removing `phi_inst` from `block.insts`.
     pub fn replace_empty_phi<A: IrArenas>(
         &mut self,

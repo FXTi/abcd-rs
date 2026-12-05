@@ -453,7 +453,8 @@ fn invert_bool_branch(bc: &mut Bytecode, target: BlockId) {
 }
 
 /// Reconstruct [`LoweredTryBlock`] entries from `func.try_regions` using exact
-/// O(1) per-block `(start, end)` spans (`R3-A3`, `N43`).
+/// O(1) per-block `(start, end)` spans and [`erek_ir::regalloc::merge_try_block_ranges`]
+/// (`R3-A3`, `N43`).
 fn reconstruct_try_blocks(
     module: &Module,
     func_id: FuncId,
@@ -469,21 +470,11 @@ fn reconstruct_try_blocks(
             continue;
         }
 
-        let mut extents: Vec<(usize, usize)> = region
-            .protected
-            .iter()
-            .filter_map(|bb| block_spans.get(bb).copied())
-            .collect();
-        if extents.is_empty() {
+        let runs = erek_ir::regalloc::merge_try_block_ranges(&region.protected, |bb| {
+            block_spans.get(&bb).map(|&(s, e)| (s as u32, e as u32))
+        });
+        if runs.is_empty() {
             continue;
-        }
-        extents.sort_unstable();
-        let mut runs: Vec<(usize, usize)> = Vec::with_capacity(extents.len());
-        for (start, end) in extents {
-            match runs.last_mut() {
-                Some((_, cur_end)) if start <= *cur_end => *cur_end = (*cur_end).max(end),
-                _ => runs.push((start, end)),
-            }
         }
 
         let catches: Vec<LoweredCatchBlock> = region
@@ -505,8 +496,8 @@ fn reconstruct_try_blocks(
 
         for (start, end) in runs {
             try_blocks.push(LoweredTryBlock {
-                start: start as u32,
-                len: (end - start) as u32,
+                start,
+                len: end - start,
                 catches: catches.clone(),
             });
         }

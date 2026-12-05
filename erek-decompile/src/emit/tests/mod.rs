@@ -2550,7 +2550,7 @@ fn swept_dead_block_definefunc_neither_drops_closure_nor_hoists_dead_globals() {
     m.classes[0].methods.extend([main_fn, dead_fn]);
 
     // Allocate a block in `m.blocks` + `m.insts` WITHOUT registering it in
-    // `func_main_0.blocks`, mirroring `erek_lift_core::sweep_dead_blocks` on
+    // `func_main_0.blocks`, mirroring `erek_ir::ssa_build::sweep_dead_blocks` on
     // an empty-range `.catchall` handler (`safe_hole1..6`, `#113`).
     let swept_blk = BlockId::new(m.blocks.len() as u32);
     m.blocks.push(Block::default());

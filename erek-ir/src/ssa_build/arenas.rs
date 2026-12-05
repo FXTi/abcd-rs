@@ -1,7 +1,7 @@
 //! Backing arena abstraction, worker-local IR arenas, leading-phi instruction
 //! emission, and post-lift capacity shrinking (`#84`, `#110`).
 
-use erek_ir::{
+use crate::{
     Block, BlockId, FunctionData, Inst, InstId, Loc, Module, Op, Ty, Value, ValueDef, ValueId,
 };
 

@@ -40,7 +40,7 @@
 //! - **Debug** — line/column tables attach to lifted [`InstId`]s (and
 //!   `Inst.loc`), local variable names carry instruction-extent scopes, and
 //!   parameter names and source text lift into [`DebugData`](erek_ir::DebugData).
-//! - **CFG + Braun SSA (`ADR-26` §2, `#110`, via [`erek_lift_core`])** —
+//! - **CFG + Braun SSA (`ADR-26` §2, `#110`, `#125`, via [`erek_ir::ssa_build`])** —
 //!   `u32`→`u16` checked parameter counts, entry parameter seeding, explicit
 //!   frame-initial constants recorded on [`FunctionData::frame_init_consts`]
 //!   ([`Const::Undefined`](erek_ir::Const) for uninitialized vregs,
@@ -77,13 +77,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use erek_abc_file::{File, Method, MethodBody};
+use erek_ir::ssa_build::{
+    IrArenas, RegOrAcc, compute_lexical_augmented_idom, prune_non_throwing_exceptional_edges,
+    shrink_function_data, sweep_dead_blocks,
+};
 use erek_ir::{
     Block, BlockId, Catch, ClassId, Const, ConstId, Edge, EdgeKind, FieldId, FuncId, FunctionData,
     InstId, Module, Sym, TryRegion, Ty, ValueDef, ValueId,
-};
-use erek_lift_core::{
-    IrArenas, RegOrAcc, compute_lexical_augmented_idom, prune_non_throwing_exceptional_edges,
-    shrink_function_data, sweep_dead_blocks,
 };
 
 use cfg::{RawCfg, build_cfg};

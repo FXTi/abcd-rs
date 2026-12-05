@@ -867,7 +867,7 @@ fn may_be_module_namespace_object(
     caller: FuncId,
     v: ValueId,
 ) -> bool {
-    let v = erek_analysis::dataflow::heap::peel_movs(module, v);
+    let v = peel_movs_fast(module, v);
     let Some(ValueDef::Inst(iid)) = module.value(v).map(|val| val.def) else {
         return false;
     };
@@ -1321,34 +1321,7 @@ fn emit_namespace_external_reexports(
 /// cycle guard (`O(steps)`, zero heap allocation).
 #[inline]
 pub(crate) fn peel_movs_fast(module: &Module, v: ValueId) -> ValueId {
-    let step_mov = |cur: ValueId| -> Option<ValueId> {
-        let ValueDef::Inst(iid) = module.value(cur)?.def else {
-            return None;
-        };
-        match &module.inst(iid)?.op {
-            Op::Mov { src } => Some(*src),
-            _ => None,
-        }
-    };
-    let Some(mut cur) = step_mov(v) else {
-        return v;
-    };
-    if cur == v {
-        return v;
-    }
-    let mut slow = v;
-    let mut advance_slow = false;
-    while let Some(next) = step_mov(cur) {
-        if next == cur || next == slow {
-            return cur;
-        }
-        cur = next;
-        if advance_slow && let Some(s_next) = step_mov(slow) {
-            slow = s_next;
-        }
-        advance_slow = !advance_slow;
-    }
-    cur
+    erek_ir::query::peel_movs(module, v)
 }
 
 fn is_this_or_lex_receiver(module: &Module, v: ValueId) -> bool {

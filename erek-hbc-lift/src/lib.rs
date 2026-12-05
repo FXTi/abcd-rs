@@ -18,7 +18,7 @@
 //!   V1 ES6 `CreateBaseClass` / `CreateDerivedClass` + `#private` WeakMap brand checks, and
 //!   captured lexical scope chains (`ADR-26` §3).
 //! - **Structured Control, Exceptions & Coroutines**: builds CFGs and Braun SSA via
-//!   [`erek_lift_core`], isolates `try`-protected register writes (`R2-D1`), preserves `NaN`
+//!   [`erek_ir::ssa_build`], isolates `try`-protected register writes (`R2-D1`), preserves `NaN`
 //!   semantics on `JNotLess*` branches, lifts `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm`
 //!   and `TypeOfIs` / `JmpTypeOfIs`, expands `for..of` / `IteratorClose` micro-diamonds, and
 //!   lifts both Legacy VM coroutines and V1 state-machine generators / `spawnAsync` `Promise`s.

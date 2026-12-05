@@ -1688,7 +1688,7 @@ impl<'m> Ctx<'m> {
         let func = self.rf.func;
         let chains = self
             .chains
-            .get_or_insert_with(|| erek_analysis::dataflow::UseDefChains::build(module, func));
+            .get_or_insert_with(|| erek_ir::UseDefChains::build(module, func));
         for &(_, vid) in &decls {
             for &use_iid in chains.users_of(vid) {
                 let Some(uinst) = module.inst(use_iid) else {
